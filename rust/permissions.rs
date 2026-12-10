@@ -2174,7 +2174,8 @@ pub(crate) fn expand_path_for_rule(path: &str, roots: &FilePathRoots) -> String 
     if trimmed.is_empty() {
         return normalize_posix_path(&roots.cwd);
     }
-    let trimmed = trimmed.replace('\\', "/");
+    let native = crate::sandbox::normalize_shell_drive_path(trimmed);
+    let trimmed = native.replace('\\', "/");
     let joined = if trimmed == "~" {
         roots.home.clone()
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
@@ -11879,6 +11880,63 @@ impl Default for PlanModeState {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 
 

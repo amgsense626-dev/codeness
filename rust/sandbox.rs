@@ -887,6 +887,25 @@ pub fn posix_path_to_windows_path(posix_path: &str) -> String {
     posix_path.replace('/', "\\")
 }
 
+/// Convert only explicit shell drive aliases on Windows. Native, UNC,
+/// device and non-drive rooted paths retain their existing interpretation.
+pub fn normalize_shell_drive_path(path: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        let drive = path
+            .strip_prefix("/cygdrive/")
+            .or_else(|| path.strip_prefix('/'));
+        if drive.is_some_and(|tail| {
+            let bytes = tail.as_bytes();
+            bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && (bytes.len() == 1 || bytes.get(1) == Some(&b'/'))
+        }) {
+            return std::borrow::Cow::Owned(posix_path_to_windows_path(path));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// `expandPath` from `src/utils/path.ts`. Errors carry the legacy texts
 /// (`'Path contains null bytes'`). NFC normalization is skipped (module docs).
 /// `base_dir` corresponds to `baseDir` (the adapter always passes one);
@@ -3785,6 +3804,45 @@ pub fn sandbox_runtime_config_to_value(config: &SandboxRuntimeConfig) -> Value {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 
 

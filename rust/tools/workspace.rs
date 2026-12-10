@@ -433,6 +433,18 @@ impl Workspace {
         self.roots.extend(additional);
     }
 
+    /// Accept the drive spelling emitted by Git Bash and Cygwin before
+    /// canonicalization and the existing workspace-boundary checks.
+    fn resolve_input_path(&self, requested: &str) -> PathBuf {
+        let converted = crate::sandbox::normalize_shell_drive_path(requested);
+        let path = Path::new(converted.as_ref());
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        }
+    }
+
     /// Resolve a `path` input (search roots) or the workspace root by default.
     pub fn resolve_search(&self, input: &Value) -> Result<PathBuf> {
         let requested = input
@@ -445,12 +457,7 @@ impl Workspace {
             })
             .transpose()?
             .unwrap_or(".");
-        let path = Path::new(requested);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
+        let path = self.resolve_input_path(requested);
         let canonical = path
             .canonicalize()
             .with_context(|| format!("search path does not exist: {requested}"))?;
@@ -468,12 +475,7 @@ impl Workspace {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .context("tool requires file_path")?;
-        let path = Path::new(requested);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
+        let path = self.resolve_input_path(requested);
         // Resolve the parent even for a new file, so symlinks cannot escape the workspace.
         let parent = path
             .parent()
@@ -501,12 +503,7 @@ impl Workspace {
         if requested.is_empty() {
             bail!("tool requires notebook_path");
         }
-        let path = Path::new(requested);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
+        let path = self.resolve_input_path(requested);
         let parent = path
             .parent()
             .context("notebook_path must have a parent")?
@@ -1745,6 +1742,142 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 
 
