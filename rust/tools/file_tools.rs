@@ -2394,16 +2394,17 @@ pub(crate) fn execute_capturing_blocks(
             if limit == Some(0) {
                 bail!("limit must be a positive integer");
             }
-            // `validateInput` parses and bounds `pages` on every Read, before
-            // the extension is considered (`FileReadTool.ts:418-440`).
-            let pages = Workspace::optional_str(input, "pages")?
-                .map(validate_pdf_pages)
-                .transpose()?;
             let extension = path
                 .extension()
                 .and_then(|value| value.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            // Page ranges affect PDF reads; optional strings on other files
+            // must not prevent an otherwise valid read.
+            let pages = Workspace::optional_str(input, "pages")?
+                .filter(|_| extension == "pdf")
+                .map(validate_pdf_pages)
+                .transpose()?;
             // Dedup (`FileReadTool.ts:523-573`), at legacy's position: before any
             // content is loaded, and before the notebook/image/PDF dispatch — a
             // hit returns only the stub, so nothing is read and no instruction
@@ -2851,6 +2852,46 @@ fn project_root_for(roots: &[PathBuf], path: &Path) -> PathBuf {
         .cloned()
         .unwrap_or_else(|| roots.first().cloned().unwrap_or_default())
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -220,7 +220,7 @@
     "rust/tools/config_tool.rs": "9f00931aba2dcc11b57a84ee200c4d544d17f93dbe49d83db274fc03f9c61efc",
     "rust/tools/cron.rs": "9867c3cf4654f6f5d243d47cfe1d8d5f49d5f4c3ab19dc5c3fed5e3aea7967f3",
     "rust/tools/discover_skills.rs": "e32eaa675395ff8f3f65999a1ee59b8b4886111c58d77e83de776fa6bdcf9fe1",
-    "rust/tools/file_tools.rs": "7ab3c3d995a5a479b6c98faed20438cda5864ba78023973e2fcffeb8063e5818",
+    "rust/tools/file_tools.rs": "1e5a0ea9eb9e2ee9549438479d63a2ca51f889a6192155a6c38a0063213a365a",
     "rust/tools/html.rs": "b1e832b35e4cf67fde32a51dbe740a77d1486f280df31459af44f291fd55eccb",
     "rust/tools/json_ordered.rs": "779cc289beb4d1a91c204ce06a55bc5574f42c94e8afba9a3967e3380518582b",
     "rust/tools/lsp_tool.rs": "4b5410bc048f3b97c19d3effb3455fe4f1fd3c5f823049843bf2755ddbb87880",
