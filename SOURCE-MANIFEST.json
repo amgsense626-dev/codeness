@@ -1,12 +1,12 @@
 {
   "files": {
     ".gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
-    ".github/workflows/source.yml": "84c0a41f187bf1cc43512760a8b3dc9adc6811378ca1e728ed3d457a88198e17",
+    ".github/workflows/source.yml": "9d0ac5e450ae0b4cd15379c78fc036d8e991b234cf7c76dd788f9246fbd336ac",
     ".gitignore": "4620e7be44efd0a57bba26e7e95cb2d730eb7e370938c305fc609d304bac924f",
     "Cargo.lock": "abbef6cf24661bcb7de6c5517cbbaab213df603038aee5787fbd4d2adba67307",
     "Cargo.toml": "e6a6efa511be513216336a3c53abd02181ff3708c7957336be19cf5157ff48cc",
     "LICENSE": "563e3388ca67b67d1678a69842bb7718ba073dedd7008aa1a2b2903097ddb086",
-    "README.md": "98c3b01272e07aa907cf2ea540395b19c2bfa69f2725e23acbef75971d41bd70",
+    "README.md": "a7459b099654dbc586fe8661d622a6971ef068f68b5a376e1b16abe410f5a8c7",
     "build.rs": "499ced5dbc4c667539c52bff6fd961ee97dee61b89b03ada1e59177f21d78841",
     "package.json": "2ba197d34a4818b0e74941959501af629e86869072b2cb7032f9c2c75c117b17",
     "rust-toolchain.toml": "5214e8487a1c2c7e156b39401438e41ede809d7e42bd97dcfa815c3e8256b3c1",
@@ -49,7 +49,7 @@
     "rust/command_registry.rs": "5c1f2ddb3be65df06a47d52f4c7ea2ab30131d6fbf607ca9e4437aaee80c21ac",
     "rust/commands.rs": "8612f46348150a730475f48c9e6406b5a21afddf976e84aa54fa7571bfe47933",
     "rust/commit_attribution.rs": "7adc44e47a934b982a8638e82007b5830113db41132dc8899827047857c87595",
-    "rust/compact.rs": "2a8740d5eb07ec8973f4b1012fda68cbc90020840f74775bbfc2d083555d3c59",
+    "rust/compact.rs": "565bdcdaf428ca8029c9b6f2f8f4b33d9fb76983c493e0ab0d64a516c6433fbd",
     "rust/computer_use/app_names.rs": "54881ae213c5e955ab546fe7b2dca803db84ce6e988f4f3c6f884edfa8bf0c98",
     "rust/computer_use/cleanup.rs": "8b0c08aec25c0c840df3b2dfc43e2e8825563e5a4a81c3c4181a35cee350c9b6",
     "rust/computer_use/common.rs": "2f926da68362c8851edd37d22819e71ba8e50b847f32c3c1cae91dea80d9511d",
@@ -114,7 +114,7 @@
     "rust/json.rs": "d4817a6b86497f2c799237863911680d9886bd9f97e0f915a481b4e6cbf81cea",
     "rust/legacy_compat.rs": "a89fde4bb0caa22ea8b8bb17ba037da2608718e7c18b626b52de6c9e3599086b",
     "rust/legacy_config.rs": "1d346bc5bb89251f52194b55bceb28afbca05b6fcee3c04868a75fb3f8311b61",
-    "rust/lib.rs": "b5aeb13862e2fb6cd246a5b6282d9455c549da340052466505ef60d866049397",
+    "rust/lib.rs": "92ca9f14a192b510e8520b05addb902541ebd7ec30d9ef90d77af10e2650cfbf",
     "rust/lifecycle.rs": "99522b5d4721a4a8ce82ba7a159c221c5b0bd13448f523647db0c8f94aed5120",
     "rust/list_sessions.rs": "4cecaecdbc3d5a3295ce7286ac8f3c0d91b97e499c85da85b875229bdb95e0ba",
     "rust/logging.rs": "5b580811d3300dd288f82e4a8c851dc4b534bcc7cc3c16a7b4dc21b8f02c3253",
@@ -182,7 +182,7 @@
     "rust/stats_aggregate.rs": "c4873703f90e8568ae5900d2f87df4facce1b6ef039de02766487c7ae40f8a8f",
     "rust/streaming_tool_executor.rs": "b3d95b226f64b8f609da3ee553e72a6d275775e003f3c5b7611e1f8ede3ff75d",
     "rust/structured_io.rs": "c515cfd495facf703b88d86ce70b0c932674cdf8e1b486c3e4ee5149267fd401",
-    "rust/subagent_runner.rs": "346b24dfa16a4a9d6a0ed1470102466e2e67e6b81b1403bd689af3657fa3da53",
+    "rust/subagent_runner.rs": "e611a493fe8f31a1423e2d7b43c32ecb687f290102f7557be5a4c3ab03f3e0a1",
     "rust/swarm/mod.rs": "b9cf3667f7e64587627b8e20ae07a63b690b70686bc6bf5748ff9a227b6501f3",
     "rust/swarm/permission_bridge.rs": "a5fac7954654b869df624e50efcc0094e3af660280115f931f7e7efaeb4d5c0f",
     "rust/swarm/runner.rs": "2a34142e864e7a91602115a7b061caab54f632a358fed47a6fe7933ce7abd924",
@@ -374,7 +374,7 @@
     "rust/workspaces.rs": "2ba51ff3164b914e70f1a475a9fa25733bbbd568ac315fd0442d8b90bb1b403a",
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
     "scripts/disk.ps1": "1fcd7b84358c30c591030a1dd6bc813581fd7fe9b31967f2e2b4fe3923402577",
-    "scripts/export-source.py": "38bebe97d7d232ba300bf3816916213dfa228db85106c9cbdf20cdca267c03ad"
+    "scripts/export-source.py": "9a9604a30526732ae49047d7d5c5e8e73c579c111f935ae8903cd86377e8e970"
   },
   "schema_version": 1,
   "transformations": [

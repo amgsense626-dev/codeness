@@ -5,7 +5,7 @@ inputs. Builds use the pinned Rust 1.100.1 toolchain and the Windows MSVC build
 tools. Rust 1.98 is the declared minimum, but this CI verifies the pinned version.
 
 ```powershell
-cargo check --locked --all-features --bins
+cargo check --locked --all-features --lib --bins
 cargo build --locked --release --all-features --bins
 $targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 & (Join-Path $targetDir 'release/codeness.exe') --help

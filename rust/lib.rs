@@ -1,45 +1,4 @@
-//! CodeNess library target.
-//!
-//! # What is exposed here
-//!
-//! This crate has a single binary (`codeness`) whose entry point is
-//! `rust/main.rs`.  This `lib.rs` establishes a companion library target
-//! so that external crates (integration tests, tooling, future workspace
-//! members) can link against stable, well-bounded modules without
-//! depending on the binary's `main` function.
-//!
-//! Only **leaf modules** — modules that carry no `crate::` intra-crate
-//! references, or only reference modules already listed here — are
-//! re-exported.
-//!
-//! ## Cycle status
-//!
-//! The original three cycles have been partially resolved:
-//!
-//! ```text
-//! api ↔ config   BROKEN — ApiFormat and ProviderKind extracted into
-//!                          `provider_types`; both sides now import from
-//!                          there.  `provider_types` is a true leaf and
-//!                          is exposed in this lib target.
-//!
-//! tools ↔ permissions  OPEN — PlanModeState (permissions→tools) and
-//!                              ToolCall (tools→permissions) are tightly
-//!                              coupled to both modules' logic; extracting
-//!                              them without risk requires a larger refactor.
-//!                              Skipped per task constraints.
-//!
-//! session ← api + config + tools + permissions
-//!                              Still blocked by tools↔permissions.
-//! ```
-//!
-//! # Adding more modules
-//!
-//! To promote a module from the binary to this library target:
-//!
-//! 1. Verify the module contains no `crate::` references (or only
-//!    references to modules already listed below).
-//! 2. Add `pub mod <name>;` here.
-//! 3. Run `cargo check` — both targets must stay green.
+//! Shared modules for the CodeNess CLI and external callers.
 
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");

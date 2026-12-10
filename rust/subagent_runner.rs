@@ -1943,6 +1943,7 @@ impl SubagentRunnerImpl {
         // handles.
         let mut unpaid_compactions = 0u32;
         const MAX_CONSECUTIVE_CHILD_COMPACTIONS: u32 = 3;
+        let mut compaction_progress = crate::compact::CompactionProgress::default();
 
         loop {
             if cancelled() {
@@ -1997,6 +1998,7 @@ impl SubagentRunnerImpl {
             // after tool-result budgeting so a replacement is counted once.
             let request_tokens =
                 estimate_subagent_request_tokens(&request_messages, &options.tools)?;
+            compaction_progress.observe_rebuilt(request_tokens);
             // Proactive auto-compaction, before the request goes out. The child
             // used to compact only after a prompt-too-long rejection and only
             // once; a long run that crossed the threshold twice died on the
@@ -2006,7 +2008,9 @@ impl SubagentRunnerImpl {
             // a request copy built AFTER it, or it re-sends the pre-compaction
             // prefix. So a compaction rebuilds the request from the rewritten
             // `messages` and skips the send for this iteration.
-            match if unpaid_compactions < MAX_CONSECUTIVE_CHILD_COMPACTIONS {
+            match if compaction_progress.can_compact()
+                && unpaid_compactions < MAX_CONSECUTIVE_CHILD_COMPACTIONS
+            {
                 auto_compact_subagent_if_needed(
                     &client,
                     &mut messages,
@@ -2026,6 +2030,7 @@ impl SubagentRunnerImpl {
                     // it does not consume one of the child's `max_turns`.
                     turns = turns.saturating_sub(1);
                     unpaid_compactions += 1;
+                    compaction_progress.record_success(request_tokens);
                     continue;
                 }
                 // A failed summary is advisory, exactly legacy `query.ts`'s
@@ -2064,18 +2069,34 @@ impl SubagentRunnerImpl {
                             crate::compact::is_auto_compact_enabled_for_process(),
                             Some("agent:custom"),
                         );
-                        if action == crate::compact::PromptTooLongAction::CompactAndRetry
+                        if compaction_progress.can_compact()
+                            && action == crate::compact::PromptTooLongAction::CompactAndRetry
                             && reactive_compact.try_begin()
-                            && compact_subagent_messages(&client, &mut messages, &cancel)?
                         {
-                            // The history changed; its measured request is no
-                            // longer a valid estimate anchor.
-                            request_usage.clear();
-                            // The recovery carries the turn index over
-                            // (`query.ts:1231-1244`), so it must not consume
-                            // one of the child's `max_turns`.
-                            turns = turns.saturating_sub(1);
-                            continue;
+                            match compact_subagent_messages(&client, &mut messages, &cancel) {
+                                Ok(true) => {
+                                    request_usage.clear();
+                                    compaction_progress.record_success(request_tokens);
+                                    // Recovery remains part of the same model turn.
+                                    turns = turns.saturating_sub(1);
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(compact_error) => {
+                                    let detail = format!(
+                                        "reactive compaction failed: {compact_error:#}; original provider error: {error:#}"
+                                    );
+                                    return Err(error.context(detail));
+                                }
+                            }
+                        }
+                        if let crate::compact::CompactionProgress::Stalled { before, after } =
+                            compaction_progress
+                        {
+                            let detail = format!(
+                                "compaction did not reduce the request estimate ({before} -> {after}); another summary requires a settled tool execution; original provider error: {error:#}"
+                            );
+                            return Err(error.context(detail));
                         }
                     }
                     return Err(error);
@@ -2257,6 +2278,7 @@ impl SubagentRunnerImpl {
             // plus not-executed placeholders for the rest — has been
             // appended and pushed below.
             let mut settlement_error: Option<anyhow::Error> = None;
+            let mut round_executed_tool = false;
             // The concrete index of the call being dispatched. A `while` (not
             // `enumerate`) because the parallel arm hands a contiguous run to a
             // worker group and the loop resumes at the run's first non-executed
@@ -2511,6 +2533,7 @@ impl SubagentRunnerImpl {
                     && search_enabled
                     && decision == PermissionDecision::Allow
                 {
+                    round_executed_tool = true;
                     let deferred: Vec<_> =
                         search_pool.iter().filter(|tool| tool.deferred).collect();
                     match crate::tools::tool_search::execute(
@@ -2626,6 +2649,9 @@ impl SubagentRunnerImpl {
                     let starts: Vec<Instant> = calls.iter().map(|_| Instant::now()).collect();
                     let completed =
                         parallel_batch(host.as_ref(), &calls, &cancel, &cancellation.flag, monitor);
+                    // Every worker enters execute_parallel; timeout/panic only
+                    // replaces its result after that call has been attempted.
+                    round_executed_tool |= !calls.is_empty();
                     for ((call, (result, notes)), started) in
                         calls.iter().zip(completed).zip(starts.into_iter())
                     {
@@ -2661,6 +2687,7 @@ impl SubagentRunnerImpl {
                     // the blocking executor, so it polls its own.
                     let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&cancellation.flag));
                     let mut result = dispatch_one(&actual, decision, |call| {
+                        round_executed_tool = true;
                         child_mcp
                             .execute(call, &timeout.cancelled)
                             .unwrap_or_else(|| {
@@ -2906,6 +2933,9 @@ impl SubagentRunnerImpl {
                 // The batch was answered in place above; asking the provider for
                 // another turn would spend the budget it just refused.
                 break;
+            }
+            if round_executed_tool {
+                compaction_progress.tool_round_committed();
             }
             if let Some(max) = max_turns
                 && turns >= max

@@ -121,7 +121,7 @@ jobs:
         working-directory: ${{ runner.temp }}/codeness-source
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
-        run: cargo check --locked --all-features --bins
+        run: cargo check --locked --all-features --lib --bins
       - name: Build isolated source tree
         working-directory: ${{ runner.temp }}/codeness-source
         env:

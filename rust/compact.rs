@@ -4163,6 +4163,108 @@ pub enum PromptTooLongAction {
     NotPromptTooLong,
 }
 
+/// A successful summary must shrink the rebuilt request before another is
+/// bought. Only a settled, executed tool round reopens a stalled request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompactionProgress {
+    #[default]
+    Ready,
+    Pending {
+        before: i64,
+    },
+    Reduced {
+        before: i64,
+        after: i64,
+    },
+    Stalled {
+        before: i64,
+        after: i64,
+    },
+}
+
+impl CompactionProgress {
+    pub(crate) fn can_compact(self) -> bool {
+        matches!(self, Self::Ready | Self::Reduced { .. })
+    }
+
+    pub(crate) fn record_success(&mut self, before: i64) {
+        *self = Self::Pending { before };
+    }
+
+    /// Compare the same raw estimate before/after rebuilding all request-only
+    /// context, schemas, budgets and continuations; neither is exact capacity.
+    pub(crate) fn observe_rebuilt(&mut self, after: i64) {
+        if let Self::Pending { before } = *self {
+            *self = if after < before {
+                Self::Reduced { before, after }
+            } else {
+                Self::Stalled { before, after }
+            };
+        }
+    }
+
+    pub(crate) fn tool_round_committed(&mut self) {
+        *self = Self::Ready;
+    }
+}
+
+#[cfg(test)]
+mod compaction_progress_tests {
+    use super::CompactionProgress;
+
+    #[test]
+    fn equal_or_larger_rebuild_stalls_until_a_committed_tool_round() {
+        for after in [12, 13, i64::MAX] {
+            let mut progress = CompactionProgress::default();
+            assert!(progress.can_compact());
+            progress.record_success(12);
+            assert!(!progress.can_compact());
+            progress.observe_rebuilt(after);
+            assert_eq!(progress, CompactionProgress::Stalled { before: 12, after });
+            for rebuilt in [0, 11, 12, 20] {
+                progress.observe_rebuilt(rebuilt);
+                assert!(!progress.can_compact(), "a retry cannot clear a stall");
+            }
+            progress.tool_round_committed();
+            assert!(progress.can_compact());
+        }
+    }
+
+    #[test]
+    fn useful_shrinking_chain_remains_open_without_inventing_a_capacity_limit() {
+        let mut progress = CompactionProgress::default();
+        for (before, after) in [(400_000, 200_000), (200_000, 150_000), (150_000, 100_000)] {
+            assert!(progress.can_compact());
+            progress.record_success(before);
+            progress.observe_rebuilt(after);
+            assert_eq!(progress, CompactionProgress::Reduced { before, after });
+        }
+        assert!(progress.can_compact());
+    }
+
+    #[test]
+    fn generated_nonshrinking_traces_pay_at_most_once_between_real_rounds() {
+        let mut progress = CompactionProgress::default();
+        let (mut summaries, mut rounds) = (0, 0);
+        let mut seed = 0x1357_2468u32;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match (seed >> 20) % 5 {
+                0 => {
+                    progress.tool_round_committed();
+                    rounds += 1;
+                }
+                1 | 2 if progress.can_compact() => {
+                    progress.record_success(i64::from(seed));
+                    summaries += 1;
+                }
+                _ => progress.observe_rebuilt(i64::MAX),
+            }
+            assert!(summaries <= rounds + 1);
+        }
+    }
+}
+
 /// The `hasAttemptedReactiveCompact` mutable cell (`query.ts:209`).
 ///
 /// `try_begin` is a compare-and-set so a second rejection cannot start a
