@@ -31,6 +31,54 @@ use std::{
 
 static SKILLS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static BUNDLED_SKILL_CATALOG: parking_lot::RwLock<Option<std::collections::BTreeSet<String>>> =
+    parking_lot::RwLock::new(None);
+
+fn parse_bundled_skill_catalog(raw: &[u8]) -> Result<std::collections::BTreeSet<String>> {
+    let names: Vec<String> = serde_json::from_slice(raw)
+        .context("bundled skill catalog must be a JSON array of canonical names")?;
+    let known: std::collections::BTreeSet<&str> = bundled_definitions()
+        .into_iter().map(|definition| definition.skill.name).collect();
+    let mut selected = std::collections::BTreeSet::new();
+    for name in names {
+        if !known.contains(name.as_str()) {
+            bail!("unknown bundled skill catalog name: {name}");
+        }
+        if !selected.insert(name.clone()) {
+            bail!("duplicate bundled skill catalog name: {name}");
+        }
+    }
+    Ok(selected)
+}
+
+fn read_bundled_skill_catalog(path: &Path) -> Result<std::collections::BTreeSet<String>> {
+    use std::io::Read as _;
+    let file = fs::File::open(path)
+        .with_context(|| format!("open bundled skill catalog {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("bundled skill catalog must be a regular file");
+    }
+    let mut raw = Vec::new();
+    file.take(65_537).read_to_end(&mut raw)?;
+    if raw.len() > 65_536 {
+        bail!("bundled skill catalog exceeds 64 KiB");
+    }
+    parse_bundled_skill_catalog(&raw)
+}
+
+/// Load one explicit selection before discovery; None preserves the shipped set.
+/// Startup snapshots this file for every worker; there is no automatic reload.
+pub fn install_bundled_skill_catalog(path: Option<&Path>) -> Result<()> {
+    let selected = path.map(read_bundled_skill_catalog).transpose()?;
+    *BUNDLED_SKILL_CATALOG.write() = selected;
+    Ok(())
+}
+
+fn bundled_skill_selected(name: &str) -> bool {
+    BUNDLED_SKILL_CATALOG.read().as_ref().is_none_or(|selected| selected.contains(name))
+}
+
+
 /// Install the parsed session option before discovery or child workers start.
 /// Reading argv here would mistake prompt text after `--` for a real flag.
 pub fn set_skills_disabled(disabled: bool) {
@@ -3144,6 +3192,9 @@ impl BundledSkill {
     }
 
     fn render_invocation(&self, arguments: &str) -> Result<SkillInvocation> {
+        if !bundled_skill_selected(self.name) {
+            bail!("bundled skill is outside the selected catalog: {}", self.name);
+        }
         if skills_disabled() {
             bail!("Skills are disabled by --disable-slash-commands");
         }
@@ -3213,7 +3264,8 @@ pub fn bundled_skills() -> Vec<BundledSkill> {
     if skills_disabled() {
         return Vec::new();
     }
-    with_registry(|registry| registry.clone())
+    with_registry(|registry| registry.iter().copied()
+        .filter(|skill| bundled_skill_selected(skill.name)).collect())
 }
 
 /// Look up one bundled skill by name or alias.
@@ -3228,13 +3280,15 @@ pub fn bundled_skill(name: &str) -> Option<BundledSkill> {
     with_registry(|registry| {
         registry
             .iter()
-            .find(|skill| skill.matches_name(name))
+            .find(|skill| bundled_skill_selected(skill.name) && skill.matches_name(name))
             .copied()
     })
     .or_else(|| {
         bundled_definitions()
             .into_iter()
-            .find(|definition| definition.gate.is_open() && definition.skill.matches_name(name))
+            .find(|definition| definition.gate.is_open()
+                && bundled_skill_selected(definition.skill.name)
+                && definition.skill.matches_name(name))
             .map(|definition| definition.skill)
     })
 }
@@ -3270,7 +3324,7 @@ pub fn init_bundled_skills() {
         return;
     }
     for skill in bundled_definitions() {
-        if !skill.gate.is_open() {
+        if !skill.gate.is_open() || !bundled_skill_selected(skill.skill.name) {
             continue;
         }
         register_bundled_skill(skill.skill);
@@ -9993,3 +10047,7 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
 
  
+
+
+
+                         

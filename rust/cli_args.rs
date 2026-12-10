@@ -2011,6 +2011,9 @@ pub struct Options {
     /// and model-invoked Skill calls, including child worker threads.
     #[arg(long = "disable-slash-commands", help = "Disable all skills")]
     pub disable_slash_commands: bool,
+    /// Select compiled-in skill names without changing their renderers or metadata.
+    #[arg(long = "bundled-skill-catalog", value_name = "PATH")]
+    pub bundled_skill_catalog: Option<PathBuf>,
     /// `--chrome` (`src/main.tsx:1012`, "Enable Claude in Chrome integration").
     ///
     /// The reader is `main.rs::resolve_chrome_startup`, which evaluates the

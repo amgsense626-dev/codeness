@@ -1742,6 +1742,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         }
     };
     skills::set_skills_disabled(options.disable_slash_commands);
+    skills::install_bundled_skill_catalog(options.bundled_skill_catalog.as_deref())?;
     // A process-based teammate is spawned with its identity on argv. The
     // `get_agent_id`/`get_team_name` readers fall back to the environment, so
     // publish it before any turn; the pane's inherited-env list forwards the
@@ -9077,6 +9078,7 @@ fn dump_system_prompt(argv: &[String]) -> Result<()> {
     // raw clap text would leak here even though the main parser is mapped.
     let (options, _explicit) = cli_args::parse_with_explicit(argv)?;
     skills::set_skills_disabled(options.disable_slash_commands);
+    skills::install_bundled_skill_catalog(options.bundled_skill_catalog.as_deref())?;
     validation::validate(&options)?;
     if let Some(sources) = options.setting_sources.as_deref() {
         let sources = config::parse_setting_sources_flag(sources).map_err(anyhow::Error::msg)?;
