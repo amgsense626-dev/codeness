@@ -1,44 +1,245 @@
-# CodeNess native CLI source
+# CodeNess
 
-This directory contains the reviewed Windows native CLI source and its build
-inputs. Builds use the pinned Rust 1.100.1 toolchain and the Windows MSVC build
-tools. Rust 1.98 is the declared minimum, but this CI verifies the pinned version.
+**在终端里读代码、改代码、运行命令的 Rust 原生 AI 编程助手。**
+
+[![Source CI](https://github.com/amgsense626-dev/codeness/actions/workflows/source.yml/badge.svg?branch=main)](https://github.com/amgsense626-dev/codeness/actions/workflows/source.yml)
+
+CodeNess 把模型对话和本地开发工具放在同一个工作流中。你描述任务，它可以查找文件、阅读实现、编辑代码，并调用命令行工具完成构建与测试；你可以在过程中继续补充要求、审查改动，或将不同子任务交给子代理处理。
+
+它既提供交互式终端界面，也提供面向脚本的非交互模式。通过 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 协议，你可以选择模型服务，而不把开发流程绑定在某一家模型上。
+
+> **项目状态：持续开发中，当前面向 Windows。** 本仓库发布 Rust CLI 源码及构建必需文件，需要自行编译；不是 Anthropic 或 OpenAI 的官方产品。模型服务、API 凭据及相应费用由使用者自行配置和承担。
+
+[快速开始](#快速开始) · [使用示例](#使用示例) · [模型接入](#模型接入) · [权限与数据](#权限与数据) · [开发与构建](#开发与构建)
+
+## 能做什么
+
+| 能力 | 用途 |
+| --- | --- |
+| 仓库阅读与检索 | 按文件名或内容查找代码，梳理模块关系，定位问题涉及的实现。 |
+| 文件编辑与命令执行 | 读取、创建和修改文件，调用 PowerShell / Bash，以及项目已有的构建、测试工具。 |
+| 子代理协作 | 把代码探索、分析等子任务交给独立子代理，汇总结果继续工作。 |
+| 会话与上下文管理 | 继续或恢复已有会话；对长对话进行上下文压缩。 |
+| 项目规则与技能 | 加载项目指令和技能，为不同仓库提供专门的工作方式。 |
+| MCP 扩展 | 接入 MCP 服务，在已配置的权限范围内使用外部工具。 |
+| 自动化输出 | 使用 `-p` 单次执行，选择文本、JSON 或流式 JSON 输出。 |
+
+文件检索需要 [ripgrep](https://github.com/BurntSushi/ripgrep)，可加入 `PATH` 或用 `CODENESS_RIPGREP_PATH` 指定 `rg.exe`；Bash 命令需要可用的 Bash 环境。工具能否使用还取决于会话设置、权限和模型端的工具调用能力。
+
+## 快速开始
+
+以下命令使用 **PowerShell**。
+
+### 1. 准备环境并编译
+
+- Windows，当前 CI 验证 Windows x64 / MSVC 构建。
+- [Rust](https://rustup.rs/)：仓库通过 `rust-toolchain.toml` 固定 Rust **1.100.1**。
+- Visual Studio Build Tools：安装「使用 C++ 的桌面开发」及 Windows SDK。
+- Git，以及已加入 `PATH` 的 `rg.exe`。
+
+```powershell
+git clone https://github.com/amgsense626-dev/codeness.git
+cd codeness
+cargo build --locked --release --bin codeness
+
+$targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+$env:Path = "$(Join-Path $targetDir 'release');$env:Path"
+codeness --help
+```
+
+生成的程序位于 Cargo target 目录下的 `release\codeness.exe`。上面的 `PATH` 设置仅对当前终端生效；需要长期使用时，将该目录加入用户 `PATH`。构建 CLI 不需要 Node.js 或 npm。首次 release 编译可能较久，开发时可先使用下文的快速检查命令。
+
+若希望助手使用 PowerShell 执行命令，在启动前启用该工具（默认不开放）：
+
+```powershell
+$env:CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'
+```
+
+启用工具不会自动批准命令执行，仍受会话权限控制。
+
+### 2. 连接模型
+
+先选择一种协议，设置服务地址、凭据和模型 ID。下面是 Anthropic Messages 的配置示例；尖括号内的值需要替换，不要原样执行。
+
+```powershell
+$env:CODENESS_API_KEY = '<你的 API Key>'
+$env:CODENESS_PROVIDER = 'anthropic'
+$env:CODENESS_API_FORMAT = 'anthropic'
+$env:CODENESS_BASE_URL = 'https://api.anthropic.com'
+$env:CODENESS_MODEL = '<该服务可用的 Claude 模型 ID>'
+```
+
+这些设置对当前终端及其启动的程序有效，不会自动保存为系统设置。已有 provider profile 可能另行绑定服务地址和凭据；需要明确指定协议、地址和模型时，使用[命令行参数或配置文件](#模型接入)。
+
+### 3. 在项目里开始工作
+
+进入你要处理的项目目录，再启动 CodeNess：
+
+```powershell
+cd E:\path\to\your-project
+codeness
+```
+
+例如，输入：
+
+> 先阅读项目结构，解释入口和主要模块，不修改文件。
+
+或者：
+
+> 定位这个错误的原因，先给出修复方案，经我确认后修改，并运行相关测试。
+
+## 使用示例
+
+下面的示例使用当前终端已配置的模型服务。
+
+### 单次提问与脚本调用
+
+```powershell
+# 输出回答后退出
+codeness -p '解释当前项目的启动流程，列出关键文件。'
+
+# 将默认内置工具范围缩减为读取与检索，适合先了解陌生项目
+codeness -p '梳理配置加载流程，不修改文件。' --tools=Read,Glob,Grep
+
+# 输出机器可处理的结果
+codeness -p '概括当前项目的主要模块。' --output-format json
+
+# 输出流式事件；stream-json 需要同时启用 verbose
+codeness -p '解释当前目录的代码结构。' --output-format stream-json --verbose
+```
+
+`--tools` 控制会话可用的内置工具，不等同于操作系统沙箱，也不用于排除已配置的 MCP 工具。`--allowed-tools` 是预授权，不是排他白名单。脚本运行没有交互式审批界面时，不能假定所有工具都会获准执行；只在可信目录中使用 `-p`。
+
+### 继续之前的工作
+
+```powershell
+# 继续当前目录最近的会话
+codeness -c
+
+# 按会话 ID 恢复
+codeness --resume '<会话 ID>'
+```
+
+需要选择会话时，在交互界面中输入 `/resume`。
+
+### 扩展工具与工作方式
+
+可以使用项目指令文件（如 `CLAUDE.md`）、规则和技能提供仓库约定，也可以配置 MCP 服务扩展工具。先查看相关入口：
+
+```powershell
+codeness agents --help
+codeness mcp --help
+```
+
+MCP 服务可能运行本地进程或访问远端系统，只接入可信服务，并检查其配置、凭据和权限。
+
+项目级自定义 agent 可放在 `.codeness/agents/`，技能文件采用 `.codeness/skills/<技能名>/SKILL.md` 结构。MCP 也可以从文件显式加载，配置顶层使用 `mcpServers`：
+
+```powershell
+codeness --strict-mcp-config --mcp-config .\mcp.json
+```
+
+`--strict-mcp-config` 排除其他自动发现的 MCP 配置，不绕过企业策略或工具权限。
+
+## 模型接入
+
+三种常用 API 协议通过 `--api-format` 选择；`--model` 填服务实际接受的模型或部署 ID。下面的命令同时指定 `--provider`，避免沿用其他协议家族的设置；它的值是协议家族名，不是已保存的 profile ID。
+
+| 协议 | `--api-format` | 常见用途 |
+| --- | --- | --- |
+| Anthropic Messages | `anthropic` | Anthropic API 或实现相同协议的服务。 |
+| OpenAI Chat Completions | `openai` | OpenAI 或提供 Chat Completions 接口的兼容服务。 |
+| OpenAI Responses | `openai-responses` | 提供 Responses 接口的服务。 |
+
+例如，使用 OpenAI Chat Completions：
+
+```powershell
+$env:CODENESS_API_KEY = '<该服务的 API Key>'
+codeness --provider openai --api-format openai --base-url 'https://api.openai.com/v1' --model '<可用模型 ID>'
+```
+
+使用 Responses 时，将协议切换为 `openai-responses`：
+
+```powershell
+codeness --provider openai-responses --api-format openai-responses --base-url 'https://api.openai.com/v1' --model '<支持 Responses 的模型 ID>'
+```
+
+第三方兼容服务可以替换 `--base-url`，地址应使用该服务说明的 API 根路径，而不是直接填 `/chat/completions` 或 `/responses`。远端服务须使用 HTTPS，localhost 可用 HTTP。不同服务的工具调用、推理参数、流式响应和上下文限制可能不同；接口兼容不代表所有能力完全一致。
+
+> 模型 ID、推理能力和上下文窗口由服务端决定。源码中的其他适配器也不意味着所有平台都经过完整集成验证。
+
+### 将服务配置与凭据来源绑定
+
+长期使用时，可以把配置写入默认的 `%USERPROFILE%\.codeness\config.json`，或另存为文件并通过 `--settings .\provider.json` 加载。以下是 OpenAI 配置示例，**文件中只记录环境变量名，不保存密钥本身**：
+
+```json
+{
+  "current_provider_id": "my-openai",
+  "providers": [
+    {
+      "id": "my-openai",
+      "provider": "openai",
+      "api_format": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "model": "<可用模型 ID>",
+      "api_key_env": "OPENAI_API_KEY"
+    }
+  ]
+}
+```
+
+在同一终端设置 `OPENAI_API_KEY` 后启动即可。不要直接覆盖已有配置；有现存 profile、存储凭据或企业策略时，通用环境变量不一定覆盖它们。改用 Responses 时，将 JSON 中的 `provider` 和 `api_format` 均改为 `openai_responses`；这与命令行的 `--api-format openai-responses` 拼写不同。
+
+## 权限与数据
+
+- **先读后改。** 对陌生项目，先用读取工具了解代码，再逐步开放编辑和命令执行能力；不要把关闭权限检查当成日常用法。
+- **操作会影响真实文件。** 建议在 Git 管理的项目中工作，执行前检查命令，执行后检查差异。模型生成的修改仍需要审查与测试。
+- **本地运行不等于数据不出本机。** 对话和选入上下文的代码、工具结果会发送至你配置的模型服务；外部工具另有各自的数据流向。
+- **保护密钥与会话。** 不要把真实凭据写进 README、项目指令或 Git 提交；会话记录也可能包含源码和工具输出。可用 `--no-session-persistence` 禁止非交互会话落盘，但它不会阻止向模型发送请求。
+
+## 开发与构建
+
+日常修改可先做类型检查，不必每次都执行 release 优化：
 
 ```powershell
 cargo check --locked --all-features --lib --bins
-cargo build --locked --release --all-features --bins
-$targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
-& (Join-Path $targetDir 'release/codeness.exe') --help
-& (Join-Path $targetDir 'release/codeness.exe') --version
+
+# 需要实际运行调试程序时
+cargo build --locked --bin codeness
 ```
 
-Grep/Glob require ripgrep on PATH, or CODENESS_RIPGREP_PATH pointing to rg.exe.
-Runtime configuration and credentials belong in the user's config directory.
-The CLI display version follows package.json legacyVersion when present; the
-release version is Cargo.toml package.version. SOURCE-MANIFEST.json records the
-exported files and their SHA256 hashes. It excludes its own hash.
-package.json contains embedded version metadata; this source payload has no npm
-launcher or npm publishing entry point, and it does not require Node.js to build.
+调试程序在 Cargo target 目录的 `debug\codeness.exe`；发布构建使用 `cargo build --locked --release --all-features --bins`。
 
-This production-only payload omits development fixtures and benchmark targets.
-Library/binary unit tests and library doctests are disabled; full regression
-tests belong to the development checkout. A zero-test Cargo invocation is not
-acceptance evidence. Development tests, property tests, and their fixtures must
-be run from the separate development checkout before publication.
+<details>
+<summary>构建缓存、临时文件和空间保护</summary>
 
-CI checks the committed file set and hashes, stages those exact files into an
-isolated source tree, checks and builds that tree with the pinned toolchain, and
-verifies help and the exact display version. This proves the source payload
-builds and starts; it does not replace behavioral, provider, or TUI testing.
-The workflow does not upload build caches, test materials, or executables.
+`scripts/disk.ps1` 提供本机存储管理，默认将 Cargo home、target、编译缓存目录和临时目录统一到 `E:\claudex`。在本机脚本执行策略允许时使用：
 
-Use `scripts/disk.ps1 -Initialize -PersistEnvironment -CheckOnly` to route
-Cargo artifacts, dependency caches, compiler caches, and temporary files to
-`E:\claudex`. Run builds with `-RunCargo` for the free-space guard. Daily
-`-SchedulePrune` only removes expired, explicitly owned scratch directories;
-clearing the build cache requires the separate `-Clean -Force` operation.
+```powershell
+.\scripts\disk.ps1 -Initialize -PersistEnvironment -CheckOnly
+.\scripts\disk.ps1 -RunCargo @('build', '--locked', '--release', '--bin', 'codeness')
+.\scripts\disk.ps1 -SchedulePrune -RetentionDays 7
+```
 
-Remote Control currently supports `--spawn=same-dir` and `--spawn=session`.
-Worktree mode fails explicitly until per-session checkout creation is wired.
-Remote executable plugin bundles require HTTPS, including redirects; use a
-local bundle file for development.
+受保护的构建会在启动前检查可用空间，默认保留至少 20 GiB。定期清理仅处理过期、带 CodeNess 所有权标记的临时目录，不自动清空 Cargo target 或依赖缓存。不要为执行脚本而降低系统安全策略。
+
+</details>
+
+### 源码发布与测试范围
+
+本仓库是精简的 CLI 源码发布树，不包含开发测试夹具、基准材料、构建缓存或二进制制品。`SOURCE-MANIFEST.json` 记录发布成员和 SHA-256；导出脚本保留当前 README，不使用另一份内置模板覆盖它。
+
+GitHub CI 验证文件清单和哈希，在隔离目录中检查、编译源码，并运行 CLI 冒烟检查。完整行为测试在独立开发树执行；此发布树关闭了库、二进制和自动测试目标，**不能把这里的零测试成功当成回归测试通过**。
+
+### 当前需要注意
+
+- 暂不提供可依赖的在线二进制自动更新；`codeness update` 会明确拒绝。升级时拉取源码、重新编译，关闭正在运行的旧程序后替换可执行文件。
+- 部分帮助文本和版本输出仍保留迁移期的 Legacy 命名。显示版本来自 `package.json` 的 `legacyVersion`，不一定等于 Cargo 包版本。
+- 普通 `--help` 尚未展示所有 Rust 扩展参数，完整参数可用 `codeness --help-all` 查看。
+- Remote Control 的 `--spawn=same-dir` 和 `--spawn=session` 已有实现；其 worktree 模式尚未接通，不应与其他 worktree 功能混淆。
+
+## 反馈与许可
+
+遇到问题可在 [Issues](https://github.com/amgsense626-dev/codeness/issues) 提供脱敏后的复现步骤、模型协议、系统环境和错误信息；不要提交 API Key 或未经处理的私有会话记录。
+
+许可条款见 [LICENSE](LICENSE)。
