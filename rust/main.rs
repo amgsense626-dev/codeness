@@ -26214,7 +26214,11 @@ fn ask_rich(
             // injected as a user turn right after the tool result, so the model
             // actually sees the skill's instructions.
             for prompt in skill_prompts {
-                conversation.push(RichMessage::user(prompt));
+                // SkillTool's expanded body is a CLI-injected message. Keep the
+                // provider-facing role as `user`, while marking this rich-only
+                // transcript row so native Responses replay can skip it without
+                // weakening the strict flat/rich alignment gate.
+                conversation.push(RichMessage::meta_user(prompt));
             }
             // The `Read` arms' `newMessages`: the `[Image: original …]`
             // coordinate note, PDF page images and a whole-document PDF block

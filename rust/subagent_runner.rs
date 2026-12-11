@@ -2900,9 +2900,9 @@ impl SubagentRunnerImpl {
             });
             for prompt in skill_prompts {
                 transcript
-                    .append_text(EntryKind::User, "user", &prompt, &request.cwd)
+                    .append_meta_text("user", &prompt, &request.cwd)
                     .context("could not write the subagent's skill prompt to its transcript")?;
-                messages.push(RichMessage::user(prompt));
+                messages.push(RichMessage::meta_user(prompt));
             }
             // The `Read` arms' `newMessages`, after the tool results like
             // legacy's `toolExecution.ts:1566-1570`, and persisted as a meta line
