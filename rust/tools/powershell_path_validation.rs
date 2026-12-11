@@ -1097,24 +1097,19 @@ fn extract_paths_from_command(
 
         let arg_element_type = element_types.and_then(|types| optional_text_at(types, index + 1));
         if is_power_shell_parameter(arg, arg_element_type) {
-            // Colon syntax: `-Path:C:\secret`. Normalise a Unicode dash first
-            // (pathParams are stored with ASCII `-`).
-            let normalized: String = format!("-{}", arg.chars().skip(1).collect::<String>());
-            let colon_index = normalized
-                .char_indices()
-                .skip(1)
-                .find(|(_, ch)| *ch == ':')
-                .map(|(index, _)| index);
-            let param_name = match colon_index {
-                Some(index) => &normalized[..index],
-                None => normalized.as_str(),
+            // Split the ORIGINAL token: normalising a multibyte Unicode dash
+            // changes byte offsets. Normalise only the parameter name and keep
+            // the colon-bound value byte-for-byte, including Unicode paths.
+            let (param_name, colon_value) = match arg.split_once(':') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg, None),
             };
-            let param_lower = param_name.to_lowercase();
+            let param_lower =
+                format!("-{}", param_name.chars().skip(1).collect::<String>()).to_lowercase();
 
             if matches_param(&param_lower, config.path_params) {
                 let mut value: Option<String> = None;
-                if let Some(colon) = colon_index {
-                    let raw_value = &arg[colon + 1..];
+                if let Some(raw_value) = colon_value {
                     if has_complex_colon_value(raw_value) {
                         has_unvalidatable_path_arg = true;
                     } else {
@@ -1139,8 +1134,7 @@ fn extract_paths_from_command(
                 }
             } else if matches_param(&param_lower, config.leaf_only_path_params) {
                 let mut value: Option<String> = None;
-                if let Some(colon) = colon_index {
-                    let raw_value = &arg[colon + 1..];
+                if let Some(raw_value) = colon_value {
                     if has_complex_colon_value(raw_value) {
                         has_unvalidatable_path_arg = true;
                     } else {
@@ -1173,8 +1167,7 @@ fn extract_paths_from_command(
             } else if matches_param(&param_lower, &switch_params) {
                 // A switch takes no value; never consume the next arg.
             } else if matches_param(&param_lower, &value_params) {
-                if let Some(colon) = colon_index {
-                    let raw_value = &arg[colon + 1..];
+                if let Some(raw_value) = colon_value {
                     if has_complex_colon_value(raw_value) {
                         has_unvalidatable_path_arg = true;
                     }
@@ -1195,8 +1188,7 @@ fn extract_paths_from_command(
                 // Unknown parameter: the invocation is not understood, so ask.
                 // A colon-bound value is still extracted so deny rules fire.
                 has_unvalidatable_path_arg = true;
-                if let Some(colon) = colon_index {
-                    let raw_value = &arg[colon + 1..];
+                if let Some(raw_value) = colon_value {
                     if !has_complex_colon_value(raw_value) {
                         paths.push(raw_value.to_owned());
                     }

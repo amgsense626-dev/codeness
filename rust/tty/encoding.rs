@@ -18,18 +18,32 @@
 /// once, so a bad byte cannot permanently stall subsequent terminal output.
 pub(crate) fn take_utf16_chunk(pending: &mut Vec<u8>, buf: &[u8]) -> Vec<u16> {
     pending.extend_from_slice(buf);
-    let valid = match std::str::from_utf8(pending) {
-        Ok(text) => {
-            let units = text.encode_utf16().collect();
-            pending.clear();
-            return units;
+    let mut units = Vec::new();
+    let mut consumed = 0;
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(text) => {
+                units.extend(text.encode_utf16());
+                consumed = pending.len();
+            }
+            Err(error) => {
+                let valid_end = consumed + error.valid_up_to();
+                let text = std::str::from_utf8(&pending[consumed..valid_end])
+                    .expect("UTF-8 validator identified a valid prefix");
+                units.extend(text.encode_utf16());
+                consumed = valid_end;
+                match error.error_len() {
+                    Some(length) => {
+                        units.push(0xfffd);
+                        consumed += length;
+                    }
+                    None => break,
+                }
+            }
         }
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => pending.len(),
-    };
-    let tail = pending.split_off(valid);
-    let units = String::from_utf8_lossy(pending).encode_utf16().collect();
-    *pending = tail;
+    }
+    // Compact once, retaining only the final undecidable UTF-8 sequence.
+    pending.drain(..consumed);
     units
 }
 

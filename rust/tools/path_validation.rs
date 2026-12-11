@@ -1684,6 +1684,23 @@ fn strip_surrounding_quotes(path: &str) -> String {
     text.to_string()
 }
 
+/// Keep the first useful ask, but never hide a mandatory safety check behind
+/// an ordinary (permission-rule-overridable) ask. Callers still scan for denies.
+fn remember_path_ask(first_ask: &mut Option<PermissionResult>, result: PermissionResult) {
+    if result.behavior == PermissionBehavior::Ask
+        && (first_ask.is_none()
+            || (matches!(
+                result.decision_reason,
+                Some(PermissionDecisionReason::SafetyCheck { .. })
+            ) && !matches!(
+                first_ask.as_ref().and_then(|ask| ask.decision_reason.as_ref()),
+                Some(PermissionDecisionReason::SafetyCheck { .. })
+            )))
+    {
+        *first_ask = Some(result);
+    }
+}
+
 /// `validateCommandPaths`.
 fn validate_command_paths(
     command: PathCommand,
@@ -1698,42 +1715,49 @@ fn validate_command_paths(
     let paths = path_extract(command, args, &homedir);
     let operation_type = operation_type_override.unwrap_or_else(|| command_operation_type(command));
     let name = command.name();
+    let mut first_ask = None;
 
     // SECURITY: command-specific validators (mv/cp block ALL flags).
     if let Some(validator) = command_validator(command)
         && !validator(args)
     {
-        return PermissionResult {
-            behavior: PermissionBehavior::Ask,
-            message: Some(format!(
-                "{name} with flags requires manual approval to ensure path safety. For security, Claude Code cannot automatically validate {name} commands that use flags, as some flags like --target-directory=PATH can bypass path validation."
-            )),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason: format!("{name} command with flags requires manual approval"),
-            }),
-            suggestions: None,
-            updated_input: None,
-            blocked_path: None,
-        };
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(format!(
+                    "{name} with flags requires manual approval to ensure path safety. For security, Claude Code cannot automatically validate {name} commands that use flags, as some flags like --target-directory=PATH can bypass path validation."
+                )),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: format!("{name} command with flags requires manual approval"),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
     }
 
     // SECURITY: Block write operations in compound commands containing 'cd'.
     if compound_command_has_cd == Some(true) && operation_type != FileOperationType::Read {
-        return PermissionResult {
-            behavior: PermissionBehavior::Ask,
-            message: Some(
-                "Commands that change directories and perform write operations require explicit approval to ensure paths are evaluated correctly. For security, Claude Code cannot automatically determine the final working directory when 'cd' is used in compound commands."
-                    .to_string(),
-            ),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason:
-                    "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass"
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(
+                    "Commands that change directories and perform write operations require explicit approval to ensure paths are evaluated correctly. For security, Claude Code cannot automatically determine the final working directory when 'cd' is used in compound commands."
                         .to_string(),
-            }),
-            suggestions: None,
-            updated_input: None,
-            blocked_path: None,
-        };
+                ),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason:
+                        "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass"
+                            .to_string(),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
     }
 
     for path in paths {
@@ -1768,19 +1792,24 @@ fn validate_command_paths(
                 };
             }
 
-            return PermissionResult {
-                behavior: PermissionBehavior::Ask,
-                message: Some(message),
-                decision_reason: result.decision_reason,
-                suggestions: None,
-                updated_input: None,
-                blocked_path: Some(result.resolved_path),
-            };
+            // An outside-root ask must not mask a denied operand later in argv.
+            remember_path_ask(
+                &mut first_ask,
+                PermissionResult {
+                    behavior: PermissionBehavior::Ask,
+                    message: Some(message),
+                    decision_reason: result.decision_reason,
+                    suggestions: None,
+                    updated_input: None,
+                    blocked_path: Some(result.resolved_path),
+                },
+            );
         }
     }
 
-    // All paths are valid - return passthrough.
-    PermissionResult::passthrough(&format!("Path validation passed for {name} command"))
+    first_ask.unwrap_or_else(|| {
+        PermissionResult::passthrough(&format!("Path validation passed for {name} command"))
+    })
 }
 
 /// `createPathChecker`'s returned function.
@@ -1809,11 +1838,16 @@ fn create_path_checker(
         return result;
     }
 
-    // Check for dangerous removal paths AFTER explicit deny rules but BEFORE
-    // other results.
+    // Check for dangerous removal paths AFTER explicit deny rules. Do not
+    // replace a mandatory SafetyCheck with an ordinary, overridable ask.
     if matches!(command, PathCommand::Rm | PathCommand::Rmdir) {
         let dangerous_path_result = check_dangerous_removal_paths(command, args, cwd, deps);
-        if dangerous_path_result.behavior != PermissionBehavior::Passthrough {
+        if dangerous_path_result.behavior != PermissionBehavior::Passthrough
+            && !matches!(
+                result.decision_reason,
+                Some(PermissionDecisionReason::SafetyCheck { .. })
+            )
+        {
             return dangerous_path_result;
         }
     }
@@ -1974,23 +2008,27 @@ fn validate_output_redirections(
     compound_command_has_cd: Option<bool>,
     deps: &PathValidationDeps<'_>,
 ) -> PermissionResult {
+    let mut first_ask = None;
     // SECURITY: Block output redirections in compound commands containing 'cd'.
     if compound_command_has_cd == Some(true) && !redirections.is_empty() {
-        return PermissionResult {
-            behavior: PermissionBehavior::Ask,
-            message: Some(
-                "Commands that change directories and write via output redirection require explicit approval to ensure paths are evaluated correctly. For security, Claude Code cannot automatically determine the final working directory when 'cd' is used in compound commands."
-                    .to_string(),
-            ),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason:
-                    "Compound command contains cd with output redirection - manual approval required to prevent path resolution bypass"
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(
+                    "Commands that change directories and write via output redirection require explicit approval to ensure paths are evaluated correctly. For security, Claude Code cannot automatically determine the final working directory when 'cd' is used in compound commands."
                         .to_string(),
-            }),
-            suggestions: None,
-            updated_input: None,
-            blocked_path: None,
-        };
+                ),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason:
+                        "Compound command contains cd with output redirection - manual approval required to prevent path resolution bypass"
+                            .to_string(),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
     }
 
     for redirection in redirections {
@@ -2035,22 +2073,25 @@ fn validate_output_redirections(
             }
 
             let directory = (deps.get_directory_for_path)(&result.resolved_path);
-            return PermissionResult {
-                behavior: PermissionBehavior::Ask,
-                message: Some(message),
-                decision_reason: result.decision_reason,
-                suggestions: Some(vec![serde_json::json!({
-                    "type": "addDirectories",
-                    "directories": [directory],
-                    "destination": "session",
-                })]),
-                updated_input: None,
-                blocked_path: Some(result.resolved_path),
-            };
+            remember_path_ask(
+                &mut first_ask,
+                PermissionResult {
+                    behavior: PermissionBehavior::Ask,
+                    message: Some(message),
+                    decision_reason: result.decision_reason,
+                    suggestions: Some(vec![serde_json::json!({
+                        "type": "addDirectories",
+                        "directories": [directory],
+                        "destination": "session",
+                    })]),
+                    updated_input: None,
+                    blocked_path: Some(result.resolved_path),
+                },
+            );
         }
     }
 
-    PermissionResult::passthrough("No unsafe redirections found")
+    first_ask.unwrap_or_else(|| PermissionResult::passthrough("No unsafe redirections found"))
 }
 
 /// `astRedirectsToOutputRedirections`.
@@ -2097,22 +2138,26 @@ pub fn check_path_constraints(
     ast_commands: Option<&[SimpleCommandArgv]>,
     deps: &PathValidationDeps<'_>,
 ) -> PermissionResult {
+    let mut first_ask = None;
     // SECURITY: Process substitution >(cmd) can execute commands that write to
     // files without those files appearing as redirect targets.
     if ast_commands.is_none() && process_substitution_regex().is_match(&input.command) {
-        return PermissionResult {
-            behavior: PermissionBehavior::Ask,
-            message: Some(
-                "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
-                    .to_string(),
-            ),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason: "Process substitution requires manual approval".to_string(),
-            }),
-            suggestions: None,
-            updated_input: None,
-            blocked_path: None,
-        };
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(
+                    "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
+                        .to_string(),
+                ),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: "Process substitution requires manual approval".to_string(),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
     }
 
     // SECURITY: When AST-derived redirects are available, use them directly.
@@ -2135,23 +2180,27 @@ pub fn check_path_constraints(
     // SECURITY: If a redirection target contains shell expansion syntax,
     // require manual approval.
     if has_dangerous_redirection {
-        return PermissionResult {
-            behavior: PermissionBehavior::Ask,
-            message: Some("Shell expansion syntax in paths requires manual approval".to_string()),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason: "Shell expansion syntax in paths requires manual approval".to_string(),
-            }),
-            suggestions: None,
-            updated_input: None,
-            blocked_path: None,
-        };
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some("Shell expansion syntax in paths requires manual approval".to_string()),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: "Shell expansion syntax in paths requires manual approval".to_string(),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
     }
 
     let redirection_result =
         validate_output_redirections(&redirections, cwd, context, compound_command_has_cd, deps);
-    if redirection_result.behavior != PermissionBehavior::Passthrough {
+    if redirection_result.behavior == PermissionBehavior::Deny {
         return redirection_result;
     }
+    remember_path_ask(&mut first_ask, redirection_result);
 
     // SECURITY: When AST-derived commands are available, iterate them with
     // pre-parsed argv instead of re-parsing.
@@ -2159,29 +2208,26 @@ pub fn check_path_constraints(
         for cmd in commands {
             let result =
                 validate_single_path_command_argv(cmd, cwd, context, compound_command_has_cd, deps);
-            if matches!(
-                result.behavior,
-                PermissionBehavior::Ask | PermissionBehavior::Deny
-            ) {
+            if result.behavior == PermissionBehavior::Deny {
                 return result;
             }
+            remember_path_ask(&mut first_ask, result);
         }
     } else {
         for cmd in split_command_deprecated(&input.command) {
             let result =
                 validate_single_path_command(&cmd, cwd, context, compound_command_has_cd, deps);
-            if matches!(
-                result.behavior,
-                PermissionBehavior::Ask | PermissionBehavior::Deny
-            ) {
+            if result.behavior == PermissionBehavior::Deny {
                 return result;
             }
+            remember_path_ask(&mut first_ask, result);
         }
     }
 
-    // Always return passthrough to let other permission checks handle the
-    // command.
-    PermissionResult::passthrough("All path commands validated successfully")
+    // Only defer to other permission checks after every known path was scanned.
+    first_ask.unwrap_or_else(|| {
+        PermissionResult::passthrough("All path commands validated successfully")
+    })
 }
 
 /// `/[<>]\s*\(/` — the process-substitution shape, either direction.
