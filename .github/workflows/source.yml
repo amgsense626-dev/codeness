@@ -134,6 +134,7 @@ jobs:
           import sys
           from pathlib import Path
 
+          sys.stdout.reconfigure(encoding="utf-8")
           output = Path(os.environ["RUNNER_TEMP"]) / "tracked-doc-inventory.json"
           subprocess.run([
               sys.executable,
