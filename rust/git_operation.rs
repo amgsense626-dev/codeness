@@ -285,9 +285,9 @@ fn gh_pr_action_pattern(verb: &str) -> String {
 /// existing `gh_pr_action_*` tests cover that.
 ///
 /// The other patterns in this module still compile per call, matching legacy's
-/// own per-call `RegExp` construction in `gitCmdRe` (`:23`). They are left alone
-/// because nothing outside this module reaches them on a hot path yet; if
-/// `detect_git_operation` is wired next, it needs the same treatment.
+/// own per-call `RegExp` construction in `gitCmdRe` (`:23`). They now run on the
+/// live TTY collapse-summary path through `FrameCollapseEnv`; profile and cache
+/// those patterns separately if measurements show that path needs it.
 fn gh_pr_action_patterns() -> &'static [(Regex, PrAction)] {
     static PATTERNS: std::sync::OnceLock<Vec<(Regex, PrAction)>> = std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {

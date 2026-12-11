@@ -22,10 +22,12 @@
 //! detection, `getDisplayPath`, `extractBashCommentLabel`, `detectGitOperation` — enter
 //! as the `CollapseEnv` seam instead of second implementations.
 //!
-//! ## Consumer seam left unconnected
-//! `tty.rs` is not this lane's file, so nothing in the Rust renderer calls
-//! [`collapse_read_search_groups`] yet. The pure decision/state layer is complete and
-//! differentially tested; connecting it to the render path is the remaining work.
+//! ## Live renderer consumer
+//! The TTY renderer feeds `LiveBand` entries through
+//! [`collapse_read_search_groups`] with a per-frame [`FrameCollapseEnv`]. The
+//! environment delegates memory predicates, Bash comment labels, and Git-operation
+//! detection to their owning modules. The renderer currently supplies the default
+//! memory environment; session-specific memory roots remain a host-integration gap.
 
 use serde::Deserialize;
 use serde::Serialize;

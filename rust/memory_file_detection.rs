@@ -1026,20 +1026,14 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
     false
 }
 
-// Consumer trace — why the blanket allow stayed off and nothing is wired
+// Consumer trace — the collapse renderer is live; other consumers remain scoped
 //
-// The note this one replaces listed `collapse_read_search.rs` as "the wiring
-// this module is waiting for". Measured at `732b68c`, that seam is itself
-// unreachable, so delegating into it would chain one dead module to another:
-//
-// * `collapse_read_search_groups` (`collapse_read_search.rs:987`) has **0
-//   callers** — `grep -rn "collapse_read_search_groups" rust --include=*.rs`
-//   returns its definition, one `#[cfg(test)]` call, and its own header's
-//   admission: "`tty.rs` is not this lane's file, so nothing in the Rust
-//   renderer calls [`collapse_read_search_groups`] yet".
-// * `CollapseEnv` has exactly **one impl**, `OracleEnv` at
-//   `collapse_read_search.rs:1445`, inside the `#[cfg(test)]` block opened at
-//   `:1323`. There is no production implementor to delegate from.
+// The TTY renderer constructs a per-frame `FrameCollapseEnv` and sends its
+// `LiveBand` entries through `collapse_read_search_groups`. That production
+// `CollapseEnv` delegates the memory predicates and Bash comment-label
+// extraction here, while `FrameCollapseEnv::default()` leaves the session's
+// resolved memory directories unset. The remaining gap for this module is
+// therefore host configuration, not collapse wiring.
 //
 // Legacy's complete importer set is four files
 // (`grep -rln "memoryFileDetection" src --include=*.ts --include=*.tsx`), and
@@ -1047,17 +1041,17 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
 //
 // | legacy consumer | what it calls | Rust state |
 // |---|---|---|
-// | `utils/collapseReadSearch.ts:27-31` | the 4 predicates + comment label | module ported, **dead** (above) |
+// | `utils/collapseReadSearch.ts:27-31` | the 4 predicates + comment label | live through `FrameCollapseEnv`; session memory roots are not injected yet |
 // | `utils/sessionFileAccessHooks.ts:24-29` | `detectSessionFileType`, `detectSessionPatternType`, `isAutoMemFile`, `memoryScopeForPath` | **not ported**: `session_file_access` → 0 hits in `rust/`; the three events it logs (`tengu_session_memory_accessed`, `tengu_transcript_accessed`, `tengu_memdir_accessed`) → 0 hits; `hooks.rs` has no internal-callback registration at all |
 // | `tools/FileReadTool/FileReadTool.ts:1056` | `isAutoMemFile`, to seed a `WeakMap` of mtimes that `memoryFileFreshnessPrefix` turns into a `<system-reminder>` | the side-channel is **not ported**: `memory_file_mtimes` → 0 hits in `rust/`. `attachments.rs::memory_freshness_note` exists but has no caller outside its own module |
 // | `components/FeedbackSurvey/useMemorySurvey.tsx:40` | `isAutoManagedMemoryFile` | the survey is **not ported**; `analytics.rs` has only `is_feedback_survey_disabled` |
 //
 // `commentLabel.ts` likewise has two importers (`BashTool/UI.tsx:107`,
-// `collapseReadSearch.ts:823`) and the live one is absent here: `tty.rs` has no
-// `fullscreen` or `MAX_COMMAND_DISPLAY` path at all, and the function that IS
-// ported — `tty.rs:3565 tool_use_summary`, legacy `BashTool.tsx:504`
-// `getToolUseSummary` — provably does not use the label (its body is
-// `description ?? truncate(command)`).
+// `collapseReadSearch.ts:823`). The collapse importer is live in the TTY path:
+// `FrameCollapseEnv::bash_comment_label` delegates to
+// `extract_bash_comment_label`. The separate `tool_use_summary` renderer still
+// follows its own legacy contract (`description ?? truncate(command)`) and does
+// not consume that label.
 //
 // The brief's proposed seam is contradicted by legacy directly: neither
 // `src/utils/context.ts` nor `src/utils/claudemd.ts` imports this module (both
@@ -1134,39 +1128,21 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
 //   `commit_attribution.rs:975` says so itself. So leg 3 above is the hard
 //   blocker, and it is a port, not a wiring job.
 //
-// What unblocks wiring, in the order that buys the most:
+// Remaining work, in the order that buys the most:
 //
-// 1. Wire `collapse_read_search_groups` into the renderer (the other lane's
-//    declared-but-undone work). That single change makes both this module and
-//    `git_operation.rs` reachable and retires 5 of these 40 warnings. The
-//    `CollapseEnv` impl should delegate rather than re-implement:
-//
-//        fn is_auto_managed_memory_file(&self, path: &str) -> bool {
-//            memory_file_detection::is_auto_managed_memory_file(&self.memory_env, path)
-//        }
-//        fn is_memory_directory(&self, path: &str) -> bool {
-//            memory_file_detection::is_memory_directory(&self.memory_env, path)
-//        }
-//        fn is_auto_managed_memory_pattern(&self, pattern: &str) -> bool {
-//            memory_file_detection::is_auto_managed_memory_pattern(&self.memory_env, pattern)
-//        }
-//        fn shell_command_targets_memory(&self, command: &str) -> bool {
-//            memory_file_detection::shell_command_targets_memory(&self.memory_env, command)
-//        }
-//        fn bash_comment_label(&self, command: &str) -> Option<String> {
-//            memory_file_detection::extract_bash_comment_label(command).map(str::to_owned)
-//        }
-//
-//    with `memory_env: MemoryDetectionEnv` built from
+// 1. Supply the session's resolved memory directories when `tty.rs` builds its
+//    `FrameCollapseEnv`. The current `..Default::default()` keeps the collapse
+//    path live but makes auto-managed memory predicates return false until the
+//    host injects `MemoryDetectionEnv`. Build that env from
 //    `prompt_memory::resolve_memory_directories` (`auto_mem_path` <- the
 //    `.source` field, `prompt_memory.rs:103`) plus `config::SettingsPaths`
 //    for the config dir and cwd. Note `MemoryDetectionEnv::auto_mem_path` is
 //    documented as carrying its trailing separator (`:221`) while `source` is a
 //    `PathBuf` that does not, and legacy's `isAutoMemPath` prefix test is
 //    case-SENSITIVE (`:271`) — so the conversion must append the separator and
-//    must not fold. That mismatch is the likeliest place for the wiring to go
-//    subtly wrong; the oracle corpus at the bottom of this file (79 predicate
-//    cases + 14 label cases, captured from legacy under bun) is what catches it.
+//    must not fold. The oracle corpus at the bottom of this file (79 predicate
+//    cases + 14 label cases, captured from legacy under bun) covers that
+//    conversion.
 // 2. Port `sessionFileAccessHooks` (needs internal callback hooks in
 //    `hooks.rs`, which do not exist) — that covers 4 more.
 // 3. Land the `attribution`/`commands.rs` hunk above on the live path.
