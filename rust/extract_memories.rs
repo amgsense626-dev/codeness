@@ -1443,6 +1443,7 @@ impl ExtractionExecutor for SubagentExtractionExecutor {
             parent_tool_use_id: None,
             agent_type: "extract_memories".to_owned(),
             system_prompt: self.system_prompt.clone(),
+            initial_instructions: crate::agents::SubagentInitialInstructions::Load,
             builtin_identity: None,
             model_from_agent_selector: false,
             prompt: request.prompt.clone(),

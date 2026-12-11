@@ -243,6 +243,7 @@ try {
         $cutoff = [DateTime]::UtcNow.AddDays(-$RetentionDays)
         foreach ($directory in Get-ChildItem -LiteralPath $temporary -Directory -Force -ErrorAction SilentlyContinue) {
             $scratchLease = $null
+            $cleanupStarted = $false
             try {
                 # Unowned directories may contain large tool caches. Check the
                 # direct path and ownership before walking their contents.
@@ -277,16 +278,26 @@ try {
                 $rootChanged = $activeExisted -and (Get-Item -LiteralPath $candidate).LastWriteTimeUtc -ge $cutoff
                 if ($rootChanged -or ($newest -and $newest -ge $cutoff)) { continue }
                 foreach ($child in Get-ChildItem -LiteralPath $candidate -Force) {
-                    if ($child.Name -ne '.codeness-active') {
+                    if ($child.Name -notin @('.codeness-active', '.codeness-scratch.json')) {
                         $validatedChild = Assert-Contained $child.FullName $candidate
+                        $cleanupStarted = $true
                         Remove-Item -LiteralPath $validatedChild -Recurse -Force
                     }
                 }
+                $cleanupStarted = $true
                 $scratchLease.Dispose(); $scratchLease = $null
                 Remove-Item -LiteralPath $activePath -Force
+                # Keep ownership until every payload and the active marker are gone.
+                Remove-Item -LiteralPath $marker -Force
                 Remove-Item -LiteralPath $candidate -Force
                 Write-Output "Pruned $candidate"
-            } catch { Write-Warning "Retained $($directory.FullName): $($_.Exception.Message)" }
+            } catch {
+                if ($cleanupStarted) {
+                    Write-Warning "Cleanup incomplete for $($directory.FullName) (some files may have been removed): $($_.Exception.Message)"
+                } else {
+                    Write-Warning "Retained $($directory.FullName): $($_.Exception.Message)"
+                }
+            }
             finally { if ($null -ne $scratchLease) { $scratchLease.Dispose() } }
         }
     }

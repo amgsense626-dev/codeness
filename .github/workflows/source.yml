@@ -182,7 +182,7 @@ jobs:
         working-directory: ${{ runner.temp }}/codeness-source
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
-        run: cargo build --locked --release --all-features --bins
+        run: cargo build --locked --all-features --bins
       - name: Smoke-test the built source binary
         working-directory: ${{ runner.temp }}/codeness-source
         env:
@@ -201,7 +201,7 @@ jobs:
           if not isinstance(version, str) or not version.strip() or any(ord(char) < 32 or ord(char) == 127 for char in version):
               raise SystemExit("invalid CLI display version in package.json")
           metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True, encoding="utf-8"))
-          binary = Path(metadata["target_directory"]) / "release/codeness.exe"
+          binary = Path(metadata["target_directory"]) / "debug/codeness.exe"
           help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
           if help_result.returncode != 0 or not help_result.stdout.strip():
               raise SystemExit(f"source binary --help failed: {help_result.returncode}")
@@ -211,14 +211,107 @@ jobs:
               raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
           print(f"Verified source binary help and exact display version: {expected}")
           import os
+          import stat
           import tempfile
+          diagnostics = {"config/error.log", "config/error.log.lock"}
+          diagnostic_messages = {"error: unknown option '--bogus'\n", "too many arguments for 'update'. Expected 0 arguments but got 1."}
+          def snapshot(home, allow_diagnostics=False):
+              files = {}
+              for path in home.rglob("*"):
+                  name = path.relative_to(home).as_posix()
+                  info = path.lstat()
+                  if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                      raise ValueError(f"linked smoke-test entry: {name}")
+                  if name in diagnostics and not stat.S_ISREG(info.st_mode):
+                      raise ValueError(f"nonregular diagnostic entry: {name}")
+                  if stat.S_ISDIR(info.st_mode):
+                      continue
+                  if not stat.S_ISREG(info.st_mode):
+                      raise ValueError(f"nonregular smoke-test entry: {name}")
+                  if allow_diagnostics and name in diagnostics and info.st_size > 65536:
+                      raise ValueError("unexpected diagnostic file size")
+                  data = path.read_bytes()
+                  if allow_diagnostics and name in diagnostics:
+                      if name.endswith(".lock"):
+                          if data:
+                              raise ValueError("diagnostic lock contains data")
+                      else:
+                          if not data or len(data) > 65536:
+                              raise ValueError("unexpected diagnostic log size")
+                          for line in data.decode("utf-8").splitlines():
+                              record = json.loads(line)
+                              if not isinstance(record, dict) or set(record) != {"timestamp", "type", "message"} or type(record["timestamp"]) is not int or record["timestamp"] < 0 or record["type"] != "error" or not isinstance(record["message"], str) or record["message"] not in diagnostic_messages:
+                                  raise ValueError("unexpected diagnostic log record")
+                      continue
+                  files[name] = data
+              return files
+
+          # Expected argument errors may change only validated operational diagnostics;
+          # source-update refusal/help still require strict persistent-file equality.
+          with tempfile.TemporaryDirectory(prefix="codeness-smoke-controls-") as temporary:
+              home = Path(temporary)
+              (home / "config").mkdir()
+              sentinel = home / "config/sentinel.json"
+              sentinel.write_bytes(b"unchanged")
+              before = snapshot(home)
+              log = home / "config/error.log"
+              lock = home / "config/error.log.lock"
+              log.write_text(json.dumps({"timestamp": 0, "type": "error", "message": "error: unknown option '--bogus'\n"}) + "\n", encoding="utf-8")
+              lock.write_bytes(b"")
+              if snapshot(home, True) != before or snapshot(home) == before:
+                  raise SystemExit("diagnostic exception controls failed")
+              for name in ("config/new.json", "config/error.log.1", "config/error.log.json", "elsewhere/error.log"):
+                  path = home / name
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_bytes(b"unexpected")
+                  if snapshot(home, True) == before:
+                      raise SystemExit(f"unexpected-file control was not rejected: {name}")
+                  path.unlink()
+              sentinel.write_bytes(b"changed")
+              if snapshot(home, True) == before:
+                  raise SystemExit("sentinel-change control was not rejected")
+              sentinel.unlink()
+              if snapshot(home, True) == before:
+                  raise SystemExit("sentinel-deletion control was not rejected")
+              for path in (log, lock):
+                  original = path.read_bytes()
+                  path.unlink()
+                  path.mkdir()
+                  try:
+                      snapshot(home, True)
+                  except ValueError:
+                      pass
+                  else:
+                      raise SystemExit("diagnostic directory control was not rejected")
+                  path.rmdir()
+                  path.write_bytes(original)
+              valid_log = log.read_bytes()
+              for invalid in (b"not-json\n", b"x" * 65537,
+                              json.dumps({"timestamp": 0, "type": "error", "message": "unexpected payload: unknown option"}).encode(),
+                              json.dumps({"timestamp": 0, "type": "error", "message": "error: unknown option '--bogus'\n", "extra": True}).encode()):
+                  log.write_bytes(invalid)
+                  try:
+                      snapshot(home, True)
+                  except ValueError:
+                      pass
+                  else:
+                      raise SystemExit("invalid diagnostic log control was not rejected")
+              log.write_bytes(valid_log)
+              lock.write_bytes(b"unexpected")
+              try:
+                  snapshot(home, True)
+              except ValueError:
+                  pass
+              else:
+                  raise SystemExit("nonempty diagnostic lock control was not rejected")
+          print("Verified diagnostic exception and unexpected-write negative controls")
           with tempfile.TemporaryDirectory(prefix="codeness-update-") as temporary:
               home = Path(temporary)
               config = home / "config"
               config.mkdir()
               sentinel = config / "sentinel.json"
               sentinel.write_text('{"must_remain":true}', encoding="utf-8")
-              before = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+              before = snapshot(home)
               env = os.environ.copy()
               for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
                   env[key] = str(home)
@@ -226,12 +319,12 @@ jobs:
               env["CLAUDE_CONFIG_DIR"] = str(config)
               for arguments in (["update"], ["--update"], ["--upgrade"]):
                   update = subprocess.run([str(binary), *arguments], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=10, check=False)
-                  after = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+                  after = snapshot(home)
                   if update.returncode != 1 or "source-only" not in update.stderr or "No update was installed." not in update.stderr or "Successfully updated" in update.stdout + update.stderr or before != after:
                       raise SystemExit(f"source-only update boundary failed: {arguments!r}, {update.returncode}, {update.stdout!r}, {update.stderr!r}, unchanged={before == after}")
               for arguments, expected_code, diagnostic in ((["update", "--help"], 0, ""), (["update", "--bogus"], 1, "unknown option"), (["update", "extra"], 1, "too many arguments")):
                   update = subprocess.run([str(binary), *arguments], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=10, check=False)
-                  after = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
-                  if update.returncode != expected_code or diagnostic not in update.stdout + update.stderr or before != after:
+                  after = snapshot(home, allow_diagnostics=expected_code == 1)
+                  if update.returncode != expected_code or diagnostic not in update.stdout + update.stderr or "Successfully updated" in update.stdout + update.stderr or before != after:
                       raise SystemExit(f"update argument handling failed: {arguments!r}, {update.returncode}, {update.stdout!r}, {update.stderr!r}, unchanged={before == after}")
           print("Verified source-only update refuses without configuration changes")

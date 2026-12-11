@@ -141,7 +141,7 @@ mod worktree_session;
 // layer (tool names, schemas and the structured outputs of each tool). Some of
 // them are only consumed by other domains, so silence the unused-import lint
 // rather than trimming the documented surface.
-pub(crate) use agent_tool::set_agent_tool_roster;
+pub(crate) use agent_tool::{set_agent_tool_roster, try_child_instruction_block};
 #[allow(unused_imports)]
 pub use agent_tool::{
     AGENT_TOOL_DESCRIPTION, AGENT_TOOL_NAME, AgentRefusal, AgentRun, AgentRunContext, RunnerHandle,

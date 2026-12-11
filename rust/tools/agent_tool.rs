@@ -419,34 +419,43 @@ fn run_options(context: &AgentRunContext, background: bool) -> crate::agents::Su
 /// append, or `None` when the definition opted out, the session suppresses
 /// instructions (`--bare`/`CLAUDE_CODE_SIMPLE`), or there are no files.
 ///
-/// The files are resolved against the SAME workspaces the parent `load_memory_files`
-/// walks, so a project `CLAUDE.md` and the user's global one reach the child
-/// verbatim; the environment notes and the captured environment are appended
-/// separately by `enhance_subagent_system_prompt_with_instructions`.
+/// Compatibility path for external runners that do not own an instruction
+/// surface. This uses the shared context loader (exclusions and external-include
+/// approval included), but only has ambient settings homes. The production local
+/// host instead loads once with the parent's pinned --settings and its canonical
+/// child workspace. Environment notes are appended separately by the runner.
+/// This legacy Option surface suppresses errors; internal ownership decisions
+/// must use `try_child_instruction_block` to distinguish failure from empty.
 pub fn child_instruction_block(
     definition: &AgentDefinition,
     cwd: &std::path::Path,
 ) -> Option<String> {
+    try_child_instruction_block(definition, cwd).ok().flatten()
+}
+
+/// A successful empty load is authoritative; a failed load must stay retryable.
+pub(crate) fn try_child_instruction_block(
+    definition: &AgentDefinition,
+    cwd: &std::path::Path,
+) -> anyhow::Result<Option<String>> {
     if definition.omit_claude_md {
-        return None;
+        return Ok(None);
     }
     if crate::config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
         || crate::config::env_truthy("CLAUDE_CODE_SIMPLE")
     {
-        return None;
+        return Ok(None);
     }
-    let mut paths = crate::config::SettingsPaths::resolve().ok()?;
+    let mut paths = crate::config::SettingsPaths::resolve()?;
     paths.cwd = cwd.to_path_buf();
-    let enabled = crate::config::enabled_setting_sources();
-    let files = crate::agents::load_memory_files_with_options(
+    let context = crate::context::ConversationContext::load_at(
         &paths,
-        &enabled,
-        &crate::agents::MemoryLoadOptions {
-            include_external: true,
-            ..crate::agents::MemoryLoadOptions::default()
-        },
-    );
-    let rendered = crate::agents::render_memory_files(&files);
+        &[],
+        false,
+        true,
+        &|| false,
+    )?;
+    let rendered = crate::agents::render_memory_files(&context.files);
     // `render_memory_files` starts with `MEMORY_INSTRUCTION_PROMPT` and the
     // `Contents of …` entries target the PARENT conversation ("shown below"),
     // which reads wrong when embedded in a child's system prompt. Strip that
@@ -457,25 +466,23 @@ pub fn child_instruction_block(
         .unwrap_or(&rendered)
         .trim();
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(format!(
+    Ok(Some(format!(
         "Codebase and user instructions are shown below. These files were loaded for the          parent conversation and apply to your work as well; follow them as project rules.
 
 {entries}"
-    ))
+    )))
 }
 
-/// The `SubagentRequest` [`run_agent_tool`] would hand the runner, with the
-/// child's project instructions folded into its system prompt.
+/// A compatibility request with the child's project instructions explicitly
+/// folded into its system prompt.
 ///
-/// The instruction block is rendered HERE, in the parent, against the parent's
-/// settings homes and the definition's `omitClaudeMd` gate, and appended to the
-/// agent body. It is part of the system prompt rather than a separate request
-/// field because the child loop builds its provider request from `messages`
-/// only (`request_history` is called with `search_enabled`, never with the
-/// instruction-attachment renderer the parent uses), so an attachment would be
-/// silently dropped. See [`child_instruction_block`] for the selection rules.
+/// Explicit compatibility helper for a caller that needs embedded instructions.
+/// Marks only a successful load authoritative, including an empty one. A failure
+/// leaves Load so an authoritative host can retry with its settings and report
+/// errors instead of silently dropping instructions. For the production runner
+/// use [`build_request`] and let its host load the context.
 pub fn build_request_with_instructions(
     definition: &AgentDefinition,
     input: &AgentToolInput,
@@ -487,13 +494,18 @@ pub fn build_request_with_instructions(
         &run_options(context, input.run_in_background),
         &next_agent_id(),
     );
-    if let Some(instructions) = child_instruction_block(definition, &request.cwd) {
-        request.system_prompt = format!(
-            "{}
+    if let Ok(instructions) = try_child_instruction_block(definition, &request.cwd) {
+        if let Some(instructions) = instructions {
+            request.system_prompt = format!(
+                "{}
 
 {instructions}",
-            request.system_prompt
-        );
+                request.system_prompt
+            );
+        }
+        if !definition.omit_claude_md {
+            request.initial_instructions = crate::agents::SubagentInitialInstructions::Embedded;
+        }
     }
     request
 }

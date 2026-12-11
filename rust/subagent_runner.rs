@@ -126,6 +126,15 @@ pub trait SubagentToolHost: Send + Sync {
         false
     }
 
+    /// This host owns the eager instruction load, even when it returns no files.
+    /// Opting in suppresses the legacy parent-side system-prompt append and
+    /// honors the request's omit/already-embedded metadata. External hosts keep
+    /// their callback unchanged until they opt in. The template and any host
+    /// returned by `for_run` must agree about this responsibility.
+    fn initial_instructions_are_authoritative(&self) -> bool {
+        false
+    }
+
     /// Initial instruction context for this run's actual workspace. The runner
     /// inserts it into each request copy; it never becomes transcript history.
     /// Custom hosts without a local instruction surface keep an empty context.
@@ -224,6 +233,25 @@ pub trait SubagentToolHost: Send + Sync {
     /// enabled at all, travels on the resume seed.
     fn tool_result_budget(&self) -> Option<ResumeBudget> {
         None
+    }
+}
+
+/// Select the single eager source for authoritative hosts. The legacy branch
+/// deliberately preserves existing external hosts' callbacks, which may supply
+/// context in addition to the parent's historical system-prompt append. Such a
+/// host can opt in above to take full responsibility without changing its API.
+fn initial_context_for_request(
+    host: &dyn SubagentToolHost,
+    request: &SubagentRequest,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<crate::context::ConversationContext> {
+    use crate::agents::SubagentInitialInstructions;
+    if host.initial_instructions_are_authoritative()
+        && request.initial_instructions != SubagentInitialInstructions::Load
+    {
+        Ok(crate::context::ConversationContext::default())
+    } else {
+        host.initial_context(cancelled)
     }
 }
 
@@ -561,6 +589,10 @@ impl LocalToolsHost {
 }
 
 impl SubagentToolHost for LocalToolsHost {
+    fn initial_instructions_are_authoritative(&self) -> bool {
+        true
+    }
+
     fn initial_context(
         &self,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
@@ -1566,6 +1598,10 @@ fn parallel_batch(
 }
 
 impl SubagentRunner for SubagentRunnerImpl {
+    fn loads_initial_instructions(&self) -> bool {
+        self.host.initial_instructions_are_authoritative()
+    }
+
     fn set_parent_turn(&self, model: String, options: &RichOptions) {
         *self.parent_turn.lock().unwrap_or_else(|e| e.into_inner()) = ParentTurn {
             model: Some(model),
@@ -1772,8 +1808,7 @@ impl SubagentRunnerImpl {
                 || monitor_for_cancel.is_timed_out()
         }));
         let cancellation = RunCancellation::new(cancellation_probe, Some(cancel.clone()));
-        let context = host
-            .initial_context(&|| cancel.is_cancelled())
+        let context = initial_context_for_request(host.as_ref(), request, &|| cancel.is_cancelled())
             .context("could not load the subagent's initial instructions")?;
         let mut child_mcp = child_mcp::ChildMcp::connect(
             &self.mcp_entries,

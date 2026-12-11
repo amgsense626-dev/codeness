@@ -3116,6 +3116,19 @@ pub fn next_agent_id() -> String {
 // execution
 // ---------------------------------------------------------------------------
 
+/// Ownership of a child's eager instruction load. This is metadata, not prompt
+/// text: an empty/excluded load is still authoritative and must not be retried
+/// through an ambient settings chain. Lazy Read-triggered rules are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentInitialInstructions {
+    /// The run's authoritative host should load its initial instruction files.
+    Load,
+    /// The definition opted out of eager instructions (`omitClaudeMd`).
+    Omit,
+    /// A compatibility caller already performed the eager load, possibly empty.
+    Embedded,
+}
+
 /// Everything a subagent run needs, assembled by [`run_subagent`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubagentRequest {
@@ -3129,6 +3142,8 @@ pub struct SubagentRequest {
     pub parent_tool_use_id: Option<String>,
     pub agent_type: String,
     pub system_prompt: String,
+    /// Eager load ownership; never infer this from prompt text or file count.
+    pub initial_instructions: SubagentInitialInstructions,
     /// Native and compatible introductions for a built-in role. A custom
     /// definition may use the same name or text and has no replacement.
     pub(crate) builtin_identity: Option<(&'static str, &'static str)>,
@@ -3231,6 +3246,13 @@ pub struct SubagentOutcome {
 pub trait SubagentRunner {
     /// The actual model and reasoning controls on the parent request that may spawn a child.
     fn set_parent_turn(&self, _model: String, _options: &crate::api::RichOptions) {}
+
+    /// Opt in only when the run's host owns the authoritative eager load,
+    /// including the parent's settings chain. External runners keep the legacy
+    /// system-prompt append unless they explicitly take over this responsibility.
+    fn loads_initial_instructions(&self) -> bool {
+        false
+    }
 
     fn run(&self, request: &SubagentRequest) -> Result<SubagentOutcome>;
 
@@ -3361,6 +3383,11 @@ pub fn build_subagent_request(
         parent_tool_use_id: options.parent_tool_use_id.clone(),
         agent_type: definition.agent_type.clone(),
         system_prompt: definition.effective_system_prompt(),
+        initial_instructions: if definition.omit_claude_md {
+            SubagentInitialInstructions::Omit
+        } else {
+            SubagentInitialInstructions::Load
+        },
         builtin_identity: match (definition.source, definition.agent_type.as_str()) {
             (AgentSource::BuiltIn, "general-purpose") => Some(GENERAL_PURPOSE_IDENTITY),
             (AgentSource::BuiltIn, "Explore") => Some(EXPLORE_IDENTITY),
@@ -3842,6 +3869,7 @@ fn start_subagent(
     definition: &AgentDefinition,
     input: &AgentToolInput,
     options: &SubagentRunOptions,
+    runner: &dyn SubagentRunner,
     hooks: Option<&crate::hooks::ProcessHooks>,
     agent_id: String,
     cancel: Option<&CancellationToken>,
@@ -3853,18 +3881,7 @@ fn start_subagent(
         bail!("subagents cannot spawn other subagents");
     }
     let mut request = build_subagent_request(definition, input, options, &agent_id);
-    // Legacy assembles a child prompt as `agent body + CLAUDE.md` and then runs
-    // `enhanceSystemPromptWithEnvDetails` over it, so every agent except the
-    // ones that set `omitClaudeMd` (Explore/Plan) starts with the project rules
-    // the parent conversation already loaded. This is the one place a child
-    // request is assembled — the inline run, the background executor and a
-    // resume all come through here — so the append belongs here rather than in
-    // the runner, which never sees the parent's settings homes.
-    if !definition.omit_claude_md
-        && let Some(instructions) = crate::tools::child_instruction_block(definition, &request.cwd)
-    {
-        request.system_prompt = append_subagent_instructions(&request.system_prompt, &instructions);
-    }
+    prepare_subagent_instructions(definition, &mut request, runner);
 
     // SubagentStart hooks may add context before the agent's first turn.
     if let Some(hooks) = hooks
@@ -3898,6 +3915,30 @@ fn start_subagent(
         request.additional_contexts = result.additional_contexts;
     }
     Ok((agent_id, request))
+}
+
+/// Local hosts load once after `for_run` has established the actual workspace.
+/// Keep the old append for external runners/hosts that have not opted in.
+fn prepare_subagent_instructions(
+    definition: &AgentDefinition,
+    request: &mut SubagentRequest,
+    runner: &dyn SubagentRunner,
+) {
+    if runner.loads_initial_instructions()
+        || request.initial_instructions != SubagentInitialInstructions::Load
+    {
+        return;
+    }
+    let Ok(instructions) = crate::tools::try_child_instruction_block(definition, &request.cwd) else {
+        // Preserve Load: a later authoritative host must retry/report failure,
+        // not treat a suppressed compatibility error as a successful empty load.
+        return;
+    };
+    if let Some(instructions) = instructions {
+        request.system_prompt = append_subagent_instructions(&request.system_prompt, &instructions);
+    }
+    // Even a successful empty load must not later be retried by an authoritative host.
+    request.initial_instructions = SubagentInitialInstructions::Embedded;
 }
 
 /// Fire `SubagentStop` for a finished child and return the contexts it added.
@@ -4108,7 +4149,7 @@ pub fn run_subagent_with_cancel(
     // the normal sync cleanup runs this guard, including a panicking runner.
     let mut pending_worktree = PendingWorktreeCleanup::new(worktree.as_ref());
     let (agent_id, request) =
-        match start_subagent(definition, &input, options, hooks, agent_id, cancel) {
+        match start_subagent(definition, &input, options, runner, hooks, agent_id, cancel) {
             Ok(pair) => pair,
             Err(error) => {
                 // `runAgent`'s failure path is inside the try whose finally calls
@@ -4326,7 +4367,7 @@ pub fn run_forked_subagent(
         cwd: None,
     };
     let (agent_id, base_request) =
-        start_subagent(&definition, &input, options, hooks, next_agent_id(), None)?;
+        start_subagent(&definition, &input, options, runner, hooks, next_agent_id(), None)?;
     if base_request.is_async {
         bail!("forked skill execution must be synchronous");
     }
