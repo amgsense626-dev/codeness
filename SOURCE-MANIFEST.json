@@ -1,7 +1,7 @@
 {
   "files": {
     ".gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
-    ".github/workflows/source.yml": "f040c505f284fbfbec4f3fb542cd2d268de3f40754336c9756389969f2c1da11",
+    ".github/workflows/source.yml": "6575c74a57a6eba6f9c7eb71bae9d7b779b3b28785a38e61f2e15f41272c5244",
     ".gitignore": "4620e7be44efd0a57bba26e7e95cb2d730eb7e370938c305fc609d304bac924f",
     "Cargo.lock": "f237f3ad40f6bedc080984dad595204ab6011383858dc80febf9e7ccdcbc6640",
     "Cargo.toml": "de293a1eb899d01c3e9c865693e936e8e1c29b7cb2b268daf9b13a39c4a94bb5",
@@ -49,7 +49,7 @@
     "rust/command_registry.rs": "246552319f657bd91782a8a3b419d3cee454b875c27a0f01cf2a11e85e22abcc",
     "rust/commands.rs": "1554bc5a72edadda2b7fb3d9754692b026ccf1f0c0e7ded12347963e09bca21b",
     "rust/commit_attribution.rs": "0f3513029164a3848be388de7e1917d4d89cb5bdfeed1236b79453417704755d",
-    "rust/compact.rs": "dabe7243b8f2d0772388f5e58e25ba16d331654446f689451b2ebfe89ecf7de4",
+    "rust/compact.rs": "28aaedd033050f889c2d0654c1df760fe06cbc31b840518e25a87d02a744f731",
     "rust/computer_use/app_names.rs": "af8836b013af5a4c586005fb66b4e89c3de35b5efe7ebbff7766b5839a00f84b",
     "rust/computer_use/cleanup.rs": "8689215a4c1730e13b19818ff040a7ea800608707a8e336753258a33e742ee8f",
     "rust/computer_use/common.rs": "4af9d9e4538f4c2258d26f742aacd7b3316d483c10b7626df4425173b8416e14",
@@ -109,7 +109,7 @@
     "rust/insights_html.rs": "7c9ef8848d74457988a52c333b0ae63f08a27e8523cb60a80eef7cd9a9bbe7f5",
     "rust/insights_narrative.rs": "7d471b0f498b05a175b706668e7ebea2d60f93b6ad0edbde369eb4409b7d4b16",
     "rust/install_github_app.rs": "237d2f48bb54cff9e68aa6cac868039ec3fbe2be889b25a1e909b721b911e0b8",
-    "rust/instruction_context.rs": "27706da4a660b34798ac206be14cad191ef270739aaca98f97c18782d76d6915",
+    "rust/instruction_context.rs": "424751a786f4d7651197402b27dac28785aefe49719e779a70faae905e65d0b4",
     "rust/iteration.rs": "295464e6e3e4e8f71e2fae6b9bc8f7c868cc5f3a7bef67363d336798fe985b8e",
     "rust/json.rs": "d1aaf06af1e12345f1c9662dcc20e1bae9f8bd650086906649c7f3831cbd1f4f",
     "rust/legacy_compat.rs": "b3d6841ea2c1482f70a718a562b62642f0842e0f4f265c3a42dc0bfd3052faef",
@@ -119,7 +119,7 @@
     "rust/list_sessions.rs": "c2d7c70cf4bc0b1bcfe4f4c1d1ef43b2d362ce8b3b8ee02dff287b3b15b14a0c",
     "rust/logging.rs": "40e00c18097308baa7759b5328dac2b4b0620746a143b65170a708d25c94f541",
     "rust/lsp_diagnostics.rs": "fb5102b748305d313f54cbaacfaec4e2a780293d711ad5ab4cd831fcd9dca6a7",
-    "rust/main.rs": "7475ee9c79b0c50c236c4f10f81a9fd21d9c322256d2eedd9993d3786ff294f0",
+    "rust/main.rs": "b3ae51457b134ffadb0136fff877e633b965a2a5527d37ccbe1452931cf2329a",
     "rust/markdown_config.rs": "f5fc6527e339c216eeeb7fffc9b854b221c19011197eb00f3cf478e1133d3881",
     "rust/mcp/legacy.rs": "777c84503f5e7dc56f4af95fe8ae19b1ed027ef92e8c62cb2fcb63b07039e5d9",
     "rust/mcp/mod.rs": "63c63fcf37aefb6aa0ef25eed52336f3f31c8cee9d03b8ddda5f7e269ce130f3",
@@ -182,7 +182,7 @@
     "rust/stats_aggregate.rs": "8e7f5a958da12e1db976aab7cc6ee3a31cee17f663e099e49080d65420c56e14",
     "rust/streaming_tool_executor.rs": "c1575946495107b5ea2145deae5c69b18771b6fcfb1c07c67868f507490f7ac0",
     "rust/structured_io.rs": "0c8f45b6a1f348129aeae539bb96208508a1d4666170aa36ae130e2c69d1fe7d",
-    "rust/subagent_runner.rs": "dfe471ec0944c7995b7ed12ebc5c9e7f8fef05068a3adcaa886a710751487b5e",
+    "rust/subagent_runner.rs": "2e599c95b252aad85dfb9ada6061a6970fa757a864dde40762caafc81ec841e8",
     "rust/swarm/mod.rs": "c24ae23ac005705a8d9820be2a55c018e7062a1acd00f926afc9cc48e3e73b55",
     "rust/swarm/permission_bridge.rs": "57ebbfc3f14fbfe0a8d5a50e9f5e8751cca30207021bfbab05345ce0a9af81b6",
     "rust/swarm/runner.rs": "47368dfed59ff9d1697003de6b13987b451d048153c5f2a97aab168f579cd43d",
@@ -259,7 +259,7 @@
     "rust/tools/tungsten.rs": "6f7aeb039672da3e13dd9e9ed8064c9a10fbe68588509e629f99dcdd5708ea0f",
     "rust/tools/web_fetch.rs": "ffa14d3f9a38ffa1774c82b25c90b27b869192e5cde42fb37dd0e51fc55d823d",
     "rust/tools/web_search.rs": "f9876e2ff6a942db5260200e56dc14164645839b90c78ce9f66fed7510ac4078",
-    "rust/tools/workspace.rs": "5aa3f642875dc39c06930613ee2fc8b48448f400bcb211a11204a6fbb65105f1",
+    "rust/tools/workspace.rs": "5ba82e39cd8bed52b2fb7e71b9f015442cd75a819d1117ce7d400cfa4f9df88a",
     "rust/tools/worktree_session.rs": "7d2eb1af0b454c92e1f63da8e52e6558458e53c5fa23090c9f39a478aaa76f82",
     "rust/trusted_device.rs": "8e0167a8ca38b635ae1bac0f5dc571cce848a3b1ed6789d4f9adcce89230bbc0",
     "rust/tty.rs": "21ab60023975cff45ec319112d5cb8f88d4588d9e0b10f3d0979c74312892694",
@@ -356,7 +356,7 @@
     "rust/tty/wheel.rs": "42da3017b6e3d78029f35fa7f964a725f48f5e9a608399483e7d3a46788a3dfd",
     "rust/tty/word_breaks.rs": "57f3ebbf49333f69ee892bdea68a2d1260c716b545b21ad3a413a0576400f160",
     "rust/tty/wrap.rs": "d9aee8dcfb7ff9bfe0da5baa1b67d527e3cb9a9bda19ee55542bd77e514903c2",
-    "rust/update_command.rs": "a130e7d2da5cb2480a9549140548ec8aca1d1759f23127866d5c5f37844cb808",
+    "rust/update_command.rs": "66188729427b1ef960ff55c1e8d4ef1634fb97e477af0f951686bd01d7b19820",
     "rust/upstream_proxy.rs": "65b893b1da1f07c04ae7db84e7f095f3830586b7eb0b928e9208e180b573ca93",
     "rust/validation.rs": "e929b8df5e38d61c08b9347ffbbdcedcc89855d5aeba586f83e8414e59ff5bde",
     "rust/voice/capture.rs": "24fdf53a23da67ee5f4d6828c5e0b2953da04e6fee7d7c53fa4b9e4c823b79b3",
@@ -374,8 +374,8 @@
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
     "scripts/disk.ps1": "15ce315f85bd92c846da1669cb0effb7a91ad0e2b762c64a58672312ddafd8c1",
-    "scripts/export-source.py": "e6411773e4e63de9bf1e0966cf4347637ffec6c0d1efa0d91c02d89e2d9be9b1",
-    "scripts/tracked_doc_inventory.py": "1f0859ca416a4fe47f1d03c2213aa468a855b9f95ebcb564a58870e84afc922f"
+    "scripts/export-source.py": "ae43fe7ae8f621c4dd269ed3018be8686b91c85a7a7525a03233c0b7355f57a0",
+    "scripts/tracked_doc_inventory.py": "dee23a4a5f76dec1cfeb19f6b94dd90d66a4c719acd9db669162a6642315a4e5"
   },
   "schema_version": 1
 }

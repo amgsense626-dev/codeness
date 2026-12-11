@@ -529,73 +529,96 @@ fn projection_omission(stats: &CompactProjectionStats) -> String {
     )
 }
 
-/// `prefix` contains only static JSON punctuation, indices and serialized values.
-/// A long body is explicitly a head/tail excerpt, never a partial JSON value.
-fn projection_record(prefix: &str, field: &str, body: &str, limit: usize) -> Option<String> {
+#[derive(Clone, Copy)]
+enum ProjectionBudget {
+    Record,
+    Total,
+}
+
+/// Keep every scalar when the complete block fits. Long bodies use ordered
+/// JSONL fragments; the containing tool-link group is still selected atomically.
+fn projection_record(
+    prefix: &str,
+    field: &str,
+    body: &str,
+    limit: usize,
+    total_limit: usize,
+) -> Result<String, ProjectionBudget> {
     let original = utf16_length(body);
+    if original > total_limit {
+        return Err(ProjectionBudget::Total);
+    }
     if original <= limit {
         let full = format!(
             "{prefix},\"{field}\":{{\"text\":{}}}}}\n",
             projection_quote(body)
         );
-        if utf16_length(&full) <= limit {
-            return Some(full);
+        let units = utf16_length(&full);
+        if units <= limit {
+            return if units <= total_limit {
+                Ok(full)
+            } else {
+                Err(ProjectionBudget::Total)
+            };
         }
     }
-    let excerpt = |count: usize| {
-        let head_count = count / 2;
-        let tail_count = count - head_count;
-        let head_end = body
+    let mut rendered = String::new();
+    let mut rendered_units = 0usize;
+    let mut offset = 0usize;
+    let mut remaining = body;
+    while !remaining.is_empty() {
+        let chunk_prefix = format!(
+            "{prefix},\"offset_utf16\":{offset},\"original_utf16\":{original}"
+        );
+        // At most `limit` scalars can fit. Search scalar boundaries using the
+        // escaped record size, including metadata, quotes and its newline.
+        let ends: Vec<usize> = remaining
             .char_indices()
-            .nth(head_count)
-            .map_or(body.len(), |(i, _)| i);
-        let tail_start = if tail_count == 0 {
-            body.len()
-        } else {
-            body.char_indices()
-                .rev()
-                .nth(tail_count - 1)
-                .map_or(0, |(i, _)| i)
-        };
-        let head = &body[..head_end];
-        let tail = &body[tail_start..];
-        format!(
-            "{prefix},\"{field}\":{{\"head\":{},\"tail\":{},\"original_utf16\":{original},\"omitted_utf16\":{}}}}}\n",
-            projection_quote(head),
-            projection_quote(tail),
-            original - utf16_length(head) - utf16_length(tail)
-        )
-    };
-    // Every scalar costs at least one rendered unit. Search only a bounded
-    // number, even for a very large source body, and never split a scalar.
-    let count = body.chars().count();
-    let minimum = count.min(2);
-    let first = excerpt(minimum);
-    if utf16_length(&first) > limit {
-        return None;
-    }
-    let mut best = first;
-    let mut low = minimum;
-    let mut high = count.min(limit);
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        let candidate = excerpt(middle);
-        if utf16_length(&candidate) <= limit {
-            best = candidate;
-            low = middle;
-        } else {
-            high = middle - 1;
+            .take(limit)
+            .map(|(index, ch)| index + ch.len_utf8())
+            .collect();
+        let mut low = 0;
+        let mut high = ends.len();
+        let mut best = String::new();
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            let candidate = format!(
+                "{chunk_prefix},\"{field}\":{{\"text\":{}}}}}\n",
+                projection_quote(&remaining[..ends[middle - 1]])
+            );
+            if utf16_length(&candidate) <= limit {
+                best = candidate;
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
         }
+        if low == 0 {
+            return Err(ProjectionBudget::Record);
+        }
+        rendered_units = rendered_units.saturating_add(utf16_length(&best));
+        if rendered_units > total_limit {
+            return Err(ProjectionBudget::Total);
+        }
+        let end = ends[low - 1];
+        offset += utf16_length(&remaining[..end]);
+        rendered.push_str(&best);
+        remaining = &remaining[end..];
     }
-    Some(best)
+    if rendered.is_empty() {
+        return Err(ProjectionBudget::Record);
+    }
+    Ok(rendered)
 }
 
 fn projection_block(
     message: &crate::api::RichMessage,
     m: usize,
     b: usize,
+    group: usize,
     limit: usize,
-) -> Result<Option<String>, ()> {
+    total_limit: usize,
+) -> Result<Option<String>, ProjectionBudget> {
     use crate::api::ContentBlock;
     let block = &message.content[b];
     let (kind, metadata, body) = match block {
@@ -607,7 +630,7 @@ fn projection_block(
         ContentBlock::Text(text) => (
             "text",
             String::new(),
-            Some(("content", text.trim().to_owned())),
+            Some(("content", text.clone())),
         ),
         ContentBlock::ToolUse(call) => (
             "tool_use",
@@ -666,17 +689,24 @@ fn projection_block(
         return Ok(None);
     }
     let prefix = format!(
-        "{{\"kind\":\"{kind}\",\"source\":[{m},{b}],\"role\":{}{metadata}",
+        "{{\"kind\":\"{kind}\",\"source\":[{m},{b}],\"group\":{group},\"role\":{}{metadata}",
         projection_quote(&message.role)
     );
     let rendered = match body {
-        Some((field, text)) => projection_record(&prefix, field, &text, limit),
+        Some((field, text)) => projection_record(&prefix, field, &text, limit, total_limit)?,
         None => {
             let record = format!("{prefix}}}\n");
-            (utf16_length(&record) <= limit).then_some(record)
+            let units = utf16_length(&record);
+            if units > limit {
+                return Err(ProjectionBudget::Record);
+            }
+            if units > total_limit {
+                return Err(ProjectionBudget::Total);
+            }
+            record
         }
     };
-    rendered.map(Some).ok_or(())
+    Ok(Some(rendered))
 }
 
 #[derive(Default)]
@@ -687,6 +717,7 @@ struct ProjectionGroup {
     units: usize,
     invalid_link: bool,
     record_budget: bool,
+    total_budget: bool,
     meaningful: bool,
 }
 
@@ -696,6 +727,7 @@ struct ProjectionGroup {
 fn projection_groups(
     messages: &[crate::api::RichMessage],
     record_limit: usize,
+    total_limit: usize,
 ) -> Vec<ProjectionGroup> {
     use crate::api::ContentBlock;
     let mut cuts = vec![false; messages.len() + 1];
@@ -749,22 +781,34 @@ fn projection_groups(
             invalid_link: invalid[start..end].iter().any(|v| *v),
             ..Default::default()
         };
-        for (m, message) in messages.iter().enumerate().take(end).skip(start) {
+        'blocks: for (m, message) in messages.iter().enumerate().take(end).skip(start) {
             for b in 0..message.content.len() {
-                match projection_block(message, m, b, record_limit) {
+                match projection_block(message, m, b, start, record_limit, total_limit) {
                     Ok(Some(record)) => {
                         group.meaningful = true;
+                        group.units = group.units.saturating_add(utf16_length(&record));
+                        if group.units > total_limit {
+                            group.total_budget = true;
+                            break 'blocks;
+                        }
                         group.text.push_str(&record);
                     }
-                    Err(()) => {
+                    Err(ProjectionBudget::Record) => {
                         group.meaningful = true;
                         group.record_budget = true;
+                    }
+                    Err(ProjectionBudget::Total) => {
+                        group.meaningful = true;
+                        group.total_budget = true;
+                        break 'blocks;
                     }
                     Ok(None) => {}
                 }
             }
         }
-        group.units = utf16_length(&group.text);
+        if group.total_budget {
+            group.text.clear();
+        }
         groups.push(group);
         start = end;
     }
@@ -811,20 +855,21 @@ fn project_rich_compact_with_limits(
     record_limit: usize,
     total_limit: usize,
 ) -> Result<CompactProjection, CompactProjectionError> {
-    let groups = projection_groups(messages, record_limit);
+    let groups = projection_groups(messages, record_limit, total_limit);
     let eligible: Vec<bool> = groups
         .iter()
-        .map(|g| !g.invalid_link && !g.record_budget)
+        .map(|g| !g.invalid_link && !g.record_budget && !g.total_budget)
         .collect();
-    let all_units: usize = groups
+    let all_units = groups
         .iter()
-        .filter(|g| !g.invalid_link && !g.record_budget)
-        .map(|g| g.units)
-        .sum();
+        .zip(&eligible)
+        .filter(|(_, keep)| **keep)
+        .fold(0usize, |total, (group, _)| total.saturating_add(group.units));
     let all_fit = all_units <= total_limit
         && groups
             .iter()
-            .all(|g| !g.meaningful || (!g.invalid_link && !g.record_budget));
+            .zip(&eligible)
+            .all(|(group, keep)| !group.meaningful || *keep);
     let mut selected = if all_fit {
         eligible.clone()
     } else {
@@ -973,6 +1018,61 @@ pub(crate) fn cap_plain_compact_transcript(transcript: String) -> String {
     let head = take(&transcript, available / 4, false);
     let tail = take(&transcript, available - available / 4, true);
     format!("{}{MARKER}{}", &transcript[..head], &transcript[tail..])
+}
+/// Shrink a summarizer request without retaining half a structured link group.
+/// `None` means that no smaller nonempty transcript can safely be retried.
+pub(crate) fn shrink_compact_transcript(transcript: &str, token_gap: u64) -> Option<String> {
+    let total = utf16_length(transcript);
+    if total == 0 {
+        return None;
+    }
+    let gap = usize::try_from(token_gap).unwrap_or(usize::MAX);
+    let target = gap.saturating_mul(4).saturating_add(total / 10)
+        .max(total.div_ceil(4)).min(total);
+    let lines: Vec<&str> = transcript.split_inclusive('\n').collect();
+    let groups: Option<Vec<Option<u64>>> = lines.iter().map(|line| {
+        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        match record.get("group").and_then(serde_json::Value::as_u64) {
+            Some(group) => Some(Some(group)),
+            None if record.get("kind").and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kind == "omitted_history" || kind == "omitted_history_retry") => Some(None),
+            _ => None,
+        }
+    }).collect();
+    // JSON records without known group metadata are not safe to split. Plain
+    // legacy transcripts retain the line-boundary fallback.
+    if groups.is_none() && transcript.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut units = 0usize;
+    let mut cut_line = 0usize;
+    let mut cut = 0usize;
+    while cut_line < lines.len() && units < target {
+        units += utf16_length(lines[cut_line]);
+        cut += lines[cut_line].len();
+        cut_line += 1;
+    }
+    if let Some(groups) = groups {
+        while cut_line < lines.len() && cut_line > 0
+            && groups[cut_line - 1].is_some() && groups[cut_line] == groups[cut_line - 1]
+        {
+            cut += lines[cut_line].len();
+            cut_line += 1;
+        }
+        if !groups[cut_line..].iter().any(Option::is_some) {
+            return None;
+        }
+    }
+    if cut >= transcript.len() {
+        return None;
+    }
+    let marker = if transcript.trim_start().starts_with('{') {
+        "{\"kind\":\"omitted_history_retry\"}\n"
+    } else {
+        "[...earlier conversation omitted (prompt-too-long retry)...]\n"
+    };
+    let out = format!("{marker}{}", &transcript[cut..]);
+    (utf16_length(&out) < total).then_some(out)
 }
 // R15_PROJECTION_END
 

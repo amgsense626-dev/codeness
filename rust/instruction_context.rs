@@ -470,6 +470,14 @@ pub fn load_workspace_batch(
 }
 fn append_reminder(blocks: &mut Vec<ContentBlock>, text: String) {
     if let Some(ContentBlock::ToolResult(result)) = blocks.last_mut() {
+        // Structured results send content_blocks instead of the text summary.
+        // Keep the reminder on both surfaces without flattening media blocks.
+        if let Some(content) = &mut result.content_blocks {
+            content.push(serde_json::json!({
+                "type": "text",
+                "text": crate::attachments::js_trim(&text),
+            }));
+        }
         result.content = [
             crate::attachments::js_trim(&result.content),
             crate::attachments::js_trim(&text),

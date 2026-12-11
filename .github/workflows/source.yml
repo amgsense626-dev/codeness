@@ -108,6 +108,23 @@ jobs:
               if data != (root / name).read_bytes():
                   raise SystemExit(f"source export is not reproducible: {name}")
           print(f"Reproduced all {len(payload)} reviewed source inputs byte for byte")
+          # Reject managed cache/runtime paths before reading or writing payloads.
+          import os
+          from unittest.mock import patch
+          storage = Path(os.environ["RUNNER_TEMP"]) / "export-boundary"
+          with patch.object(exporter, "prepare_payload", side_effect=AssertionError("unsafe export reached payload preparation")):
+              for name in ("target", "cargo-target-codeness", "cargo-home", "sccache", "tmp", "workspace-control"):
+                  for spelling in (name, name.upper()):
+                      destination = storage / spelling / "source"
+                      try:
+                          exporter.export_source(root, destination, storage)
+                      except exporter.ExportError:
+                          pass
+                      else:
+                          raise SystemExit(f"managed export destination accepted: {spelling}")
+                      if destination.exists():
+                          raise SystemExit(f"rejected export created files: {spelling}")
+          print("Verified managed storage export boundaries")
 
       - name: Inventory tracked docs and templates
         shell: python
@@ -192,3 +209,28 @@ jobs:
           if result.returncode != 0 or result.stdout.rstrip("\r\n") != expected:
               raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
           print(f"Verified source binary help and exact display version: {expected}")
+          import os
+          import tempfile
+          with tempfile.TemporaryDirectory(prefix="codeness-update-") as temporary:
+              home = Path(temporary)
+              config = home / "config"
+              config.mkdir()
+              sentinel = config / "sentinel.json"
+              sentinel.write_text('{"must_remain":true}', encoding="utf-8")
+              before = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+              env = os.environ.copy()
+              for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+                  env[key] = str(home)
+              env["CODENESS_CONFIG_DIR"] = str(config)
+              env["CLAUDE_CONFIG_DIR"] = str(config)
+              for arguments in (["update"], ["--update"], ["--upgrade"]):
+                  update = subprocess.run([str(binary), *arguments], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=10, check=False)
+                  after = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+                  if update.returncode != 1 or "source-only" not in update.stderr or "No update was installed." not in update.stderr or "Successfully updated" in update.stdout + update.stderr or before != after:
+                      raise SystemExit(f"source-only update boundary failed: {arguments!r}, {update.returncode}, {update.stdout!r}, {update.stderr!r}, unchanged={before == after}")
+              for arguments, expected_code, diagnostic in ((["update", "--help"], 0, ""), (["update", "--bogus"], 1, "unknown option"), (["update", "extra"], 1, "too many arguments")):
+                  update = subprocess.run([str(binary), *arguments], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=10, check=False)
+                  after = {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+                  if update.returncode != expected_code or diagnostic not in update.stdout + update.stderr or before != after:
+                      raise SystemExit(f"update argument handling failed: {arguments!r}, {update.returncode}, {update.stdout!r}, {update.stderr!r}, unchanged={before == after}")
+          print("Verified source-only update refuses without configuration changes")

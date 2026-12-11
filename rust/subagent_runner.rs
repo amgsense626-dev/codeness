@@ -4811,33 +4811,12 @@ fn request_subagent_compact_summary(
     transcript: &str,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let prompt = format!(
-        "{}\n\nConversation to summarize:\n{transcript}",
-        crate::compact::get_compact_prompt(None),
-    );
-    let request = vec![
-        crate::api::Message::system(
-            "You produce loss-aware conversation handoff summaries for context compaction."
-                .to_owned(),
-        ),
-        crate::api::Message::user(&prompt),
-    ];
-    let summary = crate::api::compact_prompt_too_long_retry(&request, |messages| {
-        client.send_complete_cancelable_aux(messages, cancel, crate::api::AuxThinking::Disabled)
-    })
-    .map_err(
-        |error| match crate::compact::compact_summary_failure_text(&error) {
-            Some(text) => anyhow::anyhow!("{text}"),
-            None => error,
-        },
-    )?;
-    if summary.trim().is_empty() {
-        bail!("{}", crate::compact::ERROR_MESSAGE_NO_SUMMARY);
-    }
-    if crate::api::starts_with_api_error_prefix(&summary) {
-        bail!("{summary}");
-    }
-    Ok(summary)
+    crate::request_summary_text(
+        client,
+        &crate::compact::get_compact_prompt(None),
+        transcript,
+        cancel,
+    )
 }
 
 /// Use the same bounded JSONL and safe identity groups as the parent.

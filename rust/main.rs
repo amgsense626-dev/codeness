@@ -1741,6 +1741,14 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
     };
+    // Remote update is unavailable in a source-only build. Keep help/argument
+    // handling, but refuse before startup creates or repairs configuration.
+    if let Some(command) = options.command.as_ref()
+        && let cli_args::Command::Update(args) = command
+        && args.args.first().map(String::as_str) != Some("--local")
+    {
+        return dispatch_command(command, &shutdown, &options);
+    }
     skills::set_skills_disabled(options.disable_slash_commands);
     skills::install_bundled_skill_catalog(options.bundled_skill_catalog.as_deref())?;
     // A process-based teammate is spawned with its identity on argv. The
@@ -8699,35 +8707,9 @@ fn request_partial_compact_summary(
     request_summary_text(client, &prompt_head, transcript, cancel)
 }
 
-/// Drop the oldest part of a flattened compaction transcript: at least a
-/// quarter of it, and at least the provider-reported token gap (converted
-/// at 4 UTF-16 units per token, the estimate's own ratio) plus a tenth.
-/// The cut lands just after the first newline at or past the target, so
-/// a record is never severed mid-line.
-fn drop_oldest_transcript(transcript: &str, token_gap: u64) -> String {
-    let total = crate::session_memory::utf16_len(transcript);
-    if total == 0 {
-        return String::new();
-    }
-    let by_gap = (token_gap as usize)
-        .saturating_mul(4)
-        .saturating_add(total / 10);
-    let drop_units = by_gap.max(total / 4).min(total);
-    let mut seen = 0usize;
-    let mut cut = transcript.len();
-    for (index, ch) in transcript.char_indices() {
-        seen += 1 + usize::from(u32::from(ch) > 0xFFFF);
-        if seen >= drop_units {
-            cut = match transcript[index..].find('\n') {
-                Some(offset) => index + offset + 1,
-                None => transcript.len(),
-            };
-            break;
-        }
-    }
-    let mut out = String::from("[...earlier conversation omitted (prompt-too-long retry)...]\n");
-    out.push_str(&transcript[cut.min(transcript.len())..]);
-    out
+/// Shared by parent and child summarizers; structured groups stay atomic.
+fn drop_oldest_transcript(transcript: &str, token_gap: u64) -> Option<String> {
+    compact::shrink_compact_transcript(transcript, token_gap)
 }
 
 /// Production [`extract_memories::MemorySelector`]: the ranking model call
@@ -8813,10 +8795,10 @@ fn request_summary_text(
                     return Err(error);
                 }
                 let token_gap = verdict.token_gap.unwrap_or(0);
-                transcript = drop_oldest_transcript(&transcript, token_gap);
-                if crate::session_memory::utf16_len(&transcript) == 0 {
+                let Some(shorter) = drop_oldest_transcript(&transcript, token_gap) else {
                     return Err(error);
-                }
+                };
+                transcript = shorter;
             }
         }
     }

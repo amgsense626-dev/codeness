@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -152,10 +153,8 @@ struct ReadState {
     /// the seeder recorded no mtime, which only means the entry can never match
     /// the dedup branch's `mtimeMs === existingState.timestamp` test.
     mtime_ms: Option<u64>,
-    /// File length at read time. Windows can preserve an unchanged mtime across
-    /// a same-tick overwrite (file-system tunnelling), so mtime equality alone
-    /// is not proof of unchanged content. This keeps the dedup response safe
-    /// without re-reading the file.
+    /// File length at read time, used only for a fast rejection. Equal length
+    /// and mtime do not prove content identity; dedup also checks the snapshot.
     file_len: Option<u64>,
     /// Legacy's `FileState.offset`. **`None` is load-bearing**: `Edit`/`Write`/
     /// `Bash`/`NotebookEdit` all store `offset: undefined`
@@ -600,7 +599,8 @@ impl Workspace {
     /// 3. `existingState.offset === undefined` → no dedup (`:550`), which is how
     ///    an `Edit`/`Write` seed is excluded;
     /// 4. `offset` AND `limit` both equal the recorded ones (`:552-553`);
-    /// 5. the CURRENT mtime, floored, equals the recorded `timestamp` (`:556-557`).
+    /// 5. the CURRENT mtime, floored, equals the recorded `timestamp` (`:556-557`);
+    /// 6. the current decoded content exactly matches the saved snapshot.
     ///
     /// A failed `stat` returns `false` and the caller falls through to a full
     /// read — legacy's `catch {}` around the stat (`:569-571`) swallows it rather
@@ -638,7 +638,20 @@ impl Workspace {
         };
         match (existing.file_len, existing.mtime_ms, file_mtime_ms(path)) {
             (Some(recorded_len), Some(recorded_mtime), Some(current_mtime)) => {
-                recorded_len == current_len && recorded_mtime == current_mtime
+                if recorded_len != current_len || recorded_mtime != current_mtime {
+                    return false;
+                }
+                // Bound the read even if a writer grows the file after stat.
+                let Ok(file) = fs::File::open(path) else {
+                    return false;
+                };
+                let mut bytes = Vec::new();
+                if file.take(recorded_len.saturating_add(1)).read_to_end(&mut bytes).is_err()
+                    || bytes.len() as u64 != recorded_len
+                {
+                    return false;
+                }
+                decode_text(&bytes).is_ok_and(|content| content == existing.content)
             }
             // A stat failure is not an error; it is a reason to read.
             _ => false,

@@ -4,7 +4,8 @@
 The default publication scope verifies every tracked file against the source
 manifest. Explicit working-tree scope includes local instruction/docs files and
 reports, rather than accepts, manifest drift. Claim labels are review hints,
-never a verification that a document's statements are true.
+never a verification that a document's statements are true. File discovery does
+not prove prompt exposure or semantic correctness.
 """
 from __future__ import annotations
 
@@ -22,11 +23,18 @@ MANIFEST = "SOURCE-MANIFEST.json"
 DOC_SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
 TEMPLATE_SUFFIXES = {".json", ".toml", ".yaml", ".yml"}
 RUST_PROMPT_ROOTS = ("rust/prompts/",)
-INSTRUCTION_NAMES = {"agents.md", "claude.md", "codex.md", "gemini.md", "skill.md", "copilot-instructions.md"}
+INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "codex.md", "gemini.md", "skill.md", "copilot-instructions.md"}
+INSTRUCTION_TREES = {
+    ".claude": {"agents", "commands", "rules", "skills"},
+    ".codeness": {"agents", "rules", "skills"},
+    ".agents": {"runtime", "state"},
+    ".github": {"instructions"},
+}
+SCOPED_INSTRUCTION_ROOTS = {".codeness", ".agents"}
 EXCLUDED_DIRECTORIES = {
     ".git", ".svn", ".hg", "target", "node_modules", "__pycache__", "dist", "build",
-    "coverage", ".cache", ".turbo", "cargo-home", "rustup-home", "sccache", "artifacts",
-    ".claude-home", ".claudex-home", ".codeness-home", ".codeness", ".doge",
+    "coverage", ".cache", ".turbo", "cargo-target", "cargo-home", "rustup-home", "sccache", "artifacts",
+    ".claude-home", ".claudex-home", ".codeness-home", ".doge",
     "worktrees", ".iteration", ".lane", "results",
 }
 CLAIM_SCAN_BYTES = 1024 * 1024
@@ -113,12 +121,17 @@ def classify(name: str) -> tuple[str, str] | None:
 
 def local_agent_file(name: str) -> bool:
     rel = PurePosixPath(name)
+    parts = tuple(part.lower() for part in rel.parts)
+    # A README/instruction basename must not admit runtime state outside these trees.
+    for index, part in enumerate(parts[:-1]):
+        if part in SCOPED_INSTRUCTION_ROOTS and parts[index + 1] not in INSTRUCTION_TREES[part]:
+            return False
     lower = rel.name.lower()
     return (lower in INSTRUCTION_NAMES or lower.startswith("readme")
             or lower.endswith(".instructions.md")
             or (rel.suffix.lower() in DOC_SUFFIXES and (
-                rel.parts[0].lower() == "docs"
-                or rel.parts[:2] in {(".claude", "agents"), (".claude", "commands"), (".claude", "skills"), (".github", "instructions")}
+                parts[0] == "docs"
+                or (len(parts) > 2 and parts[1] in INSTRUCTION_TREES.get(parts[0], ()))
             )) or (name.startswith(RUST_PROMPT_ROOTS) and rel.suffix.lower() in DOC_SUFFIXES | TEMPLATE_SUFFIXES))
 
 
@@ -137,7 +150,12 @@ def local_agent_files(root: Path) -> tuple[set[str], list[str]]:
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     lower = entry.name.lower()
-                    if lower not in EXCLUDED_DIRECTORIES and not lower.startswith(("target-", ".tmp-", ".scratch-", "scratch-", ".lane-")):
+                    parent = directory.name.lower()
+                    if directory != root and parent in SCOPED_INSTRUCTION_ROOTS and lower not in INSTRUCTION_TREES[parent]:
+                        continue
+                    # Only this exact design-doc root overrides the Cargo target exclusion.
+                    design_docs = relative.lower() == "docs/target"
+                    if (lower not in EXCLUDED_DIRECTORIES or design_docs) and not lower.startswith(("target-", "cargo-target-", ".tmp-", ".scratch-", "scratch-", ".lane-")):
                         pending.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False) and local_agent_file(relative):
                     found.add(relative)
@@ -190,7 +208,8 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
             "manifest_files_not_tracked": sorted(expected - tracked),
             "local_only_file_count": sum(not row["tracked"] for row in rows),
             "claim_classification": "heuristic draft; labels do not establish truth, correctness, or completeness",
-            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files; no parent/user-home scan, Rust parsing, or linked-directory traversal",
+            "discovery_evidence": "file discovery only; does not prove prompt exposure or semantic correctness",
+            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target; .codeness limited to agents/rules/skills and .agents to runtime/state; no parent/user-home scan, Rust parsing, or linked-directory traversal",
             "excluded_directory_names": sorted(EXCLUDED_DIRECTORIES), "skipped_linked_paths": skipped,
             "prose_or_template_files": rows}
 
