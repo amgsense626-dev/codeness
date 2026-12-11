@@ -375,7 +375,7 @@
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
     "scripts/disk.ps1": "1a9f25c069d042dba48673d6eb0fb50050f56620e9f562544791085496ec9e30",
     "scripts/export-source.py": "0b1a38878fe60fa800dfd6445c2ec459dcf355c0beb69ad627d59c4a46090946",
-    "scripts/tracked_doc_inventory.py": "d4d0aef1692548fe8640fdf93c1825376f9db5c620bb63994ae8148ea0ee6cbc"
+    "scripts/tracked_doc_inventory.py": "4a0d5d62397e6502d30ae279fcd2bb05af0e502d6bb9cdf5b9129f115985370a"
   },
   "schema_version": 1
 }
