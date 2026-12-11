@@ -89,6 +89,26 @@ jobs:
               raise SystemExit("published source_sections.json must contain only an assets object")
           print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
 
+      - name: Verify source export reproduces reviewed inputs
+        shell: python
+        run: |
+          import importlib.util
+          import json
+          from pathlib import Path
+
+          root = Path.cwd()
+          spec = importlib.util.spec_from_file_location("source_export", root / "scripts/export-source.py")
+          exporter = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(exporter)
+          payload = exporter.prepare_payload(root)
+          files = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))["files"]
+          if set(payload) != set(files):
+              raise SystemExit("source exporter and reviewed manifest contain different inputs")
+          for name, data in payload.items():
+              if data != (root / name).read_bytes():
+                  raise SystemExit(f"source export is not reproducible: {name}")
+          print(f"Reproduced all {len(payload)} reviewed source inputs byte for byte")
+
       - name: Inventory tracked docs and templates
         shell: python
         run: |

@@ -1180,6 +1180,9 @@ fn session_id_from_environment() -> Option<String> {
 }
 
 fn subprocess_env_scrub_enabled() -> bool {
+    // Keep the existing opt-in contract: some build and SDK commands use the
+    // caller's provider credentials. When enabled, scrub native and legacy
+    // provider names alike rather than protecting only the legacy key.
     env::var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB").is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -1201,8 +1204,22 @@ fn scrub_subprocess_environment(command: &mut Command) {
         return;
     }
     for key in [
+        "CODENESS_API_KEY",
+        "CODENESS_BEDROCK_BEARER_TOKEN",
+        "CODENESS_VERTEX_ACCESS_TOKEN",
         "DOGE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_BRIDGE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_OAUTH_TOKEN_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_FOUNDRY_API_KEY",
         "ANTHROPIC_CUSTOM_HEADERS",

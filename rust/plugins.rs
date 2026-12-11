@@ -2972,7 +2972,8 @@ pub trait McpbDownloadTransport {
 }
 
 /// `axios.get(url, { timeout: 120000, maxRedirects: 5 })`
-/// (`mcpbHandler.ts:488-494`).
+/// (`mcpbHandler.ts:488-494`). Remote executable bundles additionally require
+/// HTTPS, including every redirect; use local bundle files for development.
 const MCPB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MCPB_MAX_REDIRECTS: usize = 5;
 
@@ -2987,6 +2988,7 @@ impl ReqwestMcpbDownloadTransport {
         let client = reqwest::blocking::Client::builder()
             .timeout(MCPB_DOWNLOAD_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(MCPB_MAX_REDIRECTS))
+            .https_only(true)
             .build()
             .context("could not create the MCPB download HTTP client")?;
         Ok(Self { client })
@@ -2995,6 +2997,7 @@ impl ReqwestMcpbDownloadTransport {
 
 impl McpbDownloadTransport for ReqwestMcpbDownloadTransport {
     fn download(&self, url: &str) -> Result<Vec<u8>> {
+        validate_remote_mcpb_source(url)?;
         let response = self.client.get(url).send()?;
         let status = response.status();
         if !status.is_success() {
@@ -3022,14 +3025,26 @@ impl McpbDownloadTransport for LocalOnlyMcpbTransport {
     }
 }
 
-/// `isUrl` (`mcpbHandler.ts:84-86`): only the two HTTP schemes are downloads.
+/// Recognize both legacy HTTP schemes as remote sources so insecure HTTP is
+/// rejected by the transport policy rather than interpreted as a local path.
 fn is_remote_mcpb_source(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")
 }
 
+fn validate_remote_mcpb_source(source: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(source).context("invalid remote MCPB URL")?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        bail!("Remote MCPB bundles require HTTPS; use a local bundle file for development");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Remote MCPB URLs must not contain embedded credentials");
+    }
+    Ok(())
+}
+
 /// Port of `loadMcpbFile` (`mcpbHandler.ts:698-967`).
 ///
-/// Local sources are read from the plugin root; HTTP(S) sources are downloaded
+/// Local sources are read from the plugin root; HTTPS sources are downloaded
 /// through [`McpbDownloadTransport`] into
 /// `.mcpb-cache/<sha256(source)[:8]>.mcpb` with a metadata sidecar, so a second
 /// load reuses the extraction without another request. Both paths validate the
@@ -3136,6 +3151,9 @@ fn load_remote_mcpb_bundle(
     source: &str,
     transport: &dyn McpbDownloadTransport,
 ) -> Result<(Value, String, PathBuf)> {
+    // Enforce the source policy before cache lookup too: an old HTTP cache
+    // must not retain an exception to the executable-bundle transport policy.
+    validate_remote_mcpb_source(source)?;
     if let Some(metadata) = load_mcpb_metadata(cache_dir, source) {
         if let Some(cached) = load_cached_remote_bundle(cache_dir, source, &metadata) {
             return Ok(cached);

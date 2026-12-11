@@ -10,12 +10,14 @@ import re
 import stat
 import tomllib
 from pathlib import Path
-from textwrap import indent
 
 
 STORAGE_ROOT = Path(r"E:\claudex")
 ROOT_INPUTS = frozenset({"Cargo.toml", "Cargo.lock", "build.rs", "package.json", "rust-toolchain.toml", "LICENSE"})
-PUBLISHED_SCRIPTS = frozenset({"scripts/tracked_doc_inventory.py"})
+PUBLISHED_SCRIPTS = frozenset({
+    "scripts/archive-source.py", "scripts/disk.ps1", "scripts/export-source.py",
+    "scripts/tracked_doc_inventory.py",
+})
 ASSETS = frozenset(
     "rust/prompts/" + name
     for name in (
@@ -382,219 +384,12 @@ rust/words.rs
 rust/workspace_trust.rs
 rust/workspaces.rs
 """.split())
-SOURCE_VERIFY_SCRIPT = '''import hashlib
-import json
-import re
-import stat
-import subprocess
-import tomllib
-from pathlib import Path, PurePosixPath
-
-root = Path.cwd()
-manifest = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))
-if manifest.get("schema_version") != 1 or not isinstance(manifest.get("files"), dict) or not manifest["files"]:
-    raise SystemExit("invalid source manifest")
-files = manifest["files"]
-toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-if toolchain != "1.100.1":
-    raise SystemExit("source workflow and rust-toolchain.toml must pin Rust 1.100.1 together")
-tracked = set(filter(None, subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\\0")))
-if tracked != set(files) | {"SOURCE-MANIFEST.json"}:
-    raise SystemExit("tracked source files differ from the manifest")
-root_inputs = {
-    ".gitattributes", ".gitignore", ".github/workflows/source.yml",
-    "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
-    "rust-toolchain.toml", "LICENSE", "README.md",
-}
-embedded_assets = {
-    "rust/prompts/" + name for name in (
-        "memory_sections.json", "output_styles.json", "security_review.md",
-        "source_sections.json", "team_memory_sections.json",
-        "top_level_help.txt", "top_level_print_help.txt", "ultraplan.txt",
-    )
-}
-maintenance_scripts = {
-    "scripts/archive-source.py",
-    "scripts/disk.ps1", "scripts/export-source.py",
-    "scripts/tracked_doc_inventory.py",
-}
-for name in files:
-    if not isinstance(name, str):
-        raise SystemExit("source paths must be strings")
-    relative = PurePosixPath(name)
-    runtime_rs = relative.parts[0] == "rust" and relative.suffix == ".rs" if relative.parts else False
-    development_part = any(part.lower() in {"test", "tests", "fixture", "fixtures", "bench", "benches", "examples", "target", "node_modules", "__pycache__"} for part in relative.parts)
-    development_name = re.search(r"(?:^|_)(?:tests?|fixtures?|benches?|probes?|corpus|golden)(?:_|$)", relative.stem, re.IGNORECASE)
-    if name == "rust/perf/hot_paths.rs":
-        development_name = True
-    if name == "rust/tty/theme_corpus.rs":
-        development_name = None  # Runtime theme palette data.
-    if name not in root_inputs | embedded_assets | maintenance_scripts and not (runtime_rs and not development_part and not development_name):
-        raise SystemExit(f"non-production source input: {name}")
-cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-if any(cargo["package"].get(flag) is not False for flag in ("autotests", "autobenches", "autoexamples")):
-    raise SystemExit("published source must disable automatic development targets")
-if cargo.get("test") or cargo.get("bench") or cargo.get("example") or cargo.get("dev-dependencies") or any(target.get("dev-dependencies") for target in cargo.get("target", {}).values()):
-    raise SystemExit("published source must omit development targets and dependencies")
-if "lib" in cargo and any(cargo["lib"].get(flag) is not False for flag in ("test", "doctest")):
-    raise SystemExit("published source must disable library test targets")
-if any(target.get("test") is not False for target in cargo.get("bin", [])):
-    raise SystemExit("published source must disable binary test targets")
-for name, digest in files.items():
-    if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise SystemExit("invalid source manifest entry")
-    relative = PurePosixPath(name)
-    if not relative.parts or relative.is_absolute() or relative.as_posix() != name or ".." in relative.parts or "\\\\" in name or ":" in name or name == "SOURCE-MANIFEST.json":
-        raise SystemExit(f"unsafe source path: {name}")
-    path = root / name
-    linked = any(stat.S_ISLNK(p.lstat().st_mode) or getattr(p.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400) for p in (path, *path.parents))
-    if not path.resolve().is_relative_to(root.resolve()) or linked or not path.is_file():
-        raise SystemExit(f"missing or linked source input: {name}")
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise SystemExit(f"source hash mismatch: {name}")
-sections = json.loads((root / "rust/prompts/source_sections.json").read_text(encoding="utf-8"))
-if not isinstance(sections, dict) or set(sections) != {"assets"} or not isinstance(sections["assets"], dict):
-    raise SystemExit("published source_sections.json must contain only an assets object")
-print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
-'''
-SOURCE_STAGE_SCRIPT = '''import hashlib
-import json
-import os
-from pathlib import Path
-
-root = Path.cwd()
-files = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))["files"]
-destination = Path(os.environ["RUNNER_TEMP"]) / "codeness-source"
-destination.mkdir(exist_ok=False)
-for name, digest in files.items():
-    data = (root / name).read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise SystemExit(f"source input changed before staging: {name}")
-    output = destination / name
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(data)
-(destination / "SOURCE-MANIFEST.json").write_bytes((root / "SOURCE-MANIFEST.json").read_bytes())
-actual = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
-if actual != set(files) | {"SOURCE-MANIFEST.json"}:
-    raise SystemExit("isolated source tree has unexpected files")
-for name, digest in files.items():
-    if hashlib.sha256((destination / name).read_bytes()).hexdigest() != digest:
-        raise SystemExit(f"staged source hash mismatch: {name}")
-print(f"Staged and verified {len(files)} source inputs in {destination}")
-'''
-SOURCE_SMOKE_SCRIPT = '''import json
-import subprocess
-from pathlib import Path
-
-root = Path.cwd()
-package = json.loads((root / "package.json").read_text(encoding="utf-8"))
-version = package.get("legacyVersion")
-if version is None:
-    version = package.get("version")
-if not isinstance(version, str) or not version.strip() or any(ord(char) < 32 or ord(char) == 127 for char in version):
-    raise SystemExit("invalid CLI display version in package.json")
-metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True, encoding="utf-8"))
-binary = Path(metadata["target_directory"]) / "release/codeness.exe"
-help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-if help_result.returncode != 0 or not help_result.stdout.strip():
-    raise SystemExit(f"source binary --help failed: {help_result.returncode}")
-result = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-expected = f"{version} (CodeNess Legacy)"
-if result.returncode != 0 or result.stdout.rstrip("\\r\\n") != expected:
-    raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
-print(f"Verified source binary help and exact display version: {expected}")
-'''
-SOURCE_CI = f"""name: Native source build
-on: [push, pull_request, workflow_dispatch]
-permissions:
-  contents: read
-jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Verify committed source inputs
-        shell: python
-        run: |
-{indent(SOURCE_VERIFY_SCRIPT, '          ')}
-      - name: Inventory tracked docs and templates
-        shell: python
-        run: |
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          output = Path(os.environ["RUNNER_TEMP"]) / "tracked-doc-inventory.json"
-          subprocess.run([
-              sys.executable,
-              "scripts/tracked_doc_inventory.py",
-              "--root", ".",
-              "--output", str(output),
-          ], check=True)
-          print(output.read_text(encoding="utf-8"), end="")
-      - name: Stage an isolated verified source tree
-        shell: python
-        run: |
-{indent(SOURCE_STAGE_SCRIPT, '          ')}
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: Check isolated source tree
-        working-directory: ${{{{ runner.temp }}}}/codeness-source
-        env:
-          CARGO_TARGET_DIR: ${{{{ runner.temp }}}}/codeness-source-target
-        run: cargo check --locked --all-features --lib --bins
-      - name: Build isolated source tree
-        working-directory: ${{{{ runner.temp }}}}/codeness-source
-        env:
-          CARGO_TARGET_DIR: ${{{{ runner.temp }}}}/codeness-source-target
-        run: cargo build --locked --release --all-features --bins
-      - name: Smoke-test the built source binary
-        working-directory: ${{{{ runner.temp }}}}/codeness-source
-        env:
-          CARGO_TARGET_DIR: ${{{{ runner.temp }}}}/codeness-source-target
-        shell: python
-        run: |
-{indent(SOURCE_SMOKE_SCRIPT, '          ')}
-""".rstrip() + "\n"
-SOURCE_README = """# CodeNess native CLI source
-
-This directory contains the reviewed Windows native CLI source and its build
-inputs. Builds use the pinned Rust 1.100.1 toolchain and the Windows MSVC build
-tools. Rust 1.98 is the declared minimum, but this CI verifies the pinned version.
-
-```powershell
-cargo check --locked --all-features --lib --bins
-cargo build --locked --release --all-features --bins
-$targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
-& (Join-Path $targetDir 'release/codeness.exe') --help
-& (Join-Path $targetDir 'release/codeness.exe') --version
-```
-
-Grep/Glob require ripgrep on PATH, or CODENESS_RIPGREP_PATH pointing to rg.exe.
-Runtime configuration and credentials belong in the user's config directory.
-The CLI display version follows package.json legacyVersion when present; the
-release version is Cargo.toml package.version. SOURCE-MANIFEST.json records the
-exported files and their SHA256 hashes. It excludes its own hash.
-package.json contains embedded version metadata; this source payload has no npm
-launcher or npm publishing entry point, and it does not require Node.js to build.
-
-This production-only payload omits development fixtures and benchmark targets.
-Library/binary unit tests and library doctests are disabled; full regression
-tests belong to the development checkout. A zero-test Cargo invocation is not
-acceptance evidence. Development tests, property tests, and their fixtures must
-be run from the separate development checkout before publication.
-
-CI checks the committed file set and hashes, stages those exact files into an
-isolated source tree, checks and builds that tree with the pinned toolchain, and
-verifies help and the exact display version. This proves the source payload
-builds and starts; it does not replace behavioral, provider, or TUI testing.
-The workflow does not upload build caches, test materials, or executables.
-"""
-GENERATED = frozenset({"README.md", ".gitignore", ".gitattributes", ".github/workflows/source.yml"})
+# These reviewed files are the single source of publication prose/config.
+# Copy their current bytes rather than maintaining a second embedded workflow
+# or README that can silently overwrite a reviewed change on the next export.
+PUBLICATION_INPUTS = frozenset({
+    "README.md", ".gitignore", ".gitattributes", ".github/workflows/source.yml",
+})
 
 
 class ExportError(ValueError):
@@ -638,11 +433,14 @@ def source_manifest(text: str) -> str:
             "[lib]": ("test", "doctest"),
             "[[bin]]": ("test",),
         }.get(header, ())
+        missing_flags = []
         for flag in flags:
-            section = re.sub(rf"(?m)^[ \t]*{flag}[ \t]*=.*(?:\n|$)", "", section)
-        if flags:
+            section, count = re.subn(rf"(?m)^([ \t]*){flag}[ \t]*=[^\n]*", rf"\g<1>{flag} = false", section)
+            if count == 0:
+                missing_flags.append(flag)
+        if missing_flags:
             section = section.replace(
-                header + "\n", header + "\n" + "".join(f"{flag} = false\n" for flag in flags), 1
+                header + "\n", header + "\n" + "".join(f"{flag} = false\n" for flag in missing_flags), 1
             )
         kept.append(section)
     result = "".join(kept)
@@ -684,10 +482,12 @@ def source_package(text: str) -> str:
             raise ExportError(f"package.json needs a valid {field} string")
     kept = {
         key: value for key, value in package.items()
-        if key in {"name", "version", "legacyVersion", "author", "repository", "bugs", "license", "os"}
+        if key in {"name", "version", "legacyVersion", "description", "private", "author", "repository", "bugs", "license", "os"}
     }
     kept["private"] = True
     kept["description"] = "Windows-only CodeNess native Rust CLI source metadata."
+    if kept == package:
+        return text
     return json.dumps(kept, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -737,7 +537,7 @@ def source_lock(text: str, manifest: dict) -> str:
 
 
 def prepare_payload(root: Path) -> dict[str, bytes]:
-    allowed = ROOT_INPUTS | ASSETS | RUNTIME_RS | PUBLISHED_SCRIPTS
+    allowed = ROOT_INPUTS | ASSETS | RUNTIME_RS | PUBLISHED_SCRIPTS | PUBLICATION_INPUTS
     # The publication checkout pins text to LF. Hash those same bytes so a
     # Windows source checkout cannot invalidate the published manifest.
     payload = {
@@ -766,13 +566,7 @@ def prepare_payload(root: Path) -> dict[str, bytes]:
         ):
             raise ExportError("unexpected code in production-only performance module")
         payload[perf_path] = perf.encode()
-    payload.update({
-        "README.md": SOURCE_README.encode(),
-        ".gitignore": b"/target/\n*.exe\n*.pdb\n*.log\n",
-        ".gitattributes": b"* text eol=lf\n",
-        ".github/workflows/source.yml": SOURCE_CI.encode(),
-    })
-    if set(payload) != allowed | GENERATED:
+    if set(payload) != allowed:
         raise ExportError("unexpected source payload entry")
     return payload
 
@@ -796,7 +590,8 @@ def export_source(root: Path, destination: Path, storage_root: Path | None = Non
     record = {
         "schema_version": 1,
         "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(payload.items())},
-        "transformations": ["production-only Cargo targets/dependency graph", "test-only hot-path feature declaration"],
+        "transformations": ["production-only Cargo targets/dependency graph", "test-only hot-path feature declaration",
+                            "reviewed publication docs/config/scripts copied without embedded templates"],
     }
     destination.mkdir(parents=True, exist_ok=False)
     for name, data in payload.items():

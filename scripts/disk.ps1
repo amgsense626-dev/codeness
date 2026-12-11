@@ -5,7 +5,9 @@
   Reports storage by default. -Initialize routes Cargo and temporary files to
   E:\claudex for this process; -PersistEnvironment also applies this to future
   user processes. -RunCargo invokes Cargo with a free-space check and a storage
-  lease. Cleanup rejects reparse points and unmarked scratch folders.
+  lease. SCCACHE_DIR is routed to the same drive without enabling a wrapper.
+  Cleanup rejects reparse points and unmarked scratch folders. Daily pruning
+  never cleans Cargo artifacts or dependency/compiler caches.
   Mark a disposable direct child of tmp with .codeness-scratch.json containing
   {"owner":"codeness","disposable":true}; keep .codeness-active open with
   FileShare.None while using it. Files outside owned folders are retained.
@@ -46,13 +48,18 @@ if ($SchedulePrune -and $UnschedulePrune) {
 if (($SchedulePrune -or $UnschedulePrune) -and ($Prune -or $Clean -or $RunCargo.Count -gt 0)) {
     throw 'Task registration switches cannot be combined with -Prune, -Clean, or -RunCargo.'
 }
+if ($PersistEnvironment -and -not $Initialize) { throw '-PersistEnvironment requires -Initialize.' }
+if ($Clean -and -not $Force) { throw 'Full cache cleanup requires -Clean -Force; it forces a complete rebuild.' }
+if ($StorageRoot.StartsWith('\\') -or -not [IO.Path]::IsPathRooted($StorageRoot) -or $StorageRoot -notmatch '^[A-Za-z]:[\\/]') {
+    throw 'StorageRoot must be an absolute local-drive directory.'
+}
 
 if ($RunCargo.Count -gt 0) {
     if ($RunCargo[0] -notin @('build', 'check', 'test', 'clippy', 'fmt', 'metadata', 'tree')) {
         throw 'RunCargo accepts build/check/test/clippy/fmt/metadata/tree only; use -Clean -Force for cache cleanup.'
     }
     foreach ($argument in $RunCargo) {
-        if ($argument -match '^(--(target-dir|build-dir|artifact-dir|out-dir|config)(=|$)|-c|-Z)') {
+        if ($argument -match '^(--(target-dir|build-dir|artifact-dir|out-dir|config)(=|$)|-c|-Z)' -or $argument -eq '--') {
             throw "Cargo storage/config overrides are not allowed: $argument"
         }
     }
@@ -93,11 +100,13 @@ if ($storage -eq [IO.Path]::GetPathRoot($storage).TrimEnd('\', '/')) {
 Assert-RegularTree $storage
 $target = Join-Path $storage 'cargo-target-codeness'
 $cargoHome = Join-Path $storage 'cargo-home'
+$sccache = Join-Path $storage 'sccache'
 $temporary = Join-Path $storage 'tmp'
 $control = Join-Path $storage 'workspace-control'
-foreach ($path in @($target, $cargoHome, $temporary, $control)) {
+foreach ($path in @($target, $cargoHome, $sccache, $temporary, $control)) {
     Assert-RegularTree $path
-    if (($Initialize -or $Prune -or $Clean -or $RunCargo.Count -gt 0) -and -not $WhatIfPreference) {
+    if (($Initialize -or $Prune -or $Clean -or $SchedulePrune -or $RunCargo.Count -gt 0) -and
+        -not (Test-Path -LiteralPath $path) -and $PSCmdlet.ShouldProcess($path, 'Create managed storage directory')) {
         [IO.Directory]::CreateDirectory($path) | Out-Null
     }
 }
@@ -118,6 +127,7 @@ function Set-StorageEnvironment {
         CARGO_TARGET_DIR = $target
         CARGO_BUILD_BUILD_DIR = $target
         CARGO_HOME = $cargoHome
+        SCCACHE_DIR = $sccache
         TEMP = $temporary
         TMP = $temporary
         TMPDIR = $temporary
@@ -161,13 +171,20 @@ function Set-PruneSchedule {
     if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) {
         throw 'Could not locate the stable Windows PowerShell executable for the scheduled task.'
     }
+    # Keep the scheduled entry point outside a checkout that may be moved or
+    # removed. Reinstalling the schedule explicitly updates this reviewed copy.
+    $scheduledScript = Join-Path $control 'disk-prune.ps1'
+    Assert-RegularTree $scheduledScript
     $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
-        $PSCommandPath, $RetentionDays, $MinFreeGB, $storage
+        $scheduledScript, $RetentionDays, $MinFreeGB, $storage
     $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
     $trigger = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date.AddHours(3)
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(1))
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($PSCmdlet.ShouldProcess($taskName, 'Install daily CodeNess storage prune task')) {
+        if ([IO.Path]::GetFullPath($PSCommandPath) -ne [IO.Path]::GetFullPath($scheduledScript)) {
+            Copy-Item -LiteralPath $PSCommandPath -Destination $scheduledScript -Force
+        }
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings `
             -Description 'Prune expired CodeNess scratch directories under the managed storage root.' `
             -Force | Out-Null
@@ -179,8 +196,8 @@ function Set-PruneSchedule {
     }
 }
 
-if ($PersistEnvironment -and -not $Initialize) { throw '-PersistEnvironment requires -Initialize.' }
-if (($Initialize -or $RunCargo.Count -gt 0 -or $Clean) -and -not $WhatIfPreference) {
+if (($Initialize -or $RunCargo.Count -gt 0 -or $Clean) -and
+    $PSCmdlet.ShouldProcess($storage, 'Route process build/cache/temp environment to managed storage')) {
     Set-StorageEnvironment
 }
 
@@ -234,6 +251,9 @@ try {
                 $marker = Join-Path $candidate '.codeness-scratch.json'
                 if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
                 Assert-RegularTree $marker
+                if ((Get-Item -LiteralPath $marker).Length -gt 4096) {
+                    throw 'Scratch ownership marker exceeds 4096 bytes.'
+                }
                 $record = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
                 if ($record.owner -isnot [string] -or $record.owner -cne 'codeness' -or
                     $record.disposable -isnot [bool] -or -not $record.disposable) { continue }
@@ -245,10 +265,22 @@ try {
                 if ($directory.LastWriteTimeUtc -ge $cutoff -or ($newest -and $newest -ge $cutoff)) { continue }
                 if (-not $PSCmdlet.ShouldProcess($candidate, 'Remove expired CodeNess scratch directory')) { continue }
                 $activePath = Join-Path $candidate '.codeness-active'
+                $activeExisted = Test-Path -LiteralPath $activePath
                 $scratchLease = [IO.File]::Open($activePath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
                 $candidate = Assert-Contained $candidate $temporary
+                # A cooperative writer may have finished between the first
+                # timestamp scan and lease acquisition. Recheck under the
+                # lease; exclude only the active marker we just created.
+                $newest = (Get-ChildItem -LiteralPath $candidate -Recurse -Force |
+                    Where-Object { $_.FullName -ne $activePath } |
+                    Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
+                $rootChanged = $activeExisted -and (Get-Item -LiteralPath $candidate).LastWriteTimeUtc -ge $cutoff
+                if ($rootChanged -or ($newest -and $newest -ge $cutoff)) { continue }
                 foreach ($child in Get-ChildItem -LiteralPath $candidate -Force) {
-                    if ($child.Name -ne '.codeness-active') { Remove-Item -LiteralPath $child.FullName -Recurse -Force }
+                    if ($child.Name -ne '.codeness-active') {
+                        $validatedChild = Assert-Contained $child.FullName $candidate
+                        Remove-Item -LiteralPath $validatedChild -Recurse -Force
+                    }
                 }
                 $scratchLease.Dispose(); $scratchLease = $null
                 Remove-Item -LiteralPath $activePath -Force
@@ -259,7 +291,6 @@ try {
         }
     }
     if ($Clean) {
-        if (-not $Force) { throw 'Full cache cleanup requires -Clean -Force; it forces a complete rebuild.' }
         $validated = Assert-Contained $target $storage
         if ($PSCmdlet.ShouldProcess($validated, 'Clear shared Cargo build artifacts')) {
             & cargo clean --manifest-path (Join-Path (Split-Path -Parent $PSScriptRoot) 'Cargo.toml') --target-dir $validated
@@ -267,7 +298,7 @@ try {
         }
     }
     if ($CheckOnly -or $RunCargo.Count -gt 0) { Assert-FreeSpace }
-    Write-Output ('Storage: {0}; target: {1}; Cargo home: {2}; temp: {3}; free: {4:N2} GiB' -f $storage, $target, $cargoHome, $temporary, ((Get-FreeBytes) / 1GB))
+    Write-Output ('Storage: {0}; target: {1}; Cargo home: {2}; sccache: {3}; temp: {4}; free: {5:N2} GiB' -f $storage, $target, $cargoHome, $sccache, $temporary, ((Get-FreeBytes) / 1GB))
     if ($RunCargo.Count -gt 0 -and $PSCmdlet.ShouldProcess('cargo ' + ($RunCargo -join ' '), 'Run Cargo with managed storage')) {
         & cargo @RunCargo
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

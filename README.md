@@ -31,3 +31,14 @@ isolated source tree, checks and builds that tree with the pinned toolchain, and
 verifies help and the exact display version. This proves the source payload
 builds and starts; it does not replace behavioral, provider, or TUI testing.
 The workflow does not upload build caches, test materials, or executables.
+
+Use `scripts/disk.ps1 -Initialize -PersistEnvironment -CheckOnly` to route
+Cargo artifacts, dependency caches, compiler caches, and temporary files to
+`E:\claudex`. Run builds with `-RunCargo` for the free-space guard. Daily
+`-SchedulePrune` only removes expired, explicitly owned scratch directories;
+clearing the build cache requires the separate `-Clean -Force` operation.
+
+Remote Control currently supports `--spawn=same-dir` and `--spawn=session`.
+Worktree mode fails explicitly until per-session checkout creation is wired.
+Remote executable plugin bundles require HTTPS, including redirects; use a
+local bundle file for development.

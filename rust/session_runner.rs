@@ -9,9 +9,8 @@
 //! `.loop/r92-session-runner/LANE-NOTE.md` for the wiring point and for the
 //! exact list of seams.
 //!
-//! Nothing below is wired into `main.rs` yet — the orchestrator declares
-//! modules. `#![allow(dead_code)]` keeps an unwired build warning-free; remove
-//! it when `mod session_runner;` lands.
+//! The production Remote Control host uses this spawner for argv/environment
+//! construction, child I/O pumping, cancellation, and exit observation.
 
 
 
@@ -641,28 +640,48 @@ impl ProcessSpawn for StdProcessSpawn {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(windows)]
-        if spec.windows_hide {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
+        {
+            // Assign the suspended child before its first instruction so every
+            // descendant inherits the job, including processes holding the
+            // stdout/stderr pipes open after the CLI itself exits.
+            let job = crate::lifecycle::windows_process::JobHandle::kill_on_close()
+                .map_err(|error| format!("could not create bridge child job: {error}"))?;
+            let child = job
+                .spawn_helper(&mut command)
+                .map_err(|error| format!("could not spawn bridge child in job: {error}"))?;
+            return Ok(Box::new(StdChildProcess::with_job(child, job)));
         }
-        let child = command.spawn().map_err(|error| error.to_string())?;
-        Ok(Box::new(StdChildProcess::new(child)))
+        #[cfg(not(windows))]
+        {
+            let child = command.spawn().map_err(|error| error.to_string())?;
+            Ok(Box::new(StdChildProcess::new(child)))
+        }
     }
 }
+
+#[cfg(windows)]
+struct BridgeChildJob(crate::lifecycle::windows_process::JobHandle);
+
+// SAFETY: a Windows job HANDLE has no thread affinity. This wrapper owns the
+// handle, never duplicates/closes it manually, and all use is serialized by
+// StdChildProcess::inner. Moving ownership to the wait thread is safe.
+#[cfg(windows)]
+unsafe impl Send for BridgeChildJob {}
 
 struct StdChildInner {
     child: Option<std::process::Child>,
     pid: Option<u32>,
-    kill_requested: bool,
     exit: Option<ChildExit>,
+    #[cfg(windows)]
+    job: Option<BridgeChildJob>,
 }
 
 /// [`ChildProcess`] over a real [`std::process::Child`].
 ///
 /// `wait()` runs on the spawner's close thread while `terminate()` may be
-/// called from a handle, so the child is taken out from under the lock
-/// before blocking; a terminate that arrives after the take sets
-/// `kill_requested`, which the waiting thread observes before it blocks.
+/// called from a handle. Keep the child behind the lock and only poll it
+/// there; the short wait between polls never holds the lock, so termination
+/// always retains access to the live process.
 /// `terminate` and `force_terminate` both map to `kill()`: std has no
 /// SIGTERM/SIGKILL distinction, which is recorded rather than papered over.
 pub struct StdChildProcess {
@@ -676,10 +695,21 @@ impl StdChildProcess {
             inner: Mutex::new(StdChildInner {
                 child: Some(child),
                 pid: Some(pid),
-                kill_requested: false,
                 exit: None,
+                #[cfg(windows)]
+                job: None,
             }),
         }
+    }
+
+    #[cfg(windows)]
+    fn with_job(
+        child: std::process::Child,
+        job: crate::lifecycle::windows_process::JobHandle,
+    ) -> Self {
+        let process = Self::new(child);
+        lock(&process.inner).job = Some(BridgeChildJob(job));
+        process
     }
 }
 
@@ -717,7 +747,13 @@ impl ChildProcess for StdChildProcess {
 
     fn terminate(&self) {
         let mut inner = lock(&self.inner);
-        inner.kill_requested = true;
+        #[cfg(windows)]
+        if let Some(job) = &inner.job {
+            let _ = job.0.terminate(1);
+        }
+        if inner.exit.is_some() {
+            return;
+        }
         if let Some(child) = inner.child.as_mut() {
             let _ = child.kill();
         }
@@ -728,38 +764,53 @@ impl ChildProcess for StdChildProcess {
     }
 
     fn wait(&self) -> ChildExit {
-        let taken = {
+        loop {
             let mut inner = lock(&self.inner);
             if let Some(exit) = inner.exit.clone() {
                 return exit;
             }
-            let child = inner.child.take();
-            let kill = inner.kill_requested;
-            (child, kill)
-        };
-        let Some(mut child) = taken.0 else {
-            // Already waited by a concurrent caller; the exit is cached or
-            // a sibling wait is in flight — report the cached exit.
-            return lock(&self.inner).exit.clone().unwrap_or(ChildExit {
-                code: None,
-                signal: None,
-            });
-        };
-        if taken.1 {
-            let _ = child.kill();
+            let status = match inner.child.as_mut() {
+                Some(child) => child.try_wait(),
+                None => {
+                    return ChildExit {
+                        code: None,
+                        signal: None,
+                    };
+                }
+            };
+            match status {
+                Ok(Some(status)) => {
+                    // The session owns its process tree. Reap descendants even
+                    // after natural CLI exit so inherited pipes reach EOF and
+                    // the spawner's stream-pump joins can finish.
+                    #[cfg(windows)]
+                    if let Some(job) = inner.job.take() {
+                        let _ = job.0.terminate(1);
+                    }
+                    let exit = ChildExit {
+                        code: status.code(),
+                        signal: None,
+                    };
+                    inner.exit = Some(exit.clone());
+                    return exit;
+                }
+                Err(_) => {
+                    #[cfg(windows)]
+                    if let Some(job) = inner.job.take() {
+                        let _ = job.0.terminate(1);
+                    }
+                    let exit = ChildExit {
+                        code: None,
+                        signal: None,
+                    };
+                    inner.exit = Some(exit.clone());
+                    return exit;
+                }
+                Ok(None) => {}
+            }
+            drop(inner);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let exit = match child.wait() {
-            Ok(status) => ChildExit {
-                code: status.code(),
-                signal: None,
-            },
-            Err(_) => ChildExit {
-                code: None,
-                signal: None,
-            },
-        };
-        lock(&self.inner).exit = Some(exit.clone());
-        exit
     }
 }
 

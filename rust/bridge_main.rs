@@ -15,25 +15,10 @@
 //!   ordered graceful-shutdown plan,
 //! * the headless logger adapter and headless config validation.
 //!
-//! NOT ported here (seams and disclosure, all named in
-//! `.loop/r92-bridge/LANE-NOTE.md`):
-//!
-//! * `runBridgeLoop` / `bridgeMain` / `runBridgeHeadless` *drivers*. They await
-//!   registration, spawn children, create worktrees, run a token-refresh
-//!   scheduler, read stdin, and open readline dialogs. This module carries the
-//!   decision surface they need; the async drivers themselves are unported.
-//! * `decodeWorkSecret` (`workSecret.ts`), `buildSdkUrl` / `buildCCRv2SdkUrl` /
-//!   `registerWorker` / `sameSessionId`, `toCompatSessionId` /
-//!   `toInfraSessionId`, `createSessionSpawner`, `createAgentWorktree`,
-//!   `createTokenRefreshScheduler`, `createCapacityWake`,
-//!   `getPollIntervalConfig`, `createBridgeApiClient`, `createBridgeLogger`,
-//!   `getBridgeAccessToken` / `getBridgeBaseUrl`, `getBranch` / `getRemoteUrl`,
-//!   `describeAxiosError`, `sleep`, and all analytics/growthbook calls. Each is
-//!   represented here only by a trait or a documented constant.
-//!
-//! Wiring is deliberately left to the orchestrator: this file is not declared
-//! in `rust/main.rs` yet (see the lane note for the exact `mod` line and call
-//! site). `#![allow(dead_code)]` disappears with that wiring.
+//! The production host below wires polling, CCR-v2 registration, child process
+//! lifecycles, token scheduling, and local watchdogs to the injected seams.
+//! Interactive setup and per-session worktree creation remain unsupported;
+//! worktree mode fails explicitly before any child starts.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -47,7 +32,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 // ─── Constants (src/bridge/types.ts, src/bridge/bridgeMain.ts) ──────────────
 
 /// `DEFAULT_SESSION_TIMEOUT_MS` (`types.ts`): 24 hours.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_SESSION_TIMEOUT_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
 /// `BRIDGE_LOGIN_INSTRUCTION` (`types.ts`), verbatim.
@@ -1476,7 +1460,6 @@ impl TokenRefreshScheduler {
             .remove(session_id);
     }
 
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn cancel_all(&self) {
         self.scheduled
             .lock()
@@ -1583,6 +1566,74 @@ fn decode_work_secret(work: &WorkResponse) -> Result<WorkSecret, String> {
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid work secret JSON: {error}"))
 }
 
+const SESSION_TERMINATION_GRACE: Duration = Duration::from_secs(30);
+const SESSION_FORCE_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Wake long backend polling intervals when a child completes, the host stops,
+/// or the nearest local watchdog needs to run. Child futures remain on this
+/// task, so canceling this wait never leaves a detached waiter behind.
+async fn sleep_until_host_event(
+    sleeper: &dyn Sleeper,
+    ms: f64,
+    active: &std::collections::HashMap<String, Box<dyn SessionHandle>>,
+    watchdog_at: Option<std::time::Instant>,
+    should_stop: &impl Fn() -> bool,
+) {
+    let ms = watchdog_at.map_or(ms, |deadline| {
+        ms.min(
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64()
+                * 1000.0,
+        )
+    });
+    if ms <= 0.0 || should_stop() {
+        return;
+    }
+    let mut completions: Vec<_> = active.values().map(|handle| handle.done()).collect();
+    let completed = std::future::poll_fn(move |context| {
+        for completion in &mut completions {
+            if completion.as_mut().poll(context).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    });
+    let _ = futures_util::future::select(
+        Box::pin(sleep_unless_stopped(sleeper, ms, should_stop)),
+        Box::pin(completed),
+    )
+    .await;
+}
+
+async fn shutdown_bridge_sessions(
+    active: &std::collections::HashMap<String, Box<dyn SessionHandle>>,
+    logger: &dyn BridgeLogger,
+) {
+    for handle in active.values() {
+        handle.kill();
+    }
+    let wait_all = || async {
+        for handle in active.values() {
+            handle.done().await;
+        }
+    };
+    if tokio::time::timeout(SESSION_TERMINATION_GRACE, wait_all())
+        .await
+        .is_err()
+    {
+        for handle in active.values() {
+            handle.force_kill();
+        }
+        if tokio::time::timeout(SESSION_FORCE_KILL_WAIT, wait_all())
+            .await
+            .is_err()
+        {
+            logger.log_error("Some bridge children did not report exit after forced termination.");
+        }
+    }
+}
+
 /// The `runBridgeLoop` host (`bridgeMain.ts`): register-then-poll forever,
 /// dispatching work items through the ported [`poll_decision`]/
 /// [`plan_work_dispatch`] planners and executing their steps with the
@@ -1590,11 +1641,9 @@ fn decode_work_secret(work: &WorkResponse) -> Result<WorkSecret, String> {
 ///
 /// Cancellation is cooperative: `should_stop` is polled each iteration and
 /// `Ok(())` is returned when it fires; fatal API errors propagate as
-/// `Err`. Session completion is logged and, when
-/// [`should_stop_work`] says so, stopped server-side. The
-/// `workerEpoch`/CCR-v2 branch, token-refresh scheduling, and the
-/// worktree/same-dir spawn-mode prompt are not part of this loop — the
-/// spawn always uses the configured spawn mode and the v1 SDK URL.
+/// `Err`. Session completion, local watchdogs, and shutdown share the same
+/// lifecycle path. Worktree mode is rejected until the spawner can provide
+/// a separate checkout for every child.
 pub async fn run_bridge_host(
     config: &BridgeConfig,
     registered: &RegisteredEnvironment,
@@ -1616,149 +1665,232 @@ pub async fn run_bridge_host(
     let mut work_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut v2_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
     let token_refresh = TokenRefreshScheduler::new();
+    let mut session_started = std::collections::HashMap::<String, std::time::Instant>::new();
+    let mut termination_started = std::collections::HashMap::<String, std::time::Instant>::new();
+    let mut timed_out_sessions = HashSet::new();
+    let session_timeout = effective_session_timeout_ms(config.session_timeout_ms)
+        .filter(|ms| ms.is_finite())
+        .map(|ms| Duration::from_millis(ms.min(u64::MAX as f64) as u64));
 
-    loop {
-        if should_stop() {
-            logger.log_status("Bridge host stopping.");
-            // Deregister the environment so the backend stops re-dispatching
-            // to a dead host; a failure here must not mask the clean stop.
-            if let Err(error) = client.deregister_environment(&environment_id).await {
-                logger.log_error(&format!(
-                    "Failed to deregister environment {environment_id}: {}",
-                    error.message()
-                ));
-            }
-            return Ok(());
+    let result = async {
+        if config.spawn_mode == SpawnMode::Worktree {
+            return Err(BridgeApiError::Fatal(BridgeFatalError {
+                message: "Remote Control worktree mode is not supported yet; use --spawn=same-dir or --spawn=session.".to_owned(),
+                status: 400,
+                error_type: Some("unsupported_spawn_mode".to_owned()),
+            }));
         }
-        // Reap finished sessions (10 ms poll of each `done()`).
-        let finished: Vec<String> = {
-            let mut done_sessions = Vec::new();
-            for (session_id, handle) in &active {
-                if tokio::time::timeout(std::time::Duration::from_millis(10), handle.done())
-                    .await
-                    .is_ok()
-                {
-                    done_sessions.push(session_id.clone());
-                }
+        loop {
+            if should_stop() {
+                logger.log_status("Bridge host stopping.");
+                return Ok(());
             }
-            done_sessions
-        };
-        for session_id in finished {
-            if let Some(handle) = active.remove(&session_id) {
-                let status =
-                    tokio::time::timeout(std::time::Duration::from_millis(10), handle.done())
+            // Reap finished sessions (10 ms poll of each `done()`).
+            let finished: Vec<String> = {
+                let mut done_sessions = Vec::new();
+                for (session_id, handle) in &active {
+                    if tokio::time::timeout(std::time::Duration::from_millis(10), handle.done())
                         .await
-                        .expect("status was just observed ready");
-                match status {
-                    SessionDoneStatus::Completed => {
-                        logger.log_session_complete(&session_id, 0.0);
-                    }
-                    SessionDoneStatus::Failed => {
-                        logger.log_session_failed(&session_id, "session failed");
-                    }
-                    SessionDoneStatus::Interrupted => {
-                        logger.log_session_failed(&session_id, "session interrupted");
+                        .is_ok()
+                    {
+                        done_sessions.push(session_id.clone());
                     }
                 }
-                ingress_tokens.remove(&session_id);
-                v2_sessions.remove(&session_id);
-                token_refresh.cancel(&session_id);
+                done_sessions
+            };
+            for session_id in finished {
+                if let Some(handle) = active.remove(&session_id) {
+                    let status =
+                        tokio::time::timeout(std::time::Duration::from_millis(10), handle.done())
+                            .await
+                            .expect("status was just observed ready");
+                    let status = effective_done_status(timed_out_sessions.remove(&session_id), status);
+                    match status {
+                        SessionDoneStatus::Completed => {
+                            logger.log_session_complete(&session_id, 0.0);
+                        }
+                        SessionDoneStatus::Failed => {
+                            logger.log_session_failed(&session_id, "session failed");
+                        }
+                        SessionDoneStatus::Interrupted => {
+                            logger.log_session_failed(&session_id, "session interrupted");
+                        }
+                    }
+                    ingress_tokens.remove(&session_id);
+                    v2_sessions.remove(&session_id);
+                    token_refresh.cancel(&session_id);
+                    session_started.remove(&session_id);
+                    termination_started.remove(&session_id);
+                    if let Some(work_id) = work_ids.remove(&session_id) {
+                        completed.insert(work_id);
+                    }
+                    // Backend stop/archive needs an owned, nonblocking cleanup
+                    // queue. Awaiting this blocking adapter's retries here
+                    // would stall every other child's deadline and cancellation.
+                    if config.spawn_mode == SpawnMode::SingleSession {
+                        return Ok(());
+                    }
+                }
             }
-        }
 
-        // Proactive token refresh (`bridgeMain.ts:284-313`): due sessions
-        // refresh v1 handles in place; v2 sessions reconnect so the server
-        // re-dispatches fresh credentials.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as i64)
-            .unwrap_or(0);
-        for (session_id, token) in token_refresh.poll_due(now_ms) {
-            if v2_sessions.contains(&session_id) {
-                logger.log_verbose(&format!(
-                    "Refreshing session {session_id} token via bridge/reconnect"
-                ));
-                if let Err(error) = client.reconnect_session(&environment_id, &session_id).await {
-                    logger.log_error(&format!(
-                        "Failed to refresh session {session_id} token: {}",
-                        error.message()
+            let mut watchdog_at: Option<std::time::Instant> = None;
+            for (session_id, handle) in &active {
+                if let Some(terminating) = termination_started.get(session_id) {
+                    let remaining = SESSION_TERMINATION_GRACE.saturating_sub(terminating.elapsed());
+                    if remaining.is_zero() {
+                        handle.force_kill();
+                        let next = std::time::Instant::now() + SESSION_FORCE_KILL_WAIT;
+                        watchdog_at = Some(watchdog_at.map_or(next, |deadline| deadline.min(next)));
+                    } else {
+                        let next = *terminating + SESSION_TERMINATION_GRACE;
+                        watchdog_at = Some(watchdog_at.map_or(next, |deadline| deadline.min(next)));
+                    }
+                } else if let (Some(timeout), Some(started)) = (session_timeout, session_started.get(session_id)) {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        on_session_timeout(session_id, timeout.as_secs_f64() * 1000.0, logger,
+                            &mut timed_out_sessions, handle.as_ref(), &NullEventSink);
+                        let terminating = std::time::Instant::now();
+                        termination_started.insert(session_id.clone(), terminating);
+                        let next = terminating + SESSION_TERMINATION_GRACE;
+                        watchdog_at = Some(watchdog_at.map_or(next, |deadline| deadline.min(next)));
+                    } else {
+                        if let Some(next) = started.checked_add(timeout) {
+                            watchdog_at = Some(watchdog_at.map_or(next, |deadline| deadline.min(next)));
+                        }
+                    }
+                }
+            }
+
+            // Proactive token refresh (`bridgeMain.ts:284-313`): due sessions
+            // refresh v1 handles in place; v2 sessions reconnect so the server
+            // re-dispatches fresh credentials.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            for (session_id, token) in token_refresh.poll_due(now_ms) {
+                if v2_sessions.contains(&session_id) {
+                    logger.log_verbose(&format!(
+                        "Refreshing session {session_id} token via bridge/reconnect"
                     ));
+                    if let Err(error) = client.reconnect_session(&environment_id, &session_id).await {
+                        logger.log_error(&format!(
+                            "Failed to refresh session {session_id} token: {}",
+                            error.message()
+                        ));
+                    }
+                } else if let Some(handle) = active.get(&session_id) {
+                    handle.update_access_token(&token);
                 }
-            } else if let Some(handle) = active.get(&session_id) {
-                handle.update_access_token(&token);
             }
-        }
 
-        let polled = client
-            .poll_for_work(
-                &environment_id,
-                &environment_secret,
-                poll_config.reclaim_older_than_ms,
-            )
-            .await;
-        let work = match polled {
-            Ok(work) => work,
-            Err(error) => {
-                if error.fatal().is_some() {
-                    return Err(error);
-                }
-                logger.log_error(&format!("Poll failed: {}", error.message()));
-                sleep_unless_stopped(
-                    sleeper,
-                    poll_config.multisession_poll_interval_ms_not_at_capacity as f64,
-                    &should_stop,
+            let polled = client
+                .poll_for_work(
+                    &environment_id,
+                    &environment_secret,
+                    poll_config.reclaim_older_than_ms,
                 )
                 .await;
-                continue;
-            }
-        };
+            let work = match polled {
+                Ok(work) => work,
+                Err(error) => {
+                    if error.fatal().is_some() {
+                        return Err(error);
+                    }
+                    logger.log_error(&format!("Poll failed: {}", error.message()));
+                    sleep_until_host_event(
+                        sleeper,
+                        poll_config.multisession_poll_interval_ms_not_at_capacity as f64,
+                        &active,
+                        watchdog_at,
+                        &should_stop,
+                    )
+                    .await;
+                    continue;
+                }
+            };
 
-        match poll_decision(
-            work.is_some(),
-            active.len(),
-            config.max_sessions,
-            poll_config,
-        ) {
-            PollDecision::Dispatch => {
-                let work = work.expect("Dispatch only follows a work item");
-                dispatch_work(
-                    config,
-                    &environment_id,
-                    &work,
-                    client,
-                    spawner,
-                    logger,
-                    sleeper,
-                    &mut active,
-                    &mut completed,
-                    &mut ingress_tokens,
-                    &mut work_ids,
-                    &mut v2_sessions,
-                    &token_refresh,
-                )
-                .await?;
-            }
-            PollDecision::Sleep { ms } => {
-                sleep_unless_stopped(sleeper, ms as f64, &should_stop).await;
-            }
-            PollDecision::HeartbeatLoop {
-                heartbeat_interval_ms,
-                poll_deadline_ms,
-                ..
-            } => {
-                let _ = poll_deadline_ms;
-                for (session_id, _) in &active {
-                    if let (Some(token), Some(work_id)) =
-                        (ingress_tokens.get(session_id), work_ids.get(session_id))
-                    {
-                        let _ = client.heartbeat_work(&environment_id, work_id, token).await;
+            match poll_decision(
+                work.is_some(),
+                active.len(),
+                config.max_sessions,
+                poll_config,
+            ) {
+                PollDecision::Dispatch => {
+                    let work = work.expect("Dispatch only follows a work item");
+                    let throttle = dispatch_work(
+                        config,
+                        &environment_id,
+                        &work,
+                        client,
+                        spawner,
+                        logger,
+                        sleeper,
+                        &mut active,
+                        &mut completed,
+                        &mut ingress_tokens,
+                        &mut work_ids,
+                        &mut v2_sessions,
+                        &token_refresh,
+                    )
+                    .await?;
+                    for session_id in active.keys() {
+                        if !session_started.contains_key(session_id) {
+                            let started = std::time::Instant::now();
+                            session_started.insert(session_id.clone(), started);
+                            if let Some(deadline) = session_timeout.and_then(|timeout| started.checked_add(timeout)) {
+                                watchdog_at = Some(watchdog_at.map_or(deadline, |next| next.min(deadline)));
+                            }
+                        }
+                    }
+                    let delay = match throttle {
+                        Throttle::None => None,
+                        Throttle::Sleep(ms) | Throttle::HeartbeatThenSleep(ms) => Some(ms),
+                    };
+                    if let Some(delay) = delay {
+                        sleep_until_host_event(sleeper, delay as f64, &active, watchdog_at, &should_stop).await;
                     }
                 }
-                sleep_unless_stopped(sleeper, heartbeat_interval_ms as f64, &should_stop).await;
+                PollDecision::Sleep { ms } => {
+                    sleep_until_host_event(sleeper, ms as f64, &active, watchdog_at, &should_stop).await;
+                }
+                PollDecision::HeartbeatLoop {
+                    heartbeat_interval_ms,
+                    poll_deadline_ms,
+                    ..
+                } => {
+                    let _ = poll_deadline_ms;
+                    for (session_id, _) in &active {
+                        if let (Some(token), Some(work_id)) =
+                            (ingress_tokens.get(session_id), work_ids.get(session_id))
+                        {
+                            let _ = client.heartbeat_work(&environment_id, work_id, token).await;
+                        }
+                    }
+                    sleep_until_host_event(sleeper, heartbeat_interval_ms as f64, &active, watchdog_at, &should_stop).await;
+                }
+                PollDecision::NoDelay => {}
             }
-            PollDecision::NoDelay => {}
+        }
+    }.await;
+    token_refresh.cancel_all();
+    shutdown_bridge_sessions(&active, logger).await;
+    for work_id in work_ids.values() {
+        if let Err(error) = client.stop_work(&environment_id, work_id, true).await {
+            logger.log_error(&format!(
+                "Failed to stop bridge work {work_id}: {}",
+                error.message()
+            ));
         }
     }
+    if let Err(error) = client.deregister_environment(&environment_id).await {
+        logger.log_error(&format!(
+            "Failed to deregister environment {environment_id}: {}",
+            error.message()
+        ));
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1776,7 +1908,7 @@ async fn dispatch_work(
     work_ids: &mut std::collections::HashMap<String, String>,
     v2_sessions: &mut std::collections::HashSet<String>,
     token_refresh: &TokenRefreshScheduler,
-) -> Result<(), BridgeApiError> {
+) -> Result<Throttle, BridgeApiError> {
     let secret = decode_work_secret(work);
     let (secret_error, session_ingress_token) = match &secret {
         Ok(secret) => (None, Some(secret.session_ingress_token.as_str())),
@@ -1865,7 +1997,7 @@ async fn dispatch_work(
                                     sleeper,
                                 )
                                 .await;
-                                return Ok(());
+                                return Ok(Throttle::None);
                             }
                         }
                     } else {
@@ -1923,15 +2055,8 @@ async fn dispatch_work(
             }
         }
     }
-    // Post-switch throttle (`atCapacityBeforeSwitch`).
-    match plan.throttle {
-        Throttle::None => {}
-        Throttle::Sleep(ms) => sleeper.sleep(ms as f64).await,
-        Throttle::HeartbeatThenSleep(ms) => {
-            sleeper.sleep(ms as f64).await;
-        }
-    }
-    Ok(())
+    // The host owns this wait so completion, watchdogs and stop can interrupt it.
+    Ok(plan.throttle)
 }
 
 /// `planWorkDispatch` — the ported control flow of the `switch`.
@@ -2436,14 +2561,12 @@ pub async fn stop_work_with_retry(
 
 /// `effectiveSessionTimeoutMs`: `config.sessionTimeoutMs ?? DEFAULT`, then the
 /// `timeoutMs > 0` guard. `NaN` disables the watchdog.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_session_timeout_ms(configured: Option<f64>) -> Option<f64> {
     let timeout = configured.unwrap_or(DEFAULT_SESSION_TIMEOUT_MS);
     if timeout > 0.0 { Some(timeout) } else { None }
 }
 
 /// `onSessionTimeout` (`bridgeMain.ts:1678-1697`).
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn on_session_timeout(
     session_id: &str,
     timeout_ms: f64,
@@ -2502,7 +2625,6 @@ pub fn spawn_script_args(is_bundled: bool, argv1: Option<&str>) -> Vec<String> {
 
 /// `onSessionDone`'s status coercion: a timeout-killed session that reports
 /// `interrupted` is treated as `failed` so `stopWork` + archive still run.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_done_status(
     was_timed_out: bool,
     raw_status: SessionDoneStatus,
@@ -2516,7 +2638,6 @@ pub fn effective_done_status(
 
 /// `onSessionDone` notifies the server for every non-interrupted completion
 /// that has a work id.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_stop_work(status: SessionDoneStatus, has_work_id: bool) -> bool {
     status != SessionDoneStatus::Interrupted && has_work_id
 }
@@ -3202,8 +3323,8 @@ impl BridgeLogger for StderrBridgeLogger {
 // construction, stream pumping, done latch), but it speaks its own
 // `SessionHandle` trait. This adapter exposes it behind the host core's
 // `SessionSpawner`, translating the handle's synchronous `wait_for_done`
-// into the async `done()` the trait wants. `done()` polls in 50 ms slices,
-// so the executor thread is never blocked longer than one slice per poll.
+// into the async `done()` the trait wants. Polling the nonblocking status
+// keeps the executor available for child deadlines and cancellation.
 
 /// Host-core [`SessionSpawner`] over the production session runner.
 pub struct RunnerSessionSpawner {
@@ -3248,10 +3369,7 @@ impl SessionHandle for RunnerHandle {
     fn done<'a>(&'a self) -> BoxFuture<'a, SessionDoneStatus> {
         Box::pin(async move {
             loop {
-                if let Some(status) = self
-                    .inner
-                    .wait_for_done(std::time::Duration::from_millis(50))
-                {
+                if let Some(status) = self.inner.done_status() {
                     return match status {
                         crate::session_runner::SessionDoneStatus::Completed => {
                             SessionDoneStatus::Completed
@@ -3264,7 +3382,7 @@ impl SessionHandle for RunnerHandle {
                         }
                     };
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
     }
@@ -3306,7 +3424,6 @@ impl SessionHandle for RunnerHandle {
     }
 }
 
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn map_activity(activity: crate::session_runner::SessionActivity) -> SessionActivity {
     SessionActivity {
         kind: match activity.kind {

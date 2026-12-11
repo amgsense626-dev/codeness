@@ -3623,28 +3623,12 @@ impl ProcessHooks {
                     Ok(response) => response,
                     Err(error) => return Ok(non_blocking_http_error(&error.to_string())),
                 };
-                let status = response.status();
-                let bytes = match response.bytes() {
+                let bytes = match read_http_hook_response(response, &url_for_message) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        return Ok(non_blocking_http_error(&format!(
-                            "HTTP hook response read failed: {error}"
-                        )));
+                        return Ok(non_blocking_http_error(&error.to_string()));
                     }
                 };
-                // Legacy checks the status BEFORE parsing the body
-                // (`src/utils/hooks.ts:2334` precedes `:2354`), so a 500 whose
-                // body happens to be a valid decision document is still a
-                // non-blocking "HTTP 500 from <url>".
-                if !status.is_success() {
-                    return Ok(non_blocking_http_error(&format!(
-                        "HTTP {} from {url_for_message}",
-                        status.as_u16()
-                    )));
-                }
-                if bytes.len() > 1024 * 1024 {
-                    return Ok(non_blocking_http_error("HTTP hook response exceeds 1 MiB"));
-                }
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 // HTTP hooks must answer with JSON; an empty body is an empty
                 // JSON object, matching `parseHttpHookOutput`.
@@ -3698,6 +3682,29 @@ impl ProcessHooks {
             }
         }
     }
+}
+
+/// Reject failed responses without consuming their body, and cap successful
+/// responses while reading so a missing or misleading Content-Length cannot
+/// make the hook allocate an unbounded buffer.
+fn read_http_hook_response(response: reqwest::blocking::Response, url: &str) -> Result<Vec<u8>> {
+    let status = response.status();
+    if !status.is_success() {
+        bail!("HTTP {} from {url}", status.as_u16());
+    }
+    let limit = MAX_HOOK_STREAM_OUTPUT_BYTES as u64;
+    if response.content_length().is_some_and(|length| length > limit) {
+        bail!("HTTP hook response exceeds 1 MiB");
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .context("HTTP hook response read failed")?;
+    if bytes.len() as u64 > limit {
+        bail!("HTTP hook response exceeds 1 MiB");
+    }
+    Ok(bytes)
 }
 
 fn effective_timeout(command: &HookCommand, context: &HookContext<'_>) -> Duration {

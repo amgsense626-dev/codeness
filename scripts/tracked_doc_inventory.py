@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministically inventory tracked docs/templates without parsing Rust prompts.
+"""Inventory publication docs or local agent-facing files without parsing Rust.
 
-It accepts a repository root and an optional tracked-file list, verifies the
-publication manifest boundary, and emits canonical JSON suitable for CI diffs.
+The default publication scope verifies every tracked file against the source
+manifest. Explicit working-tree scope includes local instruction/docs files and
+reports, rather than accepts, manifest drift. Claim labels are review hints,
+never a verification that a document's statements are true.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
+import re
+import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +22,42 @@ MANIFEST = "SOURCE-MANIFEST.json"
 DOC_SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
 TEMPLATE_SUFFIXES = {".json", ".toml", ".yaml", ".yml"}
 RUST_PROMPT_ROOTS = ("rust/prompts/",)
+INSTRUCTION_NAMES = {"agents.md", "claude.md", "codex.md", "gemini.md", "skill.md", "copilot-instructions.md"}
+EXCLUDED_DIRECTORIES = {
+    ".git", ".svn", ".hg", "target", "node_modules", "__pycache__", "dist", "build",
+    "coverage", ".cache", ".turbo", "cargo-home", "rustup-home", "sccache", "artifacts",
+    ".claude-home", ".claudex-home", ".codeness-home", ".codeness", ".doge",
+    "worktrees", ".iteration", ".lane", "results",
+}
+CLAIM_SCAN_BYTES = 1024 * 1024
+CLAIM_LIMIT = 100
+CLAIM_PATTERNS = {
+    "capability": re.compile(r"\b(?:supports?|provides?|allows?|can|implements?|features?)\b|支持|提供|能够|可以", re.I),
+    "requirement": re.compile(r"\b(?:must|requires?|required|prerequisites?|only)\b|必须|需要|仅限|要求", re.I),
+    "guarantee": re.compile(r"\b(?:always|never|guarantees?|secure|safe|atomic|thread.safe|bounded)\b|保证|始终|绝不|安全|原子", re.I),
+    "validation": re.compile(r"\b(?:tests?|verified|checks?|benchmarks?|coverage|CI)\b|测试|验证|覆盖率|基准", re.I),
+    "version_or_platform": re.compile(r"\b(?:version|Windows|Linux|macOS|MSRV|Rust\s+\d|\d+\.\d+\.\d+)\b|版本|平台", re.I),
+    "agent_instruction": re.compile(r"\b(?:you (?:must|should|are)|do not|don't|before|after|use|run)\b|禁止|请|执行|使用|不得", re.I),
+}
+
+
+def checked_path(root: Path, name: str) -> Path:
+    if not isinstance(name, str):
+        raise ValueError("source paths must be strings")
+    relative = PurePosixPath(name)
+    if (not relative.parts or relative.is_absolute() or relative.as_posix() != name
+            or ".." in relative.parts or "\\" in name or ":" in name):
+        raise ValueError(f"unsafe source path: {name!r}")
+    path = root / relative
+    for entry in (path, *path.parents):
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError(f"linked source path: {name!r}")
+        if entry == root:
+            break
+    if not path.is_file() or not path.resolve().is_relative_to(root):
+        raise ValueError(f"missing or escaped source path: {name!r}")
+    return path
 
 
 def tracked_files(root: Path, supplied: Path | None) -> set[str]:
@@ -34,9 +75,9 @@ def load_manifest(root: Path) -> dict[str, str]:
         raise ValueError("invalid source manifest")
     out: dict[str, str] = {}
     for name, digest in files.items():
-        rel = PurePosixPath(name)
-        if not isinstance(name, str) or not isinstance(digest, str) or rel.as_posix() != name or rel.is_absolute() or ".." in rel.parts:
+        if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError(f"unsafe manifest path: {name!r}")
+        checked_path(root, name)
         out[name] = digest
     return out
 
@@ -48,8 +89,8 @@ def verify_boundary(root: Path, tracked: set[str], manifest: dict[str, str]) -> 
         extra = sorted(tracked - expected)
         raise ValueError(f"tracked source boundary differs from manifest (missing={missing}, extra={extra})")
     for name, digest in manifest.items():
-        path = root / PurePosixPath(name)
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        path = checked_path(root, name)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError(f"manifest hash mismatch: {name}")
 
 
@@ -70,30 +111,98 @@ def classify(name: str) -> tuple[str, str] | None:
     return None
 
 
-def inventory(root: Path, tracked: set[str] | None = None) -> dict[str, Any]:
+def local_agent_file(name: str) -> bool:
+    rel = PurePosixPath(name)
+    lower = rel.name.lower()
+    return (lower in INSTRUCTION_NAMES or lower.startswith("readme")
+            or lower.endswith(".instructions.md")
+            or (rel.suffix.lower() in DOC_SUFFIXES and (
+                rel.parts[0].lower() == "docs"
+                or rel.parts[:2] in {(".claude", "agents"), (".claude", "commands"), (".claude", "skills"), (".github", "instructions")}
+            )) or (name.startswith(RUST_PROMPT_ROOTS) and rel.suffix.lower() in DOC_SUFFIXES | TEMPLATE_SUFFIXES))
+
+
+def local_agent_files(root: Path) -> tuple[set[str], list[str]]:
+    found: set[str] = set()
+    skipped: list[str] = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = Path(entry.path).relative_to(root).as_posix()
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    skipped.append(relative)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    lower = entry.name.lower()
+                    if lower not in EXCLUDED_DIRECTORIES and not lower.startswith(("target-", ".tmp-", ".scratch-", "scratch-", ".lane-")):
+                        pending.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and local_agent_file(relative):
+                    found.add(relative)
+    return found, sorted(skipped)
+
+
+def claim_review(data: bytes, kind: str) -> dict[str, Any]:
+    if kind != "prose_document":
+        return {"status": "excluded_non_prose", "candidates": []}
+    candidates = []
+    limit_reached = False
+    for number, line in enumerate(data[:CLAIM_SCAN_BYTES].decode("utf-8", errors="replace").splitlines(), 1):
+        labels = [name for name, pattern in CLAIM_PATTERNS.items() if pattern.search(line)]
+        if labels:
+            if len(candidates) == CLAIM_LIMIT:
+                limit_reached = True
+                break
+            candidates.append({"line": number, "labels": labels, "excerpt": line.strip()[:240]})
+    return {"status": "draft_requires_human_review", "scan_truncated": len(data) > CLAIM_SCAN_BYTES,
+            "candidate_limit_reached": limit_reached, "candidates": candidates}
+
+
+def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publication") -> dict[str, Any]:
     root = root.resolve()
     manifest = load_manifest(root)
     tracked = tracked if tracked is not None else tracked_files(root, None)
-    verify_boundary(root, tracked, manifest)
+    if scope not in {"publication", "working-tree"}:
+        raise ValueError(f"unknown inventory scope: {scope}")
+    if scope == "publication":
+        verify_boundary(root, tracked, manifest)
+    local, skipped = local_agent_files(root) if scope == "working-tree" else (set(), [])
+    expected = set(manifest) | {MANIFEST}
     rows = []
-    for name in sorted(tracked):
+    for name in sorted(tracked | local):
         kind = classify(name)
         if kind is None:
             continue
-        data = (root / PurePosixPath(name)).read_bytes()
-        rows.append({"path": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-                     "class": kind[0], "basis": kind[1]})
+        data = checked_path(root, name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        rows.append({"path": name, "bytes": len(data), "sha256": digest,
+                     "class": kind[0], "basis": kind[1], "tracked": name in tracked,
+                     "publication_member": name in manifest,
+                     "manifest_hash_matches": digest == manifest[name] if name in manifest else None,
+                     "agent_facing": local_agent_file(name), "claim_review": claim_review(data, kind[0])})
     return {"schema_version": 1, "manifest_file_count": len(manifest),
-            "tracked_file_count": len(tracked), "prose_or_template_files": rows}
+            "tracked_file_count": len(tracked), "inventory_scope": scope,
+            "publication_hashes_verified": scope == "publication",
+            "tracked_boundary_matches_manifest": tracked == expected,
+            "tracked_files_outside_manifest": sorted(tracked - expected),
+            "manifest_files_not_tracked": sorted(expected - tracked),
+            "local_only_file_count": sum(not row["tracked"] for row in rows),
+            "claim_classification": "heuristic draft; labels do not establish truth, correctness, or completeness",
+            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files; no parent/user-home scan, Rust parsing, or linked-directory traversal",
+            "excluded_directory_names": sorted(EXCLUDED_DIRECTORIES), "skipped_linked_paths": skipped,
+            "prose_or_template_files": rows}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--tracked-list", type=Path)
+    parser.add_argument("--scope", choices=("publication", "working-tree"), default="publication")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    result = inventory(args.root, tracked_files(args.root, args.tracked_list) if args.tracked_list else None)
+    result = inventory(args.root, tracked_files(args.root, args.tracked_list) if args.tracked_list else None, args.scope)
     text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if args.output:
         args.output.write_text(text, encoding="utf-8")
