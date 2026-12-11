@@ -118,7 +118,7 @@
 //!   same command text legacy builds, but tests drive the injected seam.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1163,6 +1163,42 @@ pub fn is_possible_claude_binary(file_path: &Path) -> bool {
     }
 }
 
+/// Compare two files byte-for-byte without trusting their sizes or loading the
+/// entire executable into memory. A metadata or read failure is returned to the
+/// caller so an unreadable candidate is never mistaken for an identical image.
+pub fn files_have_same_contents(left_path: &Path, right_path: &Path) -> io::Result<bool> {
+    let mut left = fs::File::open(left_path)?;
+    let mut right = fs::File::open(right_path)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left_buffer = [0u8; 64 * 1024];
+    let mut right_buffer = [0u8; 64 * 1024];
+    loop {
+        let left_len = read_file_chunk(&mut left, &mut left_buffer)?;
+        let right_len = read_file_chunk(&mut right, &mut right_buffer)?;
+        if left_len != right_len || left_buffer[..left_len] != right_buffer[..right_len] {
+            return Ok(false);
+        }
+        if left_len == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_file_chunk(file: &mut fs::File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// `installer.ts:490` -- `versionIsAvailable` is the same check on the version
 /// file, which exists as a 0-byte placeholder before the download lands.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1197,12 +1233,12 @@ pub fn remove_directory_if_empty(path: &Path, log: &dyn Fn(&str)) {
 }
 
 /// `installer.ts:639-723` -- the Windows arm of `updateSymlink`: the executable
-/// is a copy, not a link. Equal sizes mean the same binary and skip the copy;
+/// is a copy, not a link. Byte-identical files skip the copy;
 /// otherwise a running `.exe` is renamed to `{exe}.old.{now}`, the new file is
-/// copied in, and a failed copy restores the old one. Returns whether a copy
-/// happened; every failure is a log line plus `false`, as legacy's outer catch
-/// reports it. The caller's `isPossibleClaudeBinary` re-check produces the
-/// user-facing error.
+/// copied in and verified, and a failed copy or verification restores the old
+/// one. Returns whether a verified copy happened; every failure is a log line
+/// plus `false`, as legacy's outer catch reports it. The caller's validation
+/// produces the user-facing error.
 pub fn update_executable(
     executable_path: &Path,
     target_path: &Path,
@@ -1222,26 +1258,27 @@ pub fn update_executable(
             return false;
         }
     }
-    let existing = fs::metadata(executable_path).ok();
-    let Some(existing) = existing else {
-        return match fs::copy(target_path, executable_path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                failure(&format!(
-                    "Source file does not exist: {}",
-                    target_path.display()
-                ));
-                false
-            }
-            Err(error) => {
-                failure(&io_error_text(&error));
-                false
-            }
-        };
-    };
-    // Sizes match: assume the same binary rather than reading a ~100MB file.
-    if let Ok(target) = fs::metadata(target_path) {
-        if target.len() == existing.len() {
+    match fs::metadata(executable_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return finish_executable_copy(
+                executable_path,
+                target_path,
+                None,
+                fs::copy(target_path, executable_path),
+                log_error,
+            );
+        }
+        Err(error) => {
+            failure(&io_error_text(&error));
+            return false;
+        }
+    }
+    match files_have_same_contents(executable_path, target_path) {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(error) => {
+            failure(&io_error_text(&error));
             return false;
         }
     }
@@ -1250,25 +1287,75 @@ pub fn update_executable(
         failure(&io_error_text(&error));
         return false;
     }
-    match fs::copy(target_path, executable_path) {
-        Ok(_) => {
+    finish_executable_copy(
+        executable_path,
+        target_path,
+        Some(&old_path),
+        fs::copy(target_path, executable_path),
+        log_error,
+    )
+}
+
+fn finish_executable_copy(
+    executable_path: &Path,
+    target_path: &Path,
+    old_path: Option<&Path>,
+    copy_result: io::Result<u64>,
+    log_error: &dyn Fn(&str),
+) -> bool {
+    let verified = copy_result.and_then(|_| {
+        if files_have_same_contents(executable_path, target_path)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Copied executable does not match source",
+            ))
+        }
+    });
+    let Err(error) = verified else {
+        if let Some(old_path) = old_path {
             // A still-running image cannot be deleted on Windows; the startup
             // sweep (`cleanup_windows_old_executables`) collects the rest.
-            let _ = fs::remove_file(&old_path);
-            true
+            let _ = fs::remove_file(old_path);
         }
-        Err(copy_error) => {
-            match fs::rename(&old_path, executable_path) {
-                Ok(()) => failure(&io_error_text(&copy_error)),
-                Err(restore_error) => {
-                    let restore_text = io_error_text(&restore_error);
-                    log_error(&format!("Failed to restore old executable: {restore_text}"));
-                    failure(&format!("Failed to restore old executable: {restore_text}"));
-                }
+        return true;
+    };
+    log_error(&format!(
+        "Failed to copy executable from {} to {}: {}",
+        target_path.display(),
+        executable_path.display(),
+        io_error_text(&error)
+    ));
+    // A failed copy may leave a partial file. Windows rename cannot replace
+    // that file, so remove it before restoring the previous executable.
+    if let Err(cleanup_error) = fs::remove_file(executable_path) {
+        if cleanup_error.kind() != io::ErrorKind::NotFound {
+            log_error(&format!(
+                "Could not remove unverified executable at {}: {}",
+                executable_path.display(),
+                io_error_text(&cleanup_error)
+            ));
+            if let Some(old_path) = old_path {
+                log_error(&format!(
+                    "Previous executable retained at {}",
+                    old_path.display()
+                ));
             }
-            false
+            return false;
         }
     }
+    if let Some(old_path) = old_path {
+        if let Err(restore_error) = fs::rename(old_path, executable_path) {
+            log_error(&format!(
+                "Failed to restore old executable from {} to {}: {}",
+                old_path.display(),
+                executable_path.display(),
+                io_error_text(&restore_error)
+            ));
+        }
+    }
+    false
 }
 
 /// `path.resolve(dirname(link), target)` for a link target: lexical only, no

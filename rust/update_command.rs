@@ -408,9 +408,9 @@ fn lock_holder_pid(lock_file: &Path, env: &LockEnv<'_>) -> Option<i64> {
 ///
 /// [`crate::native_installer::update_executable`] renames a live executable
 /// aside to `{path}.old.{now}`, copies the new image in, and restores the old
-/// file when the copy fails — the rollback the previous remove-then-rename
-/// lacked. A `false` return is not itself a failure: it also means "same size,
-/// assume the same binary"; the validation below decides.
+/// file when the copy or content verification fails. A `false` return is not
+/// itself a failure: byte-identical content is also a no-copy result; the
+/// validation below distinguishes that case from a failed install.
 fn stage_update(
     source: &Path,
     destination: &Path,
@@ -418,27 +418,28 @@ fn stage_update(
     log_error: &dyn Fn(&str),
 ) -> Result<()> {
     crate::native_installer::update_executable(destination, source, now_ms, log_error);
-    // The Windows arm returns `false` both for "equal sizes, assume the same
-    // binary" and for every failure, so the validation compares the installed
-    // size with the source: a destination that is still a valid but differently
-    // sized image means the copy did not land.
-    let source_len = std::fs::metadata(source)
-        .ok()
-        .map(|metadata| metadata.len());
-    let installed_len = std::fs::metadata(destination)
-        .ok()
-        .map(|metadata| metadata.len());
-    if crate::native_installer::is_possible_claude_binary(destination)
-        && installed_len == source_len
-    {
-        return Ok(());
+    if !crate::native_installer::is_possible_claude_binary(destination) {
+        return Err(anyhow!(
+            "Failed to create executable at {}. Source file exists: {}. Check write permissions to {}.",
+            destination.display(),
+            source.is_file(),
+            destination.display()
+        ));
     }
-    Err(anyhow!(
-        "Failed to create executable at {}. Source file exists: {}. Check write permissions to {}.",
-        destination.display(),
-        source.is_file(),
-        destination.display()
-    ))
+    match crate::native_installer::files_have_same_contents(destination, source) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(anyhow!(
+            "Installed executable at {} does not match requested source {}.",
+            destination.display(),
+            source.display()
+        )),
+        Err(error) => Err(anyhow!(
+            "Could not verify installed executable at {} against source {}: {}",
+            destination.display(),
+            source.display(),
+            error
+        )),
+    }
 }
 
 /// Replace the installed binary with a copy of the running one.
