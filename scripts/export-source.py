@@ -48,6 +48,7 @@ rust/auto_dream.rs
 rust/auto_mode.rs
 rust/bootstrap.rs
 rust/bootstrap_api.rs
+rust/bootstrap_response.rs
 rust/bridge_api.rs
 rust/bridge_init.rs
 rust/bridge_main.rs

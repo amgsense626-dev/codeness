@@ -28,7 +28,8 @@
     "rust/auto_dream.rs": "e8c30387ac1d882153963c01dfc42b4a726b97b5b7141d6975c30724580e7ecb",
     "rust/auto_mode.rs": "a92e870a6fedf0d9be42e1dcc7767437797ca63530de72bcef818016984f1f7a",
     "rust/bootstrap.rs": "02dd1d59aa12a84c87d92d29a6582f1f9b46d1ce58e67680e625d22d2fad9755",
-    "rust/bootstrap_api.rs": "f8006601ddde2c2a27467d3339fa87853c44e319a96a983e5a012e0061f6d430",
+    "rust/bootstrap_api.rs": "675326afd467101763cbfdf7bf921ca2c32761dc5219221a072e36d7c6be8ebb",
+    "rust/bootstrap_response.rs": "8e7dc17161dc03e5a2ef73dd81b0417091c830e62726e0b19a0e7ea04d191aa0",
     "rust/bridge_api.rs": "aaf006c162a4daa2094e1d0306822316a760a8cadf7c59d3fda1189c7675608b",
     "rust/bridge_init.rs": "6cd5e77ecbcaf9211f0f922da2f7f8e52423ca0662fdc4e5f2ec7dceaa090e29",
     "rust/bridge_main.rs": "2f192215b74fd9a7a879ca077075318d253e75408e4e2d2f7654ec42a2f6ec8c",
@@ -372,9 +373,9 @@
     "rust/words.rs": "3b18c52acd4efb3d678c82f837f7abc3f4458a373ead8697c18bee804578e1da",
     "rust/workspace_trust.rs": "fb106a7d3f22b798a41eab26b96e7b7fa6c971e390f5cc38c58620a1fae2361c",
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
-    "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
+    "scripts/archive-source.py": "fe0ed5cb748fdf341f1af97f9bc82e3cf00eff074d9fbb0d794e032807d24c78",
     "scripts/disk.ps1": "1744796aac93159a7a10a2f0b0033c25a1370284afae47d37f1e6bb0085a9103",
-    "scripts/export-source.py": "e9f5b1a4d4ef7832333aea247c06d5df025ac299639693ef151abc19e4acda70",
+    "scripts/export-source.py": "a2d8f6f34080f26561fe1155f65e3e09002ed8153f8125f14489954aba70c56f",
     "scripts/tracked_doc_inventory.py": "bbd4577881f71bcaadd34bb39705d50579d6e18859f70d2fc53cae53dcf1a515"
   },
   "schema_version": 1

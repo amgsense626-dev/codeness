@@ -56,6 +56,9 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[path = "bootstrap_response.rs"]
+mod bootstrap_response;
+
 /// Legacy `getOauthConfig().BASE_API_URL` default (`src/constants/oauth.ts:85`).
 /// `ANTHROPIC_BASE_URL` overrides it, as the model transport does
 /// (`files_api.rs` / `session_runner.rs` read it the same way).
@@ -65,6 +68,9 @@ pub const DEFAULT_BASE_API_URL: &str = "https://api.anthropic.com";
 pub const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 
 /// Legacy `axios.get` timeout in `fetchBootstrapAPI` (`bootstrap.ts:91`).
+/// Each HTTP attempt shares this budget from connect through body completion.
+/// This is stricter than the former blocking send + JSON waits (5 s each);
+/// a request retried after an OAuth 401 starts its own five-second budget.
 pub const FETCH_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 /// The one bootstrap endpoint (`bootstrap.ts:63`).
@@ -339,7 +345,7 @@ impl std::fmt::Display for BootstrapSkip {
 pub fn fetch_bootstrap_with<F, R>(
     inputs: &BootstrapInputs,
     mut send: F,
-    mut refresh: R,
+    refresh: R,
 ) -> Result<BootstrapResponse, BootstrapSkip>
 where
     F: FnMut(&str, &[(String, String)]) -> Result<Value, BootstrapSkip>,
@@ -389,29 +395,19 @@ where
         headers
     };
 
-    let mut token = inputs.oauth_access_token.clone();
-    let headers = build_headers(&token);
-    let body = match send(&endpoint, &headers) {
-        Ok(body) => body,
-        Err(BootstrapSkip::Unauthorized) => {
-            // withOAuth401Retry: API-key-only users (no OAuth token) fail
-            // through; OAuth users refresh once and retry with the new token.
-            if inputs.oauth_access_token.is_none() {
-                return Err(BootstrapSkip::Unauthorized);
-            }
-            token = refresh().or(token.clone());
-            let headers = build_headers(&token);
-            send(&endpoint, &headers)?
-        }
-        Err(other) => return Err(other),
-    };
+    let body = bootstrap_response::with_oauth_401_retry(
+        inputs.oauth_access_token.clone(),
+        |token| send(&endpoint, &build_headers(token)),
+        refresh,
+        |error| matches!(error, BootstrapSkip::Unauthorized),
+    )?;
 
     parse_response(&body).map_err(BootstrapSkip::ValidationFailed)
 }
 
-/// The live `fetchBootstrapAPI`: a real blocking HTTP GET with legacy's 5 s
-/// timeout and headers, and a real refresh that re-reads the stored OAuth
-/// token via [`crate::auth::stored_access_token`].
+/// The live `fetchBootstrapAPI`: a real blocking HTTP GET with a single 5 s
+/// network deadline per attempt and legacy's headers, and a real refresh that
+/// re-reads the stored OAuth token via [`crate::auth::stored_access_token`].
 pub fn fetch_bootstrap(inputs: &BootstrapInputs) -> Result<BootstrapResponse, BootstrapSkip> {
     let client = Client::builder()
         .timeout(FETCH_TIMEOUT)
@@ -425,21 +421,12 @@ pub fn fetch_bootstrap(inputs: &BootstrapInputs) -> Result<BootstrapResponse, Bo
             for (name, value) in headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
-            let response = builder
-                .send()
-                .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))?;
-            let status = response.status().as_u16();
-            if status == 401 {
-                return Err(BootstrapSkip::Unauthorized);
-            }
-            if !(200..300).contains(&status) {
-                return Err(BootstrapSkip::RequestFailed(format!(
-                    "Request failed with status code {status}"
-                )));
-            }
-            response
-                .json::<Value>()
-                .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))
+            bootstrap_response::send_response(builder, FETCH_TIMEOUT).map_err(|error| match error {
+                bootstrap_response::ResponseError::Unauthorized => BootstrapSkip::Unauthorized,
+                bootstrap_response::ResponseError::RequestFailed(error) => {
+                    BootstrapSkip::RequestFailed(error)
+                }
+            })
         },
         || {
             let Ok(dir) = crate::auth::config_dir() else {

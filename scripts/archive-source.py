@@ -8,7 +8,7 @@ import hashlib
 import json
 import stat
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 
@@ -18,6 +18,21 @@ ARCHIVE_ROOT = "codeness-source"
 
 class ArchiveError(ValueError):
     """Raised when an export contains an unreviewed, changed, or linked file."""
+
+
+def reject_stream_paths(path: Path) -> None:
+    """Reject stream colons, allowing only a Windows local-drive designator."""
+    windows = PureWindowsPath(path)
+    drive = windows.drive
+    if drive.startswith(("\\\\?\\", "\\\\.\\")):
+        drive = drive[4:]
+    local_drive = (len(drive) == 2 and drive[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                   and drive[1] == ":")
+    # UNC server/share names are part of the anchor, so check that too unless
+    # it is a recognized local drive (including its extended/device spelling).
+    parts = windows.parts[1:] if local_drive else windows.parts
+    if any(":" in part for part in parts):
+        raise ArchiveError(f"Windows alternate-data-stream paths are not allowed: {path}")
 
 
 def reject_links(path: Path) -> None:
@@ -74,6 +89,7 @@ def source_files(source: Path) -> dict[str, Path]:
 
 
 def verified_payload(source: Path) -> dict[str, bytes]:
+    reject_stream_paths(source)
     source = source.absolute()
     reject_links(source)
     source = source.resolve()
@@ -97,6 +113,8 @@ def verified_payload(source: Path) -> dict[str, bytes]:
 
 
 def archive_source(source: Path, destination: Path) -> dict[str, Any]:
+    reject_stream_paths(source)
+    reject_stream_paths(destination)
     source = source.absolute()
     destination = destination.absolute()
     reject_links(source)
