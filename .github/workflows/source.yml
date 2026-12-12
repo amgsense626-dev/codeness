@@ -113,8 +113,8 @@ jobs:
           from unittest.mock import patch
           storage = Path(os.environ["RUNNER_TEMP"]) / "export-boundary"
           with patch.object(exporter, "prepare_payload", side_effect=AssertionError("unsafe export reached payload preparation")):
-              for name in ("target", "cargo-target-codeness", "cargo-home", "sccache", "tmp", "workspace-control"):
-                  for spelling in (name, name.upper()):
+              for name in ("target", ".git", "cargo-target-codeness", "cargo-home", "sccache", "tmp", "workspace-control", "node_modules"):
+                  for spelling in (name, name.upper(), name + ".", name + " ", name + "..", name + ". . "):
                       destination = storage / spelling / "source"
                       try:
                           exporter.export_source(root, destination, storage)
@@ -124,6 +124,19 @@ jobs:
                           raise SystemExit(f"managed export destination accepted: {spelling}")
                       if destination.exists():
                           raise SystemExit(f"rejected export created files: {spelling}")
+          for name in ("target.bak", "target..bak", "target .bak", "targeted", " target", "target\u00a0"):
+              destination = storage / name / "source"
+              sentinel = RuntimeError("valid export destination reached payload preparation")
+              with patch.object(exporter, "prepare_payload", side_effect=sentinel):
+                  try:
+                      exporter.export_source(root, destination, storage)
+                  except RuntimeError as error:
+                      if error is not sentinel:
+                          raise
+                  else:
+                      raise SystemExit(f"valid export destination did not reach payload preparation: {name!r}")
+              if destination.exists():
+                  raise SystemExit(f"destination probe created files: {name!r}")
           print("Verified managed storage export boundaries")
 
       - name: Inventory tracked docs and templates

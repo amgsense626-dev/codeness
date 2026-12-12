@@ -26,7 +26,7 @@ RUST_PROMPT_ROOTS = ("rust/prompts/",)
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "codex.md", "gemini.md", "skill.md", "copilot-instructions.md"}
 INSTRUCTION_TREES = {
     ".claude": {"agents", "commands", "rules", "skills"},
-    ".codeness": {"agents", "rules", "skills"},
+    ".codeness": {"agents", "commands", "rules", "skills"},
     ".agents": {"runtime", "state"},
     ".github": {"instructions"},
 }
@@ -209,7 +209,7 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
             "local_only_file_count": sum(not row["tracked"] for row in rows),
             "claim_classification": "heuristic draft; labels do not establish truth, correctness, or completeness",
             "discovery_evidence": "file discovery only; does not prove prompt exposure or semantic correctness",
-            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target; .codeness limited to agents/rules/skills and .agents to runtime/state; no parent/user-home scan, Rust parsing, or linked-directory traversal",
+            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target; .codeness limited to agents/commands/rules/skills and .agents to runtime/state; no parent/user-home scan, Rust parsing, or linked-directory traversal",
             "excluded_directory_names": sorted(EXCLUDED_DIRECTORIES), "skipped_linked_paths": skipped,
             "prose_or_template_files": rows}
 

@@ -583,7 +583,7 @@ def export_source(root: Path, destination: Path, storage_root: Path | None = Non
     if destination.is_relative_to(root) or root.is_relative_to(destination):
         raise ExportError("source export must not overlap the development checkout")
     managed = {"target", ".git", "cargo-home", "cargo-target-codeness", "sccache", "tmp", "workspace-control", "node_modules"}
-    if any(part.lower() in managed for part in destination.relative_to(storage).parts):
+    if any(part.rstrip(" .").lower() in managed for part in destination.relative_to(storage).parts):
         raise ExportError("destination must not be a build/cache/runtime directory")
     if destination.exists():
         raise ExportError("destination already exists; source exports are never overwritten")
