@@ -6,7 +6,7 @@
     "Cargo.lock": "f237f3ad40f6bedc080984dad595204ab6011383858dc80febf9e7ccdcbc6640",
     "Cargo.toml": "de293a1eb899d01c3e9c865693e936e8e1c29b7cb2b268daf9b13a39c4a94bb5",
     "LICENSE": "563e3388ca67b67d1678a69842bb7718ba073dedd7008aa1a2b2903097ddb086",
-    "README.md": "11c31b1ee90c5c7828551d04b647bf6b9103c383b565aae6e2f620c1a328ae3e",
+    "README.md": "234d450fd00e5b8ab721f0dd73af6d86b857114fdc09ddc9eac9d0937ac9f535",
     "build.rs": "499ced5dbc4c667539c52bff6fd961ee97dee61b89b03ada1e59177f21d78841",
     "package.json": "2ba197d34a4818b0e74941959501af629e86869072b2cb7032f9c2c75c117b17",
     "rust-toolchain.toml": "5214e8487a1c2c7e156b39401438e41ede809d7e42bd97dcfa815c3e8256b3c1",
@@ -374,7 +374,7 @@
     "rust/workspace_trust.rs": "58339d4c5f43667a890e997b9616cbb2b4229620b6fcb94939071ef0724a0217",
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
     "scripts/archive-source.py": "fe0ed5cb748fdf341f1af97f9bc82e3cf00eff074d9fbb0d794e032807d24c78",
-    "scripts/disk.ps1": "1744796aac93159a7a10a2f0b0033c25a1370284afae47d37f1e6bb0085a9103",
+    "scripts/disk.ps1": "c64a044527743562767b3bd9e045b93a61dea504ae66fdb2819158f1396a7529",
     "scripts/export-source.py": "ffc59cb838b33160c14867cdd54b0e68090b75173a78af5d6b904f574c2281c5",
     "scripts/tracked_doc_inventory.py": "bbd4577881f71bcaadd34bb39705d50579d6e18859f70d2fc53cae53dcf1a515"
   },

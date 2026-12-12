@@ -213,11 +213,11 @@ cargo build --locked --bin codeness
 <details>
 <summary>构建缓存、临时文件和空间保护</summary>
 
-`scripts/disk.ps1` 提供本机存储管理，默认将 Cargo home、target、编译缓存目录和临时目录统一到 `E:\claudex`。在本机脚本执行策略允许时使用：
+`scripts/disk.ps1` 提供本机存储管理，默认将 Cargo home、target、编译缓存目录和临时目录统一到 `E:\claudex\test`，并启用 Cargo 增量编译。在本机脚本执行策略允许时使用：
 
 ```powershell
 .\scripts\disk.ps1 -Initialize -PersistEnvironment -CheckOnly
-.\scripts\disk.ps1 -RunCargo @('build', '--locked', '--release', '--bin', 'codeness')
+.\scripts\disk.ps1 -RunCargo @('check', '--locked', '--offline', '--bin', 'codeness')
 .\scripts\disk.ps1 -SchedulePrune -RetentionDays 7
 ```
 

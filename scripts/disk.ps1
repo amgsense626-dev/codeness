@@ -3,7 +3,7 @@
   Configure CodeNess storage, guard builds, and prune owned temporary work.
 .DESCRIPTION
   Reports storage by default. -Initialize routes Cargo and temporary files to
-  E:\claudex for this process; -PersistEnvironment also applies this to future
+  E:\claudex\test for this process; -PersistEnvironment also applies this to future
   user processes. -RunCargo invokes Cargo with a free-space check and a storage
   lease. SCCACHE_DIR is routed to the same drive without enabling a wrapper.
   Cleanup rejects reparse points and unmarked scratch folders. Daily pruning
@@ -14,7 +14,7 @@
 .EXAMPLE
   .\scripts\disk.ps1 -Initialize -PersistEnvironment -CheckOnly
 .EXAMPLE
-  .\scripts\disk.ps1 -RunCargo @('build','--locked','--release','--bin','codeness')
+  .\scripts\disk.ps1 -RunCargo @('check','--locked','--offline','--bin','codeness')
 .EXAMPLE
   .\scripts\disk.ps1 -Prune -RetentionDays 7
 .EXAMPLE
@@ -24,7 +24,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$StorageRoot = 'E:\claudex',
+    [string]$StorageRoot = 'E:\claudex\test',
     [switch]$Initialize,
     [switch]$PersistEnvironment,
     [switch]$Prune,
@@ -127,6 +127,7 @@ function Set-StorageEnvironment {
         CARGO_TARGET_DIR = $target
         CARGO_BUILD_BUILD_DIR = $target
         CARGO_HOME = $cargoHome
+        CARGO_INCREMENTAL = '1'
         SCCACHE_DIR = $sccache
         TEMP = $temporary
         TMP = $temporary
@@ -175,7 +176,7 @@ function Set-PruneSchedule {
     # removed. Reinstalling the schedule explicitly updates this reviewed copy.
     $scheduledScript = Join-Path $control 'disk-prune.ps1'
     Assert-RegularTree $scheduledScript
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
         $scheduledScript, $RetentionDays, $MinFreeGB, $storage
     $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
     $trigger = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date.AddHours(3)
