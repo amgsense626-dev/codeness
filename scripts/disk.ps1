@@ -196,9 +196,14 @@ function Set-PruneSchedule {
     }
 }
 
+$environmentRouted = $false
 if (($Initialize -or $RunCargo.Count -gt 0 -or $Clean) -and
     $PSCmdlet.ShouldProcess($storage, 'Route process build/cache/temp environment to managed storage')) {
     Set-StorageEnvironment
+    $environmentRouted = $true
+}
+if (($RunCargo.Count -gt 0 -or $Clean) -and -not $environmentRouted -and -not $WhatIfPreference) {
+    throw 'Cargo execution and cleanup require managed storage environment routing.'
 }
 
 if ($SchedulePrune) {
@@ -264,7 +269,7 @@ try {
                 $newest = (Get-ChildItem -LiteralPath $candidate -Recurse -Force |
                     Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
                 if ($directory.LastWriteTimeUtc -ge $cutoff -or ($newest -and $newest -ge $cutoff)) { continue }
-                if (-not $PSCmdlet.ShouldProcess($candidate, 'Remove expired CodeNess scratch directory')) { continue }
+                if (-not $PSCmdlet.ShouldProcess($candidate, 'Remove expired CodeNess scratch payload')) { continue }
                 $activePath = Join-Path $candidate '.codeness-active'
                 $activeExisted = Test-Path -LiteralPath $activePath
                 $scratchLease = [IO.File]::Open($activePath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -284,13 +289,7 @@ try {
                         Remove-Item -LiteralPath $validatedChild -Recurse -Force
                     }
                 }
-                $cleanupStarted = $true
-                $scratchLease.Dispose(); $scratchLease = $null
-                Remove-Item -LiteralPath $activePath -Force
-                # Keep ownership until every payload and the active marker are gone.
-                Remove-Item -LiteralPath $marker -Force
-                Remove-Item -LiteralPath $candidate -Force
-                Write-Output "Pruned $candidate"
+                Write-Output "Pruned payload in $candidate"
             } catch {
                 if ($cleanupStarted) {
                     Write-Warning "Cleanup incomplete for $($directory.FullName) (some files may have been removed): $($_.Exception.Message)"

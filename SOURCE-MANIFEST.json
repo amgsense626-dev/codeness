@@ -180,7 +180,7 @@
     "rust/skills.rs": "d4522b3423f41ffc7c77447f6e9e602d22695f3dad662b9125ee5a792aa87d47",
     "rust/slash.rs": "50e79f33ee82c7f88e4662ab206b64c19201d8d9b7a559f9a8254fb1e18409a0",
     "rust/stats_aggregate.rs": "8e7f5a958da12e1db976aab7cc6ee3a31cee17f663e099e49080d65420c56e14",
-    "rust/streaming_tool_executor.rs": "c1575946495107b5ea2145deae5c69b18771b6fcfb1c07c67868f507490f7ac0",
+    "rust/streaming_tool_executor.rs": "2205e0758e858073d5d0c7e425ecb3b2da63783703f1dc72d74caae485757285",
     "rust/structured_io.rs": "0c8f45b6a1f348129aeae539bb96208508a1d4666170aa36ae130e2c69d1fe7d",
     "rust/subagent_runner.rs": "ad922d8819da8de89ad0ce162e0f02289c8cca456c2c148abc5f7bde3e24502f",
     "rust/swarm/mod.rs": "c24ae23ac005705a8d9820be2a55c018e7062a1acd00f926afc9cc48e3e73b55",
@@ -373,7 +373,7 @@
     "rust/workspace_trust.rs": "fb106a7d3f22b798a41eab26b96e7b7fa6c971e390f5cc38c58620a1fae2361c",
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
-    "scripts/disk.ps1": "c4a52a899e2ace397dde3cfa4135b52ef9561cd0b82efc515f957ee1163102c9",
+    "scripts/disk.ps1": "1744796aac93159a7a10a2f0b0033c25a1370284afae47d37f1e6bb0085a9103",
     "scripts/export-source.py": "e9f5b1a4d4ef7832333aea247c06d5df025ac299639693ef151abc19e4acda70",
     "scripts/tracked_doc_inventory.py": "bbd4577881f71bcaadd34bb39705d50579d6e18859f70d2fc53cae53dcf1a515"
   },

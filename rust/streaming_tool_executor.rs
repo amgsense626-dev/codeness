@@ -426,6 +426,12 @@ pub struct StreamingToolExecutor<A> {
     /// completion and progress matching from a scan of every call into a
     /// constant-time lookup.
     tool_index: HashMap<String, usize>,
+    /// Sum of the per-tool progress queue lengths, excluding channel messages
+    /// until they are applied. The stream polls after every `tool_use`, so an
+    /// empty poll must not scan a growing batch behind an exclusive barrier.
+    pending_progress_count: usize,
+    #[cfg(test)]
+    pending_progress_scan_visits: usize,
     discarded: bool,
     has_errored: bool,
     errored_tool_description: String,
@@ -477,6 +483,9 @@ impl<A> StreamingToolExecutor<A> {
         Self {
             tools: Vec::new(),
             tool_index: HashMap::new(),
+            pending_progress_count: 0,
+            #[cfg(test)]
+            pending_progress_scan_visits: 0,
             discarded: false,
             has_errored: false,
             errored_tool_description: String::new(),
@@ -691,6 +700,7 @@ impl<A> StreamingToolExecutor<A> {
             && let Some(tool) = self.tools.get_mut(slot)
         {
             tool.pending_progress.push_back(message);
+            self.pending_progress_count += 1;
         }
     }
 
@@ -767,15 +777,20 @@ impl<A> StreamingToolExecutor<A> {
         while let Ok(completion) = self.rx.try_recv() {
             self.apply_completion(completion);
         }
-        if self.discarded {
+        if self.discarded || self.pending_progress_count == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
         for tool in &mut self.tools {
+            #[cfg(test)]
+            {
+                self.pending_progress_scan_visits += 1;
+            }
             while let Some(progress) = tool.pending_progress.pop_front() {
                 out.push(progress);
             }
         }
+        self.pending_progress_count = 0;
         out
     }
 
@@ -793,6 +808,7 @@ impl<A> StreamingToolExecutor<A> {
             // A late tick from a worker that already reported its result must
             // not produce a frame after the result.
             tool.pending_progress.push_back(message);
+            self.pending_progress_count += 1;
         }
     }
 
@@ -851,6 +867,7 @@ impl<A> StreamingToolExecutor<A> {
         for index in self.yield_cursor..self.tools.len() {
             let tool = &mut self.tools[index];
             if let Some(progress) = tool.pending_progress.pop_front() {
+                self.pending_progress_count -= 1;
                 return Some(ExecutorMessage::Progress(progress));
             }
             if tool.status == ToolStatus::Yielded {
@@ -962,6 +979,7 @@ impl<A> StreamingToolExecutor<A> {
         if self.tools[index].concurrency_safe {
             self.executing_safe = self.executing_safe.saturating_sub(1);
         }
+        self.pending_progress_count += completion.progress.len();
         self.tools[index]
             .pending_progress
             .extend(completion.progress);
@@ -1141,6 +1159,10 @@ fn describe_call(call: &ToolCall) -> String {
     };
     format!("{}({})", call.name, summary)
 }
+
+#[cfg(test)]
+#[path = "../tests/streaming_progress_regressions.rs"]
+mod streaming_progress_regressions;
 
 
 
