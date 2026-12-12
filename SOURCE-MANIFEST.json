@@ -124,7 +124,8 @@
     "rust/markdown_config.rs": "f5fc6527e339c216eeeb7fffc9b854b221c19011197eb00f3cf478e1133d3881",
     "rust/mcp/legacy.rs": "777c84503f5e7dc56f4af95fe8ae19b1ed027ef92e8c62cb2fcb63b07039e5d9",
     "rust/mcp/mod.rs": "63c63fcf37aefb6aa0ef25eed52336f3f31c8cee9d03b8ddda5f7e269ce130f3",
-    "rust/mcp_claudeai.rs": "8a15dc7b942569736da3a404b3c5ee2628d164592bff5d6b0df98bd462451e45",
+    "rust/mcp_claudeai.rs": "5107f11b2549f3addd48f8cb9b165055c93066347e697a5456d78efe49960812",
+    "rust/mcp_claudeai_response.rs": "bb63322af6e30d7eb414f164ac9ab507d5ea5cc69e65e5aeabb193935e68a926",
     "rust/mcp_registry.rs": "b898c3f631fe397ef737d4ece13a75e221a2ca10971cfdfa773adb2f415b056e",
     "rust/memory_file_detection.rs": "7bc320161f4fc774686fe860c633b9a97600c6eb3dca999cef8a3941f0e084e9",
     "rust/messages.rs": "65873889685696e758e9e69084b9ae96cb915b730e9345589d12b1c4d46eeb24",
@@ -375,7 +376,7 @@
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
     "scripts/archive-source.py": "fe0ed5cb748fdf341f1af97f9bc82e3cf00eff074d9fbb0d794e032807d24c78",
     "scripts/disk.ps1": "1744796aac93159a7a10a2f0b0033c25a1370284afae47d37f1e6bb0085a9103",
-    "scripts/export-source.py": "a2d8f6f34080f26561fe1155f65e3e09002ed8153f8125f14489954aba70c56f",
+    "scripts/export-source.py": "0cc3c5bcacacbbc9d19883f878f6b7db0e39fbaf088bdedace60133bed815032",
     "scripts/tracked_doc_inventory.py": "bbd4577881f71bcaadd34bb39705d50579d6e18859f70d2fc53cae53dcf1a515"
   },
   "schema_version": 1

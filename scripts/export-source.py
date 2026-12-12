@@ -144,6 +144,7 @@ rust/markdown_config.rs
 rust/mcp/legacy.rs
 rust/mcp/mod.rs
 rust/mcp_claudeai.rs
+rust/mcp_claudeai_response.rs
 rust/mcp_registry.rs
 rust/memory_file_detection.rs
 rust/messages.rs

@@ -96,13 +96,15 @@ use serde_json::{Value, json};
 
 use crate::telemetry::is_env_defined_falsy;
 
+#[path = "mcp_claudeai_response.rs"]
+mod response;
+pub use response::{ClaudeAiMcpFetchError, FETCH_TIMEOUT_MS};
+
 /// Legacy `ENABLE_CLAUDEAI_MCP_SERVERS` (`claudeai.ts:42`).
 ///
 /// The gate is DEFINED-falsy, not truthy: an unset variable leaves the service
 /// enabled, and only `0`/`false`/`no`/`off` (after trim+lowercase) disable it.
 pub const ENABLE_CLAUDEAI_MCP_SERVERS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
-/// Legacy `FETCH_TIMEOUT_MS` (`claudeai.ts:30`).
-pub const FETCH_TIMEOUT_MS: u64 = 5_000;
 /// Legacy `MCP_SERVERS_BETA_HEADER` (`claudeai.ts:31`).
 pub const MCP_SERVERS_BETA_HEADER: &str = "mcp-servers-2025-12-04";
 /// The `anthropic-version` the request pins (`claudeai.ts:87`).
@@ -280,63 +282,29 @@ impl ClaudeAiMcpFetchRequest {
     }
 }
 
-/// Why a fetch produced no rows. Legacy collapses all of these into `{}`; the
-/// distinction exists for the debug log and tests, never for callers deciding
-/// what to do — every arm becomes the empty map.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClaudeAiMcpFetchError {
-    /// Transport failure, including the 5-second timeout.
-    Transport(String),
-    /// Axios' default `validateStatus` rejects every non-2xx response.
-    Status(u16),
-    /// A 2xx body that is not the `{data: [...]}` envelope.
-    Body(String),
-}
-
-impl std::fmt::Display for ClaudeAiMcpFetchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Transport(error) => write!(formatter, "{error}"),
-            Self::Status(status) => write!(formatter, "status {status}"),
-            Self::Body(error) => write!(formatter, "invalid response: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for ClaudeAiMcpFetchError {}
-
-/// `axios.get(url, {headers, timeout: 5000})` (`claudeai.ts:82-90`): one GET,
-/// no retries, default redirect following.
-fn http_get_once(request: &ClaudeAiMcpFetchRequest) -> std::result::Result<(u16, String), String> {
+/// One GET, no retries, default redirect following. The response leaf enforces
+/// a metadata-only byte cap, strict JSON decoding and a five-second total
+/// request deadline (stricter than the old separate headers/body waits).
+fn http_get_once(
+    request: &ClaudeAiMcpFetchRequest,
+) -> std::result::Result<Vec<ClaudeAiMcpServer>, ClaudeAiMcpFetchError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(FETCH_TIMEOUT_MS))
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ClaudeAiMcpFetchError::Transport(error.to_string()))?;
     let mut builder = client.get(request.endpoint());
     for (name, value) in request.headers() {
         builder = builder.header(name, value);
     }
-    let response = builder
-        .send()
-        .map_err(|error| classify_reqwest_error(&error))?;
-    let status = response.status().as_u16();
-    let body = response.text().map_err(|error| error.to_string())?;
-    Ok((status, body))
-}
-
-fn classify_reqwest_error(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        return "Claude.ai MCP request timeout".to_owned();
-    }
-    if error.is_connect() {
-        return "Cannot connect to server".to_owned();
-    }
-    error.to_string()
+    response::fetch::<ClaudeAiMcpServersResponse>(builder).map(|response| response.data)
 }
 
 /// [`fetch_claude_ai_mcp_configs`] with the transport injected: `transport`
 /// returns `(status, body)`. Tests use this to pin the URL/headers and every
 /// failure arm without opening a socket.
+/// This string seam models status/schema only; the production response leaf
+/// and its dedicated harness own byte-limit, UTF-8 and deadline coverage.
+#[allow(dead_code)] // Pure test seam; live HTTP uses the response leaf.
 pub fn fetch_claude_ai_mcp_configs_with_transport<T>(
     request: &ClaudeAiMcpFetchRequest,
     transport: T,
@@ -355,11 +323,12 @@ where
 pub fn fetch_claude_ai_mcp_configs(
     request: &ClaudeAiMcpFetchRequest,
 ) -> std::result::Result<Vec<ClaudeAiMcpServer>, ClaudeAiMcpFetchError> {
-    fetch_claude_ai_mcp_configs_with_transport(request, http_get_once)
+    http_get_once(request)
 }
 
 /// `JSON.parse(body).data` for the 2xx arm. `has_more`/`next_page` and any
 /// other unknown members are ignored.
+#[allow(dead_code)] // Pure test seam; live HTTP parses the same schema from bytes.
 pub fn parse_claude_ai_mcp_servers(
     body: &str,
 ) -> std::result::Result<Vec<ClaudeAiMcpServer>, ClaudeAiMcpFetchError> {
