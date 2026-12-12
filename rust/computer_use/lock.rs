@@ -13,9 +13,9 @@
 //!
 //! Divergence (deliberate, recorded): legacy resolves the path through
 //! `getClaudeConfigHomeDir()` (`computerUseLock.ts:44-46` ->
-//! `envUtils.ts:7-14`, i.e. `CLAUDE_CONFIG_DIR` or `~/.doge`). The lock is a
+//! `envUtils.ts:7-14`, i.e. `CLAUDE_CONFIG_DIR` or `~/.codeness`). The lock is a
 //! *write*, and the locked config-isolation contract says the Rust CLI writes
-//! `~/.codeness` and reads `~/.doge` read-only, so [`SystemLockEnv`] resolves
+//! `~/.codeness` and reads `~/.codeness` read-only, so [`SystemLockEnv`] resolves
 //! `CODENESS_CONFIG_DIR` / `~/.codeness`. The filename is unchanged.
 
 use std::fs::{self, OpenOptions};

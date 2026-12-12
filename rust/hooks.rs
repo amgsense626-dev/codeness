@@ -852,7 +852,7 @@ fn parse_session_end_timeout_ms(raw: Option<&std::ffi::OsStr>) -> Duration {
  
 
 /// `getClaudeConfigHomeDir()` for this CLI: `$CODENESS_CONFIG_DIR` or
-/// `~/.codeness`. The Rust CLI never writes into the legacy `~/.doge` tree.
+/// `~/.codeness`. The Rust CLI never writes into the legacy `~/.codeness` tree.
 pub fn codeness_config_home() -> Option<PathBuf> {
     std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
@@ -3735,7 +3735,6 @@ const HOOK_SECRET_ENV_VARS: &[&str] = &[
     "CODENESS_API_KEY",
     "CODENESS_VERTEX_ACCESS_TOKEN",
     "DOCKER_AUTH_CONFIG",
-    "DOGE_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GOOGLE_APPLICATION_CREDENTIALS",

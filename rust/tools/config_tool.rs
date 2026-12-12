@@ -5,7 +5,7 @@
 //!
 //! Legacy has two sources and they are different files:
 //!
-//! * `source: 'global'` → `~/.doge/.claude.json`, written by `saveGlobalConfig`
+//! * `source: 'global'` → `~/.codeness/.claude.json`, written by `saveGlobalConfig`
 //!   (one top-level key per setting)
 //! * `source: 'settings'` → the merged settings stack, written back to
 //!   `<user settings root>/settings.json` by `updateSettingsForSource('userSettings', …)`

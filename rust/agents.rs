@@ -671,14 +671,14 @@ How to use the statusLine command:
    - input=$(cat); five=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty'); week=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty'); out=""; [ -n "$five" ] && out="5h:$(printf '%.0f' "$five")%"; [ -n "$week" ] && out="$out 7d:$(printf '%.0f' "$week")%"; echo "$out"
 
 2. For longer commands, you can save a new file in the user's ~/.claude directory, e.g.:
-   - ~/.doge/statusline-command.sh and reference that file in the settings.
+   - ~/.codeness/statusline-command.sh and reference that file in the settings.
 
-3. Update the user's ~/.doge/settings.json with:
+3. Update the user's ~/.codeness/settings.json with:
    {
      "statusLine": { "type": "command", "command": "your_command_here" }
    }
 
-4. If ~/.doge/settings.json is a symlink, update the target file instead.
+4. If ~/.codeness/settings.json is a symlink, update the target file instead.
 
 Guidelines:
 - Preserve existing settings when updating
@@ -736,7 +736,7 @@ fn claude_code_guide_base_prompt() -> String {
 4. Fetch the specific documentation pages
 5. Provide clear, actionable guidance based on official documentation
 6. Use {WEB_SEARCH_TOOL_NAME} if docs don't cover the topic
-7. Reference local project files (CLAUDE.md, .doge/ directory) when relevant using {FILE_READ_TOOL_NAME}, {GLOB_TOOL_NAME}, and {GREP_TOOL_NAME}
+7. Reference local project files (CLAUDE.md, .codeness/ directory) when relevant using {FILE_READ_TOOL_NAME}, {GLOB_TOOL_NAME}, and {GREP_TOOL_NAME}
 
 **Guidelines:**
 - Always prioritize official documentation over assumptions
@@ -2223,7 +2223,7 @@ pub fn load_agents_from(
 /// * `cwd` - Current working directory
 /// * `home` - Home directory (optional)
 /// * `config_dir` - Config directory like `~/.codeness` (optional)
-/// * `legacy_home` - Legacy Claude config home (`$CLAUDE_CONFIG_DIR` or `~/.doge`, optional)
+/// * `legacy_home` - Legacy Claude config home (`$CLAUDE_CONFIG_DIR` or `~/.codeness`, optional)
 /// * `managed_dir` - Managed/policy settings directory (optional)
 ///
 /// # Returns
@@ -3522,7 +3522,7 @@ pub struct AgentWorktree {
 
 /// `<repoRoot>/.claude/worktrees/<slug>` — `worktreesDir` + `worktreePathFor`
 /// (`src/utils/worktree.ts:207-223`). The comments there still say
-/// `.doge/worktrees`; the code is `.claude/worktrees`, and the code is what a
+/// `.codeness/worktrees`; the code is `.claude/worktrees`, and the code is what a
 /// later `EnterWorktree`/cleanup sweep reads.
 pub fn agent_worktree_path(repo_root: &Path, slug: &str) -> PathBuf {
     repo_root.join(".claude").join("worktrees").join(slug)

@@ -88,7 +88,7 @@
 //! ## Divergences, on purpose and stated once
 //!
 //! 1. **Store path.** Legacy writes `<projectRoot>/.claude/scheduled_tasks.json`
-//!    (`cronTasks.ts:74`, and every string in it says `.doge/`, the fork's home
+//!    (`cronTasks.ts:74`, and every string in it says `.codeness/`, the fork's home
 //!    name). The locked contract is that Rust writes `.codeness` and treats the
 //!    legacy tree's state as read-only, so the Rust file is
 //!    `<projectRoot>/.codeness/scheduled_tasks.json`, overridable with
@@ -251,7 +251,7 @@ pub(crate) fn teammate_agent_id(team_identity: &super::TeamIdentity) -> Option<S
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_cron_create_description(durable_enabled: bool) -> &'static str {
     if durable_enabled {
-        "Schedule a prompt to run at a future time — either recurring on a cron schedule, or once at a specific time. Pass durable: true to persist to .doge/scheduled_tasks.json; otherwise session-only."
+        "Schedule a prompt to run at a future time — either recurring on a cron schedule, or once at a specific time. Pass durable: true to persist to .codeness/scheduled_tasks.json; otherwise session-only."
     } else {
         "Schedule a prompt to run at a future time within this Claude session — either recurring on a cron schedule, or once at a specific time."
     }
@@ -272,14 +272,14 @@ pub fn build_cron_create_prompt(durable_enabled: bool) -> String {
     let durability_section = if durable_enabled {
         "## Durability\n\
          \n\
-         By default (durable: false) the job lives only in this Claude session — nothing is written to disk, and the job is gone when Claude exits. Pass durable: true to write to .doge/scheduled_tasks.json so the job survives restarts. Only use durable: true when the user explicitly asks for the task to persist (\"keep doing this every day\", \"set this up permanently\"). Most \"remind me in 5 minutes\" / \"check back in an hour\" requests should stay session-only."
+         By default (durable: false) the job lives only in this Claude session — nothing is written to disk, and the job is gone when Claude exits. Pass durable: true to write to .codeness/scheduled_tasks.json so the job survives restarts. Only use durable: true when the user explicitly asks for the task to persist (\"keep doing this every day\", \"set this up permanently\"). Most \"remind me in 5 minutes\" / \"check back in an hour\" requests should stay session-only."
     } else {
         "## Session-only\n\
          \n\
          Jobs live only in this Claude session — nothing is written to disk, and the job is gone when Claude exits."
     };
     let durable_runtime_note = if durable_enabled {
-        "Durable jobs persist to .doge/scheduled_tasks.json and survive session restarts — on next launch they resume automatically. One-shot durable tasks that were missed while the REPL was closed are surfaced for catch-up. Session-only jobs die with the process. "
+        "Durable jobs persist to .codeness/scheduled_tasks.json and survive session restarts — on next launch they resume automatically. One-shot durable tasks that were missed while the REPL was closed are surfaced for catch-up. Session-only jobs die with the process. "
     } else {
         ""
     };
@@ -325,7 +325,7 @@ pub fn build_cron_create_prompt(durable_enabled: bool) -> String {
 pub fn build_cron_delete_prompt(durable_enabled: bool) -> String {
     if durable_enabled {
         format!(
-            "Cancel a cron job previously scheduled with {CRON_CREATE_TOOL_NAME}. Removes it from .doge/scheduled_tasks.json (durable jobs) or the in-memory session store (session-only jobs)."
+            "Cancel a cron job previously scheduled with {CRON_CREATE_TOOL_NAME}. Removes it from .codeness/scheduled_tasks.json (durable jobs) or the in-memory session store (session-only jobs)."
         )
     } else {
         format!(
@@ -338,7 +338,7 @@ pub fn build_cron_delete_prompt(durable_enabled: bool) -> String {
 pub fn build_cron_list_prompt(durable_enabled: bool) -> String {
     if durable_enabled {
         format!(
-            "List all cron jobs scheduled via {CRON_CREATE_TOOL_NAME}, both durable (.doge/scheduled_tasks.json) and session-only."
+            "List all cron jobs scheduled via {CRON_CREATE_TOOL_NAME}, both durable (.codeness/scheduled_tasks.json) and session-only."
         )
     } else {
         format!("List all cron jobs scheduled via {CRON_CREATE_TOOL_NAME} in this session.")
@@ -1863,7 +1863,7 @@ pub fn create_definition() -> ToolDefinition {
                     "type": "boolean"
                 },
                 "durable": {
-                    "description": "true = persist to .doge/scheduled_tasks.json and survive restarts. false (default) = in-memory only, dies when this Claude session ends. Use true only when the user asks the task to survive across sessions.",
+                    "description": "true = persist to .codeness/scheduled_tasks.json and survive restarts. false (default) = in-memory only, dies when this Claude session ends. Use true only when the user asks the task to survive across sessions.",
                     "type": "boolean"
                 }
             },

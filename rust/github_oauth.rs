@@ -18,7 +18,7 @@ const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 /// GitHub's OAuth access token endpoint
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
-/// Default client ID for CodeNess (matches Doge Code's public client)
+/// Default client ID for CodeNess (matches Codeness Code's public client)
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 

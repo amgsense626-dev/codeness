@@ -277,7 +277,7 @@ enum ToolUpdateDecision {
 /// proceed either, so a shared directory is a deadlock, not a race.
 ///
 /// It is latent because the homes are disjoint by design: the legacy fork uses
-/// `~/.doge` and the Rust CLI uses `~/.codeness` (`CLAUDE.md`, and
+/// `~/.codeness` and the Rust CLI uses `~/.codeness` (`CLAUDE.md`, and
 /// `LEGACY_CONFIG_DIR_ENV` in `session.rs`). Pointing `CLAUDE_CONFIG_DIR` at a
 /// directory the other implementation has used is the only way to reach it.
 struct FileLock {

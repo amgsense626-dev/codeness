@@ -210,7 +210,7 @@ impl FileHistory {
     }
 
     /// Open a history using the same config-home convention as the legacy
-    /// implementation (`CLAUDE_CONFIG_DIR`, then `~/.doge`).
+    /// implementation (`CLAUDE_CONFIG_DIR`, then `~/.codeness`).
     ///
     /// Delegates to [`crate::session::legacy_config_home`] so the env-priority
     /// and NFC-normalization rules live in one place (`getClaudeConfigHomeDir`,
@@ -298,7 +298,7 @@ impl FileHistory {
     /// `<legacy_config_dir>/file-history/<previous-session-id>`, because legacy
     /// resolves backups against `getClaudeConfigHomeDir()`
     /// (`src/utils/fileHistory.ts:733-741`, `src/utils/envUtils.ts:7-14`:
-    /// `CLAUDE_CONFIG_DIR`, then `~/.doge`). `legacy_config_dir` is therefore
+    /// `CLAUDE_CONFIG_DIR`, then `~/.codeness`). `legacy_config_dir` is therefore
     /// the *legacy* home, which is not necessarily this history's
     /// `config_dir` (the Rust/CodeNess home).
     ///
@@ -1209,7 +1209,7 @@ where
 
 /// Legacy compares POSIX mode bits; on Windows the only bit `Permissions`
 /// carries is read-only, so that flag is the comparison's whole content (the
-/// same substitution `doge_config.rs` documents for `0o600`).
+/// same substitution `codeness_config.rs` documents for `0o600`).
 fn permissions_bits(metadata: &fs::Metadata) -> u32 {
     u32::from(metadata.permissions().readonly())
 }

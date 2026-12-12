@@ -7063,7 +7063,7 @@ impl SessionPickerState {
     /// legacy walker row is read through the same locator's read-only
     /// [`SessionLocator::read_legacy`](crate::session::SessionLocator::read_legacy)
     /// transcript parser. Previewing a legacy row never imports or writes it:
-    /// the file stays the read-only `~/.doge` store.
+    /// the file stays the read-only `~/.codeness` store.
     fn open_preview(&mut self) -> bool {
         let Some(entry) = self.selected().cloned() else {
             return false;
@@ -9467,7 +9467,7 @@ impl SettingsDialogState {
                     }
                     DialogOutcome::Redraw
                 } else {
-                    // The real doge frame lets the outer `Settings` pane own
+                    // The real codeness frame lets the outer `Settings` pane own
                     // this Esc, so `/config` exits with the Status dismissal.
                     // The Config-specific message is the Enter/close result.
                     DialogOutcome::Close(SETTINGS_DIALOG_DISMISSED)
@@ -10283,7 +10283,7 @@ impl ThemeEditorState {
     }
 }
 
-/// Build the doge `ThemePicker` rows for a picker state.
+/// Build the codeness `ThemePicker` rows for a picker state.
 ///
 /// Shared by the standalone `/theme` pane and `/config`'s Theme submenu: both
 /// commands mount the same component in legacy (`Config.tsx:1691` reuses
@@ -15916,11 +15916,11 @@ pub struct InteractiveState {
     pub doctor_dialog: Option<doctor_dialog::DoctorDialogState>,
     /// `/export`'s copy/file chooser.
     pub export_dialog: Option<export_dialog::ExportDialogState>,
-    /// doge-shaped `/permissions` rule browser.
+    /// codeness-shaped `/permissions` rule browser.
     pub permissions_dialog: Option<permissions_dialog::PermissionsDialogState>,
-    /// doge-shaped `/hooks` browser.
+    /// codeness-shaped `/hooks` browser.
     pub hooks_dialog: Option<hooks_dialog::HooksDialogState>,
-    /// doge-shaped `/mcp` server manager.
+    /// codeness-shaped `/mcp` server manager.
     pub mcp_dialog: Option<mcp_dialog::McpDialogState>,
     /// `/status` and `/config`'s tabbed `Settings` pane (default tab Status or
     /// Config respectively). Kept beside the older single-tab
@@ -28021,7 +28021,7 @@ fn run_tui(
                             disable_raw_mode()?;
                             // A legacy walker row has no native session yet,
                             // so import its transcript (read-only on the
-                            // `~/.doge` side) before the host's rename arm
+                            // `~/.codeness` side) before the host's rename arm
                             // loads it by id. The title write itself stays on
                             // exactly the native path: `validate_session_name`
                             // -> load -> touch -> save.
@@ -28865,7 +28865,7 @@ fn load_mcp_dialog(
                     )
                 })
                 .collect::<Vec<_>>();
-            // doge always exposes the built-in computer-use server, even when
+            // codeness always exposes the built-in computer-use server, even when
             // it is disabled. The Rust registry has no live row for it, so add
             // the built-in entry without fabricating a connected state.
             if !rows.iter().any(|row| row.name == "computer-use") {
@@ -29144,7 +29144,7 @@ fn load_session_picker(state: &mut InteractiveState) -> bool {
 
 /// Make a legacy walker row loadable by the host's native rename arm.
 ///
-/// The legacy `~/.doge` transcript is the source of truth for an unimported
+/// The legacy `~/.codeness` transcript is the source of truth for an unimported
 /// row, and `SessionLocator::load` only reads the Rust-native store. This
 /// imports the row (the same read-only-on-the-source import the resume
 /// fallback uses) only when no native session with that id exists yet; the

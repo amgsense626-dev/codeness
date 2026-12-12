@@ -7,7 +7,7 @@
 //! Write targets: project scope is `cwd/.claude/agents` (legacy
 //! `agentFileUtils.ts:77`), user scope is the writable native home
 //! (`CLAUDE_CONFIG_DIR`-independent `.codeness` home) because this fork never
-//! writes into the read-only legacy `.doge` home.
+//! writes into the read-only legacy `.codeness` home.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

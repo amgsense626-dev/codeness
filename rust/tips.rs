@@ -828,7 +828,7 @@ pub fn tip_content(id: &str, e: &ContentEnv) -> Option<String> {
         "rename-conversation" => {
             s("Name your conversations with /rename to find them easily in /resume later")
         }
-        // :391-400 — this build's own homes, not the legacy fork's `.doge`
+        // :391-400 — this build's own homes, not the legacy fork's `.codeness`
         "custom-commands" => s(
             "Create skills by adding .md files to .codeness/skills/ in your project or ~/.codeness/skills/ for skills that work in any project",
         ),

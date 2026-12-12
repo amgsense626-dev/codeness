@@ -2627,13 +2627,13 @@ pub fn plugin_uninstall_text_at(
         // (`pluginOperations.ts:481-499`), in its order. Which scope is named
         // comes from `getPluginInstallationFromV2` (`:258-298`), not from the
         // first record in the list — a `[user, project]` id must answer
-        // `project` here or the `.doge/settings.json` branch never runs.
+        // `project` here or the `.codeness/settings.json` branch never runs.
         if let Some(actual) = installed.reported_scope(&id, cwd)
             && actual != scope
         {
             if actual == crate::plugins::PluginScope::Project {
                 bail!(
-                    "Plugin \"{identifier}\" is enabled at project scope (.doge/settings.json, shared with your team). To disable just for you: claude plugin disable {identifier} --scope local"
+                    "Plugin \"{identifier}\" is enabled at project scope (.codeness/settings.json, shared with your team). To disable just for you: claude plugin disable {identifier} --scope local"
                 );
             }
             bail!(
@@ -5079,25 +5079,25 @@ pub fn provider_command_with_options(args: &GenericArgs, options: &Options) -> R
             println!("Switched to provider {}", args.args[1]);
             Ok(())
         }
-        _ if catalog.backend == config::ProviderCatalogBackend::Doge => {
-            doge_provider_command(&args.args)
+        _ if catalog.backend == config::ProviderCatalogBackend::Codeness => {
+            codeness_provider_command(&args.args)
         }
         _ => provider_command(args),
     }
 }
 
-fn doge_provider_command(args: &[String]) -> Result<()> {
+fn codeness_provider_command(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("add") if args.len() >= 2 => {
             let name = args[1].as_str();
             let format = args.get(2).map(String::as_str).unwrap_or("anthropic");
-            crate::config::doge_provider_add(name, format, "", "")
+            crate::config::codeness_provider_add(name, format, "", "")
         }
         Some("rename") if args.len() >= 3 => {
             let name = args[2..].join(" ");
-            crate::config::doge_provider_rename(&args[1], &name)
+            crate::config::codeness_provider_rename(&args[1], &name)
         }
-        Some("remove") if args.len() == 2 => crate::config::doge_provider_remove(&args[1]),
+        Some("remove") if args.len() == 2 => crate::config::codeness_provider_remove(&args[1]),
         Some("set") if args.len() >= 2 => {
             let target = args[1].as_str();
             let mut name: Option<String> = None;
@@ -5127,7 +5127,7 @@ fn doge_provider_command(args: &[String]) -> Result<()> {
                         model = Some((!value.trim().is_empty()).then_some(value));
                     }
                     "--max-tokens" | "--api-key-env" => bail!(
-                        "{option} is not a Doge provider field; only --name, --format,                          --base-url and --model are stored"
+                        "{option} is not a Codeness provider field; only --name, --format,                          --base-url and --model are stored"
                     ),
                     "--api-key" | "--key" => bail!(
                         "provider API keys are never stored by this command; use /login                          to store a custom endpoint key"
@@ -5139,7 +5139,7 @@ fn doge_provider_command(args: &[String]) -> Result<()> {
             if name.is_none() && format.is_none() && base_url.is_none() && model.is_none() {
                 bail!("provider set needs at least one option");
             }
-            crate::config::doge_provider_set(
+            crate::config::codeness_provider_set(
                 target,
                 name.as_deref(),
                 format.as_deref(),
@@ -5314,8 +5314,8 @@ fn provider_set_command(args: &[String]) -> Result<()> {
 
 /// Keep `saved_models` in step with a model chosen through `provider set`.
 /// Legacy's provider editor appends the submitted model to the provider's saved
-/// list (`provider-ui.tsx:341-346`), and the Doge backend already does this in
-/// `doge_config::set_provider`; the native backend previously changed only
+/// list (`provider-ui.tsx:341-346`), and the Codeness backend already does this in
+/// `codeness_config::set_provider`; the native backend previously changed only
 /// `model`, so switching away made the old value disappear from `/model`.
 fn remember_saved_model(
     provider: &mut serde_json::Map<String, serde_json::Value>,
@@ -6787,7 +6787,7 @@ updates non-secret fields only — a name, format, base URL, model, max tokens o
 the NAME of the environment variable holding the key (`--api-key-env`); the key
 itself is never accepted or stored. Any other shape prints the usage above and
 exits 1. The `set`/`add`/`rename`/`remove` edits require a Rust provider catalog
-and are refused (`Doge provider edits are not migrated`) against a Doge catalog.
+and are refused (`Codeness provider edits are not migrated`) against a Codeness catalog.
 
 Options:
   -h, --help  Show help for this command
@@ -6930,14 +6930,14 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
         && provider_index_value
             .as_deref()
             .is_none_or(|value| value.trim_start_matches('#') == "1");
-    // Validate the Doge mirror BEFORE the native write. `Ok(false)` means the
-    // Doge store exists but has no target entry (the mirror is a no-op, as
+    // Validate the Codeness mirror BEFORE the native write. `Ok(false)` means the
+    // Codeness store exists but has no target entry (the mirror is a no-op, as
     // before); an `Err` is the "model not in the saved list" rejection and
     // must leave the native file untouched.
-    crate::config::doge_provider_validate_model(&sync_target, &model, add, create)?;
+    crate::config::codeness_provider_validate_model(&sync_target, &model, add, create)?;
     write_json_object(&path, &config)?;
     if let Some((provider, is_current)) =
-        crate::config::doge_provider_update_model(&sync_target, &model, add, create)?
+        crate::config::codeness_provider_update_model(&sync_target, &model, add, create)?
     {
         if is_current {
             // Legacy sets or clears `ANTHROPIC_MODEL` when the target is the
@@ -10283,7 +10283,7 @@ pub fn doctor_report() -> Result<()> {
     println!("\u{2514} Search binary: {}", process_ripgrep_binary_row());
     println!(
         "\u{2514} Provider credentials: anthropic={}, openai={}, codeness={}, oauth_bearer={}",
-        credential_state(&["ANTHROPIC_API_KEY", "DOGE_API_KEY"]),
+        credential_state(&["ANTHROPIC_API_KEY", "CODENESS_API_KEY"]),
         credential_state(&["OPENAI_API_KEY"]),
         credential_state(&["CODENESS_API_KEY"]),
         credential_state(&["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"]),
@@ -11412,7 +11412,7 @@ pub fn doctor_details() -> Result<()> {
     doctor_report()
 }
 
-/// The compact lines doge's `/doctor` pane paints before its "continue"
+/// The compact lines codeness's `/doctor` pane paints before its "continue"
 /// prompt. Headless keeps the exhaustive report above.
 pub fn doctor_dialog_lines() -> Vec<String> {
     let paths = crate::config::SettingsPaths::resolve();
@@ -11944,7 +11944,7 @@ fn sandbox_strip_quotes(value: &str) -> String {
 }
 
 /// The local settings path made relative to the working directory, with the
-/// host separator (Node `relative(cwd, …)`); the `.doge` literal is the legacy
+/// host separator (Node `relative(cwd, …)`); the `.codeness` literal is the legacy
 /// fallback for a missing path (sandbox-toggle.tsx:67-68).
 fn sandbox_local_settings_relative(paths: &crate::config::SettingsPaths) -> String {
     let relative = paths
@@ -11956,7 +11956,7 @@ fn sandbox_local_settings_relative(paths: &crate::config::SettingsPaths) -> Stri
         });
     match relative {
         Some(relative) if !relative.is_empty() => relative,
-        _ => ".doge/settings.local.json".replace('/', std::path::MAIN_SEPARATOR_STR),
+        _ => ".codeness/settings.local.json".replace('/', std::path::MAIN_SEPARATOR_STR),
     }
 }
 
@@ -12436,20 +12436,20 @@ pub enum HookMenuSource {
 }
 
 impl HookMenuSource {
-    /// doge's `hookSourceDescriptionDisplayString`.
+    /// codeness's `hookSourceDescriptionDisplayString`.
     pub fn description(self) -> &'static str {
         match self {
-            Self::UserSettings => "User settings (~/.doge/settings.json)",
-            Self::ProjectSettings => "Project settings (.doge/settings.json)",
-            Self::LocalSettings => "Local settings (.doge/settings.local.json)",
-            Self::PluginHook => "Plugin hooks (~/.doge/plugins/*/hooks/hooks.json)",
+            Self::UserSettings => "User settings (~/.codeness/settings.json)",
+            Self::ProjectSettings => "Project settings (.codeness/settings.json)",
+            Self::LocalSettings => "Local settings (.codeness/settings.local.json)",
+            Self::PluginHook => "Plugin hooks (~/.codeness/plugins/*/hooks/hooks.json)",
             Self::SessionHook => "Session hooks (in-memory, temporary)",
             Self::BuiltinHook => "Built-in hooks (registered internally by Claude Code)",
             Self::Custom => "Custom hook config",
         }
     }
 
-    /// doge's `hookSourceHeaderDisplayString`.
+    /// codeness's `hookSourceHeaderDisplayString`.
     pub fn header(self) -> &'static str {
         match self {
             Self::UserSettings => "User Settings",
@@ -12479,7 +12479,7 @@ pub struct HookMenuDetail {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookMenuDetail {
-    /// The label doge's `getContentFieldLabel` assigns to this hook type.
+    /// The label codeness's `getContentFieldLabel` assigns to this hook type.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn content_label(&self) -> &'static str {
         match self.hook_type.as_str() {
@@ -12490,7 +12490,7 @@ impl HookMenuDetail {
         }
     }
 
-    /// doge's `getHookDisplayText`: the status message overrides the content.
+    /// codeness's `getHookDisplayText`: the status message overrides the content.
     pub fn display_text(&self) -> &str {
         self.status_message
             .as_deref()
@@ -12565,9 +12565,9 @@ pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>
     Ok(Vec::new())
 }
 
-/// Read hook configuration with the fields doge's `/hooks` detail view shows.
+/// Read hook configuration with the fields codeness's `/hooks` detail view shows.
 ///
-/// Both this port's compact event map and doge's settings shape are accepted:
+/// Both this port's compact event map and codeness's settings shape are accepted:
 ///
 /// ```json
 /// {"PreToolUse": {"command": "lint.sh", "matcher": "Bash"}}
@@ -12789,7 +12789,7 @@ fn permission_editor_setting_source(
 
 /// Whether the `/permissions` detail view may delete a rule from this source.
 ///
-/// doge only edits `userSettings` / `projectSettings` / `localSettings`
+/// codeness only edits `userSettings` / `projectSettings` / `localSettings`
 /// (`permissions.ts:1332-1338`); managed, flag, CLI, command and session rules
 /// are read-only.
 pub fn permission_editor_rule_editable(source: crate::permissions::PermissionRuleSource) -> bool {
@@ -13192,7 +13192,7 @@ pub fn run_console_login(state: &crate::commands::SlashState) -> Result<String> 
         // (`ConsoleOAuthFlow.tsx:202-204`).
         unsafe {
             std::env::set_var("ANTHROPIC_BASE_URL", draft.base_url.trim());
-            std::env::set_var("DOGE_API_KEY", draft.api_key.trim());
+            std::env::set_var("CODENESS_API_KEY", draft.api_key.trim());
             std::env::set_var("ANTHROPIC_MODEL", draft.model.trim());
         }
         Ok(())
@@ -13693,7 +13693,7 @@ pub(crate) fn persist_additional_directory(
 /// Remove one workspace directory from the project-local settings files.
 ///
 /// Checked-in project settings are deliberately left untouched: this dialog
-/// only adds directories to `.codeness/settings.local.json`, and doge's Remove
+/// only adds directories to `.codeness/settings.local.json`, and codeness's Remove
 /// action is a session/context removal rather than an edit to shared project
 /// policy. Entries are compared through `comparison_keys`, which folds Windows
 /// case and canonical paths, so a relative entry still matches the absolute
@@ -15002,7 +15002,7 @@ pub fn ide_lock_directories() -> Vec<std::path::PathBuf> {
         directories.push(home.join("ide"));
     }
     if let Some(home) = crate::config::home_dir() {
-        for name in [".codeness", ".claude", ".doge"] {
+        for name in [".codeness", ".claude", ".codeness"] {
             let path = home.join(name).join("ide");
             if !directories.contains(&path) {
                 directories.push(path);
@@ -16218,7 +16218,7 @@ pub fn stats_text(project: &std::path::Path) -> Result<String> {
 
     // The store summary above is Rust-native session data. Legacy `/stats`
     // (`src/commands/stats/stats.tsx` → `components/Stats.tsx:356-512`) renders
-    // `aggregateClaudeCodeStats`, whose source is the legacy `~/.doge` (or
+    // `aggregateClaudeCodeStats`, whose source is the legacy `~/.codeness` (or
     // `$CLAUDE_CONFIG_DIR`) projects tree plus `stats-cache.json`. Append that
     // aggregate so `/stats` reports the data legacy computes; the framing above
     // is preserved.
@@ -16881,7 +16881,7 @@ pub fn commit_push_pr_prompt(
 pub struct SlashState {
     /// The working directory the command runs in.
     pub project: std::path::PathBuf,
-    /// The Rust configuration home (`~/.codeness`), never `~/.doge`.
+    /// The Rust configuration home (`~/.codeness`), never `~/.codeness`.
     pub config_home: std::path::PathBuf,
     /// The Rust-native session/transcript data directory.
     pub data_dir: std::path::PathBuf,
@@ -17064,7 +17064,7 @@ pub struct SlashGates {
     pub passes_available: bool,
     /// The four CodeNess-only slash commands (`/commands`, `/history`, `/install`,
     /// `/pwd`) are hidden unless this is opened. They have no legacy counterpart,
-    /// so an external build that wants doge's palette must not advertise them.
+    /// so an external build that wants codeness's palette must not advertise them.
     pub rust_extensions_visible: bool,
     /// `tengu_thinkback` stand-in: `/think-back` is a GrowthBook-gated
     /// year-in-review surface and is hidden in a fresh external build.
@@ -20183,7 +20183,7 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
     let mut token = if use_oauth {
         None // Will be obtained via OAuth flow
     } else {
-        std::env::var("DOGE_API_KEY")
+        std::env::var("CODENESS_API_KEY")
             .ok()
             .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
     };
@@ -21835,7 +21835,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Rust home — drop the credentials, reset the custom-API and onboarding state,
 /// then delete the session transcripts, the file-history checkpoints and the
 /// global configuration file.
-/// `~/.doge` is read-only to this CLI and is never touched.
+/// `~/.codeness` is read-only to this CLI and is never touched.
 pub struct WipeOutcome {
     pub message: String,
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -22993,19 +22993,19 @@ pub fn ultraplan_usage_text() -> String {
     .join("\n")
 }
 
-/// The legacy `~/.doge` home, which this CLI reads but never writes.
+/// The legacy `~/.codeness` home, which this CLI reads but never writes.
 fn legacy_config_dir() -> std::path::PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(crate::config::home_dir)
-        .map(|path| path.join(".doge"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".doge"))
+        .map(|path| path.join(".codeness"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".codeness"))
 }
 
 /// The settings view [`SlashState::at`] pins `/voice`'s language-hint counters
 /// to: the caller's config home, with a `legacy/` sibling so the global config
 /// the counters live in (`legacy/.claude.json`) stays under the same directory
-/// instead of resolving to the operator's real `~/.doge`.
+/// instead of resolving to the operator's real `~/.codeness`.
 fn voice_language_paths_for(
     config_home: &std::path::Path,
     project: &std::path::Path,

@@ -2149,7 +2149,7 @@ pub fn convert_to_sandbox_runtime_config(
         ));
     }
 
-    // Block writes to .doge/skills (legacy dir name: .claude/skills).
+    // Block writes to .codeness/skills (legacy dir name: .claude/skills).
     deny_write.push(host_resolve(
         &[original_cwd, ".claude", "skills"],
         original_cwd,

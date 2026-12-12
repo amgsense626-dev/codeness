@@ -4152,7 +4152,7 @@ fn quote_json(name: &str) -> String {
 /// Append one entry to a Rust-owned JSONL transcript.
 ///
 /// * The destination must be inside `native_root` (the Rust `~/.codeness` data
-///   directory). A legacy `~/.doge` path is rejected, so the write path can
+///   directory). A legacy `~/.codeness` path is rejected, so the write path can
 ///   never mutate the read-only legacy store.
 /// * The parent directory is created on demand (legacy `appendToFile` does the
 ///   same after an ENOENT).

@@ -1,4 +1,4 @@
-//! The `/skills` dialog, following doge's `SkillsMenu.tsx`.
+//! The `/skills` dialog, following codeness's `SkillsMenu.tsx`.
 //!
 //! The data and grouping come from [`crate::skills::collect_skill_panel_rows`],
 //! the same core that owns the legacy admission filter, source buckets,

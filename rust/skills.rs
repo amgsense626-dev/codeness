@@ -1887,7 +1887,7 @@ pub struct SkillPanelGroup {
     /// The roots the group's rows were discovered from, in precedence order.
     /// Legacy's subtitle names one canonical path per source
     /// (`getSkillsPath`, `loadSkillsDir.ts:78-94` — which hard-codes the legacy
-    /// fork's literal `.doge/…`); this panel reports the directories actually
+    /// fork's literal `.codeness/…`); this panel reports the directories actually
     /// scanned instead, because the Rust roots include generations legacy's
     /// label function never names (`.codeness`, the config-home override) and a
     /// `commands_DEPRECATED` row's group spans both directories.
@@ -2224,12 +2224,12 @@ pub fn skill_panel_for(project: &Path, plugin_dirs: &[PathBuf]) -> String {
 /// the precedence `command_registry.rs` has always documented ("`.codeness` wins
 /// over `.claude`", `rust/command_registry.rs:750`).
 ///
-/// `.doge` is deliberately **not** here. `getSkillsPath('projectSettings')`
-/// does return the literal `.doge/skills` (`src/skills/loadSkillsDir.ts:88`),
+/// `.codeness` is deliberately **not** here. `getSkillsPath('projectSettings')`
+/// does return the literal `.codeness/skills` (`src/skills/loadSkillsDir.ts:88`),
 /// but that function feeds only the `/skills` menu label
 /// (`src/components/skills/SkillsMenu.tsx:43`) and the file watcher
 /// (`src/utils/skills/skillChangeDetector.ts:198`); the loader itself never
-/// reads a project-level `.doge/`. A root that no legacy loader reads is not
+/// reads a project-level `.codeness/`. A root that no legacy loader reads is not
 /// something three Rust surfaces should disagree about — see `skill_roots_for`.
 const PROJECT_CONFIG_DIRS: [&str; 2] = [".codeness", ".claude"];
 
@@ -2241,13 +2241,13 @@ const PROJECT_CONFIG_DIRS: [&str; 2] = [".codeness", ".claude"];
 /// `--add-dir` roots at `:668,703`), and this Rust tree accepts it everywhere
 /// user config is discovered (`rust/agents.rs:2740`, `rust/commands.rs:7231`).
 ///
-/// `~/.doge/skills` is *not* listed here — it is the resolved config home and so
+/// `~/.codeness/skills` is *not* listed here — it is the resolved config home and so
 /// arrives as [`SkillRootContext::config_home`]. Legacy's user root is
 /// `join(getClaudeConfigHomeDir(), 'skills')` (`src/skills/loadSkillsDir.ts:640`)
 /// where `getClaudeConfigHomeDir()` is
-/// `process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.doge')`
-/// (`src/utils/envUtils.ts:10`). Listing `.doge` a second time here would keep
-/// reading `~/.doge/skills` after an operator pointed `CLAUDE_CONFIG_DIR`
+/// `process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.codeness')`
+/// (`src/utils/envUtils.ts:10`). Listing `.codeness` a second time here would keep
+/// reading `~/.codeness/skills` after an operator pointed `CLAUDE_CONFIG_DIR`
 /// somewhere else, which legacy does not do.
 const HOME_COMPAT_DIRS: [&str; 1] = [".claude"];
 
@@ -2262,7 +2262,7 @@ pub struct SkillRootContext<'a> {
     pub project: Option<&'a Path>,
     /// `CODENESS_CONFIG_DIR` or `~/.codeness`: this CLI's own writable home.
     pub codeness_home: Option<&'a Path>,
-    /// `CLAUDE_CONFIG_DIR` or `~/.doge`: legacy's `getClaudeConfigHomeDir()`,
+    /// `CLAUDE_CONFIG_DIR` or `~/.codeness`: legacy's `getClaudeConfigHomeDir()`,
     /// which is where its **one and only** user skills root points.
     pub config_home: Option<&'a Path>,
     /// The filesystem home; the project walk never reaches it.
@@ -2433,7 +2433,7 @@ pub(crate) fn skill_roots_tagged_for(ctx: &SkillRootContext<'_>) -> Vec<SkillRoo
     //    a) the Rust CLI's own home, so `~/.codeness/skills` wins the same way
     //       `.codeness` wins at project level;
     //    b) `config_home`, which is legacy's single authoritative user root
-    //       (`loadSkillsDir.ts:640` + `envUtils.ts:10`), i.e. `~/.doge/skills`
+    //       (`loadSkillsDir.ts:640` + `envUtils.ts:10`), i.e. `~/.codeness/skills`
     //       by default and `$CLAUDE_CONFIG_DIR/skills` when set;
     //    c) the `~/.claude` compatibility generation.
     // `loadSkillsDir.ts:690`.
@@ -2526,7 +2526,7 @@ fn with_root_context<T>(project: &Path, f: impl FnOnce(&SkillRootContext<'_>) ->
     let codeness_home =
         env_home("CODENESS_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".codeness")));
     let config_home =
-        env_home("CLAUDE_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".doge")));
+        env_home("CLAUDE_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".codeness")));
     let managed_dir = crate::config::managed_settings_dir();
     let git_root = git_root_upwards(project);
     let policy_disabled = is_env_truthy(
@@ -3023,8 +3023,8 @@ fn diff_skill_tree(
 ///   same reload.
 /// * Project roots are read from [`PROJECT_CONFIG_DIRS`] (`.codeness` then
 ///   `.claude`), the two generations [`skill_roots_for`] walks.
-/// * Project `.doge/skills` is deliberately **absent**: legacy's watcher
-///   watches it, but no legacy loader reads a project `.doge/` (see the
+/// * Project `.codeness/skills` is deliberately **absent**: legacy's watcher
+///   watches it, but no legacy loader reads a project `.codeness/` (see the
 ///   comment on [`PROJECT_CONFIG_DIRS`]), and a reload for a directory nothing
 ///   loads is pure churn. The user-level `<config_home>/commands` slot is kept
 ///   even though this port's command walk is project-only, because legacy

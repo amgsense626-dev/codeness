@@ -1,6 +1,6 @@
-//! Reversible compatibility mapping between the legacy Doge provider store
+//! Reversible compatibility mapping between the legacy Codeness provider store
 //! and the Rust-native settings profile - audit step 3 of
-//! `docs/rust-rewrite/DOGE_CONFIG_AUDIT.md` ("explicit compatibility source
+//! `docs/rust-rewrite/CODENESS_CONFIG_AUDIT.md` ("explicit compatibility source
 //! selection and reversible import/read-through strategy; preserve existing
 //! Rust configurations and do not write legacy files implicitly").
 //!
@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! mod legacy_config; // PARKED (B5, undecided contract). Legacy read-through is
-//!                    // already live via config.rs::doge_config; the unwired half
+//!                    // already live via config.rs::codeness_config; the unwired half
 //!                    // is the reversible import/export. Legacy's only provider
 //!                    // surface is `/provider [info|use|add|rename|remove]`
 //!                    // (src/commands/provider/provider.ts:128) — NO import
@@ -27,7 +27,7 @@
 //! * `crate::custom_api_storage` ports the legacy read/normalize/merge of the
 //!   two-store contract (public `{legacy_home}/.claude.json` + secure
 //!   `.credentials.json`, camelCase fields) as pure JSON functions.
-//! * `config.rs::doge_config` performs the live read-through at runtime.
+//! * `config.rs::codeness_config` performs the live read-through at runtime.
 //! * THIS module closes the remaining audit gap: a PURE mapping
 //!   merged-legacy-provider -> Rust `ProviderProfile` (snake_case, the shape
 //!   `config.rs:47-80` parses) and back, with an explicit split that keeps the
@@ -46,23 +46,23 @@
 //! only by this module's own tests.
 //!
 //! The legacy read-through it would feed is already live through a different
-//! path: `config.rs` resolves Doge providers at runtime via
-//! `doge_providers` (`config.rs:931-939`) -> `doge_config::read_all(root)`
-//! with `root` = `CLAUDE_CONFIG_DIR` or `~/.doge` (`doge_root`,
+//! path: `config.rs` resolves Codeness providers at runtime via
+//! `codeness_providers` (`config.rs:931-939`) -> `codeness_config::read_all(root)`
+//! with `root` = `CLAUDE_CONFIG_DIR` or `~/.codeness` (`codeness_root`,
 //! `config.rs:941-984`), builds the provider catalog from it
 //! (`provider_catalog`, `config.rs:986-1056`), resolves the selected
-//! provider's credential (`doge_api_key`, `config.rs:1130`), and persists
-//! selection changes back through `doge_config::select_provider`
+//! provider's credential (`codeness_api_key`, `config.rs:1130`), and persists
+//! selection changes back through `codeness_config::select_provider`
 //! (`config.rs:1059-1095`, id-only writes). That path already satisfies the
 //! audit's step 3 on selection explicitness, read-through, Rust-config
-//! preservation (a native route suppresses the Doge root entirely,
+//! preservation (a native route suppresses the Codeness root entirely,
 //! `config.rs:943-967`) and no implicit legacy writes.
 //!
 //! Why not wired here: the only honest caller for this mapping is the config
 //! resolution layer (`config.rs` / `main.rs`), which is outside the editing
 //! scope of the lane that audited it, and the live path already covers the
 //! read-through - bolting this mapping onto it would duplicate
-//! `doge_config`'s normalization and risk flattening the two-store contract
+//! `codeness_config`'s normalization and risk flattening the two-store contract
 //! the audit explicitly forbids. Why not deleted: this module is the tested
 //! reversibility contract for audit step 3 (`export(import(docs))`
 //! byte-equality, fixpoint stability, hard `Err` on hand-mangled profiles);
@@ -79,7 +79,7 @@
 //! derived `api_format` (`openai`+`responses`->`openai_responses`,
 //! `openai`->`openai`, everything else->`anthropic`; a `gemini` profile is
 //! `api_format:"anthropic"` + `provider:"gemini"`, mirroring
-//! `doge_config::Provider::api_format/wire_override`). Unknown camelCase keys
+//! `codeness_config::Provider::api_format/wire_override`). Unknown camelCase keys
 //! and values a native field cannot hold (e.g. a numeric `baseURL` from the
 //! config-side spread at `customApiStorage.ts:219`, which legacy keeps raw)
 //! are preserved verbatim on the profile so export can restore them; the
@@ -115,7 +115,7 @@
 //!    does too — `readCurrentCustomApiProvider` yields a typed row and the
 //!    `if (currentProvider?.baseURL)` guards assign the value unchanged.
 //! 3. macOS keychain secrets are NOT readable here; `read_legacy_documents`
-//!    only sees the fallback sidecar, exactly like `doge_config::read_all`
+//!    only sees the fallback sidecar, exactly like `codeness_config::read_all`
 //!    which hard-bails on macOS. On Windows the sidecar may be legacy
 //!    plaintext (still readable) or the DPAPI envelope written by this port.
 
@@ -132,7 +132,7 @@ const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 /// Result of resolving where an explicit import should read from and write to.
 pub struct ImportTarget {
-    /// Legacy documents root (`CLAUDE_CONFIG_DIR` else `~/.doge`).
+    /// Legacy documents root (`CLAUDE_CONFIG_DIR` else `~/.codeness`).
     pub legacy_root: PathBuf,
     /// Native home (`CODENESS_CONFIG_DIR` else `~/.codeness`).
     pub native_home: PathBuf,
@@ -143,8 +143,8 @@ pub struct ImportTarget {
 
 /// Resolve the import source and destination.
 ///
-/// Rules (mirroring `config.rs::doge_root` and `SettingsPaths::resolve`):
-/// - Legacy root: `CLAUDE_CONFIG_DIR` (non-empty) else `~/.doge`.
+/// Rules (mirroring `config.rs::codeness_root` and `SettingsPaths::resolve`):
+/// - Legacy root: `CLAUDE_CONFIG_DIR` (non-empty) else `~/.codeness`.
 /// - Native home: `CODENESS_CONFIG_DIR` (non-empty) else `~/.codeness`.
 /// - When the native home is pinned (`CODENESS_CONFIG_DIR` set) the import is
 ///   refused unless the caller passes `allow_pinned: true` (the `--from`
@@ -172,7 +172,7 @@ pub fn resolve_import_target(allow_pinned: bool) -> anyhow::Result<ImportTarget>
         .map(PathBuf::from)
         .filter(|value| !value.as_os_str().is_empty())
         .map(|value| crate::config::normalize_path_nfc(&value))
-        .or_else(|| crate::config::home_dir().map(|home| home.join(".doge")))
+        .or_else(|| crate::config::home_dir().map(|home| home.join(".codeness")))
         .context("cannot locate the home directory; set CLAUDE_CONFIG_DIR")?;
 
     Ok(ImportTarget {
@@ -262,7 +262,7 @@ fn apply_env_layer(env: &mut BTreeMap<String, String>, document: Option<&Value>)
 /// selected provider's route CLEARS these three vars first, then re-applies
 /// only nonempty values. Pure over a map so tests never touch `process::env`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub const PROVIDER_ENV_KEYS: [&str; 3] = ["ANTHROPIC_BASE_URL", "DOGE_API_KEY", "ANTHROPIC_MODEL"];
+pub const PROVIDER_ENV_KEYS: [&str; 3] = ["ANTHROPIC_BASE_URL", "CODENESS_API_KEY", "ANTHROPIC_MODEL"];
 
 /// Parse the two legacy JSON documents with the legacy failure semantics:
 /// `plainTextStorage.read` returns null on any read/parse failure
@@ -277,7 +277,7 @@ pub fn parse_legacy_documents(credentials_src: &str, global_src: &str) -> (Value
 }
 
 /// File-system read-through for the import pipeline, using the legacy root
-/// contract (`dogeConfigDir.ts:4-9`: `CLAUDE_CONFIG_DIR ?? ~/.doge`; the
+/// contract (`codenessConfigDir.ts:4-9`: `CLAUDE_CONFIG_DIR ?? ~/.codeness`; the
 /// caller supplies the resolved root).
 ///
 /// `.credentials.json` goes through the shared bounded/DPAPI reader: a legacy
@@ -426,11 +426,33 @@ pub fn write_settings_document(native_home: &Path, settings_file: &Value) -> any
     Ok(())
 }
 
+/// Reject self-import before preview reads or final import writes. Canonical
+/// path checks inspect directory identity only, never configuration contents.
+pub fn ensure_distinct_import_roots(
+    legacy_root: &Path,
+    native_home: &Path,
+) -> anyhow::Result<()> {
+    // Both formats now default to the same branded home. Never import a
+    // sidecar onto itself: the source must remain unchanged, even on failure.
+    let same_root = legacy_root == native_home
+        || match (
+            std::fs::canonicalize(legacy_root),
+            std::fs::canonicalize(native_home),
+        ) {
+            (Ok(source), Ok(destination)) => source == destination,
+            _ => false,
+        };
+    if same_root {
+        bail!("source and destination config homes must differ; pass --from <source-dir>");
+    }
+    Ok(())
+}
+
 /// The full explicit-import pipeline (Option B): read the legacy documents,
 /// run the pure mapping, and write profiles to `config.json` and keys to the
 /// secure sidecar. Legacy files are never touched.
 ///
-/// `legacy_root` is the source directory (`CLAUDE_CONFIG_DIR` else `~/.doge`,
+/// `legacy_root` is the source directory (`CLAUDE_CONFIG_DIR` else `~/.codeness`,
 /// or an explicit `--from` path); `native_home` is the destination
 /// (`CODENESS_CONFIG_DIR` else `~/.codeness`).
 ///
@@ -439,6 +461,8 @@ pub fn run_import_legacy_providers(
     legacy_root: &Path,
     native_home: &Path,
 ) -> anyhow::Result<(usize, usize)> {
+    ensure_distinct_import_roots(legacy_root, native_home)?;
+
     // Snapshot legacy files so we can assert they are untouched.
     let legacy_files = [".credentials.json", ".claude.json"];
     let originals: Vec<Option<Vec<u8>>> = legacy_files
@@ -498,7 +522,7 @@ pub struct RustCompatImport {
 
 /// Import: merged legacy providers -> Rust-native settings documents.
 /// `storage_data` is the parsed `.credentials.json`, `global_config` the
-/// parsed Doge `.claude.json`; the merge itself is the ported legacy
+/// parsed Codeness `.claude.json`; the merge itself is the ported legacy
 /// `readCustomApiProvidersStorage` (`customApiStorage.ts:213-242`).
 pub fn import_legacy_providers(storage_data: &Value, global_config: &Value) -> RustCompatImport {
     let merged =
@@ -756,7 +780,7 @@ pub fn apply_persisted_provider_env(env: &mut BTreeMap<String, String>, entry: O
     };
     for (env_key, field) in [
         ("ANTHROPIC_BASE_URL", "baseURL"),
-        ("DOGE_API_KEY", "apiKey"),
+        ("CODENESS_API_KEY", "apiKey"),
         ("ANTHROPIC_MODEL", "model"),
     ] {
         if let Some(value) = one_string(entry, field).filter(|value| !value.is_empty()) {

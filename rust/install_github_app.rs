@@ -6,7 +6,7 @@
 pub const PR_TITLE: &str = "Add Claude Code GitHub Workflow";
 pub const DOCS_URL: &str =
     "https://github.com/anthropics/claude-code-action/blob/main/docs/setup.md";
-pub const DEFAULT_SECRET: &str = "DOGE_API_KEY";
+pub const DEFAULT_SECRET: &str = "CODENESS_API_KEY";
 pub const OAUTH_SECRET: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 pub const WORKFLOW_PATH: &str = ".github/workflows/claude.yml";
@@ -50,7 +50,7 @@ jobs:
         id: claude
         uses: anthropics/claude-code-action@v1
         with:
-          anthropic_api_key: ${{ secrets.DOGE_API_KEY }}
+          anthropic_api_key: ${{ secrets.CODENESS_API_KEY }}
 
           # This is an optional setting that allows Claude to read CI results on PRs
           additional_permissions: |
@@ -103,7 +103,7 @@ jobs:
         id: claude-review
         uses: anthropics/claude-code-action@v1
         with:
-          anthropic_api_key: ${{ secrets.DOGE_API_KEY }}
+          anthropic_api_key: ${{ secrets.CODENESS_API_KEY }}
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
@@ -158,7 +158,7 @@ After merging this PR, let's try mentioning @claude in a comment on any PR to ge
 /// secret swaps the key NAME to `claude_code_oauth_token`; a custom secret
 /// keeps `anthropic_api_key` and changes only `secrets.<name>`.
 pub fn content_for_secret(content: &str, secret: &str) -> String {
-    const DEFAULT_LINE: &str = "anthropic_api_key: ${{ secrets.DOGE_API_KEY }}";
+    const DEFAULT_LINE: &str = "anthropic_api_key: ${{ secrets.CODENESS_API_KEY }}";
     if secret == OAUTH_SECRET {
         content.replace(
             DEFAULT_LINE,

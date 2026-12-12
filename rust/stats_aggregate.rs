@@ -25,7 +25,7 @@
 //!
 //! Legacy reads `getClaudeConfigHomeDir()/projects` and
 //! `getClaudeConfigHomeDir()/stats-cache.json`, where the config home is
-//! `CLAUDE_CONFIG_DIR ?? ~/.doge` (`src/utils/envUtils.ts:7-14`). Rust models
+//! `CLAUDE_CONFIG_DIR ?? ~/.codeness` (`src/utils/envUtils.ts:7-14`). Rust models
 //! that same read-only root as [`crate::session::legacy_config_home`]; the
 //! native `~/.codeness` store is a different tree and is not mixed in here.
 //!

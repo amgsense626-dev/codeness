@@ -333,7 +333,7 @@ pub fn mcp_instructions_section(mcp: &[(String, String)], delta: bool) -> Option
 /// `tengu_scratch` (`src/utils/permissions/filesystem.ts:298`), which this build
 /// has no cached evaluator for; [`PromptInput::scratchpad`] is the caller seam.
 pub fn get_scratchpad_instructions(enabled: bool, directory: &str) -> Option<String> {
-    enabled.then(|| text("scratchpad").replace("__DOGE_SCRATCHPAD_PATH__", directory))
+    enabled.then(|| text("scratchpad").replace("__CODENESS_SCRATCHPAD_PATH__", directory))
 }
 
 /// `getAntModelOverrideSection`: internal builds only, never undercover, and an

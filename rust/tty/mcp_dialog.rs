@@ -1,10 +1,10 @@
-//! The `/mcp` server manager, following doge's `MCPListPanel.tsx` and
+//! The `/mcp` server manager, following codeness's `MCPListPanel.tsx` and
 //! `MCPStdioServerMenu.tsx`.
 //!
 //! Rows are supplied by the caller from the live [`crate::mcp::McpRegistry`].
 //! This module never invents a server: a Rust registry without the built-in
 //! `computer-use` entry renders the ordinary empty/list state, while a row
-//! with [`McpScope::Dynamic`] renders doge's
+//! with [`McpScope::Dynamic`] renders codeness's
 //! `Built-in MCPs (always available)` section and `name · ◯ disabled` line.
 //! Enter opens the rounded detail card; the toggle itself stays outside this
 //! module and is reported as [`McpDialogOutcome::Toggle`].

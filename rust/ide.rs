@@ -2245,7 +2245,7 @@ impl IdeEnv {
     ///   only diverges after mid-session worktree switches (via
     ///   `EnterWorktreeTool`, which the Rust CLI does not implement).
     /// - `claude_config_home_dir` mirrors `getClaudeConfigHomeDir()`
-    ///   (`envUtils.ts:7-14`): `$CLAUDE_CONFIG_DIR` else `~/.doge`.
+    ///   (`envUtils.ts:7-14`): `$CLAUDE_CONFIG_DIR` else `~/.codeness`.
     /// - `ppid` comes from the parent pid via `get_current_parent_pid`
     ///   (`getAncestorPidsAsync(process.ppid, 10)` needs it); `pid` is
     ///   `std::process::id()`.
@@ -2258,7 +2258,7 @@ impl IdeEnv {
             .map(|value| config_normalize_nfc(&value))
             .or_else(|| {
                 crate::config::home_dir().map(|home| {
-                    let path = home.join(".doge");
+                    let path = home.join(".codeness");
                     config_normalize_nfc(&path.to_string_lossy())
                 })
             })?;

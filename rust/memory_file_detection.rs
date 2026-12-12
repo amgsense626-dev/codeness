@@ -217,7 +217,7 @@ pub struct MemoryDetectionEnv {
     /// `isAutoMemoryEnabled()` (`src/memdir/paths.ts:30`).
     pub auto_memory_enabled: bool,
     /// `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7`): `CLAUDE_CONFIG_DIR`
-    /// or `~/.doge`.
+    /// or `~/.codeness`.
     pub config_dir: String,
     /// `getMemoryBaseDir()` (`src/memdir/paths.ts:85`):
     /// `CLAUDE_CODE_REMOTE_MEMORY_DIR` when set, else the config dir.
@@ -235,7 +235,7 @@ pub struct MemoryDetectionEnv {
     pub remote_memory_dir: String,
     /// The directory name `isAgentMemoryPath` hardcodes for the cwd-based
     /// scopes. Legacy literally writes `.claude` at `agentMemory.ts:80` and
-    /// `:97` even though the config home of this fork is `.doge` — a
+    /// `:97` even though the config home of this fork is `.codeness` — a
     /// restored-tree artifact. Field rather than constant so the quirk is
     /// visible and testable, not hidden.
     pub agent_memory_dir_name: String,
@@ -403,7 +403,7 @@ pub fn memory_scope_for_path(env: &MemoryDetectionEnv, path: &str) -> Option<Mem
 ///
 /// Claude-managed stores only: auto-memory, team memory, session
 /// memory/transcripts, agent memory. Excludes the user-managed instruction
-/// files (CLAUDE.md, CLAUDE.local.md, `.doge/rules/*.md`).
+/// files (CLAUDE.md, CLAUDE.local.md, `.codeness/rules/*.md`).
 pub fn is_auto_managed_memory_file(env: &MemoryDetectionEnv, path: &str) -> bool {
     if is_auto_mem_file(env, path) {
         return true;

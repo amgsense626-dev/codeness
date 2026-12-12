@@ -1797,7 +1797,7 @@ fn legacy_stable_sort(rows: &mut [RankedCommand<'_>], query: &str) {
 }
 
 /// `getCommands()` insertion order for an external build, captured from the
-/// doge registry. Fuse ties keep record order, so `/fi` lists `init`, `memory`,
+/// codeness registry. Fuse ties keep record order, so `/fi` lists `init`, `memory`,
 /// `export` rather than alphabetical order.
 fn legacy_loader_rank(command: &DiscoveredCommand) -> usize {
     LEGACY_LOADER_ORDER

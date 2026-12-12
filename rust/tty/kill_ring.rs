@@ -217,7 +217,7 @@ impl KillRing {
 /// iTerm2 word set (`src/ink/selection.ts:147-149` —
 /// `/[\p{L}\p{N}_/.\-+~\\]/u`), which treats `/`, `.`, `-`, `+`, `~`, `\`
 /// and `_` as word-part so a path like `/usr/bin/bash` or
-/// `~/.doge/config.json` double-clicks as one run — and class 2 is every
+/// `~/.codeness/config.json` double-clicks as one run — and class 2 is every
 /// other character (punctuation, tabs, marks). A class change is a word
 /// boundary, so double-clicking `foo` selects `foo`, `->` selects `->`,
 /// and spaces select the whitespace run (`:145-149`).

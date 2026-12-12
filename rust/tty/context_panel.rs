@@ -68,7 +68,7 @@ fn panel_lines(data: &ContextData, width: u16, theme: &Theme) -> Vec<Line<'stati
         lines.push(Line::default());
         lines.extend(legend);
     } else if side_by_side {
-        // doge's Ink grid occupies one row per square row plus one blank row
+        // codeness's Ink grid occupies one row per square row plus one blank row
         // between rows. The legend is a separate column starting at the same
         // top row, so its lines overlay the grid block row-for-row.
         let grid_block = data.grid_rows.len().saturating_mul(2);

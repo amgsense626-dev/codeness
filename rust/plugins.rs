@@ -7804,7 +7804,7 @@ impl InstalledPlugins {
     /// The pre-fix shape (`entries.first()`) answers `user` for a
     /// `[user, project]` list, so `plugin uninstall … --scope local` named the
     /// wrong scope and never reached the project-scope branch that points at
-    /// `.doge/settings.json` (`pluginOperations.ts:483-497`).
+    /// `.codeness/settings.json` (`pluginOperations.ts:483-497`).
     pub fn reported_scope(&self, id: &str, cwd: &Path) -> Option<PluginScope> {
         let entries = self.plugins.get(id)?;
         let at_cwd = |scope: PluginScope| {
@@ -9786,7 +9786,7 @@ impl PluginDirEnv {
     /// `getPluginsDirectory` (`pluginDirectories.ts:53-63`), fallible form.
     ///
     /// `config_root` is the caller's config home (`~/.codeness` for the Rust
-    /// CLI — the legacy `~/.doge` is never adopted automatically). A
+    /// CLI — the legacy `~/.codeness` is never adopted automatically). A
     /// `CLAUDE_CODE_PLUGIN_CACHE_DIR` override replaces the whole path, so the
     /// cowork/`config_root` choice stops mattering while it is set, exactly as
     /// in legacy. Tilde expansion is applied because the override may arrive
@@ -11888,7 +11888,7 @@ pub trait OfficialMarketplaceStartupHost {
 /// `checkAndInstallOfficialMarketplace` (`:147-439`), with every effect
 /// injected.
 ///
-/// `config` is the global-config document (`~/.doge/.claude.json`); it is
+/// `config` is the global-config document (`~/.codeness/.claude.json`); it is
 /// updated in place with the same keys legacy writes and handed to
 /// [`OfficialMarketplaceStartupHost::save_config`]. `config_save_failed` is
 /// only ever `true` on the two branches whose legacy `saveGlobalConfig` call is

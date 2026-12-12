@@ -1207,7 +1207,6 @@ fn scrub_subprocess_environment(command: &mut Command) {
         "CODENESS_API_KEY",
         "CODENESS_BEDROCK_BEARER_TOKEN",
         "CODENESS_VERTEX_ACCESS_TOKEN",
-        "DOGE_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",

@@ -17320,7 +17320,7 @@ pub fn startup_extra_mcp_config_files() -> Vec<PathBuf> {
 ///
 /// There is no legacy file at this location. Legacy's user scope is
 /// `getGlobalConfig().mcpServers`, i.e. the top-level `mcpServers` object in
-/// `~/.doge/.claude.json` (`config.ts:962-978`), which this port reads from its
+/// `~/.codeness/.claude.json` (`config.ts:962-978`), which this port reads from its
 /// own `<codeness_home>/config.json` via [`global_document_scope_servers`].
 ///
 /// It is retained as a disclosed Rust extension because the shipped binary's
@@ -17342,7 +17342,7 @@ pub fn startup_user_mcp_config_files() -> Vec<PathBuf> {
 ///
 /// There is no legacy env var for this — the `--mcp-config` flag is TypeScript's
 /// only dynamic source — so it cannot inherit the flag's exemption. Legacy's
-/// plugin-only lock covers *"user-level (~/.doge/*) and project-level (.doge/*)
+/// plugin-only lock covers *"user-level (~/.codeness/*) and project-level (.codeness/*)
 /// sources"* (`pluginOnlyPolicy.ts:10-13`) and exempts only
 /// [`McpSourceKind::Plugin`] and enterprise; a file whose path the user picks in
 /// their own environment is a user-controlled source by that definition, not an
@@ -19842,7 +19842,7 @@ fn record_value(invocation: &mut McpInvocation, flag: &McpFlagSpec, value: Strin
 /// (`src/utils/env.ts:18-33`).
 ///
 /// DIVERGENCE, so nobody "fixes" it by accident: legacy's file is
-/// `~/.doge/.claude.json`, this CLI's is `~/.codeness/config.json`, because the
+/// `~/.codeness/.claude.json`, this CLI's is `~/.codeness/config.json`, because the
 /// Rust CLI deliberately never reads the legacy home (CLAUDE.md: "the Rust CLI
 /// uses `~/.codeness` and never reads old credentials automatically"). The
 /// NAME of the file is therefore legacy-shaped and the DIRECTORY is this

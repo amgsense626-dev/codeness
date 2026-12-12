@@ -852,7 +852,7 @@ pub fn pr_link_for_command(command: &str, exit_code: i32, stdout: Option<&str>) 
 /// live writers in this tree, `/color` (`rust/commands.rs:10439`) and the
 /// subagent transcript (`rust/subagent_runner.rs:590`) — is
 /// `<data_dir>/projects/<sanitizePath(cwd)>/<session id>.jsonl`: the legacy
-/// *shape*, under the **Rust-native** root, never `~/.doge`. `data_dir` is
+/// *shape*, under the **Rust-native** root, never `~/.codeness`. `data_dir` is
 /// `codeness_home()/data`, matching `SettingsSource::DefaultDir`'s own
 /// `data_dir()` (`rust/config.rs:1087`–`:1090`) for the default settings source.
 ///

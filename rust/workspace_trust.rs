@@ -132,8 +132,8 @@ pub enum TrustRequirement {
 
 /// The settings-controlled actions legacy gates on workspace trust.
 ///
-/// Every variant names a value a repository can set in `.doge/settings.json` or
-/// `.doge/settings.local.json` and whose effect is to run a command or send
+/// Every variant names a value a repository can set in `.codeness/settings.json` or
+/// `.codeness/settings.local.json` and whose effect is to run a command or send
 /// project-chosen credentials to the network — the exact list
 /// `TrustDialog` warns the user about
 /// (`src/components/TrustDialog/utils.ts:29-212`: hooks, statusLine,

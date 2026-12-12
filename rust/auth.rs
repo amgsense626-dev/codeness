@@ -397,7 +397,7 @@ struct StoredOAuth {
     // (`accessToken`/`refreshToken`/`expiresAt` in **milliseconds**). The
     // aliases below let a restored legacy-shaped record in `~/.codeness`
     // be read; serialisation stays snake_case so new writes are unchanged.
-    // This does not read `~/.doge` credentials — the file must already be
+    // This does not read `~/.codeness` credentials — the file must already be
     // the Rust-native `oauth.json`.
     #[serde(alias = "accessToken")]
     access_token: String,
@@ -989,7 +989,7 @@ fn api_provider_properties(provider: LegacyApiProvider) -> Vec<AuthTextProperty>
 }
 
 /// `isRunningOnHomespace()` (`src/utils/envUtils.ts:118-123`), which suppresses
-/// legacy's `DOGE_API_KEY` fallback row.
+/// legacy's `CODENESS_API_KEY` fallback row.
 fn is_running_on_homespace() -> bool {
     env::var("USER_TYPE").is_ok_and(|value| value == "ant")
         && crate::config::env_truthy("COO_RUNNING_ON_HOMESPACE")
@@ -1030,9 +1030,9 @@ fn legacy_auth_status_lines(
     }
 
     let has_auth_property = properties.iter().any(|property| property.value != "none");
-    let has_api_key_env_var = js_env("DOGE_API_KEY").is_some() && !is_running_on_homespace();
+    let has_api_key_env_var = js_env("CODENESS_API_KEY").is_some() && !is_running_on_homespace();
     if !has_auth_property && has_api_key_env_var {
-        lines.push("API key: DOGE_API_KEY".to_owned());
+        lines.push("API key: CODENESS_API_KEY".to_owned());
     }
     let logged_in =
         status.logged_in || provider != LegacyApiProvider::FirstParty || has_api_key_env_var;
@@ -1685,12 +1685,6 @@ const CREDENTIAL_ENVELOPE_FIELD: &str = "codenessCredential";
 const CREDENTIAL_ENVELOPE_VERSION: u32 = 1;
 const DPAPI_CURRENT_USER_PROTECTION: &str = "dpapi-current-user";
 const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"codeness.credential.v1";
-/// Pre-rename envelope written by daily-driver builds before the codeness
-/// rename (`claudexCredential`, legacy DPAPI entropy). Readers accept it so
-/// existing credential files keep working across the rename; writers always
-/// emit the current envelope, migrating files on the next write.
-const LEGACY_CREDENTIAL_ENVELOPE_FIELD: &str = "claudexCredential";
-const LEGACY_DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"claudex.credential.v1";
 
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
@@ -2382,7 +2376,7 @@ struct StoredCredentialEnvelope {
 
 #[cfg(windows)]
 pub mod dpapi {
-    use super::{DPAPI_CREDENTIAL_ENTROPY, LEGACY_DPAPI_CREDENTIAL_ENTROPY};
+    use super::DPAPI_CREDENTIAL_ENTROPY;
     use anyhow::{Context, Result, bail};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -2490,13 +2484,6 @@ pub mod dpapi {
         unprotect_with(ciphertext, DPAPI_CREDENTIAL_ENTROPY)
     }
 
-    /// Decrypt an envelope written before the codeness rename (legacy DPAPI
-    /// entropy). Fallback only — `protect` always uses the current entropy,
-    /// so rewritten files migrate automatically.
-    pub fn unprotect_legacy(ciphertext: &[u8]) -> Result<Vec<u8>> {
-        unprotect_with(ciphertext, LEGACY_DPAPI_CREDENTIAL_ENTROPY)
-    }
-
     fn unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         let input = blob(ciphertext)?;
         let entropy = blob(entropy_bytes)?;
@@ -2544,16 +2531,6 @@ fn protect_credential_payload(_plaintext: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
-    bail!("Windows DPAPI credential protection is unavailable on this target")
-}
-
-#[cfg(windows)]
-fn unprotect_legacy_credential_payload(ciphertext: &[u8]) -> Result<Vec<u8>> {
-    dpapi::unprotect_legacy(ciphertext)
-}
-
-#[cfg(not(windows))]
-fn unprotect_legacy_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
     bail!("Windows DPAPI credential protection is unavailable on this target")
 }
 
@@ -2606,12 +2583,19 @@ pub(crate) fn read_private_credential_file(
     let document = strip_utf8_bom(&bytes);
     let value: serde_json::Value = serde_json::from_slice(document)
         .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?;
-    // Accept the pre-rename envelope field too, so credential files written
-    // by daily-driver builds before the codeness rename keep decrypting
-    // after an upgrade instead of stranding the user signed out.
-    let envelope_value = value
-        .get(CREDENTIAL_ENVELOPE_FIELD)
-        .or_else(|| value.get(LEGACY_CREDENTIAL_ENVELOPE_FIELD));
+    // Unknown credential envelopes must not fall through as plaintext objects.
+    // Only the current marker and entropy are supported; never retry old formats.
+    if value.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .any(|field| field != CREDENTIAL_ENVELOPE_FIELD && field.ends_with("Credential"))
+    }) {
+        bail!(
+            "unsupported protected credential envelope in {what} {}; {recovery}",
+            path.display()
+        );
+    }
+    let envelope_value = value.get(CREDENTIAL_ENVELOPE_FIELD);
     let Some(envelope_value) = envelope_value else {
         return Ok(document.to_vec());
     };
@@ -2643,11 +2627,7 @@ pub(crate) fn read_private_credential_file(
                 path.display()
             )
         })?;
-    // Legacy envelopes were protected with the pre-rename DPAPI entropy;
-    // try the current entropy first, then the legacy one, so either era's
-    // file decrypts for the current user.
     let plaintext = unprotect_credential_payload(&encrypted)
-        .or_else(|_| unprotect_legacy_credential_payload(&encrypted))
         .with_context(|| {
             format!(
                 "could not decrypt protected {what} {} for the current Windows user; {recovery}",
@@ -2929,7 +2909,7 @@ fn stored_oauth_is_usable(value: &StoredOAuth) -> bool {
 /// outright. With it unset, the default `~/.claude` is consulted only when this
 /// process is not pinned to an isolated CodeNess home: `$CODENESS_CONFIG_DIR`
 /// means "do not borrow another user's default home", the same rule
-/// `SettingsResolver::doge_root` applies to `~/.doge`.
+/// `SettingsResolver::codeness_root` applies to `~/.codeness`.
 fn upstream_claude_config_home() -> Option<PathBuf> {
     if let Some(value) = env::var_os("CLAUDE_CONFIG_DIR") {
         let path = PathBuf::from(value);
@@ -3813,7 +3793,7 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 /// extension: the two credential names this port documents for its own users
 /// — `CODENESS_API_KEY` and `ANTHROPIC_API_KEY` — count as authentication.
 /// The legacy audit refused them because the fork it was compared against read
-/// only `DOGE_API_KEY`; for a standalone CodeNess install, a user who exported
+/// only `CODENESS_API_KEY`; for a standalone CodeNess install, a user who exported
 /// one of those keys must not be told "Not logged in" after the TUI painted
 /// "Ready".
 ///
@@ -3826,7 +3806,7 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 ///    (`auth.ts:160-206`) from this CLI's `oauth.json` or an existing Claude
 ///    Code sign-in;
 /// 3. any [`anthropic_api_key_with_source`] other than `none`: an approved
-///    `DOGE_API_KEY`/stored key, print mode's `preferThirdPartyAuthentication`
+///    `CODENESS_API_KEY`/stored key, print mode's `preferThirdPartyAuthentication`
 ///    key, a configured `apiKeyHelper`, or the `/login` managed key
 ///    (`auth.ts:227-352`);
 /// 4. a non-empty `CODENESS_API_KEY` or `ANTHROPIC_API_KEY` (see above).
@@ -3909,7 +3889,7 @@ fn stored_claude_ai_subscriber(
         || js_truthy_env("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR").is_some()
         || helper)
         && !managed;
-    let external_api_key = js_truthy_env("DOGE_API_KEY").is_some() && !managed;
+    let external_api_key = js_truthy_env("CODENESS_API_KEY").is_some() && !managed;
     !three_p && !external_token && !external_api_key && stored_claude_ai_token(record)
 }
 
@@ -4590,10 +4570,10 @@ fn custom_api_key_from_store(legacy_home: &Path) -> Option<String> {
 /// implementation needs only the *provenance* the port already computes
 /// ([`configured_api_key_helper_provenance`]), never the cache internals.
 ///
-/// ## It must not become a Doge credential source
+/// ## It must not become a Codeness credential source
 ///
 /// The ratified contract is that explicit provider routes never borrow a
-/// stored Doge credential (`config.rs:830 doge_api_key`). Reading that rule
+/// stored Codeness credential (`config.rs:830 codeness_api_key`). Reading that rule
 /// the other way — a helper output flowing into provider resolution — would
 /// silently reverse it, so this executor is reachable ONLY from
 /// [`anthropic_api_key_with_source`] (legacy's Anthropic provenance path,
@@ -4669,7 +4649,7 @@ pub fn configured_api_key_helper(
     // A helper whose ONLY declaration is the legacy fork's home file is not
     // configured, as far as this CLI is concerned.
     //
-    // `files_for_source(User)` merges `~/.doge/settings.json` first
+    // `files_for_source(User)` merges `~/.codeness/settings.json` first
     // (`rust/config.rs:2339-2351`), so a legacy-era `apiKeyHelper` reaches the
     // effective value whenever no native file overrides it. Executing it would
     // be exactly what CLAUDE.md promises not to happen — "the Rust CLI uses
@@ -5445,7 +5425,7 @@ fn helper_now_ms() -> u64 {
 }
 
 /// legacy force-casts into the system/init message (`src/utils/messages/
-/// systemInit.ts:72`): `DOGE_API_KEY | apiKeyHelper | /login managed key |
+/// systemInit.ts:72`): `CODENESS_API_KEY | apiKeyHelper | /login managed key |
 /// none`. It is disjoint from the SDK's zod enum; the four strings here are the
 /// spec for the wire value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5462,23 +5442,21 @@ pub struct AnthropicApiKey {
 /// (`src/utils/auth.ts:227-352`), covering the branches this tree can honestly
 /// observe on a Windows host. Ordering is legacy's:
 ///
-/// 1. **bare** (`:236-249`, checked FIRST): `DOGE_API_KEY` env → configured
+/// 1. **bare** (`:236-249`, checked FIRST): `CODENESS_API_KEY` env → configured
 ///    `apiKeyHelper` (flag-settings source only) → `none`. Never touches the
 ///    credential stores.
 /// 2. `preferThirdPartyAuthentication` (`:262-267`; `bootstrap/state.ts:1234-
 ///    1237` = non-interactive && not `claude-vscode`, passed in by the caller):
-///    env/custom-store key wins outright. The env half reads the legacy
-///    `DOGE_API_KEY` first and then the native `CODENESS_API_KEY`; a CodeNess
-///    process authenticates its transport from the latter, so its provenance
-///    probe must not report "none" (or throw in CI) for the same key.
-/// 3. CI-or-test (`:269-301`): with no `DOGE_API_KEY` and no OAuth env token
-///    legacy **throws** `DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is
+///    env/custom-store key wins outright. The env half reads the canonical
+///    `CODENESS_API_KEY` once, with the same homespace suppression as transport.
+/// 3. CI-or-test (`:269-301`): with no `CODENESS_API_KEY` and no OAuth env token
+///    legacy **throws** `CODENESS_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is
 ///    required`; this port returns that `Err` verbatim. An env key resolves to
-///    `DOGE_API_KEY`; an OAuth-token-only session resolves to `none` (this
+///    `CODENESS_API_KEY`; an OAuth-token-only session resolves to `none` (this
 ///    function returns API keys only).
 /// 4. env/custom-store key that the user approved (`:303-313`, checked via the
 ///    `customApiKeyResponses.approved` list in the legacy global config —
-///    `config::get_custom_api_key_status`, config.rs:4110) → `DOGE_API_KEY`.
+///    `config::get_custom_api_key_status`, config.rs:4110) → `CODENESS_API_KEY`.
 /// 5. `apiKeyHelper` configured (`:325-341`) → source `apiKeyHelper`.
 /// 6. `primaryApiKey` in the legacy global config (`:343-346` via
 ///    `getApiKeyFromConfigOrMacOSKeychain`, auth.ts:1054-1089) →
@@ -5493,7 +5471,7 @@ pub struct AnthropicApiKey {
 ///   host without one.
 /// - Homespace (`isRunningOnHomespace`, `envUtils.ts:118-123`) is observable and
 ///   IS ported: `USER_TYPE=ant` + `COO_RUNNING_ON_HOMESPACE` truthy suppresses
-///   the `DOGE_API_KEY` env read (`auth.ts:253-255`).
+///   the `CODENESS_API_KEY` env read (`auth.ts:253-255`).
 /// - The macOS keychain half of `getApiKeyFromConfigOrMacOSKeychain` does not
 ///   apply to this host and is not ported; the config-store half (`primaryApiKey`)
 ///   is, which is what the function returns on non-darwin platforms anyway.
@@ -5532,10 +5510,10 @@ pub fn anthropic_api_key_with_source(
     //    `apiKeyHelper` comes ONLY from the `--settings` flag source
     //    (`getConfiguredApiKeyHelper`, auth.ts:359-365).
     if bare {
-        if let Some(key) = js_truthy_env("DOGE_API_KEY") {
+        if let Some(key) = js_truthy_env("CODENESS_API_KEY") {
             return Ok(AnthropicApiKey {
                 key: Some(key),
-                source: "DOGE_API_KEY",
+                source: "CODENESS_API_KEY",
             });
         }
         let flag_settings =
@@ -5566,25 +5544,18 @@ pub fn anthropic_api_key_with_source(
     let api_key_env = if homespace {
         None
     } else {
-        js_truthy_env("DOGE_API_KEY")
-    };
-    let native_api_key_env = if homespace {
-        None
-    } else {
         js_truthy_env("CODENESS_API_KEY")
     };
-    // auth.ts:257-258: `apiKeyEnv || readCustomApiStorage().apiKey`. The native
-    // name sits between the two: legacy remains first, but an explicitly set
-    // CodeNess key outranks a stored custom-endpoint key it did not choose.
+    // One canonical environment source, still subject to homespace suppression,
+    // precedes the custom store. Bare/CI/helper and approval gates remain intact.
     let effective = api_key_env
         .clone()
-        .or(native_api_key_env.clone())
         .or_else(|| custom_api_key_from_store(&paths.legacy_home));
 
     if prefer_third_party && effective.is_some() {
         return Ok(AnthropicApiKey {
             key: effective,
-            source: "DOGE_API_KEY",
+            source: "CODENESS_API_KEY",
         });
     }
 
@@ -5595,15 +5566,15 @@ pub fn anthropic_api_key_with_source(
         // custom key alone does not satisfy it.
         let oauth_present = js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN").is_some()
             || js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR").is_some();
-        if api_key_env.is_none() && native_api_key_env.is_none() && !oauth_present {
+        if api_key_env.is_none() && !oauth_present {
             bail!(
-                "Authentication required: set CODENESS_API_KEY (or legacy DOGE_API_KEY) or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
+                "Authentication required: set CODENESS_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
             );
         }
         if let Some(key) = effective {
             return Ok(AnthropicApiKey {
                 key: Some(key),
-                source: "DOGE_API_KEY",
+                source: "CODENESS_API_KEY",
             });
         }
         // OAuth token present but this function returns API keys only
@@ -5620,7 +5591,7 @@ pub fn anthropic_api_key_with_source(
         if status == CustomApiKeyStatus::Approved {
             return Ok(AnthropicApiKey {
                 key: Some(key.clone()),
-                source: "DOGE_API_KEY",
+                source: "CODENESS_API_KEY",
             });
         }
     }

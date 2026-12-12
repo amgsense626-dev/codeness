@@ -3167,7 +3167,7 @@ pub struct LocalTools {
     /// `<home>` for the file-backed session state: the task list (`tasks/`),
     /// teams (`teams/`) and `Config`. `None` resolves it on first use from
     /// `CODENESS_CONFIG_DIR` or `~/.codeness`. Legacy uses
-    /// `CLAUDE_CONFIG_DIR`/`~/.doge`; CodeNess never reads that state
+    /// `CLAUDE_CONFIG_DIR`/`~/.codeness`; CodeNess never reads that state
     /// implicitly, so an old task list is not picked up by accident.
     config_home: Option<PathBuf>,
     /// Session id, which is the task-list id a standalone session falls back to.
@@ -3608,7 +3608,7 @@ impl LocalTools {
     ///
     /// A caller-bound directory always wins. Otherwise this resolves legacy
     /// `getProjectDir(getOriginalCwd())/getSessionId()/tool-results` from the
-    /// legacy config home (`CLAUDE_CONFIG_DIR` or `~/.doge`), the canonicalized
+    /// legacy config home (`CLAUDE_CONFIG_DIR` or `~/.codeness`), the canonicalized
     /// workspace root (the port's `getOriginalCwd()`) and the bound session id,
     /// falling back to the lazily minted process id — the same inputs the MCP
     /// large-output installer resolves in `main.rs`.
@@ -4865,9 +4865,9 @@ impl LocalTools {
 /// The home for CodeNess's own file-backed session state:
 /// `CODENESS_CONFIG_DIR`, else `~/.codeness`.
 ///
-/// Deliberately *not* the legacy `CLAUDE_CONFIG_DIR`/`~/.doge`: the Rust CLI
+/// Deliberately *not* the legacy `CLAUDE_CONFIG_DIR`/`~/.codeness`: the Rust CLI
 /// keeps its task lists, teams and `Config` keys separate from the TypeScript
-/// fork's, so an old `~/.doge/tasks` is never picked up implicitly.
+/// fork's, so an old `~/.codeness/tasks` is never picked up implicitly.
 fn default_config_home() -> Result<PathBuf> {
     match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),

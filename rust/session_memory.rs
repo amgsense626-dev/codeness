@@ -756,7 +756,7 @@ pub fn truncate_session_memory_for_compact(content: &str) -> (String, bool) {
 // Config-file loading (loadSessionMemoryTemplate / loadSessionMemoryPrompt)
 // ===========================================================================
 
-/// envUtils.ts seam: legacy resolves `CLAUDE_CONFIG_DIR ?? homedir/.doge`
+/// envUtils.ts seam: legacy resolves `CLAUDE_CONFIG_DIR ?? homedir/.codeness`
 /// (NFC). The Rust caller passes its own config home — `~/.codeness` per the
 /// config-isolation contract; this module never guesses it.
 pub fn template_config_path(config_home: &Path) -> PathBuf {

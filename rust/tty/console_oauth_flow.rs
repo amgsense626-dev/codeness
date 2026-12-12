@@ -1322,7 +1322,7 @@ pub fn run_login_dialog(
 // `.credentials.json`.
 //
 // One environmental detail the capture makes visible: legacy deletes
-// `ANTHROPIC_BASE_URL` / `DOGE_API_KEY` / `ANTHROPIC_MODEL` at startup when no
+// `ANTHROPIC_BASE_URL` / `CODENESS_API_KEY` / `ANTHROPIC_MODEL` at startup when no
 // custom provider is persisted (`managedEnv.ts:204-213`), so the baseURL field
 // starts EMPTY even when the process inherited those variables. The wizard
 // therefore seeds its three fields from the persisted provider only, never
@@ -2050,7 +2050,7 @@ pub fn onboarding_writes(
 pub fn onboarding_runtime_env(outcome: &OnboardingOutcome) -> [(&'static str, String); 3] {
     [
         ("ANTHROPIC_BASE_URL", outcome.draft.base_url.clone()),
-        ("DOGE_API_KEY", outcome.draft.api_key.clone()),
+        ("CODENESS_API_KEY", outcome.draft.api_key.clone()),
         ("ANTHROPIC_MODEL", outcome.draft.model.clone()),
     ]
 }

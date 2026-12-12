@@ -286,7 +286,7 @@ pub(super) fn progress_lines(
 ///
 /// `body` is rendered to the content width (`width - inset`) and then shifted
 /// onto the modal's left edge, so a dialog can no longer invent its own inset.
-/// When `rule` is `Some`, the blank row and full-width rule doge's `Pane` draws
+/// When `rule` is `Some`, the blank row and full-width rule codeness's `Pane` draws
 /// above a modal are prepended in the same place for every surface.
 pub(in crate::tty) fn modal_shell(
     width: u16,
@@ -306,7 +306,7 @@ pub(in crate::tty) fn modal_shell(
     }
 }
 
-/// Prefix a dialog with the two rows doge's modal pane adds above it:
+/// Prefix a dialog with the two rows codeness's modal pane adds above it:
 /// one blank and a full-width rule.
 fn prepend_rule(mut rendered: Rendered, width: u16, style: Style) -> Rendered {
     let height = rendered.buffer.area.height.saturating_add(2);

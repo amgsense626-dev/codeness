@@ -293,7 +293,7 @@ fn next_range(range: StatsDateRange) -> StatsDateRange {
     }
 }
 
-/// Aggregate the legacy `~/.doge` (or `CLAUDE_CONFIG_DIR`) projects tree.
+/// Aggregate the legacy `~/.codeness` (or `CLAUDE_CONFIG_DIR`) projects tree.
 ///
 /// The stats cache lives next to `projects/`, matching
 /// `src/utils/statsCache.ts:77-78`.

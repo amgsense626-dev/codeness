@@ -2926,10 +2926,10 @@ pub fn sdk_compat_tool_name(name: &str) -> &str {
 /// the runtime set, and no legacy execution can ever emit one of its five
 /// values on this path (probed 2026-10-15:
 /// `.tmp-vim-probe/system-init-oracle2.mts` prints `apiKeySource:
-/// "DOGE_API_KEY"`). Validating against the schema instead of the behavior
+/// "CODENESS_API_KEY"`). Validating against the schema instead of the behavior
 /// would make every real run bail, so the builder validates the set the source
 /// code can produce. A value outside it is still a bug worth failing closed on.
-const API_KEY_SOURCES: [&str; 4] = ["DOGE_API_KEY", "apiKeyHelper", "/login managed key", "none"];
+const API_KEY_SOURCES: [&str; 4] = ["CODENESS_API_KEY", "apiKeyHelper", "/login managed key", "none"];
 
 /// `FastModeStateSchema` (`coreSchemas.ts:1883-1889`).
 const FAST_MODE_STATES: [&str; 3] = ["off", "cooldown", "on"];

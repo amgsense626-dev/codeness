@@ -1230,8 +1230,8 @@ pub fn cached_chrome_extension_installed(
 /// build: `join(getClaudeConfigHomeDir(), 'chrome', 'chrome-native-host.bat')`.
 ///
 /// The caller supplies the configuration home. Legacy's
-/// `getClaudeConfigHomeDir()` is `$CLAUDE_CONFIG_DIR ?? ~/.doge`; this CLI's
-/// writable home is `$CODENESS_CONFIG_DIR ?? ~/.codeness` and it treats `~/.doge`
+/// `getClaudeConfigHomeDir()` is `$CLAUDE_CONFIG_DIR ?? ~/.codeness`; this CLI's
+/// writable home is `$CODENESS_CONFIG_DIR ?? ~/.codeness` and it treats `~/.codeness`
 /// as read-only reference state (`commands.rs::legacy_config_dir`), so the live caller passes
 /// the Rust home. The manifest points at whatever path is generated, so
 /// Chrome's lookup is unaffected by the choice.

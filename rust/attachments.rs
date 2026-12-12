@@ -8508,7 +8508,7 @@ pub const FILE_WRITE_TOOL_NAME: &str = "Write";
 ///
 /// One legacy leg is deliberately NOT applied: the `allowedTools` filter. Legacy
 /// reads it from `getCurrentProjectConfig()` — the LEGACY fork's project entry in
-/// `~/.doge`'s global config, keyed by the canonical git root — and this build
+/// `~/.codeness`'s global config, keyed by the canonical git root — and this build
 /// never writes that document. Filtering against a record this CLI does not own
 /// would make the prompt depend on a foreign file, and the empty-`allowedTools`
 /// answer below is what legacy renders for a project that never set one. When

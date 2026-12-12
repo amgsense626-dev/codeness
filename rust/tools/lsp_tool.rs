@@ -795,7 +795,7 @@ impl Drop for LspClient {
 /// because that helper is private to its module; both must stay byte-identical
 /// to the TypeScript constant.
 const SUBPROCESS_ENV_SCRUB_KEYS: [&str; 23] = [
-    "DOGE_API_KEY",
+    "CODENESS_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_FOUNDRY_API_KEY",
@@ -846,7 +846,7 @@ fn scrub_subprocess_environment(command: &mut Command, enabled: bool) {
     for key in SUBPROCESS_ENV_SCRUB_KEYS {
         command.env_remove(key);
         // GitHub Actions auto-creates `INPUT_<NAME>` for `with:` inputs,
-        // duplicating secrets like `INPUT_DOGE_API_KEY` (`subprocessEnv.ts:79`).
+        // duplicating secrets like `INPUT_CODENESS_API_KEY` (`subprocessEnv.ts:79`).
         command.env_remove(format!("INPUT_{key}"));
     }
 }

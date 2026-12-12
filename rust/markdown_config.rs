@@ -589,7 +589,7 @@ impl MarkdownSourceGates {
 /// Everything `loadMarkdownFilesForSubdir` needs to know about the host.
 ///
 /// The names follow legacy: [`legacy_home`](Self::legacy_home) is
-/// `getClaudeConfigHomeDir()` (`$CLAUDE_CONFIG_DIR`, else `~/.doge`), and
+/// `getClaudeConfigHomeDir()` (`$CLAUDE_CONFIG_DIR`, else `~/.codeness`), and
 /// [`managed_base`](Self::managed_base) is `getManagedFilePath()`. The
 /// [`rust_home`](Self::rust_home) field is this port's `~/.codeness` extension,
 /// which legacy does not have.

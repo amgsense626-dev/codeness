@@ -14,7 +14,7 @@
 //! `{BASE_API_URL}/api/claude_code/user_settings`; the GET envelope is
 //! `{userId, version, lastModified, checksum, content:{entries}}`, a 404 means
 //! "no settings yet", and the PUT body is `{entries}`. Entry keys are opaque
-//! legacy strings (`~/.doge/settings.json`, `~/.doge/CLAUDE.md`,
+//! legacy strings (`~/.codeness/settings.json`, `~/.codeness/CLAUDE.md`,
 //! `projects/{id}/...`) and are preserved verbatim even though this port reads
 //! and writes the Rust-native paths.
 //!
@@ -66,9 +66,9 @@ pub const MAX_FILE_SIZE_BYTES: usize = 500 * 1024;
 
 /// `SYNC_KEYS.USER_SETTINGS` (`types.ts:62`). The strings are the wire
 /// contract and must not be changed to the Rust home.
-pub const USER_SETTINGS_KEY: &str = "~/.doge/settings.json";
+pub const USER_SETTINGS_KEY: &str = "~/.codeness/settings.json";
 /// `SYNC_KEYS.USER_MEMORY` (`types.ts:63`).
-pub const USER_MEMORY_KEY: &str = "~/.doge/CLAUDE.md";
+pub const USER_MEMORY_KEY: &str = "~/.codeness/CLAUDE.md";
 
 /// Local stand-in for `feature('UPLOAD_USER_SETTINGS')` + the GrowthBook
 /// `tengu_enable_settings_sync_push` leg. Default false, as measured.
@@ -79,7 +79,7 @@ pub const DOWNLOAD_GATE_ENV: &str = "CODENESS_SETTINGS_SYNC_DOWNLOAD";
 
 /// `SYNC_KEYS.projectSettings` (`types.ts:64-65`).
 pub fn project_settings_key(project_id: &str) -> String {
-    format!("projects/{project_id}/.doge/settings.local.json")
+    format!("projects/{project_id}/.codeness/settings.local.json")
 }
 
 /// `SYNC_KEYS.projectMemory` (`types.ts:66`).

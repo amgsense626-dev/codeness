@@ -329,7 +329,7 @@ fn external_includes_approved(paths: &SettingsPaths) -> bool {
     // an existing user's stored approval invisible: fail-CLOSED (external CLAUDE.md
     // includes stay disallowed), never a widening, but silently wrong for anyone who
     // had approved them. Measured under bun: startDir
-    // `E:\agent\doge-code-main\rust` -> key `E:/agent/doge-code-main`.
+    // `E:\agent\codeness-code-main\rust` -> key `E:/agent/codeness-code-main`.
     let cwd = paths.cwd.clone();
     let project_key = config::project_path_for_config(
         &cwd,

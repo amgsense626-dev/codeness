@@ -1,11 +1,11 @@
-﻿//! The read-only `/hooks` browser, following doge's
+﻿//! The read-only `/hooks` browser, following codeness's
 //! `HooksConfigMenu.tsx` / `SelectEventMode.tsx` / `SelectMatcherMode.tsx` /
 //! `SelectHookMode.tsx` / `ViewHookMode.tsx`.
 //!
-//! The dialog is deliberately read-only: doge removed the old add/delete
+//! The dialog is deliberately read-only: codeness removed the old add/delete
 //! flow and points users at `settings.json` instead. Configuration rows come
 //! from [`crate::commands::hook_menu_entries`], which keeps the same file
-//! precedence as the rest of the Rust port. The nested screens mirror doge:
+//! precedence as the rest of the Rust port. The nested screens mirror codeness:
 //! event list -> matcher list -> hook list -> hook detail. Esc walks back one
 //! screen and closes from the event list.
 
@@ -114,9 +114,9 @@ struct HookEventInfo {
     description: &'static str,
 }
 
-/// doge's `getHookEventMetadata` order and copy. Descriptions are the
+/// codeness's `getHookEventMetadata` order and copy. Descriptions are the
 /// user-facing contract for exit-code handling, so the events users reach
-/// most often keep doge's full text.
+/// most often keep codeness's full text.
 const HOOK_EVENTS: &[HookEventInfo] = &[
     HookEventInfo {
         name: "PreToolUse",

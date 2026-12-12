@@ -1,7 +1,7 @@
 //! Custom-API provider storage - the pure decision core of
 //! `src/utils/customApiStorage.ts` (355 physical lines).
 //!
-//! Legacy stores user-added model providers in TWO places - the Doge global
+//! Legacy stores user-added model providers in TWO places - the Codeness global
 //! config (`.claude.json`, `customApiProviders`/`currentCustomApiProviderId`,
 //! public metadata only, `apiKey` stripped at `customApiStorage.ts:294-324`)
 //! and the secure store (on this host `plainTextStorage.ts`, i.e.
@@ -432,7 +432,7 @@ fn merge_provider_sources(
         // (`:189`), and a Map holding a duplicate key keeps the LAST value.
         // `.find` would keep the first, so a secure store with two rows sharing
         // an id would resolve differently from legacy - and differently from
-        // `doge_config::merge`, which already documents the last-wins rule.
+        // `codeness_config::merge`, which already documents the last-wins rule.
         let secure = secure_providers
             .iter()
             .rev()
@@ -638,7 +638,7 @@ pub fn read_custom_api_storage(storage_data: &Value) -> Value {
 /// Legacy `readCustomApiProvidersStorage` (`:214-249`): merge the config and
 /// secure lists when either has entries; otherwise fall back to the old
 /// single-endpoint shape (storage first, then config). `storage_data` is the
-/// parsed `{legacy_home}/.credentials.json`; `global_config` the parsed Doge
+/// parsed `{legacy_home}/.credentials.json`; `global_config` the parsed Codeness
 /// `.claude.json`.
 pub fn read_custom_api_providers_storage(storage_data: &Value, global_config: &Value) -> Value {
     let secure = read_providers_object(storage_data.get(CUSTOM_API_STORAGE_KEY));

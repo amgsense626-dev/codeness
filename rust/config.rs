@@ -15,8 +15,8 @@ use crate::i18n::Locale;
 // The canonical definitions live in `provider_types` (api ↔ config cycle break).
 pub use crate::provider_types::{ApiFormat, ProviderKind};
 
-#[path = "doge_config.rs"]
-mod doge_config;
+#[path = "codeness_config.rs"]
+mod codeness_config;
 
 /// Resolves the user's home directory for Windows.
 ///
@@ -159,7 +159,7 @@ impl std::fmt::Debug for OAuthFile {
 /// Resolved runtime configuration.
 ///
 /// Combines settings from CLI arguments, environment variables, config files,
-/// and legacy Doge configuration (read-only).
+/// and legacy Codeness configuration (read-only).
 ///
 /// # Resolution Order
 ///
@@ -168,7 +168,7 @@ impl std::fmt::Debug for OAuthFile {
 /// 2. `CODENESS_*` environment variables
 /// 3. Explicit config file (`--settings`)
 /// 4. Default config (`~/.codeness/config.json`)
-/// 5. Legacy Doge config (read-through, no writes)
+/// 5. Legacy Codeness config (read-through, no writes)
 ///
 /// # Examples
 ///
@@ -253,7 +253,7 @@ pub struct ProviderCatalogEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderCatalogBackend {
     Native,
-    Doge,
+    Codeness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,14 +279,14 @@ impl ProviderCatalog {
     /// `/provider` needs the value solely to prefill its edit field.
     pub(crate) fn stored_api_key(&self, id: &str) -> Option<String> {
         let root = match self.backend {
-            ProviderCatalogBackend::Doge => doge_custom_provider_root()?,
+            ProviderCatalogBackend::Codeness => codeness_custom_provider_root()?,
             ProviderCatalogBackend::Native => env::var_os("CODENESS_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .map(|value| normalize_path_nfc(&value))
                 .or_else(|| home_dir().map(|home| normalize_path_nfc(&home.join(".codeness"))))?,
         };
-        doge_config::read_stored_api_key(&root, id)
+        codeness_config::read_stored_api_key(&root, id)
     }
 }
 
@@ -351,7 +351,7 @@ where
     })
 }
 
-/// Resolves native sources first, then Doge provider compatibility.
+/// Resolves native sources first, then Codeness provider compatibility.
 pub struct SettingsResolver<'a> {
     options: &'a Options,
 }
@@ -372,7 +372,7 @@ impl<'a> SettingsResolver<'a> {
 
     /// Resolve the selected row using its own route and credential source.
     /// The model override is session-local; it never changes provider defaults.
-    /// A named native credential or stored Doge key wins over generic keys.
+    /// A named native credential or stored Codeness key wins over generic keys.
     /// Native profiles without a named credential retain explicit generic and
     /// provider-family environment sources.
     pub fn resolve_provider(&self, id: &str, model: Option<&str>) -> Result<Settings> {
@@ -401,7 +401,7 @@ impl<'a> SettingsResolver<'a> {
         // R3: `settings.model` must come from the merged user chain, as legacy
         // reads it (`src/utils/model/model.ts:86` via `getSettings_DEPRECATED()`).
         // The canonical file was already read here; the legacy fork's
-        // `~/.doge/settings.json` was not, so the same key placed there was
+        // `~/.codeness/settings.json` was not, so the same key placed there was
         // silently ignored while every OTHER settings key (e.g. `language`)
         // already flowed from it through the chain.
         //
@@ -470,9 +470,10 @@ impl<'a> SettingsResolver<'a> {
         let user_model = settings_gates_allow
             .then(|| read_model(&settings_paths.user_settings_file()))
             .flatten();
-        // `~/.doge/settings.json` — the legacy fork's user settings, lower than
+        // `~/.codeness/settings.json` — the legacy fork's user settings, lower than
         // the native document's own `model`.
-        let legacy_settings_model = settings_gates_allow
+        let legacy_settings_model = (settings_gates_allow
+            && settings_paths.legacy_user_settings_file() != settings_paths.user_settings_file())
             .then(|| read_model(&settings_paths.legacy_user_settings_file()))
             .flatten();
         // `settings.model` as legacy reads it: ONE value off the MERGED chain
@@ -501,12 +502,12 @@ impl<'a> SettingsResolver<'a> {
             }
             Err(error) => return Err(error),
         }
-        let doge_providers =
-            self.doge_providers_tolerating(&source, &file, allow_missing_credentials)?;
-        let using_doge = doge_providers
+        let codeness_providers =
+            self.codeness_providers_tolerating(&source, &file, allow_missing_credentials)?;
+        let using_codeness = codeness_providers
             .as_ref()
             .is_some_and(|list| !list.entries.is_empty());
-        let mut native_id = if using_doge {
+        let mut native_id = if using_codeness {
             None
         } else {
             selected_id.or(file.current_provider_id.as_deref())
@@ -540,20 +541,20 @@ impl<'a> SettingsResolver<'a> {
         // consulted: a `--settings` file must not borrow a credential from an
         // unrelated directory.
         let native_stored_key = if matches!(source, SettingsSource::DefaultDir(_)) {
-            native_id.and_then(|id| doge_config::read_stored_api_key(&config_dir, id))
+            native_id.and_then(|id| codeness_config::read_stored_api_key(&config_dir, id))
         } else {
             None
         };
-        let doge = if let Some(id) = selected_id.filter(|_| using_doge) {
+        let codeness = if let Some(id) = selected_id.filter(|_| using_codeness) {
             Some(
-                doge_providers
+                codeness_providers
                     .as_ref()
                     .and_then(|list| list.entries.iter().find(|entry| entry.id == id))
-                    .with_context(|| format!("unknown Doge provider id: {id}"))?
+                    .with_context(|| format!("unknown Codeness provider id: {id}"))?
                     .clone(),
             )
         } else {
-            doge_providers
+            codeness_providers
                 .as_ref()
                 .and_then(|list| list.current())
                 .cloned()
@@ -579,10 +580,10 @@ impl<'a> SettingsResolver<'a> {
             env::var("CLAUDE_CODE_COMPATIBLE_API_PROVIDER")
                 .ok()
                 .as_deref(),
-            // `activeCustomProvider.provider`: a Doge row that stored a valid
+            // `activeCustomProvider.provider`: a Codeness row that stored a valid
             // `provider`. An unrecognised value normalizes to `undefined`
             // (`customApiStorage.ts:60-63`) and so does NOT count as naming one.
-            doge.as_ref().is_some_and(|entry| entry.kind.is_some()),
+            codeness.as_ref().is_some_and(|entry| entry.kind.is_some()),
             // Every source with no legacy counterpart.
             self.options.api_format.is_some()
                 || self.options.provider.is_some()
@@ -594,12 +595,12 @@ impl<'a> SettingsResolver<'a> {
                 || env::var("CODENESS_API_FORMAT").is_ok_and(|value| !value.trim().is_empty())
                 || env::var("CODENESS_PROVIDER").is_ok_and(|value| !value.trim().is_empty()),
             // `openaiCompatMode` of the selected endpoint (`claude.ts:1836`).
-            doge.as_ref().and_then(|entry| entry.responses),
+            codeness.as_ref().and_then(|entry| entry.responses),
         );
         let api_format = if explicit_selection {
             profile
                 .map(|entry| entry.api_format)
-                .or_else(|| doge.as_ref().map(|entry| entry.api_format()))
+                .or_else(|| codeness.as_ref().map(|entry| entry.api_format()))
                 .context("selected provider has no API format")?
         } else if let Some(value) = self.options.api_format {
             value
@@ -613,7 +614,7 @@ impl<'a> SettingsResolver<'a> {
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| parse_format(&value))
                 .unwrap_or_else(|| {
-                    Ok(doge
+                    Ok(codeness
                         .as_ref()
                         .map_or(ApiFormat::default(), |entry| entry.api_format()))
                 })?
@@ -629,7 +630,7 @@ impl<'a> SettingsResolver<'a> {
                     )
                 })
                 .transpose()?
-                .or_else(|| doge.as_ref().and_then(|entry| entry.wire_override()))
+                .or_else(|| codeness.as_ref().and_then(|entry| entry.wire_override()))
         } else if let Some(raw) = self.options.provider.as_deref() {
             Some(
                 ProviderKind::from_name(raw)
@@ -662,12 +663,12 @@ impl<'a> SettingsResolver<'a> {
                     ProviderKind::from_name(&raw)
                         .with_context(|| format!("invalid CODENESS_PROVIDER: {raw}"))?,
                 ),
-                _ => doge
+                _ => codeness
                     .as_ref()
                     .and_then(|entry| entry.wire_override())
                     // `ApiFormat` cannot name Gemini, so a compatible endpoint
                     // the global put on the Gemini wire is carried here — the
-                    // same channel a Doge row with `provider: "gemini"` uses.
+                    // same channel a Codeness row with `provider: "gemini"` uses.
                     .or_else(|| {
                         compat
                             .filter(|route| route.kind == ProviderKind::Gemini)
@@ -738,7 +739,7 @@ impl<'a> SettingsResolver<'a> {
             .clone()
             .filter(|_| !explicit_selection)
             .or_else(|| profile.and_then(|entry| entry.base_url.clone()))
-            .or(file.base_url.filter(|_| !using_doge))
+            .or(file.base_url.filter(|_| !using_codeness))
             .or_else(|| {
                 (!explicit_selection)
                     .then(|| env::var("CODENESS_BASE_URL").ok())
@@ -746,7 +747,7 @@ impl<'a> SettingsResolver<'a> {
             })
             .or(provider_base_url.filter(|_| !explicit_selection))
             .or_else(|| {
-                doge.as_ref()
+                codeness.as_ref()
                     .and_then(|entry| entry.base_url.clone())
                     .filter(|value| !value.is_empty())
             })
@@ -777,7 +778,7 @@ impl<'a> SettingsResolver<'a> {
         let provider_model = profile
             .and_then(|entry| entry.model.clone())
             .or_else(|| {
-                doge.as_ref()
+                codeness.as_ref()
                     .and_then(|entry| entry.model.clone())
                     .filter(|value| !value.is_empty())
             })
@@ -794,7 +795,7 @@ impl<'a> SettingsResolver<'a> {
             })
             .or(provider_model)
             .or(chain_model)
-            .or(file.model.filter(|_| !explicit_selection || !using_doge))
+            .or(file.model.filter(|_| !explicit_selection || !using_codeness))
             .or_else(|| {
                 (!explicit_selection)
                     .then(|| model_from_env("CODENESS_MODEL"))
@@ -910,20 +911,19 @@ impl<'a> SettingsResolver<'a> {
             // suddenly told their endpoint is unauthenticated.
             let from_env =
                 |name: &str| env::var(name).ok().filter(|value| !value.trim().is_empty());
-            doge.as_ref()
+            codeness.as_ref()
                 .and_then(|entry| entry.api_key.clone())
                 .filter(|value| !value.trim().is_empty())
-                .or_else(|| from_env(route.credential_env))
                 // An imported native profile's own stored key is its
                 // credential; a generic environment key must not silently
                 // replace the account the user imported.
                 .or_else(|| native_stored_key.clone())
-                .or_else(|| from_env("CODENESS_API_KEY"))
+                .or_else(|| from_env(route.credential_env))
                 .or_else(|| from_env(api_key_name))
                 .or_else(|| provider_key_names.iter().find_map(|name| from_env(name)))
                 .with_context(|| {
                     format!(
-                        "set {} (legacy's credential for a compatible endpoint) or CODENESS_API_KEY",
+                        "set {} or a stored credential for the compatible endpoint",
                         route.credential_env
                     )
                 })
@@ -934,16 +934,16 @@ impl<'a> SettingsResolver<'a> {
                         Err(error)
                     }
                 })?
-        } else if explicit_selection && doge.is_some() {
-            doge.as_ref()
+        } else if explicit_selection && codeness.is_some() {
+            codeness.as_ref()
                 .and_then(|entry| entry.api_key.clone())
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| {
-                    env::var("DOGE_API_KEY")
+                    env::var("CODENESS_API_KEY")
                         .ok()
                         .filter(|value| !value.trim().is_empty())
                 })
-                .context("selected Doge provider has no API key")
+                .context("selected Codeness provider has no API key")
                 .or_else(|error| {
                     if missing_ok {
                         Ok(String::new())
@@ -982,15 +982,22 @@ impl<'a> SettingsResolver<'a> {
             // requests. Legacy has no `api_key_env`, but its nearest analogue
             // treats the environment as a credential SOURCE, not an alias:
             // `applyPersistedCustomApiEndpointEnv` (`src/utils/managedEnv.ts`)
-            // exports the stored key INTO `DOGE_API_KEY`, and `auth.ts` asks
+            // exports the stored key INTO `CODENESS_API_KEY`, and `auth.ts` asks
             // the variable first. An UNSET variable still falls through to the
             // stored row below, so an import keeps working untouched.
             value
         } else if let Some(value) = native_stored_key.clone() {
             // The selected native profile's own stored key beats generic
-            // environment sources, matching the Doge row's precedence
+            // environment sources, matching the Codeness row's precedence
             // (`resolve_provider` doc). The `api_key_env` branch above wins
             // when the profile names a variable that is actually set.
+            value
+        } else if let Some(value) = codeness_api_key(
+            codeness
+                .as_ref()
+                .filter(|entry| entry.stored_key_precedes_codeness_env()),
+        ) {
+            // Selected OpenAI/Gemini rows keep stored-account priority.
             value
         } else if let Some(value) = env::var("CODENESS_API_KEY")
             .ok()
@@ -1007,7 +1014,11 @@ impl<'a> SettingsResolver<'a> {
             .filter(|value| !value.trim().is_empty())
         {
             value
-        } else if let Some(value) = doge_api_key(doge.as_ref()) {
+        } else if let Some(value) = codeness_api_key(
+            codeness
+                .as_ref()
+                .filter(|entry| !entry.stored_key_precedes_codeness_env()),
+        ) {
             value
         } else if api_format == ApiFormat::Anthropic && provider.is_none() {
             // -----------------------------------------------------------------
@@ -1194,7 +1205,7 @@ impl<'a> SettingsResolver<'a> {
             config_dir,
             state_dir,
         };
-        let profile_id = doge
+        let profile_id = codeness
             .as_ref()
             .map(|entry| entry.id.clone())
             .or_else(|| native_id.map(str::to_owned));
@@ -1242,24 +1253,24 @@ impl<'a> SettingsResolver<'a> {
             .or_else(|| self.options.model.clone())
     }
 
-    /// [`Self::doge_providers`] with the startup tolerance applied.
+    /// [`Self::codeness_providers`] with the startup tolerance applied.
     ///
-    /// A corrupt legacy provider store (`~/.doge/.credentials.json`) is the
+    /// A corrupt legacy provider store (`~/.codeness/.credentials.json`) is the
     /// same recoverable-document class as a stale provider list:
-    /// `doge_config::read_all` makes a malformed secure sidecar a hard error
+    /// `codeness_config::read_all` makes a malformed secure sidecar a hard error
     /// specifically so a *writer* never overwrites an unreadable credential
     /// store with an empty one. Startup is only a reader, and it must not brick
     /// the CLI before the TUI has a repair surface. Interactive mode therefore
     /// degrades to "no legacy provider" — the file is left exactly as it was,
     /// so nothing is lost — while headless, which has no `/provider` to repair
     /// it, keeps the strict error.
-    fn doge_providers_tolerating(
+    fn codeness_providers_tolerating(
         &self,
         source: &SettingsSource,
         file: &SettingsFile,
         tolerate: bool,
-    ) -> Result<Option<doge_config::Providers>> {
-        match self.doge_providers(source, file) {
+    ) -> Result<Option<codeness_config::Providers>> {
+        match self.codeness_providers(source, file) {
             Ok(providers) => Ok(providers),
             Err(error) if tolerate => {
                 eprintln!(
@@ -1272,29 +1283,19 @@ impl<'a> SettingsResolver<'a> {
         }
     }
 
-    fn doge_providers(
+    fn codeness_providers(
         &self,
         source: &SettingsSource,
         file: &SettingsFile,
-    ) -> Result<Option<doge_config::Providers>> {
+    ) -> Result<Option<codeness_config::Providers>> {
         let result = self
-            .doge_root(source, file)?
-            .map(|root| doge_config::read_all(&root))
+            .codeness_root(source, file)?
+            .map(|root| codeness_config::read_all(&root))
             .transpose()?;
-        if result.as_ref().is_some_and(|list| !list.entries.is_empty()) {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                eprintln!(
-                    "[codeness] Reading legacy config from ~/.doge; \
-                     support will be removed in v1.0. Run `codeness migrate` \
-                     or move your config to ~/.codeness."
-                );
-            });
-        }
         Ok(result)
     }
 
-    fn doge_root(&self, source: &SettingsSource, file: &SettingsFile) -> Result<Option<PathBuf>> {
+    fn codeness_root(&self, source: &SettingsSource, file: &SettingsFile) -> Result<Option<PathBuf>> {
         // A persisted credential belongs to its route. Never combine it with a
         // route selected by explicit Rust settings, CLI, or environment.
         if !matches!(source, SettingsSource::DefaultDir(_))
@@ -1340,7 +1341,7 @@ impl<'a> SettingsResolver<'a> {
             // different user's default home. Both roots can be pinned explicitly.
             None if env::var_os("CODENESS_CONFIG_DIR").is_some() => return Ok(None),
             None => match home_dir() {
-                Some(home) => normalize_path_nfc(&home.join(".doge")),
+                Some(home) => normalize_path_nfc(&home.join(".codeness")),
                 None => return Ok(None),
             },
         };
@@ -1374,11 +1375,11 @@ impl<'a> SettingsResolver<'a> {
             None
         };
         if let Some(list) = self
-            .doge_providers_tolerating(&source, &file, tolerate_stale)?
+            .codeness_providers_tolerating(&source, &file, tolerate_stale)?
             .filter(|list| !list.entries.is_empty())
         {
             return Ok(ProviderCatalog {
-                backend: ProviderCatalogBackend::Doge,
+                backend: ProviderCatalogBackend::Codeness,
                 current_provider_id: list.current_id,
                 providers: list
                     .entries
@@ -1447,7 +1448,7 @@ impl<'a> SettingsResolver<'a> {
                     .is_some_and(|key| !key.trim().is_empty())
                     || stored_key_root
                         .as_deref()
-                        .and_then(|root| doge_config::read_stored_api_key(root, &entry.id))
+                        .and_then(|root| codeness_config::read_stored_api_key(root, &entry.id))
                         .is_some(),
             });
         }
@@ -1467,11 +1468,11 @@ impl<'a> SettingsResolver<'a> {
             .provider(id)
             .with_context(|| format!("unknown provider id: {id}"))?;
         match catalog.backend {
-            ProviderCatalogBackend::Doge => {
+            ProviderCatalogBackend::Codeness => {
                 let root = self
-                    .doge_root(&source, &file)?
-                    .context("Doge provider storage is unavailable")?;
-                doge_config::select_provider(&root, id)
+                    .codeness_root(&source, &file)?
+                    .context("Codeness provider storage is unavailable")?;
+                codeness_config::select_provider(&root, id)
             }
             ProviderCatalogBackend::Native => {
                 let path = match source {
@@ -1492,7 +1493,7 @@ impl<'a> SettingsResolver<'a> {
                     .as_object_mut()
                     .context("settings must be a JSON object")?
                     .insert("current_provider_id".to_owned(), serde_json::json!(id));
-                doge_config::write_json_atomic(&path, &value, false)
+                codeness_config::write_json_atomic(&path, &value, false)
             }
         }
     }
@@ -1505,8 +1506,8 @@ impl<'a> SettingsResolver<'a> {
 /// mode, and `main.rs` builds the client with `ApiClient::new_for_provider`
 /// whenever `Settings.provider` is set, so a Responses profile whose `provider`
 /// string said `openai` used to build a Chat client and die on
-/// `missing Chat choices`. The Doge path never had this problem because
-/// `doge_config::Provider::wire_override` yields only Gemini and the mode comes
+/// `missing Chat choices`. The Codeness path never had this problem because
+/// `codeness_config::Provider::wire_override` yields only Gemini and the mode comes
 /// from `api_format`.
 fn native_provider_kind(raw: &str, api_format: Option<ApiFormat>) -> Result<ProviderKind> {
     let kind = ProviderKind::from_name(raw)
@@ -1552,20 +1553,11 @@ fn normalize_catalog_models(models: &[String]) -> Vec<String> {
     normalized
 }
 
-fn doge_api_key(provider: Option<&doge_config::Provider>) -> Option<String> {
-    let stored = provider
+fn codeness_api_key(provider: Option<&codeness_config::Provider>) -> Option<String> {
+    // Only the selected row. The resolver reads the canonical environment once.
+    provider
         .and_then(|entry| entry.api_key.clone())
-        .filter(|value| !value.trim().is_empty());
-    let environment = env::var("DOGE_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    // claude.ts's OpenAI/Gemini adapters prefer the stored key, whereas
-    // auth.ts's Anthropic path checks DOGE_API_KEY first.
-    if provider.is_some_and(|entry| entry.stored_key_precedes_doge_env()) {
-        stored.or(environment)
-    } else {
-        environment.or(stored)
-    }
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn read_oauth_file(config_dir: &Path) -> Result<OAuthFile> {
@@ -2510,7 +2502,7 @@ pub const PROVIDER_MANAGED_ENV_VARS: &[&str] = &[
     "ANTHROPIC_FOUNDRY_RESOURCE",
     "ANTHROPIC_VERTEX_PROJECT_ID",
     "CLOUD_ML_REGION",
-    "DOGE_API_KEY",
+    "CODENESS_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
@@ -2853,7 +2845,7 @@ fn detect_deployment_environment_from(
 const SSH_TUNNEL_PROTECTED_VARS: &[&str] = &[
     "ANTHROPIC_UNIX_SOCKET",
     "ANTHROPIC_BASE_URL",
-    "DOGE_API_KEY",
+    "CODENESS_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
@@ -3042,8 +3034,8 @@ fn push(assignments: &mut Vec<EnvAssignment>, env: &BTreeMap<String, String>) {
 
 /// The three names `managedEnv.ts:207-209` deletes, in that order. Named so the
 /// delete loop and the restore loop cannot drift apart.
-const PERSISTED_PROVIDER_ENV_VARS: [&str; 3] =
-    ["ANTHROPIC_BASE_URL", "DOGE_API_KEY", "ANTHROPIC_MODEL"];
+// Preserve the explicit canonical key; never publish a stored key here.
+const PERSISTED_PROVIDER_ENV_VARS: [&str; 2] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"];
 
 /// Rust-only OAuth destination overrides (`CLAUDE_CODE_OAUTH_TOKEN_URL`,
 /// `_AUTHORIZE_URL`, `_REDIRECT_URI`) — no legacy counterpart in `src/`.
@@ -3104,15 +3096,15 @@ fn upsert_assignment(assignments: &mut Vec<EnvAssignment>, name: &str, value: Op
 ///   the environment. Suppressing the restore leaves the persisted-row probe
 ///   byte-identical: still `"model":"row-model"`, still refusing
 ///   `http://127.0.0.1:11` (`.tmp-r51-lane12/bat-DELONLY.txt` W3 vs `bat-FINAL.txt`).
-/// * **It fights this port's credential isolation.** `SettingsResolver::doge_root`
-///   (`config.rs:647-682`) refuses the stored Doge credential whenever a route was
+/// * **It fights this port's credential isolation.** `SettingsResolver::codeness_root`
+///   (`config.rs:647-682`) refuses the stored Codeness credential whenever a route was
 ///   chosen explicitly — and `ANTHROPIC_BASE_URL` is one of the eight names that gate
-///   it, while `DOGE_API_KEY` is what `doge_api_key` (`config.rs:835`) prefers on the
+///   it, while `CODENESS_API_KEY` is what `codeness_api_key` (`config.rs:835`) prefers on the
 ///   Anthropic path. Publishing the row's values at startup closes that gate for the
 ///   rest of the run and lets a stored key authenticate a route the user pointed
 ///   elsewhere. Measured:
-///   `tests/doge_config_fixture.rs::explicit_routes_and_settings_never_borrow_stored_
-///   doge_credentials` reached its own mock carrying `fake-must-not-leak` WITH the
+///   `tests/codeness_config_fixture.rs::explicit_routes_and_settings_never_borrow_stored_
+///   codeness_credentials` reached its own mock carrying `fake-must-not-leak` WITH the
 ///   restore, and passes without it (fixture suite 1 pass / 6 fail -> 5 pass / 2 fail).
 ///
 /// So parity and the fork's isolation contract genuinely collide here, and the
@@ -3485,7 +3477,7 @@ impl FlagSettings {
 pub struct SettingsPaths {
     /// `~/.codeness` (or `$CODENESS_CONFIG_DIR`) — the only writable location.
     pub codeness_home: PathBuf,
-    /// `~/.doge` (or `$CLAUDE_CONFIG_DIR`) — the legacy fork's home, read-only.
+    /// `~/.codeness` (or `$CLAUDE_CONFIG_DIR`) — the legacy fork's home, read-only.
     pub legacy_home: PathBuf,
     pub cwd: PathBuf,
     pub managed_dir: PathBuf,
@@ -3506,7 +3498,7 @@ impl SettingsPaths {
             .map(PathBuf::from)
             .filter(|value| !value.as_os_str().is_empty())
             .map(|value| normalize_path_nfc(&value))
-            .unwrap_or_else(|| normalize_path_nfc(&home.join(".doge")));
+            .unwrap_or_else(|| normalize_path_nfc(&home.join(".codeness")));
         Ok(Self {
             codeness_home,
             legacy_home,
@@ -3534,7 +3526,7 @@ impl SettingsPaths {
     /// The path set for a config home that is already known — the
     /// `SettingsSource::DefaultDir` case in provider resolution. `legacy_home`
     /// follows the same rule as [`Self::resolve`] and
-    /// `SettingsResolver::doge_root` (`$CLAUDE_CONFIG_DIR`, else `~/.doge`), so
+    /// `SettingsResolver::codeness_root` (`$CLAUDE_CONFIG_DIR`, else `~/.codeness`), so
     /// the merged user chain a provider read sees is the same chain every other
     /// surface sees. `cwd`/`managed_dir` are irrelevant to the user source, which
     /// is the only one [`Self::read_user_setting`] walks.
@@ -3545,9 +3537,9 @@ impl SettingsPaths {
                 .map(PathBuf::from)
                 .filter(|value| !value.as_os_str().is_empty())
                 .map(|value| normalize_path_nfc(&value))
-                .or_else(|| home_dir().map(|home| home.join(".doge")))
+                .or_else(|| home_dir().map(|home| home.join(".codeness")))
                 .map(|value| normalize_path_nfc(&value))
-                .unwrap_or_else(|| PathBuf::from(".doge")),
+                .unwrap_or_else(|| PathBuf::from(".codeness")),
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             managed_dir: managed_settings_dir(),
             flag: None,
@@ -3735,7 +3727,7 @@ impl SettingsPaths {
 
     /// Every file a non-policy source reads, lowest precedence first.
     ///
-    /// The legacy `~/.doge/settings.json` is read first so an existing
+    /// The legacy `~/.codeness/settings.json` is read first so an existing
     /// fork-era configuration keeps working, then `~/.codeness/config.json` (the
     /// pre-existing Rust provider config, which already carries user settings
     /// such as `autoMode`), and finally `~/.codeness/settings.json`, the file this
@@ -3747,7 +3739,10 @@ impl SettingsPaths {
                 let native_config = self.native_config_file();
                 let legacy = self.legacy_user_settings_file();
                 let mut files = Vec::new();
-                for candidate in [legacy, native_config, canonical] {
+                if legacy != canonical {
+                    files.push(legacy);
+                }
+                for candidate in [native_config, canonical] {
                     if !files.contains(&candidate) {
                         files.push(candidate);
                     }
@@ -3774,7 +3769,7 @@ impl SettingsPaths {
     }
 
     /// Read one key from the merged **user** settings source: legacy
-    /// `~/.doge/settings.json`, then `~/.codeness/config.json` (the pre-existing
+    /// `~/.codeness/settings.json`, then `~/.codeness/config.json` (the pre-existing
     /// Rust provider config), then `~/.codeness/settings.json`. Later files win,
     /// so a value written through [`update_settings_for_source`] is readable on
     /// the next call without consulting the project or policy layers.
@@ -3875,7 +3870,7 @@ impl SettingsPaths {
     /// migrates from `claude` keeps their global `CLAUDE.md` and `rules/` here;
     /// `codeness` reads (never writes) them so their instructions are not
     /// silently dropped. Derived from `home_dir()` rather than the legacy home,
-    /// which is `~/.doge` by default and must not shadow it.
+    /// which is `~/.codeness` by default and must not shadow it.
     pub fn upstream_user_home(&self) -> Option<PathBuf> {
         home_dir().map(|home| normalize_path_nfc(&home.join(".claude")))
     }
@@ -3890,16 +3885,16 @@ impl SettingsPaths {
     ///
     /// The ladder, in legacy's order:
     /// 1. `<home>/.config.json` when the file exists — wins over everything.
-    /// 2. no `CLAUDE_CONFIG_DIR` → `getDogeGlobalConfigFile()`,
-    ///    `<home>/.claude.json` (`src/utils/dogeConfigDir.ts:8-10`).
+    /// 2. no `CLAUDE_CONFIG_DIR` → `getCodenessGlobalConfigFile()`,
+    ///    `<home>/.claude.json` (`src/utils/codenessConfigDir.ts:8-10`).
     /// 3. `CLAUDE_CONFIG_DIR` set → `<home>/.claude<suffix>.json`, with the
     ///    suffix from [`crate::auth::oauth_config_file_suffix`]
     ///    (`src/constants/oauth.ts:18-31`).
     ///
     /// `<home>` is [`Self::legacy_home`], which is `$CLAUDE_CONFIG_DIR` else
-    /// `~/.doge` (`:2197`) — exactly legacy's `getClaudeConfigHomeDir()`
-    /// (`src/utils/envUtils.ts:7-14`) and `getDogeConfigDir()`
-    /// (`src/utils/dogeConfigDir.ts:4-6`), so all three legs land in one root.
+    /// `~/.codeness` (`:2197`) — exactly legacy's `getClaudeConfigHomeDir()`
+    /// (`src/utils/envUtils.ts:7-14`) and `getCodenessConfigDir()`
+    /// (`src/utils/codenessConfigDir.ts:4-6`), so all three legs land in one root.
     /// With an empty suffix leg 3 and leg 2 name the same file, which is what
     /// legacy does too.
     ///
@@ -4106,7 +4101,7 @@ fn legacy_global_config_file_in(
         return fallback;
     }
     if !config_dir_is_set {
-        // `getDogeGlobalConfigFile()`.
+        // `getCodenessGlobalConfigFile()`.
         return legacy_home.join(".claude.json");
     }
     legacy_home.join(format!(".claude{oauth_suffix}.json"))
@@ -4217,7 +4212,7 @@ pub struct CompatRoute {
     /// `api.anthropic.com` is what legacy actually does.
     pub base_url_env: &'static str,
     /// The credential variable legacy's single fallback is —
-    /// `customApiConfig.apiKey || process.env.DOGE_API_KEY` (`claude.ts:1861`,
+    /// `customApiConfig.apiKey || process.env.CODENESS_API_KEY` (`claude.ts:1861`,
     /// `:1880`) — which is not the family's usual name.
     pub credential_env: &'static str,
 }
@@ -4264,7 +4259,7 @@ fn compat_route(
         kind,
         api_format,
         base_url_env: "ANTHROPIC_BASE_URL",
-        credential_env: "DOGE_API_KEY",
+        credential_env: "CODENESS_API_KEY",
     };
     match kind {
         // `chat_completions` when the mode is absent (`claude.ts:1836`,
@@ -4274,8 +4269,8 @@ fn compat_route(
             _ => ApiFormat::Openai,
         })),
         // `ApiFormat` cannot name Gemini, so the caller carries the family in
-        // `Settings::provider` — the channel a Doge row with
-        // `provider: "gemini"` already uses (`doge_config.rs` `wire_override`).
+        // `Settings::provider` — the channel a Codeness row with
+        // `provider: "gemini"` already uses (`codeness_config.rs` `wire_override`).
         ProviderKind::Gemini => Some(route(ApiFormat::Anthropic)),
         // `global_compat_provider` never returns these.
         _ => None,
@@ -6350,7 +6345,7 @@ pub fn get_use_auto_mode_during_plan(
 // session.rs:1612-1619). Legacy's sweeps also touch
 // `<config home>/projects/**` and the OS cache dirs, but `SettingsPaths`
 // documents `legacy_home` as "the legacy fork's home, read-only" (`:2064`) and a
-// retention job that deletes `~/.doge` transcripts would break the
+// retention job that deletes `~/.codeness` transcripts would break the
 // never-destructive-to-legacy contract that `--resume`/import rely on. Those
 // directories stay untouched; see `## Wiring requests` in
 // `.loop/r52-lanes/LANE-19-config-consumers.md`.
@@ -6784,7 +6779,7 @@ pub fn ui_locale_for_settings(settings_override: Option<&str>) -> Option<Locale>
 
 /// Persist a UI locale to the writable native user settings file.
 ///
-/// The legacy `~/.doge` file is read-only to this port, so this cannot affect
+/// The legacy `~/.codeness` file is read-only to this port, so this cannot affect
 /// it. The write goes through [`update_settings_for_source`], which validates
 /// existing JSON and resets the settings cache.
 pub fn persist_ui_locale(paths: &SettingsPaths, locale: Locale) -> Result<()> {
@@ -6796,7 +6791,7 @@ pub fn persist_ui_locale(paths: &SettingsPaths, locale: Locale) -> Result<()> {
 }
 
 /// `updateSettingsForSource`. Writes go to the Rust-native home only; the
-/// legacy `~/.doge` file is never modified. Returns an error instead of
+/// legacy `~/.codeness` file is never modified. Returns an error instead of
 /// overwriting a file with invalid JSON.
 pub fn update_settings_for_source(
     paths: &SettingsPaths,
@@ -8942,14 +8937,14 @@ pub fn get_or_create_user_id(config: &mut serde_json::Value, seed: &[u8]) -> Str
 /// persisted `userID` when the resolved global config has one and otherwise
 /// mints EPHEMERALLY, in memory, never writing. That is a deliberate
 /// divergence enforced by existing fixtures, not an oversight:
-/// `tests/doge_config_fixture.rs::unchanged()` (line ~67) asserts
+/// `tests/codeness_config_fixture.rs::unchanged()` (line ~67) asserts
 /// `rust/config.json` DOES NOT EXIST after credential-resolution `-p` runs —
 /// the ratified "dual store without writes" contract (see commit `8cab807`'s
 /// credential-deviation ledger entry). My first version persisted from this
 /// getter and polluted the developer's real `~/.codeness/config.json` during
 /// plain unit tests (measured: 64-hex `userID`, mtime 23:27:35); the second
 /// version added a startup persist-warm and that broke five of those
-/// fixtures' no-write contract (gate-6, `doge_config_fixture.rs:67`). Both
+/// fixtures' no-write contract (gate-6, `codeness_config_fixture.rs:67`). Both
 /// write paths are gone; reading stays.
 ///
 /// Wire consequence, stated honestly: a process whose config dir has no
@@ -17567,22 +17562,22 @@ pub fn update_github_repo_path_mapping(
 
  
 
-/// Root of Doge's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.doge`.
+/// Root of Codeness's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.codeness`.
 ///
 /// The Rust-only `CODENESS_CONFIG_DIR` does not move this tree: legacy's
-/// `getGlobalConfig` reads the Doge/Claude config directory, and mixing the
-/// two would write credentials into a store no Doge front end reads.
-pub fn doge_custom_provider_root() -> Option<PathBuf> {
+/// `getGlobalConfig` reads the Codeness/Claude config directory, and mixing the
+/// two would write credentials into a store no Codeness front end reads.
+pub fn codeness_custom_provider_root() -> Option<PathBuf> {
     if let Some(root) = env::var_os("CLAUDE_CONFIG_DIR") {
         let root = PathBuf::from(root);
         if !root.as_os_str().is_empty() {
             return Some(normalize_path_nfc(&root));
         }
     }
-    home_dir().map(|home| normalize_path_nfc(&home.join(".doge")))
+    home_dir().map(|home| normalize_path_nfc(&home.join(".codeness")))
 }
 
-/// Persist the `/login` custom compatible API draft into both Doge stores.
+/// Persist the `/login` custom compatible API draft into both Codeness stores.
 pub fn save_custom_compatible_provider(
     kind: Option<ProviderKind>,
     responses: Option<bool>,
@@ -17590,89 +17585,89 @@ pub fn save_custom_compatible_provider(
     api_key: &str,
     model: &str,
 ) -> Result<()> {
-    let root = doge_custom_provider_root()
-        .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
-    doge_config::upsert_custom_api_provider(&root, kind, responses, base_url, api_key, model)?;
+    let root = codeness_custom_provider_root()
+        .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?;
+    codeness_config::upsert_custom_api_provider(&root, kind, responses, base_url, api_key, model)?;
     Ok(())
 }
 
 pub fn write_provider_json(path: &Path, value: &serde_json::Value, secure: bool) -> Result<()> {
-    doge_config::write_json_atomic(path, value, secure)
+    codeness_config::write_json_atomic(path, value, secure)
 }
 
-/// Doge provider CRUD used by `codeness provider`.
-pub fn doge_provider_add(name: &str, format: &str, base_url: &str, model: &str) -> Result<()> {
-    let root = doge_custom_provider_root()
-        .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
-    let entry = doge_config::add_provider(&root, name, format, base_url, model)?;
+/// Codeness provider CRUD used by `codeness provider`.
+pub fn codeness_provider_add(name: &str, format: &str, base_url: &str, model: &str) -> Result<()> {
+    let root = codeness_custom_provider_root()
+        .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?;
+    let entry = codeness_config::add_provider(&root, name, format, base_url, model)?;
     println!("Added provider {} ({})", entry.name, entry.id);
     Ok(())
 }
 
-pub fn doge_provider_rename(target: &str, name: &str) -> Result<()> {
-    let root = doge_custom_provider_root()
-        .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
-    doge_config::rename_provider(&root, target, name)?;
+pub fn codeness_provider_rename(target: &str, name: &str) -> Result<()> {
+    let root = codeness_custom_provider_root()
+        .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?;
+    codeness_config::rename_provider(&root, target, name)?;
     println!("Renamed provider to {}", name.trim());
     Ok(())
 }
 
-pub fn doge_provider_remove(target: &str) -> Result<()> {
-    let root = doge_custom_provider_root()
-        .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
-    doge_config::remove_provider(&root, target)?;
+pub fn codeness_provider_remove(target: &str) -> Result<()> {
+    let root = codeness_custom_provider_root()
+        .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?;
+    codeness_config::remove_provider(&root, target)?;
     println!("Removed provider {target}");
     Ok(())
 }
 
-pub fn doge_provider_set(
+pub fn codeness_provider_set(
     target: &str,
     name: Option<&str>,
     format: Option<&str>,
     base_url: Option<Option<&str>>,
     model: Option<Option<&str>>,
 ) -> Result<()> {
-    let root = doge_custom_provider_root()
-        .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
-    doge_config::set_provider(&root, target, name, format, base_url, model)?;
+    let root = codeness_custom_provider_root()
+        .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?;
+    codeness_config::set_provider(&root, target, name, format, base_url, model)?;
     println!("Updated provider {target}");
     Ok(())
 }
 
-/// Mirror `add-model` / `remove-model` into the Doge stores when a provider
+/// Mirror `add-model` / `remove-model` into the Codeness stores when a provider
 /// exists at the same index or id; native-only configs stay untouched.
-/// Pre-flight for the Doge mirror. Returns `true` when the native write may
-/// proceed: either there is no Doge store, or the target/model is valid. A
-/// `false` means the requested provider/model is unknown to the Doge store and
+/// Pre-flight for the Codeness mirror. Returns `true` when the native write may
+/// proceed: either there is no Codeness store, or the target/model is valid. A
+/// `false` means the requested provider/model is unknown to the Codeness store and
 /// the native config must not be touched.
-pub(crate) fn doge_provider_validate_model(
+pub(crate) fn codeness_provider_validate_model(
     target: &str,
     model: &str,
     add: bool,
     create: bool,
 ) -> Result<bool> {
-    let Some(root) = doge_custom_provider_root() else {
+    let Some(root) = codeness_custom_provider_root() else {
         return Ok(true);
     };
     if !root.join(".claude.json").exists() && !root.join(".credentials.json").exists() {
         return Ok(true);
     }
-    Ok(doge_config::try_validate_saved_model(&root, target, model, add, create)?.is_some())
+    Ok(codeness_config::try_validate_saved_model(&root, target, model, add, create)?.is_some())
 }
 
-pub(crate) fn doge_provider_update_model(
+pub(crate) fn codeness_provider_update_model(
     target: &str,
     model: &str,
     add: bool,
     create: bool,
-) -> Result<Option<(doge_config::Provider, bool)>> {
-    let Some(root) = doge_custom_provider_root() else {
+) -> Result<Option<(codeness_config::Provider, bool)>> {
+    let Some(root) = codeness_custom_provider_root() else {
         return Ok(None);
     };
     if !root.join(".claude.json").exists() && !root.join(".credentials.json").exists() {
         return Ok(None);
     }
-    doge_config::try_update_saved_model(&root, target, model, add, create)
+    codeness_config::try_update_saved_model(&root, target, model, add, create)
 }
 
 

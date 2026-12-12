@@ -130,7 +130,7 @@ const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Legacy `listSessionsImpl(options)` (`src/utils/listSessionsImpl.ts:439-454`).
 ///
-/// The config home (`~/.doge`, or `CLAUDE_CONFIG_DIR`) is resolved here, as
+/// The config home (`~/.codeness`, or `CLAUDE_CONFIG_DIR`) is resolved here, as
 /// legacy's `getProjectsDir()` does. A home that cannot be resolved is the one
 /// error legacy's promise rejects with (`getClaudeConfigHomeDir` throws); every
 /// per-directory failure below is one of legacy's `catch` arms and yields an

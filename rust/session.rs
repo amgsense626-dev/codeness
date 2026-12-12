@@ -40,10 +40,10 @@ const SESSION_MIRROR_VERSION: u32 = 1;
  
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
-/// and falls back to `~/.doge`.
+/// and falls back to `~/.codeness`.
 pub const LEGACY_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 /// Legacy config home used when `CLAUDE_CONFIG_DIR` is unset.
-pub const LEGACY_HOME_DIR_NAME: &str = ".doge";
+pub const LEGACY_HOME_DIR_NAME: &str = ".codeness";
 /// Legacy `MAX_SANITIZED_LENGTH` in `src/utils/sessionStoragePortable.ts`.
 pub const MAX_SANITIZED_PATH_LENGTH: usize = 200;
 /// Longest session id this store will turn into a filename.
@@ -238,14 +238,14 @@ pub fn resolve_session_path(root: &Path, id: &str) -> Result<PathBuf> {
     }
 }
 
-/// Legacy config home: `CLAUDE_CONFIG_DIR` or `~/.doge`.
+/// Legacy config home: `CLAUDE_CONFIG_DIR` or `~/.codeness`.
 ///
 /// Port of `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-14`):
-/// `(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.doge')).normalize('NFC')`.
+/// `(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.codeness')).normalize('NFC')`.
 /// The empty-string branch is the one deliberate deviation: legacy's `??`
 /// keeps `""` as a config home (an empty path, which `join("", ...)` treats as
 /// relative), while this port treats an empty value as unset and falls back
-/// to `~/.doge`. An empty `CLAUDE_CONFIG_DIR` is a hostile no-op that would
+/// to `~/.codeness`. An empty `CLAUDE_CONFIG_DIR` is a hostile no-op that would
 /// otherwise redirect every legacy read/write to the process cwd; the sibling
 /// gates (`SettingsPaths::legacy_global_config_file`, `:2796`) already use the
 /// same empty-as-unset reading, so this keeps the whole tree consistent.
@@ -2706,11 +2706,11 @@ pub fn memory_detection_env_for_session(
 ) -> crate::memory_file_detection::MemoryDetectionEnv {
     let enabled = crate::prompt_memory::is_auto_memory_enabled(environment, merged_settings);
     // `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-15`) — `CLAUDE_CONFIG_DIR`
-    // or `~/.doge`. `legacy_config_home` is this tree's port of exactly that, and
+    // or `~/.codeness`. `legacy_config_home` is this tree's port of exactly that, and
     // `MemoryDetectionEnv::config_dir` documents the same source.
     //
     // DISCLOSED, for the wire owner: this is legacy-faithful but it is NOT the
-    // tree the Rust binary writes. `~/.doge/session-memory/` is never created by
+    // tree the Rust binary writes. `~/.codeness/session-memory/` is never created by
     // codeness, so in a Rust-native session the `detectSessionFileType`
     // `/session-memory/` arm matches nothing and the count comes entirely from the
     // `auto_mem_path` arm below. Whether a Rust-native session's own memory files
@@ -2768,7 +2768,7 @@ pub fn memory_detection_env_for_session(
             .unwrap_or_default()
             .to_owned(),
         // Legacy hardcodes `.claude` at `agentMemory.ts:80`/`:97` even though this
-        // fork's config home is `.doge` — a restored-tree artifact, kept as a field
+        // fork's config home is `.codeness` — a restored-tree artifact, kept as a field
         // so the quirk stays visible (`memory_file_detection.rs:234-239`).
         agent_memory_dir_name: ".claude".to_owned(),
         team: None,
@@ -4793,7 +4793,7 @@ impl SessionLocator {
         Ok(session)
     }
 
-    /// Load only Rust-native JSON. Legacy ~/.doge state is never probed here.
+    /// Load only Rust-native JSON. Legacy ~/.codeness state is never probed here.
     pub fn load(&self, id: &str) -> Result<Session> {
         self.current.load(id)
     }
@@ -4897,7 +4897,7 @@ impl SessionLocator {
     /// (`main.rs:275-283`). That is a superset of the legacy reachable set
     /// (other repositories' sessions contribute too, which legacy would not
     /// see), so no worktree-path search is required here. The one class legacy
-    /// sees that this does not is a not-yet-imported `~/.doge` transcript
+    /// sees that this does not is a not-yet-imported `~/.codeness` transcript
     /// under a worktree's project directory; Rust only reads the legacy store
     /// on explicit import (`SessionLocator::load` never probes it).
     pub fn fork_for_branch(
@@ -5014,10 +5014,10 @@ impl SessionLocator {
 /// Legacy config home the visible transcript mirrors into.
 ///
 /// At runtime this is [`legacy_config_home`] — `CLAUDE_CONFIG_DIR` when set,
-/// otherwise `~/.doge` — which is the same resolution legacy's
+/// otherwise `~/.codeness` — which is the same resolution legacy's
 /// `getProjectsDir()` uses (`src/utils/envUtils.ts:7-14`). Under `cfg(test)` the
 /// mirror is off unless `CODENESS_MIRROR_LEGACY_SESSION=1`: a unit test that
-/// saves a session must not write into the developer's real `~/.doge`.
+/// saves a session must not write into the developer's real `~/.codeness`.
 fn default_legacy_mirror_home() -> Option<PathBuf> {
     
 
@@ -5035,7 +5035,7 @@ impl SessionStore {
     /// Construct a store with an explicit mirror destination.
     ///
     /// Runtime callers use [`SessionStore::new`], which resolves the legacy
-    /// config home (`CLAUDE_CONFIG_DIR` or `~/.doge`). Tests pass a temp
+    /// config home (`CLAUDE_CONFIG_DIR` or `~/.codeness`). Tests pass a temp
     /// directory so a save cannot touch the host's real legacy store.
     pub fn new_with_legacy_home(
         config_dir: impl Into<PathBuf>,
@@ -5295,7 +5295,7 @@ impl SessionStore {
             }
         }
         // Temp file in the destination's own directory, fsync, then `persist` as
-        // the single commit step — the shape `doge_config.rs:247-274` already
+        // the single commit step — the shape `codeness_config.rs:247-274` already
         // uses and that `tools::task_store::write_atomic` now shares.
         //
         // This replaces a real defect, not just a stylistic difference. The
@@ -5319,7 +5319,7 @@ impl SessionStore {
             format!("could not create a temporary file in {}", parent.display())
         })?;
         // Carry the destination's mode across the commit, exactly as
-        // `doge_config.rs:253-257`: `NamedTempFile` creates at 0o600 on unix, so
+        // `codeness_config.rs:253-257`: `NamedTempFile` creates at 0o600 on unix, so
         // without this an update would silently re-permission an existing
         // session. (On Windows these bits are advisory and ignored by the
         // filesystem, the same way node's `mode` option is — recorded, not
@@ -6614,7 +6614,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// Legacy sees `EEXIST` on `mkdir` and treats the lock as held. Neither side
 /// can corrupt the other; both simply wait for the other's home to empty. It is
 /// latent because the homes are disjoint by design: the legacy fork uses
-/// `~/.doge` and the Rust CLI uses `~/.codeness` and never reads the old
+/// `~/.codeness` and the Rust CLI uses `~/.codeness` and never reads the old
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.

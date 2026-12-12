@@ -1,12 +1,12 @@
-//! The `/permissions` dialog, following doge's
+//! The `/permissions` dialog, following codeness's
 //! `src/components/permissions/rules/PermissionRuleList.tsx`.
 //!
 //! It loads the rule list through [`crate::commands::permission_editor_rules`]
-//! and renders the five doge tabs (`Recently denied`, `Allow`, `Ask`, `Deny`,
+//! and renders the five codeness tabs (`Recently denied`, `Allow`, `Ask`, `Deny`,
 //! `Workspace`). Detail, confirmation and input screens report outcomes for the
 //! host to persist; this module never writes a settings file.
 //!
-//! The visual strings are doge's verbatim: the title, the per-tab description,
+//! The visual strings are codeness's verbatim: the title, the per-tab description,
 //! the `⌕ Search…` placeholder, the `Add a new rule…` / `Add directory…`
 //! labels, the recently-denied empty text, and the four footer variants.
 
@@ -88,7 +88,7 @@ const POINTER: &str = "\u{276f}";
 const ARROW_DOWN: &str = "\u{2193}";
 const ARROW_UP: &str = "\u{2191}";
 
-/// One of the five tabs in doge's `PermissionRuleList`.
+/// One of the five tabs in codeness's `PermissionRuleList`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionsTab {
     RecentlyDenied,
@@ -344,7 +344,7 @@ impl PermissionsDialogState {
 
     /// Attach the most recent auto-mode denials.
     ///
-    /// doge's default tab is `Recently denied` when the log is non-empty, so
+    /// codeness's default tab is `Recently denied` when the log is non-empty, so
     /// the same rule is applied here.
     pub fn with_denials(mut self, denials: Vec<AutoModeDenial>) -> Self {
         self.set_denials(denials);
@@ -392,7 +392,7 @@ impl PermissionsDialogState {
     }
 
     /// Switch tabs without a key press. The header takes focus, matching
-    /// `handleTabChange` in doge's `Tabs`.
+    /// `handleTabChange` in codeness's `Tabs`.
     pub fn select_tab(&mut self, tab: PermissionsTab) {
         self.tab = tab;
         self.focus = PermissionsFocus::Header;
@@ -1458,7 +1458,7 @@ fn starts_search(character: char) -> bool {
         && !matches!(character, 'j' | 'k' | 'm' | 'i' | 'r' | ' ')
 }
 
-/// doge's `Select` pads every index to the widest visible index, and the
+/// codeness's `Select` pads every index to the widest visible index, and the
 /// reference frame always has `1.  ` (two spaces) because ten options are
 /// visible. Reserving the ten-option width keeps the short-list layout identical
 /// to the reference instead of collapsing to `1. `.

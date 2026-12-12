@@ -198,7 +198,7 @@ impl LangHintCounters {
 /// `voice.ts:126-148`'s `langNote` for `/voice`'s enable arm, including the
 /// counter write legacy performs at `:139-145`.
 ///
-/// `paths` supplies the legacy global config (`~/.doge/.claude.json`, or the
+/// `paths` supplies the legacy global config (`~/.codeness/.claude.json`, or the
 /// `CLAUDE_CONFIG_DIR` variant). An unreadable or absent config is treated as
 /// "no counters", so a first-ever enable shows the hint; a failed *write* is
 /// swallowed because legacy's `saveGlobalConfig` cannot fail the command either

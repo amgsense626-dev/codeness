@@ -645,7 +645,7 @@ pub fn debug_log_path(
     }
     let config_home = match config_dir {
         Some(dir) => crate::config::normalize_path_nfc(Path::new(dir)),
-        None => crate::config::normalize_path_nfc(&home_dir?.join(".doge")),
+        None => crate::config::normalize_path_nfc(&home_dir?.join(".codeness")),
     };
     Some(config_home.join("debug").join(format!("{session_id}.txt")))
 }

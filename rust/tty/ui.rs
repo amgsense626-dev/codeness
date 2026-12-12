@@ -253,7 +253,7 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     let dialog_height = state.size.1.min((limit + 1) as u16);
     let indent = if width >= 12 { 2 } else { 0 };
     // One rule decision for every modal: `limit < 4` cannot afford the blank
-    // row plus rule doge's `Pane` adds above a dialog.
+    // row plus rule codeness's `Pane` adds above a dialog.
     let rule = (limit >= 4).then_some(dim_style(state));
     // Every modal is painted through the shared shell. `inset == 0`/`rule ==
     // None` leaves dialogs that own their header (pickers, search, the plugin
@@ -2814,7 +2814,7 @@ fn suggestion_menu_lines(
             // `PromptInputFooter.tsx` reserves one padding cell on each
             // side; the name column already carries the two-cell marker.
             // Without the right padding the description runs two columns
-            // farther than doge and truncates at a different glyph.
+            // farther than codeness and truncates at a different glyph.
             let room = content_width.saturating_sub(4 + name_column).max(1);
             let description = truncate_to_width(
                 &suggestion
@@ -3166,7 +3166,7 @@ pub(in crate::tty) fn composer_separator(width: u16, theme: &super::theme::Theme
     ))
 }
 
-/// The MCP list footer is one column left of the pane body in doge's
+/// The MCP list footer is one column left of the pane body in codeness's
 /// `Manage MCP servers` frame. The list itself is painted into the same
 /// indented pane, so move only its final row back by one cell.
 fn unindent_last_row(mut rendered: Rendered, width: u16) -> Rendered {

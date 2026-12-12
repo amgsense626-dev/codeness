@@ -226,7 +226,7 @@ fn worktree_path_key(path: &str) -> String {
 ///
 /// `formatRelativeTime` only uses the hand-abbreviated table for
 /// `style === 'narrow'`. In the `short` arm it falls through to
-/// `Intl.RelativeTimeFormat('long', 'always')`, so the doge `/resume` frame
+/// `Intl.RelativeTimeFormat('long', 'always')`, so the codeness `/resume` frame
 /// says `5 hours ago`, not `5 hr. ago`, and weeks/months/years are long too.
 /// The zero/sub-second arm is the one `short` form: `0 sec. ago`.
 pub fn format_relative_time_short(delta_seconds: i64) -> String {
@@ -871,7 +871,7 @@ pub fn entries_from_session_summaries(
 /// ([`crate::list_sessions::list_sessions_impl`]).
 ///
 /// The `/resume` picker shows both stores: the Rust-native session store and
-/// the legacy `~/.doge/projects/<sanitized cwd>` transcripts the walker finds
+/// the legacy `~/.codeness/projects/<sanitized cwd>` transcripts the walker finds
 /// for the current project (and its git worktrees). Selecting a legacy row
 /// hands its id to `Action::Resume(Some(id))`, whose legacy fallback imports
 /// the transcript (`resume_from_legacy` in `main.rs`) and then restores it

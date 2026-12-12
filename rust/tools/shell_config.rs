@@ -59,7 +59,7 @@ pub(crate) fn shell_config_paths_from_environment() -> Option<ShellConfigPaths> 
 
 /// `getLocalClaudePath` (`src/utils/localInstaller.ts:22-24`):
 /// `<legacy config home>/local/claude`, where the legacy config home is
-/// `$CLAUDE_CONFIG_DIR` else `~/.doge` (`envUtils.ts:7-14`).
+/// `$CLAUDE_CONFIG_DIR` else `~/.codeness` (`envUtils.ts:7-14`).
 pub(crate) fn local_claude_path(legacy_config_home: &Path) -> PathBuf {
     legacy_config_home.join("local").join("claude")
 }
@@ -225,7 +225,7 @@ pub(crate) fn alias_report_lines(
             lines.push(format!(
                 "claude alias: {target} (target is not an existing file)"
             ));
-            lines.push("Fix: alias claude=\"~/.doge/local/claude\"".to_owned());
+            lines.push("Fix: alias claude=\"~/.codeness/local/claude\"".to_owned());
         }
         (None, _) => {
             lines.push("claude alias: none in zsh, bash or fish startup files".to_owned());

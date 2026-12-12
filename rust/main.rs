@@ -116,10 +116,9 @@ mod image_resizer;
 mod install_github_app;
 mod instruction_context;
 mod json;
-mod legacy_compat;
 mod logging;
 // PARKED (B5, undecided contract), per lane r98-smallmods. The legacy
-// read-through is already live via `config.rs::doge_config`; the unwired half is
+// read-through is already live via `config.rs::codeness_config`; the unwired half is
 // reversible provider import/export. Legacy's only provider surface is
 // `/provider [info|use|add|rename|remove]` (`src/commands/provider/provider.ts:128`)
 // — it has no import subcommand — so there is no legacy behaviour to port yet.
@@ -416,7 +415,6 @@ fn sync_busy_effort(
 }
 
 fn main() {
-    legacy_compat::install();
     // Bun dispatches embedded search tools before application startup; the
     // shell-snapshot find/grep wrappers invoke this binary as bfs/ugrep, so the
     // same names must be answered before clap sees their arguments.
@@ -4926,7 +4924,7 @@ fn context_breakdown_panel(
     // Legacy's token counter is a provider call. Without a credential it
     // returns null immediately; attempting the request here made `/context`
     // sit on retries with the inline frame cleared. Fall back to the
-    // deterministic estimates, which are what doge paints in that state.
+    // deterministic estimates, which are what codeness paints in that state.
     let api_count: Option<&dyn Fn(&context_breakdown::ApiCountRequest) -> Option<i64>> =
         (turn_credentials_present(options, client) && resolved_key_is_present(&client.api_key()))
             .then_some(&counter);
@@ -6571,8 +6569,8 @@ fn refuse_turn(options: &Options, state: &SessionState, prompt: &str) -> Result<
 fn persist_provider_api_key(options: &Options, provider_id: &str, api_key: &str) -> Result<()> {
     let catalog = Settings::provider_catalog(options)?;
     let root = match catalog.backend {
-        config::ProviderCatalogBackend::Doge => config::doge_custom_provider_root()
-            .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?,
+        config::ProviderCatalogBackend::Codeness => config::codeness_custom_provider_root()
+            .context("cannot locate the Codeness provider store (set CLAUDE_CONFIG_DIR)")?,
         config::ProviderCatalogBackend::Native => {
             // The key is PERSISTED here (`config.json` / `.credentials.json`),
             // so it belongs in the writable home. A `--settings` document root
@@ -6581,7 +6579,7 @@ fn persist_provider_api_key(options: &Options, provider_id: &str, api_key: &str)
         }
     };
     let global_path = root.join(match catalog.backend {
-        config::ProviderCatalogBackend::Doge => ".claude.json",
+        config::ProviderCatalogBackend::Codeness => ".claude.json",
         config::ProviderCatalogBackend::Native => "config.json",
     });
     let secure_path = root.join(".credentials.json");
@@ -6621,7 +6619,7 @@ fn persist_provider_api_key(options: &Options, provider_id: &str, api_key: &str)
         "providers": providers,
     });
     let persisted = custom_api_storage::persist_custom_api_providers(&next, &global);
-    if catalog.backend == config::ProviderCatalogBackend::Doge {
+    if catalog.backend == config::ProviderCatalogBackend::Codeness {
         let mut merged = global.clone();
         config::merge_settings(&mut merged, &persisted.public_patch);
         config::write_provider_json(&global_path, &merged, false)?;
@@ -16029,7 +16027,7 @@ fn restore_legacy_file_history(history: &mut file_history::FileHistory, session:
         Err(_) => file_history::LegacyFileHistoryLog::default(),
     };
     // Legacy backups live under `getClaudeConfigHomeDir()` (CLAUDE_CONFIG_DIR,
-    // then ~/.doge), which is not this history's Rust/CodeNess config dir.
+    // then ~/.codeness), which is not this history's Rust/CodeNess config dir.
     let legacy_config =
         crate::session::legacy_config_home().unwrap_or_else(|_| history.config_dir().to_path_buf());
     if let Err(error) = history.resume_legacy_log_from(&legacy_config, &log) {
@@ -17880,7 +17878,7 @@ fn key_fingerprint(key: &str) -> String {
 ///
 /// `--from <dir>` names an explicit legacy source (the only path allowed when
 /// `CODENESS_CONFIG_DIR` is pinned); without it, the source is
-/// `CLAUDE_CONFIG_DIR` else `~/.doge` and the isolated-home guard applies.
+/// `CLAUDE_CONFIG_DIR` else `~/.codeness` and the isolated-home guard applies.
 /// `--yes` skips the interactive confirmation for scripts.
 ///
 /// Output names profiles (id/name/base_url) but shows keys only as
@@ -17894,6 +17892,7 @@ fn run_import_legacy_providers_flag(from: &Option<std::path::PathBuf>, yes: bool
         None => target.legacy_root.clone(),
     };
     let native_home = target.native_home.clone();
+    legacy_config::ensure_distinct_import_roots(&legacy_root, &native_home)?;
 
     // Preview what would be imported, with keys as fingerprints only.
     let (credentials, global) = legacy_config::read_legacy_documents(&legacy_root);
@@ -26404,7 +26403,7 @@ fn import_legacy_reported(
 }
 
 /// Resolve a `--resume` argument that names neither a Rust-native session nor a
-/// unique Rust-native prefix: fall back to the legacy `~/.doge` transcript store
+/// unique Rust-native prefix: fall back to the legacy `~/.codeness` transcript store
 /// and import it. The legacy source is only ever read.
 ///
 /// The lookup goes through the same walker the `/resume` picker lists from
@@ -26567,7 +26566,7 @@ impl SessionState {
         } else if options.continue_session {
             let source = match locator.latest_for_cwd(&cwd)? {
                 Some(session) => session,
-                // Legacy fallback: import the newest ~/.doge transcript for this
+                // Legacy fallback: import the newest ~/.codeness transcript for this
                 // directory. Read-only against the legacy store; the target Rust
                 // session is never overwritten.
                 None => {

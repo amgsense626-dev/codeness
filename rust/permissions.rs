@@ -1037,7 +1037,7 @@ pub struct PermissionRule {
 /// WHY this exists: legacy keeps rules as OBJECTS, so `Read(/secrets/**)`
 /// written in both `~/.claude/settings.json` (`userSettings`) and the project's
 /// `.claude/settings.json` is TWO rule objects with different roots
-/// (`rootPathForSource`, `filesystem.ts:746-759`): `~/.doge` for
+/// (`rootPathForSource`, `filesystem.ts:746-759`): `~/.codeness` for
 /// `userSettings`, the project cwd for every other source. This port's three
 /// buckets are de-duplicated by rule TEXT (`denied_tools` is even a plain
 /// `HashSet<String>`), so the text alone cannot say which roots it must be
@@ -1047,7 +1047,7 @@ pub struct PermissionRule {
 /// single global `user_settings_rules: HashSet<String>` meant "this text was
 /// seen from userSettings", and `rule_matches` re-rooted the whole text to the
 /// user config dir whenever it was set. With the same text in a project `deny`
-/// and a user `allow`, the project deny was therefore evaluated at `~/.doge`
+/// and a user `allow`, the project deny was therefore evaluated at `~/.codeness`
 /// instead of the project cwd and silently stopped matching project paths —
 /// the audit-backlog finding at `permissions.rs:4218-4220,4434`. Recording the
 /// provenance per bucket and OR-ing the roots reproduces legacy's two objects.
@@ -1726,7 +1726,7 @@ pub struct Permissions {
     ///
     /// A single global `userSettings` text set was the bug the audit backlog
     /// records (`permissions.rs:4218-4220,4434`): the same text in a project
-    /// `deny` and a user `allow` re-rooted the project deny at `~/.doge`, so it
+    /// `deny` and a user `allow` re-rooted the project deny at `~/.codeness`, so it
     /// no longer matched the project paths it was written to block. Per-bucket
     /// `RuleRoots` keeps legacy's two objects (`filesystem.ts:746-759`) apart.
     /// A text absent from its bucket's map is project-rooted
@@ -2121,7 +2121,7 @@ pub struct FilePathRoots {
     /// legacy's `rootPathForSource(rule.source)` (`filesystem.ts:746-759`) is
     /// the project cwd for `cliArg`/`command`/`session`/`projectSettings`/
     /// `localSettings`/`policySettings`. A `userSettings` rule is re-rooted at
-    /// `~/.doge` ([`FilePathRoots::user_settings_root`]) instead, so the caller
+    /// `~/.codeness` ([`FilePathRoots::user_settings_root`]) instead, so the caller
     /// passes cwd here for every source it merges.
     pub settings_root: String,
 }
@@ -2152,7 +2152,7 @@ impl FilePathRoots {
     }
 
     /// `getClaudeConfigHomeDir()` (`envUtils.ts:7-14`): `$CLAUDE_CONFIG_DIR`,
-    /// else `<homedir>/.doge`, NFC-normalized as legacy normalizes it. This is
+    /// else `<homedir>/.codeness`, NFC-normalized as legacy normalizes it. This is
     /// `rootPathForSource('userSettings')` (`settings.ts:239-241`).
     fn user_settings_root(&self) -> String {
         let from_env = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -2160,7 +2160,7 @@ impl FilePathRoots {
             .map(std::path::PathBuf::from)
             .map(|value| crate::config::normalize_path_nfc(&value))
             .and_then(|value| value.to_str().map(str::to_owned));
-        let root = from_env.unwrap_or_else(|| format!("{}/.doge", self.home));
+        let root = from_env.unwrap_or_else(|| format!("{}/.codeness", self.home));
         normalize_posix_path(&root.replace('\\', "/"))
     }
 }
@@ -2306,7 +2306,7 @@ fn is_claude_config_path(path: &str, settings_files: &[String], project_dirs: &[
     }
 
     // `getSettingsPaths().some(...)` (`:217-221`): equality with each source's
-    // settings file, including the legacy fork's `~/.doge/settings.json`, the
+    // settings file, including the legacy fork's `~/.codeness/settings.json`, the
     // native `~/.codeness/config.json`, the canonical user file, project, local,
     // managed and (when attached) the `--settings` file.
     if settings_files.iter().any(|file| file == &candidate) {
@@ -3024,7 +3024,7 @@ pub(crate) fn file_subject_path_safety_block(
         }
     }
     // `isClaudeConfigFilePath` (`filesystem.ts:641-650`). Leaving this loop out
-    // let a Write/Edit to `~/.doge/settings.json`, a `--settings` file or a
+    // let a Write/Edit to `~/.codeness/settings.json`, a `--settings` file or a
     // project `.codeness/{commands,agents,skills}` entry fall through to the
     // grant/acceptEdits baseline and be auto-approved: those paths are missing
     // from the dangerous-directory battery (`.codeness`, `settings.json` under

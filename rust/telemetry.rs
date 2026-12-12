@@ -3006,7 +3006,7 @@ impl PerfettoTracer {
     /// `initializePerfettoTracing` (`:253-278`), applied to this tracer.
     ///
     /// `config_home` is the caller's `getClaudeConfigHomeDir()` equivalent —
-    /// `$CODENESS_CONFIG_DIR` / `~/.codeness` in this CLI, `~/.doge` in legacy.
+    /// `$CODENESS_CONFIG_DIR` / `~/.codeness` in this CLI, `~/.codeness` in legacy.
     /// Returns `false` when tracing stays disabled, mirroring the early return
     /// at `:261-266`.
     pub fn initialize(

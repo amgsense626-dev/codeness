@@ -65,7 +65,7 @@ pub const ENTER_WORKTREE_DESCRIPTION: &str = r#"Use this tool ONLY when the user
 
 ## Behavior
 
-- In a git repository: creates a new git worktree inside `.doge/worktrees/` with a new branch based on HEAD
+- In a git repository: creates a new git worktree inside `.codeness/worktrees/` with a new branch based on HEAD
 - Outside a git repository: delegates to WorktreeCreate/WorktreeRemove hooks for VCS-agnostic isolation
 - Switches the session's working directory to the new worktree
 - Use ExitWorktree to leave the worktree mid-session (keep or remove). On session exit, if still in the worktree, the user will be prompted to keep or remove it
@@ -252,7 +252,7 @@ fn path_identity(path: &Path) -> PathBuf {
 /// `worktree_path` / `worktree_name` pair could direct `git worktree remove` at
 /// another tree under the same repository.
 ///
-/// Both `.claude` (this port) and `.doge` (the legacy brand the prompt text
+/// Both `.claude` (this port) and `.codeness` (the legacy brand the prompt text
 /// mentions) are accepted as managed roots so a resumed legacy record is still
 /// removable; anything else is refused.
 fn ensure_contained_worktree(repository: &Path, name: &str, path: &Path) -> Result<()> {
@@ -260,7 +260,7 @@ fn ensure_contained_worktree(repository: &Path, name: &str, path: &Path) -> Resu
     let leaf = flatten_slug(name);
     let repository = absolute_path(repository);
     let actual = absolute_path(path);
-    let candidates: Vec<PathBuf> = [".claude", ".doge"]
+    let candidates: Vec<PathBuf> = [".claude", ".codeness"]
         .iter()
         .map(|dir| repository.join(dir).join("worktrees").join(&leaf))
         .collect();

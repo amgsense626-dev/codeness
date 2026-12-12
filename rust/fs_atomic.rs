@@ -2,7 +2,7 @@
 //!
 //! Before this module there were six near-identical implementations
 //! (`config.rs::write_text_atomically`, `plugins.rs::write_atomic`,
-//! `tools/task_store.rs::write_atomic`, `doge_config.rs`, `auth.rs`,
+//! `tools/task_store.rs::write_atomic`, `codeness_config.rs`, `auth.rs`,
 //! `model_runtime.rs`). They agreed on the important part — temp file in the
 //! destination's own directory, write, fsync, `tempfile::persist` — and drifted
 //! on the rest. This is the shared implementation the call sites in this lane

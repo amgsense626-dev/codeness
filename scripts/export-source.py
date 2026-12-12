@@ -99,7 +99,7 @@ rust/deep_link.rs
 rust/deployment_limits.rs
 rust/diagnostics.rs
 rust/direct_connect.rs
-rust/doge_config.rs
+rust/codeness_config.rs
 rust/embedded_search.rs
 rust/env_guard.rs
 rust/error_log.rs
@@ -132,7 +132,6 @@ rust/install_github_app.rs
 rust/instruction_context.rs
 rust/iteration.rs
 rust/json.rs
-rust/legacy_compat.rs
 rust/legacy_config.rs
 rust/lib.rs
 rust/lifecycle.rs

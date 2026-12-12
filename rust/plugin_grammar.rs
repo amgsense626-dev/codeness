@@ -455,7 +455,7 @@ pub mod plugin_verb {
                 .with_default("user"),
                 Flag::long_only(
                     "keep-data",
-                    "Preserve the plugin's persistent data directory (~/.doge/plugins/data/{id}/)",
+                    "Preserve the plugin's persistent data directory (~/.codeness/plugins/data/{id}/)",
                 ),
             ],
             children: &[],

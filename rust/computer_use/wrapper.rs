@@ -1209,7 +1209,7 @@ pub const DENIED_APPS_SETTINGS_KEY: &str = "deniedApps";
 
 /// `getUserDeniedBundleIds` (`src/utils/computerUse/wrapper.tsx:64-65`).
 ///
-/// Reads the **user** settings chain only — `~/.doge/settings.json`, then
+/// Reads the **user** settings chain only — `~/.codeness/settings.json`, then
 /// `~/.codeness/config.json`, then `~/.codeness/settings.json`, later winning
 /// ([`crate::config::SettingsPaths::read_user_setting`]) — deliberately not
 /// the project / local / policy / `--settings` layers: this is the *user's*
