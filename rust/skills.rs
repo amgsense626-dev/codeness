@@ -977,6 +977,9 @@ impl SkillDocument {
     /// tool list is metadata for the integration permission layer, never an
     /// implicit permission grant.
     pub fn invoke(&self, arguments: &str) -> Result<SkillInvocation> {
+        if skills_disabled() {
+            bail!("Skills are disabled by --disable-slash-commands");
+        }
         if !self.metadata.user_invocable {
             bail!("skill {} is not user-invocable", self.metadata.name);
         }
@@ -1887,7 +1890,7 @@ pub struct SkillPanelGroup {
     /// The roots the group's rows were discovered from, in precedence order.
     /// Legacy's subtitle names one canonical path per source
     /// (`getSkillsPath`, `loadSkillsDir.ts:78-94` — which hard-codes the legacy
-    /// fork's literal `.codeness/…`); this panel reports the directories actually
+    /// fork's literal source labels); this panel reports the directories actually
     /// scanned instead, because the Rust roots include generations legacy's
     /// label function never names (`.codeness`, the config-home override) and a
     /// `commands_DEPRECATED` row's group spans both directories.
@@ -2224,13 +2227,8 @@ pub fn skill_panel_for(project: &Path, plugin_dirs: &[PathBuf]) -> String {
 /// the precedence `command_registry.rs` has always documented ("`.codeness` wins
 /// over `.claude`", `rust/command_registry.rs:750`).
 ///
-/// `.codeness` is deliberately **not** here. `getSkillsPath('projectSettings')`
-/// does return the literal `.codeness/skills` (`src/skills/loadSkillsDir.ts:88`),
-/// but that function feeds only the `/skills` menu label
-/// (`src/components/skills/SkillsMenu.tsx:43`) and the file watcher
-/// (`src/utils/skills/skillChangeDetector.ts:198`); the loader itself never
-/// reads a project-level `.codeness/`. A root that no legacy loader reads is not
-/// something three Rust surfaces should disagree about — see `skill_roots_for`.
+/// Former-brand project roots are not probed. All three Rust discovery
+/// surfaces share this list — see `skill_roots_for`.
 const PROJECT_CONFIG_DIRS: [&str; 2] = [".codeness", ".claude"];
 
 /// Directory names probed under the filesystem home, **in addition to** the
@@ -2262,7 +2260,7 @@ pub struct SkillRootContext<'a> {
     pub project: Option<&'a Path>,
     /// `CODENESS_CONFIG_DIR` or `~/.codeness`: this CLI's own writable home.
     pub codeness_home: Option<&'a Path>,
-    /// `CLAUDE_CONFIG_DIR` or `~/.codeness`: legacy's `getClaudeConfigHomeDir()`,
+    /// `CLAUDE_CONFIG_DIR` or `~/.codeness`: the global config-home resolver,
     /// which is where its **one and only** user skills root points.
     pub config_home: Option<&'a Path>,
     /// The filesystem home; the project walk never reaches it.
@@ -3023,10 +3021,9 @@ fn diff_skill_tree(
 ///   same reload.
 /// * Project roots are read from [`PROJECT_CONFIG_DIRS`] (`.codeness` then
 ///   `.claude`), the two generations [`skill_roots_for`] walks.
-/// * Project `.codeness/skills` is deliberately **absent**: legacy's watcher
-///   watches it, but no legacy loader reads a project `.codeness/` (see the
-///   comment on [`PROJECT_CONFIG_DIRS`]), and a reload for a directory nothing
-///   loads is pure churn. The user-level `<config_home>/commands` slot is kept
+/// * Former-brand project roots are deliberately absent (see
+///   [`PROJECT_CONFIG_DIRS`]); reloads only watch directories the loader reads.
+///   The user-level `<config_home>/commands` slot is kept
 ///   even though this port's command walk is project-only, because legacy
 ///   watches it and a future user-command loader must not need a second
 ///   detector.
@@ -6176,6 +6173,31 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
 7. **Handoff.** Tell the user the hook is live (or needs `/hooks`/restart per the watcher caveat). Point them at `/hooks` to review, edit, or disable it later. The UI only shows "Ran N hooks" if a hook errors or is slow — silent success is invisible by design.
 "#;
+
+#[cfg(test)]
+mod disabled_skill_invocation_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_skill_document_cannot_be_invoked_when_slash_commands_are_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("existing-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let path = skill_dir.join("SKILL.md");
+        fs::write(&path, "Existing skill prompt\n").unwrap();
+        let document = load_document(&path).unwrap();
+
+        let previous = crate::commands::install_slash_runtime(crate::commands::SlashRuntime {
+            disable_slash_commands: true,
+            ..crate::commands::SlashRuntime::default()
+        });
+        let result = document.invoke("");
+        crate::commands::install_slash_runtime(previous);
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Skills are disabled by --disable-slash-commands"));
+    }
+}
 
 
 

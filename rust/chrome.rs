@@ -1229,11 +1229,9 @@ pub fn cached_chrome_extension_installed(
 /// `createWrapperScript`'s path (`setup.ts:308-314`) for this Windows-only
 /// build: `join(getClaudeConfigHomeDir(), 'chrome', 'chrome-native-host.bat')`.
 ///
-/// The caller supplies the configuration home. Legacy's
-/// `getClaudeConfigHomeDir()` is `$CLAUDE_CONFIG_DIR ?? ~/.codeness`; this CLI's
-/// writable home is `$CODENESS_CONFIG_DIR ?? ~/.codeness` and it treats `~/.codeness`
-/// as read-only reference state (`commands.rs::legacy_config_dir`), so the live caller passes
-/// the Rust home. The manifest points at whatever path is generated, so
+/// The caller supplies this CLI's writable configuration home,
+/// `$CODENESS_CONFIG_DIR ?? ~/.codeness`. No former-brand home is adopted.
+/// The manifest points at whatever path is generated, so
 /// Chrome's lookup is unaffected by the choice.
 pub fn chrome_wrapper_path(config_home: &Path) -> PathBuf {
     config_home.join("chrome").join("chrome-native-host.bat")

@@ -14,7 +14,7 @@
 //! `{BASE_API_URL}/api/claude_code/user_settings`; the GET envelope is
 //! `{userId, version, lastModified, checksum, content:{entries}}`, a 404 means
 //! "no settings yet", and the PUT body is `{entries}`. Entry keys are opaque
-//! legacy strings (`~/.codeness/settings.json`, `~/.codeness/CLAUDE.md`,
+//! Codeness strings (`~/.codeness/settings.json`, `~/.codeness/CLAUDE.md`,
 //! `projects/{id}/...`) and are preserved verbatim even though this port reads
 //! and writes the Rust-native paths.
 //!
@@ -577,18 +577,24 @@ pub struct ApplyReport {
     pub settings_written: bool,
     pub memory_written: bool,
     pub written: Vec<PathBuf>,
+    /// Errors from attempted writes. Skipped or unmatched entries are not
+    /// failures, preserving the legacy no-op behavior.
+    pub write_errors: Vec<String>,
 }
 
 /// `writeFileForSync` (`index.ts:461-478`): create parents, write UTF-8, and
 /// report failure instead of propagating it.
-fn write_file_for_sync(path: &Path, content: &str) -> bool {
+fn write_file_for_sync(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
-        && std::fs::create_dir_all(parent).is_err()
     {
-        return false;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(path, content.as_bytes()).is_ok()
+    // A remote entry is a whole-file payload, not a patch: preserve its exact
+    // bytes while serializing the atomic replacement with settings editors.
+    crate::config::write_text_atomically_under_resolved_document_lock(path, content.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn exceeds_size_limit(content: &str) -> bool {
@@ -609,14 +615,17 @@ pub fn apply_remote_entries(
         if content.is_empty() || exceeds_size_limit(content) {
             return;
         }
-        if write_file_for_sync(path, content) {
-            report.applied_count += 1;
-            report.written.push(path.to_path_buf());
-            if is_memory {
-                report.memory_written = true;
-            } else {
-                report.settings_written = true;
+        match write_file_for_sync(path, content) {
+            Ok(()) => {
+                report.applied_count += 1;
+                report.written.push(path.to_path_buf());
+                if is_memory {
+                    report.memory_written = true;
+                } else {
+                    report.settings_written = true;
+                }
             }
+            Err(error) => report.write_errors.push(error),
         }
     };
 
@@ -704,9 +713,11 @@ pub enum DownloadOutcome {
         error: String,
     },
     Empty,
-    /// The fetch succeeded with a non-empty entry map and the apply ran. Legacy
-    /// returns `true` from this arm even when no key matched (`index.ts:191-193`).
+    /// The fetch succeeded and all attempted writes succeeded. Legacy returns
+    /// `true` even when no key matched (`index.ts:191-193`).
     Applied(ApplyReport),
+    /// At least one eligible entry was attempted but its file write failed.
+    ApplyFailed(ApplyReport),
 }
 
 impl DownloadOutcome {
@@ -737,7 +748,11 @@ pub fn download_with(
         FetchResult::Empty => DownloadOutcome::Empty,
         FetchResult::Data(data) => {
             let report = apply_remote_entries(paths, &data.entries, project_id);
-            DownloadOutcome::Applied(report)
+            if report.write_errors.is_empty() {
+                DownloadOutcome::Applied(report)
+            } else {
+                DownloadOutcome::ApplyFailed(report)
+            }
         }
     }
 }
@@ -987,6 +1002,10 @@ pub fn normalize_git_remote_url(url: &str) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "../tests/settings_sync_regressions.rs"]
+mod tests;
 
 
 

@@ -276,6 +276,14 @@ fn http_get(
     }
     let response = request.send().map_err(|error| error.to_string())?;
     let status = response.status().as_u16();
+    // Only 200 is consumed by the download caller. Preserve every other
+    // status before an unused error body can fail, stall or grow unbounded.
+    if status != 200 {
+        return Ok(HttpOutcome {
+            status,
+            bytes: Vec::new(),
+        });
+    }
     let bytes = response
         .bytes()
         .map_err(|error| error.to_string())?
@@ -300,6 +308,13 @@ fn http_post(
     }
     let response = request.send().map_err(|error| error.to_string())?;
     let status = response.status().as_u16();
+    // Only these upload responses contain metadata the caller consumes.
+    if status != 200 && status != 201 {
+        return Ok(HttpOutcome {
+            status,
+            bytes: Vec::new(),
+        });
+    }
     let bytes = response
         .bytes()
         .map_err(|error| error.to_string())?
@@ -975,6 +990,10 @@ pub fn download_failure_warning(results: &[DownloadResult]) -> Option<String> {
         )
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/files_api_status_regressions.rs"]
+mod status_regressions;
 
 
 

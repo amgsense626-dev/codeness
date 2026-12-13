@@ -788,6 +788,126 @@ fn env_truthy(value: Option<&str>) -> bool {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUTO_DIR: &str = r#"E:\agent\tmp\r153-laneE\probe-auto\"#;
+    const TEAM_DIR: &str = r#"E:\agent\tmp\r153-laneE\probe-auto\team\"#;
+    const UNUSUAL_AUTO_DIR: &str =
+        r#"E:\agent\tmp\r153-laneE\probe weird dir (v2) — mémoire 记忆\"#;
+    const UNUSUAL_TEAM_DIR: &str =
+        r#"E:\agent\tmp\r153-laneE\probe weird dir (v2) — mémoire 记忆\team\"#;
+    const EXTRA_ONE: &str = "Extra guideline one: always cite the file you edited.";
+    const EXTRA_TWO: &str = "Extra guideline two: when unsure, ask.";
+
+    fn render(
+        auto_dir: &str,
+        team_dir: &str,
+        extra_guidelines: &[&str],
+        skip_index: bool,
+    ) -> String {
+        let extra_guidelines = extra_guidelines
+            .iter()
+            .map(|guideline| (*guideline).to_owned())
+            .collect::<Vec<_>>();
+        build_combined_memory_prompt(auto_dir, team_dir, &extra_guidelines, skip_index)
+    }
+
+    #[test]
+    fn team_memory_golden_fixtures_match_byte_for_byte() {
+        let marker_auto_dir = r#"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\"#;
+        let marker_team_dir = r#"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\team\"#;
+        let cases = [
+            (
+                "default",
+                AUTO_DIR,
+                TEAM_DIR,
+                &[][..],
+                false,
+                &include_bytes!("prompts/team_memory_prompt_default.txt")[..],
+            ),
+            (
+                "extra_guidelines",
+                AUTO_DIR,
+                TEAM_DIR,
+                &[EXTRA_ONE, EXTRA_TWO][..],
+                false,
+                &include_bytes!("prompts/team_memory_prompt_extra_guidelines.txt")[..],
+            ),
+            (
+                "marker_directory",
+                marker_auto_dir,
+                marker_team_dir,
+                &[][..],
+                false,
+                &include_bytes!("prompts/team_memory_prompt_marker_directory.txt")[..],
+            ),
+            (
+                "skip_index",
+                AUTO_DIR,
+                TEAM_DIR,
+                &[][..],
+                true,
+                &include_bytes!("prompts/team_memory_prompt_skip_index.txt")[..],
+            ),
+            (
+                "unusual_directories",
+                UNUSUAL_AUTO_DIR,
+                UNUSUAL_TEAM_DIR,
+                &[][..],
+                false,
+                &include_bytes!("prompts/team_memory_prompt_unusual_directories.txt")[..],
+            ),
+        ];
+
+        for (name, auto_dir, team_dir, extra_guidelines, skip_index, golden) in cases {
+            let actual = render(auto_dir, team_dir, extra_guidelines, skip_index);
+            assert_eq!(actual.as_bytes(), golden, "{name}");
+        }
+    }
+
+    #[test]
+    fn team_memory_directory_substitution_does_not_rescan_inserted_paths() {
+        let auto_dir = format!(r#"E:\auto\{TEAM_DIRECTORY_PLACEHOLDER}\"#);
+        let team_dir = r#"E:\team\"#;
+        let line = format!("{AUTO_DIRECTORY_PLACEHOLDER}|{TEAM_DIRECTORY_PLACEHOLDER}");
+
+        assert_eq!(
+            substitute_memory_directories(&line, &auto_dir, team_dir),
+            format!("{auto_dir}|{team_dir}")
+        );
+    }
+
+    #[test]
+    fn team_memory_utf8_directories_are_preserved() {
+        let prompt = render(UNUSUAL_AUTO_DIR, UNUSUAL_TEAM_DIR, &[], false);
+
+        assert!(prompt.contains(&format!("private directory at `{UNUSUAL_AUTO_DIR}`")));
+        assert!(prompt.contains(&format!("shared team directory at `{UNUSUAL_TEAM_DIR}`")));
+    }
+
+    #[test]
+    fn team_memory_skip_index_preserves_frontmatter() {
+        let prompt = render(AUTO_DIR, TEAM_DIR, &[], true);
+
+        assert!(prompt.contains(
+            "```markdown\n---\nname: {{memory name}}\ndescription: {{one-line description — used to decide relevance in future conversations, so be specific}}\ntype: {{user, feedback, project, reference}}\n---\n\n{{memory content — for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}\n```"
+        ));
+        assert!(!prompt.contains("**Step 2**"));
+    }
+
+    #[test]
+    fn team_memory_extra_guidelines_are_appended_once() {
+        let prompt = render(AUTO_DIR, TEAM_DIR, &[EXTRA_ONE, EXTRA_TWO], false);
+
+        assert_eq!(prompt.matches(EXTRA_ONE).count(), 1);
+        assert_eq!(prompt.matches(EXTRA_TWO).count(), 1);
+        assert!(prompt.ends_with(&format!("{EXTRA_ONE}\n{EXTRA_TWO}\n")));
+        assert!(!prompt.contains(EXTRA_GUIDELINES_MARKER));
+    }
+}
+
 
 
 

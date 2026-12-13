@@ -523,11 +523,14 @@ impl FrameReader {
             ));
         };
         let body_start = header_end + CRLF.len() * 2;
-        if self.buffer.len() < body_start + length {
+        let body_end = body_start
+            .checked_add(length)
+            .ok_or_else(|| anyhow!("Content-Length value exceeds addressable frame size."))?;
+        if self.buffer.len() < body_end {
             return Ok(None);
         }
-        let body = self.buffer[body_start..body_start + length].to_vec();
-        self.buffer.drain(..body_start + length);
+        let body = self.buffer[body_start..body_end].to_vec();
+        self.buffer.drain(..body_end);
         let parsed = Json::parse(&String::from_utf8_lossy(&body))
             .context("LSP message is not valid JSON")?;
         Ok(Some(Frame::Message(parsed)))
@@ -792,8 +795,8 @@ impl Drop for LspClient {
 /// explicit `config.env` entry is spread AFTER the scrub and therefore wins.
 ///
 /// The list is duplicated from `tools/shell_tools.rs` rather than shared
-/// because that helper is private to its module; both must stay byte-identical
-/// to the TypeScript constant.
+/// because that helper is private to its module; the credential key follows
+/// the current brand while the scrub and INPUT_ duplicate policy stay intact.
 const SUBPROCESS_ENV_SCRUB_KEYS: [&str; 23] = [
     "CODENESS_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",

@@ -251,13 +251,15 @@ pub fn load_acknowledged_from_home(home: &Path) -> bool {
 /// pre-write backup outside the home it was given — the exact hazard
 /// `config.rs:7351-7357` names. Production's `home` IS the codeness home, so
 /// the file and its backups land in the same place either way.
-pub fn persist_acknowledged(home: &Path, global: &serde_json::Value) -> anyhow::Result<()> {
-    let mut updated = global.clone();
-    mark_acknowledged(&mut updated);
+pub fn persist_acknowledged(home: &Path, _global: &serde_json::Value) -> anyhow::Result<()> {
+    // The supplied UI snapshot can be stale; edit only the latest document.
     let file = home.join("config.json");
     let backups = home.join("backups");
     let defaults = crate::config::default_global_config();
-    crate::config::save_global_config_with_backup_dir(&file, &updated, &defaults, Some(&backups))
+    crate::config::update_global_config(&file, &defaults, Some(&backups), |current| {
+        mark_acknowledged(current);
+        Ok(())
+    })
 }
 
 /// The whole acknowledgement write, config read included: legacy's
@@ -269,11 +271,7 @@ pub fn persist_acknowledged(home: &Path, global: &serde_json::Value) -> anyhow::
 /// and [`CostAck::Cancelled`] acknowledge identically, which is why the caller
 /// needs no branch here.
 pub fn acknowledge_at_home(home: &Path) -> anyhow::Result<()> {
-    let file = home.join("config.json");
-    let backups = home.join("backups");
-    let defaults = crate::config::default_global_config();
-    let current = crate::config::load_global_config(&file, &defaults, &backups, 0).config;
-    persist_acknowledged(home, &current)
+    persist_acknowledged(home, &serde_json::Value::Null)
 }
 
 /// The `utils/billing.ts:10` full console-billing predicate, with the

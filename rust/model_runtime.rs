@@ -989,13 +989,11 @@ fn account_defaults(
     defaults.with_account(tier)
 }
 
-const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
-
 fn read_oauth_document(config_dir: &Path) -> Result<Value> {
     let path = config_dir.join("oauth.json");
     let contents = crate::auth::read_private_credential_file(
         &path,
-        MAX_STORED_OAUTH_BYTES,
+        crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
         "run `codeness auth login` to replace the file",
     )?;

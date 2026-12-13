@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -27,7 +28,7 @@ INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "codex.md", "g
 INSTRUCTION_TREES = {
     ".claude": {"agents", "commands", "rules", "skills"},
     ".codeness": {"agents", "commands", "rules", "skills"},
-    ".agents": {"runtime", "state"},
+    ".agents": {"runtime", "skills", "state"},
     ".github": {"instructions"},
 }
 SCOPED_INSTRUCTION_ROOTS = {".codeness", ".agents"}
@@ -37,6 +38,7 @@ EXCLUDED_DIRECTORIES = {
     ".claude-home", ".claudex-home", ".codeness-home", ".doge",
     "worktrees", ".iteration", ".lane", "results",
 }
+DOC_DIRECTORY_EXCLUSION_OVERRIDES = {"target", "dist", "build", "coverage", "results", "artifacts"}
 CLAIM_SCAN_BYTES = 1024 * 1024
 CLAIM_LIMIT = 100
 CLAIM_PATTERNS = {
@@ -68,6 +70,26 @@ def checked_path(root: Path, name: str) -> Path:
     return path
 
 
+def write_output(path: Path, text: str) -> None:
+    path = path.absolute()
+    for entry in (path, *path.parents):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError as error:
+            if entry == path:
+                continue
+            raise ValueError(f"missing output parent: {entry}") from error
+        except OSError as error:
+            raise ValueError(f"could not inspect output path: {error}") from error
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ValueError("output path must not traverse a symbolic link or reparse point")
+        if entry == path and not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"output path is not a regular file: {path}")
+        if entry != path and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"output parent is not a directory: {entry}")
+    path.write_text(text, encoding="utf-8")
+
+
 def tracked_files(root: Path, supplied: Path | None) -> set[str]:
     if supplied is not None:
         values = supplied.read_text(encoding="utf-8").splitlines()
@@ -76,8 +98,19 @@ def tracked_files(root: Path, supplied: Path | None) -> set[str]:
     return {value.replace("\\", "/") for value in values if value}
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        result[key] = value
+    return result
+
+
 def load_manifest(root: Path) -> dict[str, str]:
-    record: Any = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    record: Any = json.loads(
+        (root / MANIFEST).read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+    )
     files = record.get("files") if isinstance(record, dict) else None
     if not isinstance(record, dict) or record.get("schema_version") != 1 or not isinstance(files, dict) or not files:
         raise ValueError("invalid source manifest")
@@ -111,7 +144,7 @@ def classify(name: str) -> tuple[str, str] | None:
     if suffix == ".rs":
         return None
     if any(name.startswith(prefix) for prefix in RUST_PROMPT_ROOTS):
-        return ("runtime_prompt_asset", "embedded runtime prompt/catalog asset; excluded from prose claims")
+        return ("runtime_prompt_asset", "embedded runtime prompt/catalog asset; documentation suffixes receive prose claim review")
     if suffix in DOC_SUFFIXES:
         return ("prose_document", "human-readable documentation/instruction text")
     if suffix in TEMPLATE_SUFFIXES:
@@ -122,8 +155,13 @@ def classify(name: str) -> tuple[str, str] | None:
 def local_agent_file(name: str) -> bool:
     rel = PurePosixPath(name)
     parts = tuple(part.lower() for part in rel.parts)
+    if rel.as_posix().lower() == ".agents/state/current.json":
+        return True
     # A README/instruction basename must not admit runtime state outside these trees.
     for index, part in enumerate(parts[:-1]):
+        # The production loader also probes this direct file in each project root.
+        if part == ".codeness" and parts[index + 1:] == ("claude.md",):
+            continue
         if part in SCOPED_INSTRUCTION_ROOTS and parts[index + 1] not in INSTRUCTION_TREES[part]:
             return False
     lower = rel.name.lower()
@@ -153,17 +191,19 @@ def local_agent_files(root: Path) -> tuple[set[str], list[str]]:
                     parent = directory.name.lower()
                     if directory != root and parent in SCOPED_INSTRUCTION_ROOTS and lower not in INSTRUCTION_TREES[parent]:
                         continue
-                    # Only this exact design-doc root overrides the Cargo target exclusion.
-                    design_docs = relative.lower() == "docs/target"
-                    if (lower not in EXCLUDED_DIRECTORIES or design_docs) and not lower.startswith(("target-", "cargo-target-", ".tmp-", ".scratch-", "scratch-", ".lane-")):
+                    docs_override = (relative.lower().startswith("docs/")
+                                     and lower in DOC_DIRECTORY_EXCLUSION_OVERRIDES)
+                    if (lower not in EXCLUDED_DIRECTORIES or docs_override) and not lower.startswith(("target-", "cargo-target-", ".tmp-", ".scratch-", "scratch-", ".lane-")):
                         pending.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False) and local_agent_file(relative):
                     found.add(relative)
     return found, sorted(skipped)
 
 
-def claim_review(data: bytes, kind: str) -> dict[str, Any]:
-    if kind != "prose_document":
+def claim_review(data: bytes, kind: str, name: str = "") -> dict[str, Any]:
+    prose = kind == "prose_document" or (kind == "runtime_prompt_asset"
+                                        and PurePosixPath(name).suffix.lower() in DOC_SUFFIXES)
+    if not prose:
         return {"status": "excluded_non_prose", "candidates": []}
     candidates = []
     limit_reached = False
@@ -199,7 +239,7 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
                      "class": kind[0], "basis": kind[1], "tracked": name in tracked,
                      "publication_member": name in manifest,
                      "manifest_hash_matches": digest == manifest[name] if name in manifest else None,
-                     "agent_facing": local_agent_file(name), "claim_review": claim_review(data, kind[0])})
+                     "agent_facing": local_agent_file(name), "claim_review": claim_review(data, kind[0], name)})
     return {"schema_version": 1, "manifest_file_count": len(manifest),
             "tracked_file_count": len(tracked), "inventory_scope": scope,
             "publication_hashes_verified": scope == "publication",
@@ -209,7 +249,7 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
             "local_only_file_count": sum(not row["tracked"] for row in rows),
             "claim_classification": "heuristic draft; labels do not establish truth, correctness, or completeness",
             "discovery_evidence": "file discovery only; does not prove prompt exposure or semantic correctness",
-            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target; .codeness limited to agents/commands/rules/skills and .agents to runtime/state; no parent/user-home scan, Rust parsing, or linked-directory traversal",
+            "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target and generated-name docs subdirectories; .codeness limited to CLAUDE.md and agents/commands/rules/skills and .agents to runtime/skills/state including state/current.json; no parent/user-home scan, Rust parsing, or linked-directory traversal",
             "excluded_directory_names": sorted(EXCLUDED_DIRECTORIES), "skipped_linked_paths": skipped,
             "prose_or_template_files": rows}
 
@@ -224,8 +264,12 @@ def main() -> None:
     result = inventory(args.root, tracked_files(args.root, args.tracked_list) if args.tracked_list else None, args.scope)
     text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if args.output:
-        args.output.write_text(text, encoding="utf-8")
+        write_output(args.output, text)
     else:
+        # JSON is UTF-8 regardless of the Windows console's legacy code page.
+        # Inventory excerpts may contain text outside that code page.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         print(text, end="")
 
 

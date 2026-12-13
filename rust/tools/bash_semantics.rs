@@ -964,6 +964,8 @@ fn split_command_with_operators(command: &str) -> Vec<String> {
     let salt = placeholder_salt_for(command);
     let single_quote_ph = format!("__SINGLE_QUOTE_{salt}__");
     let double_quote_ph = format!("__DOUBLE_QUOTE_{salt}__");
+    let marked_single_quote = format!("'{single_quote_ph}");
+    let marked_double_quote = format!("\"{double_quote_ph}");
     let new_line_ph = format!("__NEW_LINE_{salt}__");
     let escaped_open_ph = format!("__ESCAPED_OPEN_PAREN_{salt}__");
     let escaped_close_ph = format!("__ESCAPED_CLOSE_PAREN_{salt}__");
@@ -974,8 +976,8 @@ fn split_command_with_operators(command: &str) -> Vec<String> {
 
     // Protect quotes, newlines and escaped parens from shell-quote's stripping.
     let prepared = joined
-        .replace('"', &format!("\"{double_quote_ph}"))
-        .replace('\'', &format!("'{single_quote_ph}"))
+        .replace('"', &marked_double_quote)
+        .replace('\'', &marked_single_quote)
         .replace('\n', &format!("\n{new_line_ph}\n"))
         .replace("\\(", &escaped_open_ph)
         .replace("\\)", &escaped_close_ph);
@@ -1022,14 +1024,7 @@ fn split_command_with_operators(command: &str) -> Vec<String> {
                     parts.push(Part::Mapped(pattern));
                 }
             }
-            ShellToken::Comment(text) => {
-                // Comments keep injected quote prefixes verbatim, so strip the
-                // injected quote char to avoid doubling it during restoration.
-                let cleaned = text
-                    .replace(&format!("\"{double_quote_ph}"), &double_quote_ph)
-                    .replace(&format!("'{single_quote_ph}"), &single_quote_ph);
-                parts.push(Part::Mapped(format!("#{cleaned}")));
-            }
+            ShellToken::Comment(text) => parts.push(Part::Mapped(format!("#{text}"))),
             ShellToken::Op(op) => parts.push(Part::Mapped(op)),
         }
     }
@@ -1043,7 +1038,9 @@ fn split_command_with_operators(command: &str) -> Vec<String> {
             Part::Word(text) | Part::Mapped(text) => Some(text),
         })
         .map(|part| {
-            part.replace(&single_quote_ph, "'")
+            part.replace(&marked_single_quote, &single_quote_ph)
+                .replace(&marked_double_quote, &double_quote_ph)
+                .replace(&single_quote_ph, "'")
                 .replace(&double_quote_ph, "\"")
                 .replace(&newline_wrapped, "\n")
                 .replace(&escaped_open_ph, "\\(")

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 const MAX_COMMAND_BYTES: u64 = 64 * 1024;
 const MAX_DIRECTORY_DEPTH: usize = 4;
 const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
+const CONTEXT_SEARCH_COMMAND: &str = "context-search";
 pub const CHANGELOG_URL: &str = "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md";
 
 const LOCAL_COMMANDS: &[CommandSpec] = &[
@@ -440,6 +441,7 @@ pub(crate) fn builtin_description(name: &str) -> String {
         }
         "release-notes" => "View release notes",
         "context" => "Visualize current context usage as a colored grid",
+        CONTEXT_SEARCH_COMMAND => "Search context from past workspace sessions",
         "diff" => "View uncommitted changes and per-turn diffs",
         "files" => "List all files currently in context",
         "output-style" => "Deprecated: use /config to change output style",
@@ -835,9 +837,16 @@ pub fn mcp_prompt_commands(source: Option<&dyn McpPromptSource>) -> Vec<Discover
 pub fn lookup(name: &str) -> Option<(&'static CommandSpec, Availability)> {
     let command =
         find_command(name, BUILTIN_COMMANDS).or_else(|| find_command(name, LOCAL_COMMANDS))?;
-    // Every registered command now has a real Rust handler: `/insights`
-    // aggregates the legacy projects tree in `rust/insights.rs`.
-    Some((command, Availability::Ready))
+    // `/context-search` is a regular command in the headless compatibility
+    // catalog, but this port does not have its handler yet. Keep its
+    // classification and explicit unavailable result instead of letting it
+    // fall through to skill dispatch.
+    let availability = if command.name == CONTEXT_SEARCH_COMMAND {
+        Availability::Unavailable("command handler is not implemented")
+    } else {
+        Availability::Ready
+    };
+    Some((command, availability))
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -2151,6 +2160,25 @@ pub fn visible_catalog_in(
 /// layers rather than represented as slash commands.
 pub fn catalog_with_plugins(project: &Path, plugin_dirs: &[PathBuf]) -> Vec<DiscoveredCommand> {
     catalog_with_plugins_in(&CommandContext::current(), project, plugin_dirs)
+}
+
+/// The slash-facing catalog for a session. `--disable-slash-commands` keeps
+/// regular built-ins in init/SDK discovery but removes prompt components such
+/// as Markdown commands, bundled skills, plugin skills and the headless-only
+/// `context-search` compatibility command, matching the empty suggestion and
+/// dynamic-dispatch surfaces.
+pub fn slash_surface_catalog_with_plugins(
+    project: &Path,
+    plugin_dirs: &[PathBuf],
+    disable_slash_commands: bool,
+) -> Vec<DiscoveredCommand> {
+    let mut commands = catalog_with_plugins(project, plugin_dirs);
+    if disable_slash_commands {
+        commands.retain(|command| {
+            command.source == "builtin" && command.name != CONTEXT_SEARCH_COMMAND
+        });
+    }
+    commands
 }
 
 /// [`catalog_with_plugins`] against an explicit runtime context.

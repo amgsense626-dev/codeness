@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import stat
@@ -16,7 +17,7 @@ STORAGE_ROOT = Path(r"E:\claudex")
 ROOT_INPUTS = frozenset({"Cargo.toml", "Cargo.lock", "build.rs", "package.json", "rust-toolchain.toml", "LICENSE"})
 PUBLISHED_SCRIPTS = frozenset({
     "scripts/archive-source.py", "scripts/disk.ps1", "scripts/export-source.py",
-    "scripts/tracked_doc_inventory.py",
+    "scripts/tracked_doc_inventory.py", "scripts/check_security_review.py",
 })
 ASSETS = frozenset(
     "rust/prompts/" + name
@@ -59,6 +60,7 @@ rust/chat_effort.rs
 rust/child_mcp.rs
 rust/chrome.rs
 rust/cli_args.rs
+rust/codeness_config.rs
 rust/collapse_read_search.rs
 rust/command_history/database.rs
 rust/command_history/export.rs
@@ -91,15 +93,16 @@ rust/computer_use/win32.rs
 rust/computer_use/wrapper.rs
 rust/concurrency_utils.rs
 rust/config.rs
+rust/config_transaction.rs
 rust/context.rs
 rust/context_analysis.rs
 rust/context_breakdown.rs
+rust/credential_document.rs
 rust/custom_api_storage.rs
 rust/deep_link.rs
 rust/deployment_limits.rs
 rust/diagnostics.rs
 rust/direct_connect.rs
-rust/codeness_config.rs
 rust/embedded_search.rs
 rust/env_guard.rs
 rust/error_log.rs
@@ -133,6 +136,7 @@ rust/instruction_context.rs
 rust/iteration.rs
 rust/json.rs
 rust/legacy_config.rs
+rust/legacy_sidecar.rs
 rust/lib.rs
 rust/lifecycle.rs
 rust/list_sessions.rs
@@ -191,6 +195,7 @@ rust/session_runner.rs
 rust/settings_sync.rs
 rust/skills.rs
 rust/slash.rs
+rust/startup_settings.rs
 rust/stats_aggregate.rs
 rust/streaming_tool_executor.rs
 rust/structured_io.rs
@@ -215,7 +220,9 @@ rust/themes/palettes.rs
 rust/themes/switcher.rs
 rust/timestamps.rs
 rust/tips.rs
+rust/tip_persistence.rs
 rust/token_budget.rs
+rust/token_count.rs
 rust/tokens.rs
 rust/tool_discovery.rs
 rust/tool_loop.rs
@@ -272,6 +279,7 @@ rust/tools/tungsten.rs
 rust/tools/web_fetch.rs
 rust/tools/web_search.rs
 rust/tools/workspace.rs
+rust/tools/worktree_safety.rs
 rust/tools/worktree_session.rs
 rust/trusted_device.rs
 rust/tty.rs
@@ -291,6 +299,7 @@ rust/tty/diff_dialog.rs
 rust/tty/doctor_dialog.rs
 rust/tty/elicitation_dialog.rs
 rust/tty/encoding.rs
+rust/tty/effort_picker.rs
 rust/tty/export_dialog.rs
 rust/tty/feedback_dialog.rs
 rust/tty/file_suggestions.rs
@@ -397,6 +406,18 @@ class ExportError(ValueError):
     pass
 
 
+def strict_json_loads(value: str | bytes):
+    """Use the reviewed archiver's shared duplicate-key-rejecting JSON loader."""
+    archive_path = Path(__file__).with_name("archive-source.py")
+    reject_links(archive_path)
+    spec = importlib.util.spec_from_file_location("source_archive_json", archive_path)
+    if spec is None or spec.loader is None:
+        raise ExportError("cannot load strict JSON parser from archive-source.py")
+    archive = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(archive)
+    return archive.strict_json_loads(value)
+
+
 def reject_links(path: Path) -> None:
     """Check the unresolved path and every ancestor, including Windows junctions."""
     for entry in (path, *path.parents):
@@ -472,7 +493,7 @@ def runtime_dependency_names(manifest: dict) -> set[str]:
 
 def source_package(text: str) -> str:
     """Retain embedded version metadata without advertising an npm launcher."""
-    package = json.loads(text)
+    package = strict_json_loads(text)
     if not isinstance(package, dict):
         raise ExportError("package.json must contain a metadata object")
     for field in ("version", "legacyVersion"):

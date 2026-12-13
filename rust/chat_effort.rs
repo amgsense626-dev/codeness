@@ -273,7 +273,8 @@ pub(super) fn explicitly_off(options: &RichOptions) -> bool {
 /// - Explicit `enabled` carries a positive budget, otherwise it is adaptive.
 /// - With no mode, `thinking_budget_tokens` is a caller-supplied budget.
 /// - `MAX_THINKING_TOKENS` is only a fallback when the caller supplied no
-///   budget at all. It is not allowed to override an explicit CLI budget.
+///   budget value. An explicit zero blocks the fallback and yields no positive
+///   budget; the environment cannot override any explicit CLI budget value.
 pub(super) fn requested_budget(
     options: &RichOptions,
     max_thinking_tokens: Option<i64>,
@@ -282,14 +283,13 @@ pub(super) fn requested_budget(
         Some("disabled" | "adaptive") => None,
         Some("enabled") => options.thinking_budget_tokens.filter(|tokens| *tokens > 0),
         Some(_) => None,
-        None => options
-            .thinking_budget_tokens
-            .filter(|tokens| *tokens > 0)
-            .or_else(|| {
-                max_thinking_tokens
-                    .filter(|tokens| *tokens > 0)
-                    .map(|tokens| tokens as u64)
-            }),
+        None => match options.thinking_budget_tokens {
+            Some(tokens) if tokens > 0 => Some(tokens),
+            Some(_) => None,
+            None => max_thinking_tokens
+                .filter(|tokens| *tokens > 0)
+                .map(|tokens| tokens as u64),
+        },
     }
 }
 
@@ -681,6 +681,124 @@ pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
         )\s*[.!]?\s*$"#
     );
     regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire_environment() -> crate::env_guard::EnvGuard {
+        crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "1"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_MODEL_CAPABILITIES", ""),
+            ("MAX_THINKING_TOKENS", ""),
+        ])
+    }
+
+    #[test]
+    fn caller_budget_precedence_matrix_includes_zero() {
+        for (caller, environment, expected) in [
+            (None, None, None),
+            (None, Some(-1), None),
+            (None, Some(0), None),
+            (None, Some(4096), Some(4096)),
+            (Some(0), None, None),
+            (Some(0), Some(-1), None),
+            (Some(0), Some(0), None),
+            (Some(0), Some(4096), None),
+            (Some(2048), None, Some(2048)),
+            (Some(2048), Some(-1), Some(2048)),
+            (Some(2048), Some(0), Some(2048)),
+            (Some(2048), Some(4096), Some(2048)),
+        ] {
+            let options = RichOptions {
+                thinking_budget_tokens: caller,
+                ..Default::default()
+            };
+            assert_eq!(
+                requested_budget(&options, environment),
+                expected,
+                "caller={caller:?}, MAX_THINKING_TOKENS={environment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_disabled_and_none_omit_the_entire_reasoning_object() {
+        let _environment = wire_environment();
+        let cases = [
+            RichOptions {
+                thinking_mode: Some("disabled".into()),
+                reasoning_effort: Some("high".into()),
+                thinking_budget_tokens: Some(2048),
+                ..Default::default()
+            },
+            RichOptions {
+                thinking_mode: Some("enabled".into()),
+                reasoning_effort: Some("none".into()),
+                thinking_budget_tokens: Some(2048),
+                ..Default::default()
+            },
+        ];
+
+        for options in cases {
+            let mut body = json!({
+                "model": "gpt-5.4",
+                "input": [],
+                "reasoning": {"effort": "high", "summary": "auto", "extra": "stale"}
+            });
+            apply_standard(
+                ProviderKind::OpenAiResponses,
+                Some("api.openai.com"),
+                "gpt-5.4",
+                &mut body,
+                &options,
+            )
+            .unwrap();
+            assert_eq!(
+                body,
+                json!({"model": "gpt-5.4", "input": []}),
+                "thinking_mode={:?}, reasoning_effort={:?}",
+                options.thinking_mode,
+                options.reasoning_effort
+            );
+        }
+    }
+
+    #[test]
+    fn responses_named_levels_emit_the_exact_reasoning_object() {
+        let _environment = wire_environment();
+        for level in ["low", "medium", "high", "xhigh"] {
+            let options = RichOptions {
+                thinking_mode: Some("adaptive".into()),
+                reasoning_effort: Some(level.into()),
+                ..Default::default()
+            };
+            let mut body = json!({
+                "model": "gpt-5.4",
+                "input": [],
+                "reasoning": {"effort": "none", "extra": "stale"}
+            });
+            apply_standard(
+                ProviderKind::OpenAiResponses,
+                Some("api.openai.com"),
+                "gpt-5.4",
+                &mut body,
+                &options,
+            )
+            .unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "model": "gpt-5.4",
+                    "input": [],
+                    "reasoning": {"effort": level, "summary": "auto"}
+                }),
+                "level={level}"
+            );
+        }
+    }
 }
 
 

@@ -16,6 +16,9 @@ pub(crate) mod default_colors;
 pub mod palettes;
 pub mod switcher;
 
+#[cfg(test)]
+mod tests;
+
 
           
 

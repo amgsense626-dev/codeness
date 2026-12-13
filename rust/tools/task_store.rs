@@ -276,10 +276,10 @@ enum ToolUpdateDecision {
 /// as held. Neither implementation can corrupt the other, but neither can
 /// proceed either, so a shared directory is a deadlock, not a race.
 ///
-/// It is latent because the homes are disjoint by design: the legacy fork uses
-/// `~/.codeness` and the Rust CLI uses `~/.codeness` (`CLAUDE.md`, and
-/// `LEGACY_CONFIG_DIR_ENV` in `session.rs`). Pointing `CLAUDE_CONFIG_DIR` at a
-/// directory the other implementation has used is the only way to reach it.
+/// A directory populated by another implementation can still contain its lock
+/// format, including under the shared default `~/.codeness` spelling or an
+/// explicit `CLAUDE_CONFIG_DIR` override. Refuse incompatible lock directories
+/// rather than deleting a lock another process may be holding.
 struct FileLock {
     // File's own Drop is the cleanup. DELETE_ON_CLOSE also applies when writing
     // the payload fails, without a close-then-unlink successor deletion window.
@@ -300,6 +300,24 @@ fn create_task_lock_file(path: &Path) -> std::io::Result<fs::File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(path)
+}
+
+fn reserve_task_for_reset(path: &Path) -> Result<(FileLock, fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let lock = FileLock::acquire(path.with_extension("json.lock"))?;
+    let file = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        bail!("expected a writable regular task file");
+    }
+    Ok((lock, file))
 }
 
 fn task_lock_contention_error(error: &anyhow::Error) -> bool {
@@ -417,6 +435,12 @@ pub struct TaskStore {
     list_id: String,
 }
 
+enum DependencyChange {
+    Missing,
+    Unchanged,
+    Changed,
+}
+
 impl TaskStore {
     pub fn new(home: impl Into<PathBuf>, list_id: impl Into<String>) -> Self {
         Self {
@@ -469,11 +493,19 @@ impl TaskStore {
             .with_context(|| format!("could not create task directory {}", dir.display()))
     }
 
-    fn read_high_water_mark(&self) -> u64 {
-        let Ok(content) = fs::read_to_string(self.high_water_mark_path()) else {
-            return 0;
+    fn read_high_water_mark(&self) -> Result<u64> {
+        let path = self.high_water_mark_path();
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
         };
-        content.trim().parse::<u64>().unwrap_or(0)
+        content
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("invalid task high water mark in {}", path.display()))
     }
 
     fn write_high_water_mark(&self, value: u64) -> Result<()> {
@@ -486,13 +518,11 @@ impl TaskStore {
     }
 
     /// `findHighestTaskIdFromFiles` — the largest numeric task file name.
-    fn highest_task_id_from_files(&self) -> u64 {
-        let Ok(entries) = fs::read_dir(self.tasks_dir()) else {
-            return 0;
-        };
+    fn highest_task_id_from_files(&self) -> Result<u64> {
+        let entries = fs::read_dir(self.tasks_dir()).context("could not read task directory")?;
         let mut highest = 0u64;
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in entries {
+            let path = entry.context("could not read task directory entry")?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
@@ -503,13 +533,14 @@ impl TaskStore {
                 highest = highest.max(id);
             }
         }
-        highest
+        Ok(highest)
     }
 
     /// `findHighestTaskId` — files and the high water mark.
-    fn highest_task_id(&self) -> u64 {
-        self.highest_task_id_from_files()
-            .max(self.read_high_water_mark())
+    fn highest_task_id(&self) -> Result<u64> {
+        Ok(self
+            .highest_task_id_from_files()?
+            .max(self.read_high_water_mark()?))
     }
 
     /// `createTask` — allocate the next numeric id under the list lock and write
@@ -518,7 +549,7 @@ impl TaskStore {
         self.ensure_dir()?;
         let _lock = FileLock::acquire(self.list_lock_path())?;
         let id = self
-            .highest_task_id()
+            .highest_task_id()?
             .checked_add(1)
             .context("task id space exhausted at u64::MAX; reset the task list")?
             .to_string();
@@ -622,61 +653,86 @@ impl TaskStore {
     pub fn delete(&self, task_id: &str) -> Result<bool> {
         self.ensure_dir()?;
         let _list_lock = FileLock::acquire(self.list_lock_path())?;
-        
-                                         
-        {
-            let _task_lock =
-                FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
-            if let Ok(numeric) = task_id.parse::<u64>() {
-                if numeric > self.read_high_water_mark() {
+        let removed = {
+            let path = self.task_path(task_id);
+            let _task_lock = FileLock::acquire(path.with_extension("json.lock"))?;
+            if path.try_exists()? {
+                if let Ok(numeric) = task_id.parse::<u64>()
+                    && numeric > self.read_high_water_mark()?
+                {
                     self.write_high_water_mark(numeric)?;
                 }
+                fs::remove_file(path).context("could not delete the task file")?;
+                true
+            } else {
+                false
             }
-            match fs::remove_file(self.task_path(task_id)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error).context("could not delete the task file"),
+        };
+        let mut repaired = false;
+        let entries = fs::read_dir(self.tasks_dir()).context("could not read task directory")?;
+        for entry in entries {
+            let path = entry.context("could not read task directory entry")?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
             }
-        }
-        for (id, _) in self.list() {
-            
-                                              
-            self.mutate_task(&id, |current| {
-                let mut next = current.clone();
-                next.blocks.retain(|candidate| candidate != task_id);
-                next.blocked_by.retain(|candidate| candidate != task_id);
-                let changed =
-                    next.blocks != current.blocks || next.blocked_by != current.blocked_by;
-                Ok((changed.then_some(next), ()))
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if sanitize_path_component(id) != id {
+                continue;
+            }
+            let _task_lock = FileLock::acquire(path.with_extension("json.lock"))?;
+            let (_, mut current) = self.get(id).with_context(|| {
+                format!(
+                    "could not read {} while removing references to task #{task_id}",
+                    path.display()
+                )
             })?;
+            let counts = (current.blocks.len(), current.blocked_by.len());
+            current.blocks.retain(|candidate| candidate != task_id);
+            current.blocked_by.retain(|candidate| candidate != task_id);
+            if counts != (current.blocks.len(), current.blocked_by.len()) {
+                self.write_task(id, &current)?;
+                repaired = true;
+            }
         }
-        Ok(true)
+        // Re-entering deletion is also the repair operation for stale graph
+        // references left behind by a prior partial cleanup. Report success if
+        // this call removed the node or repaired at least one surviving edge.
+        Ok(removed || repaired)
     }
 
     /// `blockTask` — record `from blocks to` on both sides. `false` when either
     /// task is missing.
+    #[allow(dead_code)]
     pub fn block(&self, from: &str, to: &str) -> Result<bool> {
+        Ok(!matches!(
+            self.block_detailed(from, to)?,
+            DependencyChange::Missing
+        ))
+    }
+
+    fn block_detailed(&self, from: &str, to: &str) -> Result<DependencyChange> {
         if self.get(from).is_none() || self.get(to).is_none() {
-            return Ok(false);
+            return Ok(DependencyChange::Missing);
         }
-        
-                                   
         self.ensure_dir()?;
         // Graph mutations serialize with deletion/reset. The order is always
         // list -> at most one task; no path holding a task lock takes the list.
         let _list_lock = FileLock::acquire(self.list_lock_path())?;
         if self.get(from).is_none() || self.get(to).is_none() {
-            return Ok(false);
+            return Ok(DependencyChange::Missing);
         }
         // Merge each addition under the same sidecar lock update() uses; a
         // replacement vector built before locking can discard another edge.
         // Hold only one task lock at a time, preserving the existing lock
         // ordering and allowing reciprocal edges and self-edges without a
         // nested acquisition. As before, the two writes are not a transaction.
+        let mut change = DependencyChange::Unchanged;
         for (task_id, other_id, outgoing) in [(from, to, true), (to, from, false)] {
             let _lock = FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
             let Some((_, mut task)) = self.get(task_id) else {
-                return Ok(false);
+                return Ok(DependencyChange::Missing);
             };
             let edges = if outgoing {
                 &mut task.blocks
@@ -686,9 +742,10 @@ impl TaskStore {
             if !edges.iter().any(|id| id == other_id) {
                 edges.push(other_id.to_owned());
                 self.write_task(task_id, &task)?;
+                change = DependencyChange::Changed;
             }
         }
-        Ok(true)
+        Ok(change)
     }
 
     /// `listTasks` — every readable task file, in directory order. Legacy does
@@ -720,20 +777,28 @@ impl TaskStore {
     pub fn reset(&self) -> Result<()> {
         self.ensure_dir()?;
         let _lock = FileLock::acquire(self.list_lock_path())?;
-        let current_highest = self.highest_task_id_from_files();
-        if current_highest > self.read_high_water_mark() {
-            self.write_high_water_mark(current_highest)?;
-        }
-        let Ok(entries) = fs::read_dir(self.tasks_dir()) else {
-            return Ok(());
-        };
-        for entry in entries.flatten() {
+        let entries = fs::read_dir(self.tasks_dir()).context("could not read task directory")?;
+        let mut pending = Vec::new();
+        for entry in entries {
+            let entry = entry.context("could not read task directory entry")?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".json") && !name.starts_with('.') {
-                // A writer already holding this sidecar must finish before
-                // reset removes its file, or its atomic commit resurrects it.
-                let _task_lock = FileLock::acquire(entry.path().with_extension("json.lock"))?;
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                let reservation = reserve_task_for_reset(&path)
+                    .with_context(|| format!("could not reset task file {name}"))?;
+                pending.push((path, reservation));
+            }
+        }
+        let current_highest = self.highest_task_id_from_files()?;
+        if current_highest > self.read_high_water_mark()? {
+            self.write_high_water_mark(current_highest)?;
+        }
+        for (path, _) in &pending {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error)
+                    .with_context(|| format!("could not reset task file {}", path.display()));
             }
         }
         Ok(())
@@ -1499,11 +1564,9 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         ],
     )?;
     let task_id = required_str(map, "taskId")?;
-    if store.get(&task_id).is_none() {
-        return Ok("Task not found".to_owned());
-    }
-
     // `status: "deleted"` is a legacy pseudo-status meaning "remove the task".
+    // Dispatch before the existence check so a retry can repair graph edges
+    // after the target file was removed by an earlier partially failed delete.
     if let Some(status) = map.get("status").and_then(Value::as_str) {
         if status == "deleted" {
             return match store.delete(&task_id) {
@@ -1512,6 +1575,9 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
                 Err(error) => Err(error),
             };
         }
+    }
+    if store.get(&task_id).is_none() {
+        return Ok("Task not found".to_owned());
     }
 
     // Parse `status` first: legacy's auto-claim branch tests the *requested*
@@ -1528,9 +1594,29 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
 
     
                                          
+    // Validate every relationship input before the ordinary patch commits.
+    // This prevents malformed input from partially applying the subject or
+    // other fields; the subsequent cross-task graph writes are still separate
+    // operations and are not made transactional by this validation.
+    let add_blocks = map
+        .get("addBlocks")
+        .map(|value| string_array(value, "addBlocks"))
+        .transpose()?
+        .unwrap_or_default();
+    let add_blocked_by = map
+        .get("addBlockedBy")
+        .map(|value| string_array(value, "addBlockedBy"))
+        .transpose()?
+        .unwrap_or_default();
+
     let mut approved_completion: Option<TaskData> = None;
     let mut hook_rechecks = 0u8;
     let committed = loop {
+        for related_id in add_blocks.iter().chain(&add_blocked_by) {
+            if store.get(related_id).is_none() {
+                bail!("dependency task #{related_id} is missing or unreadable");
+            }
+        }
         let decision = store.mutate_task(&task_id, |current| {
             let (patch, fields) = prepare_tool_update(map, current, requested_status, context)?;
             if requested_status == Some(TaskStatus::Completed)
@@ -1592,32 +1678,36 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         write_task_assignment(store, &existing, &task_id, &patch, context)?;
     }
 
-    let mut added_blocks = false;
-    if let Some(add_blocks) = map.get("addBlocks") {
-        let ids = string_array(add_blocks, "addBlocks")?;
-        for block_id in ids {
-            if existing.blocks.iter().any(|id| *id == block_id) {
-                continue;
-            }
-            store.block(&task_id, &block_id)?;
-            added_blocks = true;
-        }
-        if added_blocks {
-            updated_fields.push("blocks");
-        }
-    }
-    if let Some(add_blocked_by) = map.get("addBlockedBy") {
-        let ids = string_array(add_blocked_by, "addBlockedBy")?;
+    let mut confirmed = Vec::new();
+    for (field, ids, outgoing) in [
+        ("blocks", add_blocks, true),
+        ("blockedBy", add_blocked_by, false),
+    ] {
         let mut added = false;
-        for blocker_id in ids {
-            if existing.blocked_by.iter().any(|id| *id == blocker_id) {
-                continue;
+        for related_id in ids {
+            let (from, to) = if outgoing {
+                (&task_id, &related_id)
+            } else {
+                (&related_id, &task_id)
+            };
+            let edge = format!("#{from} -> #{to}");
+            let failure = || {
+                format!(
+                    "could not establish {edge}. Confirmed dependencies [{}]. Retry TaskUpdate to repair partial writes",
+                    confirmed.join(", ")
+                )
+            };
+            match store.block_detailed(from, to).with_context(failure)? {
+                DependencyChange::Missing => {
+                    bail!("{}. A task is missing or unreadable", failure())
+                }
+                DependencyChange::Unchanged => {}
+                DependencyChange::Changed => added = true,
             }
-            store.block(&blocker_id, &task_id)?;
-            added = true;
+            confirmed.push(edge);
         }
         if added {
-            updated_fields.push("blockedBy");
+            updated_fields.push(field);
         }
     }
 

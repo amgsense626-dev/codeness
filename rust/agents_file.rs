@@ -6,8 +6,8 @@
 //!
 //! Write targets: project scope is `cwd/.claude/agents` (legacy
 //! `agentFileUtils.ts:77`), user scope is the writable native home
-//! (`CLAUDE_CONFIG_DIR`-independent `.codeness` home) because this fork never
-//! writes into the read-only legacy `.codeness` home.
+//! (`CLAUDE_CONFIG_DIR`-independent `.codeness` home), not an implicitly adopted
+//! configuration tree from a previous brand.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

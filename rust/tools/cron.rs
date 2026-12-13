@@ -88,7 +88,7 @@
 //! ## Divergences, on purpose and stated once
 //!
 //! 1. **Store path.** Legacy writes `<projectRoot>/.claude/scheduled_tasks.json`
-//!    (`cronTasks.ts:74`, and every string in it says `.codeness/`, the fork's home
+//!    (`cronTasks.ts:74`, and every string in it says `.codeness/`, the configured home
 //!    name). The locked contract is that Rust writes `.codeness` and treats the
 //!    legacy tree's state as read-only, so the Rust file is
 //!    `<projectRoot>/.codeness/scheduled_tasks.json`, overridable with

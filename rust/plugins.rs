@@ -9786,7 +9786,7 @@ impl PluginDirEnv {
     /// `getPluginsDirectory` (`pluginDirectories.ts:53-63`), fallible form.
     ///
     /// `config_root` is the caller's config home (`~/.codeness` for the Rust
-    /// CLI — the legacy `~/.codeness` is never adopted automatically). A
+    /// CLI — no former-brand home is adopted automatically). A
     /// `CLAUDE_CODE_PLUGIN_CACHE_DIR` override replaces the whole path, so the
     /// cowork/`config_root` choice stops mattering while it is set, exactly as
     /// in legacy. Tilde expansion is applied because the override may arrive
@@ -13255,11 +13255,27 @@ impl OfficialMarketplaceStartupHost for ProcessOfficialMarketplaceStartupHost<'_
     }
 
     fn save_config(&mut self, config: &Value) -> Result<()> {
-        crate::config::save_global_config_with_backup_dir(
+        crate::config::update_global_config(
             &self.paths.legacy_global_config_file(),
-            config,
             &crate::config::default_global_config(),
             Some(&self.paths.backup_dir()),
+            |current| {
+                for key in [
+                    OFFICIAL_MARKETPLACE_ATTEMPTED_KEY,
+                    OFFICIAL_MARKETPLACE_INSTALLED_KEY,
+                    OFFICIAL_MARKETPLACE_FAIL_REASON_KEY,
+                    OFFICIAL_MARKETPLACE_RETRY_COUNT_KEY,
+                    OFFICIAL_MARKETPLACE_LAST_ATTEMPT_KEY,
+                    OFFICIAL_MARKETPLACE_NEXT_RETRY_KEY,
+                ] {
+                    if let Some(value) = config.get(key) {
+                        current[key] = value.clone();
+                    } else if let Some(object) = current.as_object_mut() {
+                        object.remove(key);
+                    }
+                }
+                Ok(())
+            },
         )
     }
 

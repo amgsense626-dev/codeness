@@ -15,6 +15,7 @@ jobs:
         shell: python
         run: |
           import hashlib
+          import importlib.util
           import json
           import re
           import stat
@@ -23,16 +24,15 @@ jobs:
           from pathlib import Path, PurePosixPath
 
           root = Path.cwd()
-          manifest = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))
-          if manifest.get("schema_version") != 1 or not isinstance(manifest.get("files"), dict) or not manifest["files"]:
-              raise SystemExit("invalid source manifest")
-          files = manifest["files"]
+          archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
+          archive = importlib.util.module_from_spec(archive_spec)
+          archive_spec.loader.exec_module(archive)
+          files, _ = archive.read_manifest(root)
           toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
           if toolchain != "1.100.1":
               raise SystemExit("source workflow and rust-toolchain.toml must pin Rust 1.100.1 together")
           tracked = set(filter(None, subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")))
-          if tracked != set(files) | {"SOURCE-MANIFEST.json"}:
-              raise SystemExit("tracked source files differ from the manifest")
+          archive.validate_file_set(tracked, set(files) | {"SOURCE-MANIFEST.json"}, "tracked source files differ from the manifest")
           root_inputs = {
               ".gitattributes", ".gitignore", ".github/workflows/source.yml",
               "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
@@ -48,7 +48,7 @@ jobs:
           maintenance_scripts = {
               "scripts/archive-source.py",
               "scripts/disk.ps1", "scripts/export-source.py",
-              "scripts/tracked_doc_inventory.py",
+              "scripts/tracked_doc_inventory.py", "scripts/check_security_review.py",
           }
           for name in files:
               if not isinstance(name, str):
@@ -84,7 +84,7 @@ jobs:
                   raise SystemExit(f"missing or linked source input: {name}")
               if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                   raise SystemExit(f"source hash mismatch: {name}")
-          sections = json.loads((root / "rust/prompts/source_sections.json").read_text(encoding="utf-8"))
+          sections = archive.strict_json_loads((root / "rust/prompts/source_sections.json").read_text(encoding="utf-8"))
           if not isinstance(sections, dict) or set(sections) != {"assets"} or not isinstance(sections["assets"], dict):
               raise SystemExit("published source_sections.json must contain only an assets object")
           print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
@@ -101,9 +101,15 @@ jobs:
           exporter = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(exporter)
           payload = exporter.prepare_payload(root)
-          files = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))["files"]
-          if set(payload) != set(files):
-              raise SystemExit("source exporter and reviewed manifest contain different inputs")
+          archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
+          archive = importlib.util.module_from_spec(archive_spec)
+          archive_spec.loader.exec_module(archive)
+          files, _ = archive.read_manifest(root)
+          archive.validate_file_set(set(files), set(payload), "source exporter and reviewed manifest contain different inputs")
+          if "rust/tty/effort_picker.rs" not in payload:
+              raise SystemExit("production effort picker is missing from the source payload")
+          if any(name.startswith("rust/prompts/team_memory_prompt_") for name in payload):
+              raise SystemExit("unreferenced team-memory prompt fixtures entered the source payload")
           for name, data in payload.items():
               if data != (root / name).read_bytes():
                   raise SystemExit(f"source export is not reproducible: {name}")
@@ -142,9 +148,12 @@ jobs:
       - name: Inventory tracked docs and templates
         shell: python
         run: |
+          import hashlib
+          import json
           import os
           import subprocess
           import sys
+          import tempfile
           from pathlib import Path
 
           sys.stdout.reconfigure(encoding="utf-8")
@@ -156,17 +165,76 @@ jobs:
               "--output", str(output),
           ], check=True)
           print(output.read_text(encoding="utf-8"), end="")
+          subprocess.run([sys.executable, "scripts/check_security_review.py"], check=True)
+
+          # The CLI emits UTF-8 JSON even when Python starts under a legacy
+          # Windows console encoding. Use a tiny isolated repo with guaranteed
+          # non-ASCII prose so this does not depend on today's documentation.
+          with tempfile.TemporaryDirectory(prefix="codeness-doc-utf8-") as temporary:
+              probe = Path(temporary)
+              readme = probe / "README.md"
+              payload = "能力描述: supports Unicode inventory output.\n".encode("utf-8")
+              readme.write_bytes(payload)
+              (probe / "AGENTS.md").write_text("Root agent instructions.\n", encoding="utf-8")
+              skill_paths = (
+                  ".claude/skills/review/SKILL.md",
+                  ".codeness/skills/review/SKILL.md",
+                  ".agents/skills/review/SKILL.md",
+              )
+              for name in skill_paths:
+                  skill = probe / name
+                  skill.parent.mkdir(parents=True, exist_ok=True)
+                  skill.write_text("A local review skill.\n", encoding="utf-8")
+              state = probe / ".agents/state/current.json"
+              state.parent.mkdir(parents=True, exist_ok=True)
+              state.write_text('{"status":"must verify"}\n', encoding="utf-8")
+              result_doc = probe / "docs/results/claims.md"
+              result_doc.parent.mkdir(parents=True, exist_ok=True)
+              result_doc.write_text("The probe must verify this claim.\n", encoding="utf-8")
+              runtime_prompt = probe / "rust/prompts/security_review.md"
+              runtime_prompt.parent.mkdir(parents=True, exist_ok=True)
+              runtime_prompt.write_text("Always run the security probe.\n", encoding="utf-8")
+              (probe / "SOURCE-MANIFEST.json").write_text(json.dumps({
+                  "schema_version": 1,
+                  "files": {"README.md": hashlib.sha256(payload).hexdigest()},
+              }), encoding="utf-8")
+              tracked = probe / "tracked.txt"
+              tracked.write_text("README.md\n", encoding="utf-8")
+              env = os.environ.copy()
+              env["PYTHONIOENCODING"] = "cp1252"
+              result = subprocess.run([
+                  sys.executable, "scripts/tracked_doc_inventory.py",
+                  "--root", str(probe), "--tracked-list", str(tracked),
+                  "--scope", "working-tree",
+              ], capture_output=True, env=env, check=True)
+              rendered = result.stdout.decode("utf-8")
+              inventory = json.loads(rendered)
+              rows = {row["path"]: row for row in inventory["prose_or_template_files"]}
+              found = set(rows)
+              expected = {
+                  "README.md", "AGENTS.md", *skill_paths,
+                  ".agents/state/current.json", "docs/results/claims.md",
+                  "rust/prompts/security_review.md",
+              }
+              if "能力描述" not in rendered or not expected <= found:
+                  raise SystemExit(f"doc inventory UTF-8/discovery probe failed: missing={sorted(expected - found)}")
+              if rows["rust/prompts/security_review.md"]["claim_review"]["status"] != "draft_requires_human_review":
+                  raise SystemExit("runtime Markdown prompt did not receive prose claim review")
+          print("Verified doc inventory UTF-8 output and agent/skill discovery")
 
       - name: Stage an isolated verified source tree
         shell: python
         run: |
           import hashlib
-          import json
+          import importlib.util
           import os
           from pathlib import Path
 
           root = Path.cwd()
-          files = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))["files"]
+          archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
+          archive = importlib.util.module_from_spec(archive_spec)
+          archive_spec.loader.exec_module(archive)
+          files, _ = archive.read_manifest(root)
           destination = Path(os.environ["RUNNER_TEMP"]) / "codeness-source"
           destination.mkdir(exist_ok=False)
           for name, digest in files.items():
@@ -178,8 +246,7 @@ jobs:
               output.write_bytes(data)
           (destination / "SOURCE-MANIFEST.json").write_bytes((root / "SOURCE-MANIFEST.json").read_bytes())
           actual = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
-          if actual != set(files) | {"SOURCE-MANIFEST.json"}:
-              raise SystemExit("isolated source tree has unexpected files")
+          archive.validate_file_set(actual, set(files) | {"SOURCE-MANIFEST.json"}, "isolated source tree has unexpected files")
           for name, digest in files.items():
               if hashlib.sha256((destination / name).read_bytes()).hexdigest() != digest:
                   raise SystemExit(f"staged source hash mismatch: {name}")
@@ -202,12 +269,16 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
         shell: python
         run: |
+          import importlib.util
           import json
           import subprocess
           from pathlib import Path
 
           root = Path.cwd()
-          package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+          archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
+          archive = importlib.util.module_from_spec(archive_spec)
+          archive_spec.loader.exec_module(archive)
+          package = archive.strict_json_loads((root / "package.json").read_text(encoding="utf-8"))
           version = package.get("legacyVersion")
           if version is None:
               version = package.get("version")
@@ -216,8 +287,16 @@ jobs:
           metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True, encoding="utf-8"))
           binary = Path(metadata["target_directory"]) / "debug/codeness.exe"
           help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-          if help_result.returncode != 0 or not help_result.stdout.strip():
-              raise SystemExit(f"source binary --help failed: {help_result.returncode}")
+          expected_help = (root / "rust/prompts/top_level_help.txt").read_text(encoding="utf-8")
+          if help_result.returncode != 0 or help_result.stdout != expected_help:
+              raise SystemExit(f"source binary --help did not exactly match its embedded asset: {help_result.returncode}")
+          print_help_result = subprocess.run([str(binary), "-p", "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          expected_print_help = (root / "rust/prompts/top_level_print_help.txt").read_text(encoding="utf-8")
+          if print_help_result.returncode != 0 or print_help_result.stdout != expected_print_help:
+              raise SystemExit(f"source binary -p --help did not exactly match its embedded asset: {print_help_result.returncode}")
+          help_all_result = subprocess.run([str(binary), "--help-all"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          if help_all_result.returncode != 0 or "--effort" not in help_all_result.stdout:
+              raise SystemExit(f"source binary --help-all omitted Rust extension options: {help_all_result.returncode}")
           result = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
           expected = f"{version} (CodeNess Legacy)"
           if result.returncode != 0 or result.stdout.rstrip("\r\n") != expected:

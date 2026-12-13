@@ -2934,16 +2934,12 @@ const API_KEY_SOURCES: [&str; 4] = ["CODENESS_API_KEY", "apiKeyHelper", "/login 
 /// `FastModeStateSchema` (`coreSchemas.ts:1883-1889`).
 const FAST_MODE_STATES: [&str; 3] = ["off", "cooldown", "on"];
 
-/// Legacy's headless surface places the five skill commands before its
-/// non-skill builtin commands. `context-search` sits immediately after `batch`;
-/// additional environment-discovered skills remain in the `skills` array.
-pub const HEADLESS_BUNDLED_SKILLS: [&str; 5] = [
-    "update-config",
-    "debug",
-    "simplify",
-    "batch",
-    "context-search",
-];
+/// Legacy's headless surface places the four skill commands before its
+/// non-skill commands. `context-search` is a regular slash command immediately
+/// after `batch`; additional environment-discovered skills remain in `skills`.
+pub const HEADLESS_BUNDLED_SKILLS: [&str; 4] = ["update-config", "debug", "simplify", "batch"];
+
+pub const HEADLESS_CONTEXT_SEARCH_COMMAND: &str = "context-search";
 
 pub const HEADLESS_BUILTIN_COMMANDS: [&str; 10] = [
     "compact",
@@ -2962,23 +2958,46 @@ pub const HEADLESS_BUILTIN_COMMANDS: [&str; 10] = [
 /// Skill roots deliberately come from `skills::skill_roots`, not from a
 /// fixture-specific list, so a fixture HOME cannot manufacture omissions.
 pub fn system_init_discovery(project: &Path) -> SystemInitDiscovery {
-    let skills = crate::skills::bundled_skills()
-        .into_iter()
-        .filter(|skill| skill.user_invocable && skill.is_enabled_now())
-        .map(|skill| skill.name.to_owned())
-        .chain(
-            crate::skills::discover(&crate::skills::skill_roots(project))
-                .into_iter()
-                .filter(|skill| {
-                    skill.metadata.user_invocable
-                        && (skill.metadata.has_user_specified_description
-                            || skill.metadata.when_to_use.is_some())
-                })
-                .map(|skill| skill.metadata.name),
-        )
-        .collect();
+    system_init_discovery_with_disabled_commands(project, crate::skills::skills_disabled())
+}
+
+/// Resolve system/init discovery with the session's explicit command setting.
+/// The caller supplies the parsed option rather than relying on process state,
+/// since init facts are collected before the slash runtime is installed.
+pub fn system_init_discovery_with_disabled_commands(
+    project: &Path,
+    disable_slash_commands: bool,
+) -> SystemInitDiscovery {
+    let skills = if disable_slash_commands {
+        Vec::new()
+    } else {
+        crate::skills::bundled_skills()
+            .into_iter()
+            .filter(|skill| skill.user_invocable && skill.is_enabled_now())
+            .map(|skill| skill.name.to_owned())
+            .chain(
+                crate::skills::discover(&crate::skills::skill_roots(project))
+                    .into_iter()
+                    .filter(|skill| {
+                        skill.metadata.user_invocable
+                            && (skill.metadata.has_user_specified_description
+                                || skill.metadata.when_to_use.is_some())
+                    })
+                    .map(|skill| skill.metadata.name),
+            )
+            .collect()
+    };
     let slash_commands = HEADLESS_BUNDLED_SKILLS
         .iter()
+        // These names are bundled skills, not regular built-in commands.
+        // Respect both --disable-slash-commands and an explicit bundled
+        // catalog; leave the independent built-in command list untouched.
+        .filter(|name| !disable_slash_commands && crate::skills::bundled_skill(**name).is_some())
+        .chain(
+            (!disable_slash_commands)
+                .then_some(&HEADLESS_CONTEXT_SEARCH_COMMAND)
+                .into_iter(),
+        )
         .chain(HEADLESS_BUILTIN_COMMANDS.iter())
         .map(|name| (*name).to_owned())
         .collect();
@@ -3289,6 +3308,131 @@ fn write_ndjson(out: &mut impl Write, value: &Value) -> Result<()> {
         .replace('\u{2029}', "\\u2029");
     writeln!(out, "{encoded}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod system_init_skill_command_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static CATALOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SlashRuntimeGuard(crate::commands::SlashRuntime);
+
+    impl SlashRuntimeGuard {
+        fn new(disabled: bool) -> Self {
+            Self(crate::commands::install_slash_runtime(
+                crate::commands::SlashRuntime {
+                    disable_slash_commands: disabled,
+                    ..crate::commands::SlashRuntime::default()
+                },
+            ))
+        }
+    }
+
+    impl Drop for SlashRuntimeGuard {
+        fn drop(&mut self) {
+            crate::commands::install_slash_runtime(self.0.clone());
+        }
+    }
+
+    struct BundledCatalogReset;
+
+    impl Drop for BundledCatalogReset {
+        fn drop(&mut self) {
+            crate::skills::install_bundled_skill_catalog(None).unwrap();
+        }
+    }
+
+    fn with_slash_commands_disabled(disabled: bool, f: impl FnOnce()) {
+        let _runtime = SlashRuntimeGuard::new(disabled);
+        f();
+    }
+
+    fn assert_builtin_commands_remain(discovery: &SystemInitDiscovery) {
+        for name in HEADLESS_BUILTIN_COMMANDS {
+            assert!(
+                discovery
+                    .slash_commands
+                    .iter()
+                    .any(|entry| entry.as_str() == name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_mode_omits_bundled_skills_but_keeps_regular_slash_commands() {
+        let _serial = CATALOG_TEST_LOCK.lock().unwrap();
+        crate::skills::install_bundled_skill_catalog(None).unwrap();
+        let _reset_catalog = BundledCatalogReset;
+        let project = tempfile::tempdir().unwrap();
+        let discovery = system_init_discovery_with_disabled_commands(project.path(), true);
+        assert!(discovery.skills.is_empty());
+        for name in HEADLESS_BUNDLED_SKILLS {
+            assert!(
+                !discovery
+                    .slash_commands
+                    .iter()
+                    .any(|entry| entry.as_str() == name),
+                "{name}"
+            );
+        }
+        assert!(
+            !discovery
+                .slash_commands
+                .iter()
+                .any(|entry| entry.as_str() == HEADLESS_CONTEXT_SEARCH_COMMAND)
+        );
+        assert_builtin_commands_remain(&discovery);
+    }
+
+    #[test]
+    fn explicit_bundled_catalog_exclusions_are_not_advertised_as_slash_commands() {
+        let _serial = CATALOG_TEST_LOCK.lock().unwrap();
+        let _reset_catalog = BundledCatalogReset;
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("bundled-skills.json");
+        std::fs::write(&catalog, "[]").unwrap();
+        crate::skills::install_bundled_skill_catalog(Some(&catalog)).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        with_slash_commands_disabled(false, || {
+            let discovery = system_init_discovery_with_disabled_commands(project.path(), false);
+            for name in HEADLESS_BUNDLED_SKILLS {
+                assert!(
+                    !discovery
+                        .slash_commands
+                        .iter()
+                        .any(|entry| entry.as_str() == name),
+                    "{name}"
+                );
+            }
+            assert!(
+                discovery
+                    .slash_commands
+                    .iter()
+                    .any(|entry| entry.as_str() == HEADLESS_CONTEXT_SEARCH_COMMAND)
+            );
+            assert_builtin_commands_remain(&discovery);
+        });
+    }
+
+    #[test]
+    fn context_search_is_a_regular_headless_command_not_a_bundled_skill() {
+        let _serial = CATALOG_TEST_LOCK.lock().unwrap();
+        crate::skills::install_bundled_skill_catalog(None).unwrap();
+        let _reset_catalog = BundledCatalogReset;
+        let project = tempfile::tempdir().unwrap();
+        let discovery = system_init_discovery_with_disabled_commands(project.path(), false);
+
+        assert!(!HEADLESS_BUNDLED_SKILLS.contains(&HEADLESS_CONTEXT_SEARCH_COMMAND));
+        assert!(
+            discovery
+                .slash_commands
+                .iter()
+                .any(|entry| entry.as_str() == HEADLESS_CONTEXT_SEARCH_COMMAND)
+        );
+    }
 }
 
 

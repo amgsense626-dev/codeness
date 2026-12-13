@@ -17,6 +17,10 @@ pub use crate::provider_types::{ApiFormat, ProviderKind};
 
 #[path = "codeness_config.rs"]
 mod codeness_config;
+pub(crate) use codeness_config::update_provider_api_key as update_codeness_provider_api_key;
+
+#[path = "config_transaction.rs"]
+mod config_transaction;
 
 /// Resolves the user's home directory for Windows.
 ///
@@ -127,7 +131,8 @@ struct ProviderProfile {
 
 /// The credential reader must not parse an arbitrarily large `oauth.json`
 /// (including a protected envelope) before it can reject it.
-const MAX_OAUTH_FILE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_OAUTH_FILE_BYTES: u64 = 64 * 1024;
+pub(crate) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -286,7 +291,10 @@ impl ProviderCatalog {
                 .map(|value| normalize_path_nfc(&value))
                 .or_else(|| home_dir().map(|home| normalize_path_nfc(&home.join(".codeness"))))?,
         };
-        codeness_config::read_stored_api_key(&root, id)
+        match self.backend {
+            ProviderCatalogBackend::Native => codeness_config::read_native_stored_api_key(&root, id),
+            ProviderCatalogBackend::Codeness => codeness_config::read_stored_api_key(&root, id),
+        }
     }
 }
 
@@ -400,10 +408,9 @@ impl<'a> SettingsResolver<'a> {
         let file = source.read()?;
         // R3: `settings.model` must come from the merged user chain, as legacy
         // reads it (`src/utils/model/model.ts:86` via `getSettings_DEPRECATED()`).
-        // The canonical file was already read here; the legacy fork's
-        // `~/.codeness/settings.json` was not, so the same key placed there was
-        // silently ignored while every OTHER settings key (e.g. `language`)
-        // already flowed from it through the chain.
+        // The canonical config document was already read here; the settings
+        // file still contributes through the user chain. An explicit alternate
+        // CLAUDE_CONFIG_DIR may supply a separate lower-precedence read source.
         //
         // The two legs are read separately, not merged into one slot, to keep the
         // precedence this lane measured (`files_for_source(User)`:
@@ -470,8 +477,8 @@ impl<'a> SettingsResolver<'a> {
         let user_model = settings_gates_allow
             .then(|| read_model(&settings_paths.user_settings_file()))
             .flatten();
-        // `~/.codeness/settings.json` — the legacy fork's user settings, lower than
-        // the native document's own `model`.
+        // Consult the alternate read source only when it is a distinct file.
+        // Both default roots now name ~/.codeness; do not read settings twice.
         let legacy_settings_model = (settings_gates_allow
             && settings_paths.legacy_user_settings_file() != settings_paths.user_settings_file())
             .then(|| read_model(&settings_paths.legacy_user_settings_file()))
@@ -541,7 +548,7 @@ impl<'a> SettingsResolver<'a> {
         // consulted: a `--settings` file must not borrow a credential from an
         // unrelated directory.
         let native_stored_key = if matches!(source, SettingsSource::DefaultDir(_)) {
-            native_id.and_then(|id| codeness_config::read_stored_api_key(&config_dir, id))
+            native_id.and_then(|id| codeness_config::read_native_stored_api_key(&config_dir, id))
         } else {
             None
         };
@@ -727,7 +734,7 @@ impl<'a> SettingsResolver<'a> {
                 )
             }
             _ => match api_format {
-                ApiFormat::Anthropic => "https://api.anthropic.com".to_owned(),
+                ApiFormat::Anthropic => DEFAULT_ANTHROPIC_BASE_URL.to_owned(),
                 ApiFormat::Openai | ApiFormat::OpenaiResponses => {
                     "https://api.openai.com".to_owned()
                 }
@@ -997,7 +1004,8 @@ impl<'a> SettingsResolver<'a> {
                 .as_ref()
                 .filter(|entry| entry.stored_key_precedes_codeness_env()),
         ) {
-            // Selected OpenAI/Gemini rows keep stored-account priority.
+            // OpenAI/Gemini rows keep their stored-account preference now that
+            // the provider environment key and generic key share one name.
             value
         } else if let Some(value) = env::var("CODENESS_API_KEY")
             .ok()
@@ -1019,6 +1027,7 @@ impl<'a> SettingsResolver<'a> {
                 .as_ref()
                 .filter(|entry| !entry.stored_key_precedes_codeness_env()),
         ) {
+            // Other rows retain the generic/family-environment-first fallback.
             value
         } else if api_format == ApiFormat::Anthropic && provider.is_none() {
             // -----------------------------------------------------------------
@@ -1091,37 +1100,7 @@ impl<'a> SettingsResolver<'a> {
                 helper_bearer = Some(value.clone());
                 value
             } else {
-                let value = env::var("CLAUDE_CODE_OAUTH_TOKEN")
-                    .ok()
-                    .or_else(|| env::var("ANTHROPIC_AUTH_TOKEN").ok())
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| {
-                        // The Rust home `auth.rs` writes `oauth.json` into
-                        // (`auth::config_dir()`: `$CODENESS_CONFIG_DIR`, else
-                        // `~/.codeness`) — NOT `config_dir`, which for a
-                        // `--settings` file is that file's PARENT and for an
-                        // inline document is the cwd. A token record is not
-                        // part of the settings document: legacy keeps OAuth in
-                        // `getClaudeConfigHomeDir()` (`src/utils/auth.ts:1327`)
-                        // and no flag relocates it, so a document dropped in an
-                        // arbitrary directory must not decide which account's
-                        // bearer token the request carries. A Rust-native
-                        // record wins; an existing Claude Code sign-in at
-                        // `$CLAUDE_CONFIG_DIR` / `~/.claude` is reused only
-                        // when there is none.
-                        crate::auth::config_dir().ok().and_then(|dir| {
-                            read_oauth_file(&dir)
-                                .ok()
-                                .filter(|oauth| !oauth_expired(oauth.expires_at))
-                                .and_then(|oauth| oauth.access_token)
-                                .filter(|value| !value.trim().is_empty())
-                                .or_else(|| {
-                                    upstream_oauth_base_url_is_allowed(&base_url)
-                                        .then(|| crate::auth::upstream_oauth_token(&dir))
-                                        .flatten()
-                                })
-                        })
-                    })
+                let value = anthropic_oauth_credential(&base_url, || crate::auth::config_dir().ok())
                     .context(
                         "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
                     )
@@ -1288,11 +1267,9 @@ impl<'a> SettingsResolver<'a> {
         source: &SettingsSource,
         file: &SettingsFile,
     ) -> Result<Option<codeness_config::Providers>> {
-        let result = self
-            .codeness_root(source, file)?
+        self.codeness_root(source, file)?
             .map(|root| codeness_config::read_all(&root))
-            .transpose()?;
-        Ok(result)
+            .transpose()
     }
 
     fn codeness_root(&self, source: &SettingsSource, file: &SettingsFile) -> Result<Option<PathBuf>> {
@@ -1448,7 +1425,7 @@ impl<'a> SettingsResolver<'a> {
                     .is_some_and(|key| !key.trim().is_empty())
                     || stored_key_root
                         .as_deref()
-                        .and_then(|root| codeness_config::read_stored_api_key(root, &entry.id))
+                        .and_then(|root| codeness_config::read_native_stored_api_key(root, &entry.id))
                         .is_some(),
             });
         }
@@ -1485,18 +1462,36 @@ impl<'a> SettingsResolver<'a> {
                         bail!("cannot persist provider selection in bare mode")
                     }
                 };
-                let contents = fs::read_to_string(&path)
-                    .with_context(|| format!("could not read settings {}", path.display()))?;
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&contents).context("invalid settings JSON")?;
-                value
-                    .as_object_mut()
-                    .context("settings must be a JSON object")?
-                    .insert("current_provider_id".to_owned(), serde_json::json!(id));
-                codeness_config::write_json_atomic(&path, &value, false)
+                config_transaction::update(
+                    &path,
+                    || {
+                        config_transaction::read_object(&path)?
+                            .with_context(|| format!("settings disappeared: {}", path.display()))
+                    },
+                    |value| {
+                        let still_exists = value
+                            .get("providers")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|entries| {
+                                entries.iter().any(|entry| {
+                                    entry.get("id").and_then(serde_json::Value::as_str) == Some(id)
+                                })
+                            });
+                        if !still_exists {
+                            bail!("unknown provider id: {id}");
+                        }
+                        value["current_provider_id"] = serde_json::json!(id);
+                        Ok(())
+                    },
+                    |value| {
+                        let protected = crate::auth::protect_global_config(value)?;
+                        codeness_config::write_json_atomic(&path, &protected, false)
+                    },
+                )
             }
         }
     }
+
 }
 
 /// Reconcile a native profile's `provider` family with its `api_format` mode.
@@ -1554,7 +1549,8 @@ fn normalize_catalog_models(models: &[String]) -> Vec<String> {
 }
 
 fn codeness_api_key(provider: Option<&codeness_config::Provider>) -> Option<String> {
-    // Only the selected row. The resolver reads the canonical environment once.
+    // The resolver consults the single canonical environment key once. This
+    // helper supplies only the selected row, never another profile's key.
     provider
         .and_then(|entry| entry.api_key.clone())
         .filter(|value| !value.trim().is_empty())
@@ -1576,6 +1572,42 @@ fn read_oauth_file(config_dir: &Path) -> Result<OAuthFile> {
     })
 }
 
+#[cfg(test)]
+mod oauth_file_limit_tests {
+    use super::*;
+
+    fn json_document_with_size(size: usize) -> Vec<u8> {
+        const PREFIX: &[u8] = br#"{"padding":""#;
+        const SUFFIX: &[u8] = b"\"}";
+        assert!(size >= PREFIX.len() + SUFFIX.len());
+        let mut contents = Vec::with_capacity(size);
+        contents.extend_from_slice(PREFIX);
+        contents.resize(size - SUFFIX.len(), b'x');
+        contents.extend_from_slice(SUFFIX);
+        contents
+    }
+
+    #[test]
+    fn accepts_native_oauth_json_at_the_file_size_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oauth.json");
+        let contents = json_document_with_size(MAX_OAUTH_FILE_BYTES as usize);
+        fs::write(path, contents).unwrap();
+
+        assert!(read_oauth_file(directory.path()).is_ok());
+    }
+
+    #[test]
+    fn rejects_native_oauth_json_one_byte_over_the_file_size_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oauth.json");
+        let contents = json_document_with_size(MAX_OAUTH_FILE_BYTES as usize + 1);
+        fs::write(path, contents).unwrap();
+
+        assert!(read_oauth_file(directory.path()).is_err());
+    }
+}
+
 fn oauth_expired(expires_at: Option<u64>) -> bool {
     expires_at.is_some_and(|expires_at| {
         std::time::SystemTime::now()
@@ -1584,6 +1616,54 @@ fn oauth_expired(expires_at: Option<u64>) -> bool {
     })
 }
 
+/// Resolve the OAuth credential exactly as the Anthropic request path does.
+/// The config-home lookup stays lazy so an explicit environment token does not
+/// require a home directory. Native `oauth.json` is read without a base-URL
+/// gate; only the upstream Claude Code fallback is restricted to a first-party
+/// URL, after the native record is missing or unusable.
+pub(crate) fn anthropic_oauth_credential(
+    base_url: &str,
+    config_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<String> {
+    env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .or_else(|| env::var("ANTHROPIC_AUTH_TOKEN").ok())
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            // OAuth lives in the writable CodeNess home, not the settings
+            // document root. A native record wins regardless of base URL;
+            // Claude Code's home is the fallback, matching the request path's
+            // existing account choice.
+            let dir = config_dir()?;
+            read_oauth_file(&dir)
+                .ok()
+                .filter(|oauth| !oauth_expired(oauth.expires_at))
+                .and_then(|oauth| oauth.access_token)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    upstream_oauth_base_url_is_allowed(base_url)
+                        .then(|| crate::auth::upstream_oauth_token(&dir))
+                        .flatten()
+                })
+        })
+}
+
+/// Base-URL gate for the upstream Claude Code fallback on auth surfaces that
+/// have the process environment rather than a fully resolved `Settings` value.
+/// `CODENESS_BASE_URL` keeps its resolver precedence over `ANTHROPIC_BASE_URL`;
+/// with neither set, the same first-party default applies. A present empty
+/// value remains an explicit, invalid URL and therefore cannot activate an
+/// upstream stored credential. Native `oauth.json` is checked before this gate.
+pub(crate) fn environment_stored_oauth_base_url_is_allowed() -> bool {
+    let base_url = env::var("CODENESS_BASE_URL")
+        .ok()
+        .or_else(|| env::var("ANTHROPIC_BASE_URL").ok())
+        .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned());
+    upstream_oauth_base_url_is_allowed(&base_url)
+}
+
+/// Whether an upstream Claude Code credential may be reused for `base_url`.
+/// This predicate does not apply to the native `oauth.json` record.
 pub(crate) fn upstream_oauth_base_url_is_allowed(base_url: &str) -> bool {
     reqwest::Url::parse(base_url).is_ok_and(|base| {
         base.scheme() == "https"
@@ -3032,9 +3112,9 @@ fn push(assignments: &mut Vec<EnvAssignment>, env: &BTreeMap<String, String>) {
     }
 }
 
-/// The three names `managedEnv.ts:207-209` deletes, in that order. Named so the
-/// delete loop and the restore loop cannot drift apart.
-// Preserve the explicit canonical key; never publish a stored key here.
+/// Reset persisted routing hints, but never delete the operator's canonical
+/// CODENESS_API_KEY. Host-managed and SSH filters still protect that key from
+/// settings-sourced overrides; stored provider keys are not exported here.
 const PERSISTED_PROVIDER_ENV_VARS: [&str; 2] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"];
 
 /// Rust-only OAuth destination overrides (`CLAUDE_CODE_OAUTH_TOKEN_URL`,
@@ -3070,15 +3150,15 @@ fn upsert_assignment(assignments: &mut Vec<EnvAssignment>, name: &str, value: Op
     }
 }
 
-/// The delete half of `applyPersistedCustomApiEndpointEnv` (`managedEnv.ts:207-209`).
+/// The routing-only reset derived from `applyPersistedCustomApiEndpointEnv`.
 ///
-/// Legacy deletes the three names and then re-lays them from the persisted row
+/// Legacy deletes routing/key names and then re-lays them from the persisted row
 /// (`:211-221`). This port applies the DELETE and deliberately not the re-layer, so
 /// the position in the plan is still legacy's (between the global-document assign and
 /// the trusted-source loop — `:137` -> `:138` -> `:144` in the safe stage,
 /// `:190` -> `:191` -> `:193` in the full one) and only the restore is dropped. The
 /// measured behaviour of the interleaving is encoded in
-/// `reset_persisted_provider_env`'s tests: a shell-exported name is `<deleted>`
+/// `reset_persisted_provider_env`'s tests: a shell-exported routing hint is `<deleted>`
 /// after either stage, a value from the GLOBAL document's own `env` is also deleted
 /// (that stage destroys its own first input, which is why the delete is interleaved
 /// rather than prepended), while a `userSettings` value SURVIVES because that loop
@@ -3099,22 +3179,26 @@ fn upsert_assignment(assignments: &mut Vec<EnvAssignment>, name: &str, value: Op
 /// * **It fights this port's credential isolation.** `SettingsResolver::codeness_root`
 ///   (`config.rs:647-682`) refuses the stored Codeness credential whenever a route was
 ///   chosen explicitly — and `ANTHROPIC_BASE_URL` is one of the eight names that gate
-///   it, while `CODENESS_API_KEY` is what `codeness_api_key` (`config.rs:835`) prefers on the
-///   Anthropic path. Publishing the row's values at startup closes that gate for the
+///   it. The resolver reads the selected row's key directly; publishing that key
+///   into the canonical environment at startup closes that gate for the
 ///   rest of the run and lets a stored key authenticate a route the user pointed
 ///   elsewhere. Measured:
 ///   `tests/codeness_config_fixture.rs::explicit_routes_and_settings_never_borrow_stored_
 ///   codeness_credentials` reached its own mock carrying `fake-must-not-leak` WITH the
 ///   restore, and passes without it (fixture suite 1 pass / 6 fail -> 5 pass / 2 fail).
 ///
+/// CODENESS_API_KEY is now the sole primary key name, not a disposable persisted
+/// provider placeholder. Leave shell/trusted-source assignments intact; do not
+/// restore a stored row into it. Host-managed/SSH and pre-/post-trust filters
+/// continue to decide which settings assignments are allowed.
+///
 /// So parity and the fork's isolation contract genuinely collide here, and the
 /// restore is the half that loses. The narrow divergence it buys: a child process
 /// this port spawns does not inherit the active row's base URL/key/model (a nested
 /// `codeness` re-reads the row from disk and resolves the same values, since
-/// `CLAUDE_CONFIG_DIR` is untouched). The delete — the security-relevant half, which
-/// stops an inherited provider value silently outranking a trusted settings source —
-/// is kept exactly as legacy measures. The re-layer half is deliberately NOT
-/// reproduced here; see the measured reasons above, and the wiring request in
+/// `CLAUDE_CONFIG_DIR` is untouched). Routing hints are still reset at the same
+/// point, while the explicit canonical key survives. Stored-row re-layering is
+/// deliberately NOT reproduced here; see the reasons above and the wiring request in
 /// `.loop/r51-lanes/LANE-12-env-apply.md` for whoever owns provider resolution.
 pub fn reset_persisted_provider_env(assignments: &mut Vec<EnvAssignment>) {
     for name in PERSISTED_PROVIDER_ENV_VARS {
@@ -3475,9 +3559,10 @@ impl FlagSettings {
 /// real home directory or the machine's policy directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsPaths {
-    /// `~/.codeness` (or `$CODENESS_CONFIG_DIR`) — the only writable location.
+    /// `~/.codeness` (or `$CODENESS_CONFIG_DIR`) — the writable state root.
     pub codeness_home: PathBuf,
-    /// `~/.codeness` (or `$CLAUDE_CONFIG_DIR`) — the legacy fork's home, read-only.
+    /// Alternate read root from `$CLAUDE_CONFIG_DIR`, else `~/.codeness`.
+    /// It may equal codeness_home; this field itself never grants write access.
     pub legacy_home: PathBuf,
     pub cwd: PathBuf,
     pub managed_dir: PathBuf,
@@ -3727,11 +3812,9 @@ impl SettingsPaths {
 
     /// Every file a non-policy source reads, lowest precedence first.
     ///
-    /// The legacy `~/.codeness/settings.json` is read first so an existing
-    /// fork-era configuration keeps working, then `~/.codeness/config.json` (the
-    /// pre-existing Rust provider config, which already carries user settings
-    /// such as `autoMode`), and finally `~/.codeness/settings.json`, the file this
-    /// chain writes, which therefore wins.
+    /// A distinct alternate settings file is lowest precedence. The canonical
+    /// order is config.json then settings.json, with settings winning even when
+    /// both default roots coincide. Every exact path is read at most once.
     pub fn files_for_source(&self, source: SettingSource) -> Vec<PathBuf> {
         match source {
             SettingSource::User => {
@@ -3768,9 +3851,9 @@ impl SettingsPaths {
         }
     }
 
-    /// Read one key from the merged **user** settings source: legacy
-    /// `~/.codeness/settings.json`, then `~/.codeness/config.json` (the pre-existing
-    /// Rust provider config), then `~/.codeness/settings.json`. Later files win,
+    /// Read one key from the merged **user** settings source: a distinct alternate
+    /// settings file, then canonical config.json, then canonical settings.json.
+    /// Coincident default roots contribute each file once. Later files win,
     /// so a value written through [`update_settings_for_source`] is readable on
     /// the next call without consulting the project or policy layers.
     ///
@@ -6725,21 +6808,9 @@ pub fn get_managed_settings_keys_for_logging(settings: &serde_json::Value) -> Ve
 /// here: it is specific to `settings.json`'s "write through the link, keep the
 /// link" contract, and the shared writer deliberately does not dereference.
 pub(crate) fn write_text_atomically(path: &Path, contents: &[u8]) -> Result<()> {
-    // (1) Legacy resolves one symlink level to an absolute target and writes
-    // there; a dangling link still counts, so the target is created.
-    let target = match fs::read_link(path) {
-        Ok(link) => {
-            if link.is_absolute() {
-                link
-            } else {
-                path.parent()
-                    .map(|parent| parent.join(&link))
-                    .unwrap_or(link)
-            }
-        }
-        // EINVAL (not a symlink) and ENOENT (absent) both mean "write here".
-        Err(_) => path.to_path_buf(),
-    };
+    // Follow the entire final-leaf symlink chain (including dangling links),
+    // so atomic replacement never replaces an intermediate link itself.
+    let target = config_transaction::resolve_symlink_chain(path)?;
 
     // (2) The shared writer creates the temp in the target's own directory,
     // copies the existing read-only bit onto it, fsyncs, then commits with
@@ -6751,6 +6822,18 @@ pub(crate) fn write_text_atomically(path: &Path, contents: &[u8]) -> Result<()> 
         contents,
         &crate::fs_atomic::WriteOptions::default(),
     )
+}
+
+/// Settings-sync's whole-file replacement holds the lock for the resolved
+/// target and commits to that same path. Revalidating after lock acquisition
+/// prevents a retargeted alias from being written under the old target's lock.
+pub(crate) fn write_text_atomically_under_resolved_document_lock(
+    path: &Path,
+    contents: &[u8],
+) -> Result<()> {
+    config_transaction::run_resolved_target(path, |target| {
+        crate::fs_atomic::write_atomic(target, contents, &crate::fs_atomic::WriteOptions::default())
+    })
 }
 
 /// The settings key for the UI locale. Kept separate from `language`, which is
@@ -6779,9 +6862,9 @@ pub fn ui_locale_for_settings(settings_override: Option<&str>) -> Option<Locale>
 
 /// Persist a UI locale to the writable native user settings file.
 ///
-/// The legacy `~/.codeness` file is read-only to this port, so this cannot affect
-/// it. The write goes through [`update_settings_for_source`], which validates
-/// existing JSON and resets the settings cache.
+/// An explicit alternate read root is not a write destination. The write goes
+/// through [`update_settings_for_source`], which validates existing JSON and
+/// resets the settings cache. With coincident roots this is the same settings file.
 pub fn persist_ui_locale(paths: &SettingsPaths, locale: Locale) -> Result<()> {
     update_settings_for_source(
         paths,
@@ -6790,9 +6873,9 @@ pub fn persist_ui_locale(paths: &SettingsPaths, locale: Locale) -> Result<()> {
     )
 }
 
-/// `updateSettingsForSource`. Writes go to the Rust-native home only; the
-/// legacy `~/.codeness` file is never modified. Returns an error instead of
-/// overwriting a file with invalid JSON.
+/// `updateSettingsForSource`. User writes go to codeness_home, never to a
+/// separately configured alternate read root. Returns an error instead of
+/// overwriting a file with invalid JSON; coincident roots name the same file.
 pub fn update_settings_for_source(
     paths: &SettingsPaths,
     source: SettingSource,
@@ -6807,35 +6890,38 @@ pub fn update_settings_for_source(
             .project_settings_file(other)
             .context("settings source has no file path")?,
     };
-    let mut current = if file.is_file() {
-        let contents = fs::read_to_string(&file)
-            .with_context(|| format!("Failed to read raw settings from {}", file.display()))?;
-        if contents.trim().is_empty() {
-            serde_json::Value::Object(serde_json::Map::new())
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&contents) {
-                Ok(value) => value,
-                Err(_) => bail!("Invalid JSON syntax in settings file at {}", file.display()),
+    config_transaction::run(&file, || {
+        let mut current = if file.is_file() {
+            let contents = fs::read_to_string(&file)
+                .with_context(|| format!("Failed to read raw settings from {}", file.display()))?;
+            if contents.trim().is_empty() {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&contents) {
+                    Ok(value) => value,
+                    Err(_) => bail!("Invalid JSON syntax in settings file at {}", file.display()),
+                }
             }
+        } else {
+            serde_json::Value::Object(serde_json::Map::new())
+        };
+        if !current.is_object() {
+            current = serde_json::Value::Object(serde_json::Map::new());
         }
-    } else {
-        serde_json::Value::Object(serde_json::Map::new())
-    };
-    if !current.is_object() {
-        current = serde_json::Value::Object(serde_json::Map::new());
-    }
-    apply_settings_update(&mut current, update);
-    mark_internal_write(&file);
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-    }
-    let mut contents = serde_json::to_string_pretty(&current)?;
-    contents.push('\n');
-    // Legacy calls the writer without a mode (`settings.ts:500-503`); a
-    // brand-new file gets the helper's private temp default, and an existing
-    // settings file's read-only flag is preserved. See [`write_text_atomically`].
-    write_text_atomically(&file, contents.as_bytes())?;
+        apply_settings_update(&mut current, update);
+        mark_internal_write(&file);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let mut contents = serde_json::to_string_pretty(&current)?;
+        contents.push('\n');
+        // Legacy calls the writer without a mode (`settings.ts:500-503`); a
+        // brand-new file gets the helper's private temp default, and an existing
+        // settings file's read-only flag is preserved. See [`write_text_atomically`].
+        write_text_atomically(&file, contents.as_bytes())?;
+        Ok(())
+    })?;
     reset_settings_cache();
     if source == SettingSource::Local
         && let Some(relative) = SettingsPaths::relative_settings_file_for(source)
@@ -7565,24 +7651,23 @@ pub fn save_current_project_config(
     let file = paths.legacy_global_config_file();
     let defaults = default_global_config();
     let backup_dir = paths.backup_dir();
-    let loaded = load_global_config(&file, &defaults, &backup_dir, now_millis());
-    let mut config = loaded.config;
-    let current = current_project_config(&config, project_path);
-    let mut next = current.clone();
-    update(&mut next);
-    if next == current {
-        return Ok(false);
-    }
-    config
-        .as_object_mut()
-        .context("the global config is not an object")?
-        .entry("projects")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .context("`projects` is not an object")?
-        .insert(project_path.to_owned(), next);
-    save_global_config_with_backup_dir(&file, &config, &defaults, Some(&backup_dir))?;
-    Ok(true)
+    update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        let current = current_project_config(config, project_path);
+        let mut next = current.clone();
+        update(&mut next);
+        if next == current {
+            return Ok(false);
+        }
+        config
+            .as_object_mut()
+            .context("the global config is not an object")?
+            .entry("projects")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .context("`projects` is not an object")?
+            .insert(project_path.to_owned(), next);
+        Ok(true)
+    })
 }
 
 /// `migrateConfigFields` — the removed `autoUpdaterStatus` becomes
@@ -7795,7 +7880,10 @@ pub fn backup_config_file(
         .unwrap_or(0);
     let created = if most_recent == 0 || now_ms.saturating_sub(most_recent) >= min_interval_ms {
         let path = backup_dir.join(format!("{file_base}.backup.{now_ms}"));
-        fs::copy(file, &path).with_context(|| format!("could not back up {}", file.display()))?;
+        let bytes = fs::read(file).with_context(|| format!("could not read {} for backup", file.display()))?;
+        let bytes = crate::auth::redact_config_backup(&bytes)?;
+        write_text_atomically(&path, &bytes)
+            .with_context(|| format!("could not back up {}", file.display()))?;
         Some(path)
     } else {
         None
@@ -7912,6 +8000,48 @@ pub fn save_global_config_with_backup_dir(
     defaults: &serde_json::Value,
     backup_dir: Option<&Path>,
 ) -> Result<()> {
+    config_transaction::run(file, || {
+        save_global_config_unlocked(file, config, defaults, backup_dir)
+    })
+}
+
+/// Coordinate a non-global document's full read/edit/commit lifecycle with
+/// the same stable sibling locks. Do not call a locking writer recursively.
+pub(crate) fn with_document_lock<T>(
+    file: &Path,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    config_transaction::run(file, action)
+}
+
+/// Update the latest document while holding its cross-process lock. Callers
+/// must edit the supplied value, not replace it with a previously read snapshot.
+pub fn update_global_config<T>(
+    file: &Path,
+    defaults: &serde_json::Value,
+    backup_dir: Option<&Path>,
+    update: impl FnOnce(&mut serde_json::Value) -> Result<T>,
+) -> Result<T> {
+    config_transaction::update(
+        file,
+        || {
+            let mut config = defaults.clone();
+            if let Some(stored) = config_transaction::read_object(file)? {
+                merge_settings(&mut config, &stored);
+            }
+            Ok(config)
+        },
+        update,
+        |config| save_global_config_unlocked(file, config, defaults, backup_dir),
+    )
+}
+
+fn save_global_config_unlocked(
+    file: &Path,
+    config: &serde_json::Value,
+    defaults: &serde_json::Value,
+    backup_dir: Option<&Path>,
+) -> Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
@@ -7933,7 +8063,8 @@ pub fn save_global_config_with_backup_dir(
             );
         }
     }
-    let filtered = filter_default_values(config, defaults);
+    let protected = crate::auth::protect_global_config(config)?;
+    let filtered = filter_default_values(&protected, defaults);
     let contents = serde_json::to_string_pretty(&filtered)?;
     // Legacy's `saveConfig` asks for `0o600` (`config.ts:1171-1178`), which is
     // not expressible on Windows; the writer preserves an existing file's
@@ -8594,118 +8725,125 @@ pub fn run_startup_migrations_with_pending(
             ..MigrationRun::default()
         });
     }
-    // One clock read for both the corrupted-backup name and the migrators'
-    // timestamps. Passing `0` here would name every damaged-backup copy
-    // `config.json.corrupted.0`, so a later, different corruption could
-    // overwrite the only copy of the earlier bytes.
-    let now_ms = now_millis();
-    let mut config = load_global_config(&file, &defaults, &backup, now_ms).config;
-    // `getGlobalConfig` -> `migrateConfigFields` (`config.ts:1108-1113`). Legacy
-    // applies this in memory on every read; persisting it is the version gate's
-    // job below.
-    migrate_config_fields(&mut config);
-    // JS `!==` over a number: `true`/`"11"` are not 11 and re-open the gate,
-    // which is the same answer legacy's strict comparison gives.
-    let ran = config
-        .get("migrationVersion")
-        .and_then(serde_json::Value::as_f64)
-        != Some(CURRENT_MIGRATION_VERSION as f64);
-    let mut changed = false;
-    let mut failures: Vec<String> = Vec::new();
-    if ran {
-        // Legacy's order (`src/main.tsx:328-341`), in-scope members only.
-        // Each migrator swallows its own failure in legacy (`logError` inside
-        // a `try`), so a broken one must not abort the rest.
-        let facts = startup_eligibility_facts(paths);
-        // `getProjectPathForConfig()` (`src/utils/config.ts:1624-1637`): the
-        // canonical git root, else the resolved cwd. `canonical_git_root`
-        // already returns `cwd` when there is no repository.
-        let project_path = project_path_for_config(
-            &paths.cwd,
-            Some(&crate::prompt_memory::canonical_git_root(&paths.cwd)),
-        );
-        let steps: [(&str, Result<bool>); 9] = [
-            (
-                "migrateAutoUpdatesToSettings",
-                migrate_auto_updates_to_settings(paths, &mut config),
-            ),
-            (
-                "migrateBypassPermissionsAcceptedToSettings",
-                migrate_bypass_permissions_accepted_to_settings(paths, &mut config),
-            ),
-            (
-                "migrateEnableAllProjectMcpServersToSettings",
-                migrate_enable_all_project_mcp_servers_to_settings(
-                    paths,
-                    &mut config,
-                    &project_path,
-                ),
-            ),
-            (
-                "resetProToOpusDefault",
-                reset_pro_to_opus_default(
-                    paths,
-                    &mut config,
-                    facts.first_party(),
-                    facts.is_pro(),
-                    now_ms,
-                ),
-            ),
-            (
-                "migrateSonnet1mToSonnet45",
-                migrate_sonnet_1m_to_sonnet_45(paths, &mut config),
-            ),
-            (
-                "migrateLegacyOpusToCurrent",
-                migrate_legacy_opus_to_current(paths, &mut config, facts.first_party(), now_ms),
-            ),
-            (
-                "migrateSonnet45ToSonnet46",
-                migrate_sonnet_45_to_sonnet_46(paths, &mut config, &facts, now_ms),
-            ),
-            (
-                "migrateOpusToOpus1m",
-                migrate_opus_to_opus_1m(paths, &facts),
-            ),
-            (
-                "migrateReplBridgeEnabledToRemoteControlAtStartup",
-                Ok(migrate_repl_bridge_enabled_to_remote_control_at_startup(
-                    &mut config,
-                )),
-            ),
-        ];
-        for (name, outcome) in steps {
-            match outcome {
-                Ok(step_changed) => changed |= step_changed,
-                Err(error) => failures.push(format!("{name}: {error}")),
-            }
+    config_transaction::run(&file, || {
+        if !file.is_file() {
+            return Ok(MigrationRun {
+                pending,
+                ..MigrationRun::default()
+            });
         }
-        // `migrateChangelogFromConfig()` (`src/main.tsx:349`) — async, fire
-        // and forget, after the sync set.
-        changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
-    }
-    // Legacy fires the changelog migration on every startup regardless of the
-    // `migrationVersion` gate (it sits after the `if` in `runMigrations`), so
-    // a stamped config carrying `cachedChangelog` still migrates.
-    if !ran {
-        changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
-    }
-    let mut stamp_version = None;
-    if ran && pending.is_empty() {
-        config["migrationVersion"] = serde_json::json!(CURRENT_MIGRATION_VERSION);
-        stamp_version = Some(CURRENT_MIGRATION_VERSION);
-        changed = true;
-    }
-    if changed {
-        save_global_config(&file, &config, &defaults)?;
-    }
-    Ok(MigrationRun {
-        config_present: true,
-        ran,
-        changed,
-        stamp_version,
-        pending,
-        failures,
+        let now_ms = now_millis();
+        let mut config = defaults.clone();
+        if let Some(stored) = config_transaction::read_object(&file)? {
+            merge_settings(&mut config, &stored);
+        }
+        // `getGlobalConfig` -> `migrateConfigFields` (`config.ts:1108-1113`). Legacy
+        // applies this in memory on every read; persisting it is the version gate's
+        // job below.
+        migrate_config_fields(&mut config);
+        // JS `!==` over a number: `true`/`"11"` are not 11 and re-open the gate,
+        // which is the same answer legacy's strict comparison gives.
+        let ran = config
+            .get("migrationVersion")
+            .and_then(serde_json::Value::as_f64)
+            != Some(CURRENT_MIGRATION_VERSION as f64);
+        let mut changed = false;
+        let mut failures: Vec<String> = Vec::new();
+        if ran {
+            // Legacy's order (`src/main.tsx:328-341`), in-scope members only.
+            // Each migrator swallows its own failure in legacy (`logError` inside
+            // a `try`), so a broken one must not abort the rest.
+            let facts = startup_eligibility_facts(paths);
+            // `getProjectPathForConfig()` (`src/utils/config.ts:1624-1637`): the
+            // canonical git root, else the resolved cwd. `canonical_git_root`
+            // already returns `cwd` when there is no repository.
+            let project_path = project_path_for_config(
+                &paths.cwd,
+                Some(&crate::prompt_memory::canonical_git_root(&paths.cwd)),
+            );
+            let steps: [(&str, Result<bool>); 9] = [
+                (
+                    "migrateAutoUpdatesToSettings",
+                    migrate_auto_updates_to_settings(paths, &mut config),
+                ),
+                (
+                    "migrateBypassPermissionsAcceptedToSettings",
+                    migrate_bypass_permissions_accepted_to_settings(paths, &mut config),
+                ),
+                (
+                    "migrateEnableAllProjectMcpServersToSettings",
+                    migrate_enable_all_project_mcp_servers_to_settings(
+                        paths,
+                        &mut config,
+                        &project_path,
+                    ),
+                ),
+                (
+                    "resetProToOpusDefault",
+                    reset_pro_to_opus_default(
+                        paths,
+                        &mut config,
+                        facts.first_party(),
+                        facts.is_pro(),
+                        now_ms,
+                    ),
+                ),
+                (
+                    "migrateSonnet1mToSonnet45",
+                    migrate_sonnet_1m_to_sonnet_45(paths, &mut config),
+                ),
+                (
+                    "migrateLegacyOpusToCurrent",
+                    migrate_legacy_opus_to_current(paths, &mut config, facts.first_party(), now_ms),
+                ),
+                (
+                    "migrateSonnet45ToSonnet46",
+                    migrate_sonnet_45_to_sonnet_46(paths, &mut config, &facts, now_ms),
+                ),
+                (
+                    "migrateOpusToOpus1m",
+                    migrate_opus_to_opus_1m(paths, &facts),
+                ),
+                (
+                    "migrateReplBridgeEnabledToRemoteControlAtStartup",
+                    Ok(migrate_repl_bridge_enabled_to_remote_control_at_startup(
+                        &mut config,
+                    )),
+                ),
+            ];
+            for (name, outcome) in steps {
+                match outcome {
+                    Ok(step_changed) => changed |= step_changed,
+                    Err(error) => failures.push(format!("{name}: {error}")),
+                }
+            }
+            // `migrateChangelogFromConfig()` (`src/main.tsx:349`) — async, fire
+            // and forget, after the sync set.
+            changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
+        }
+        // Legacy fires the changelog migration on every startup regardless of the
+        // `migrationVersion` gate (it sits after the `if` in `runMigrations`), so
+        // a stamped config carrying `cachedChangelog` still migrates.
+        if !ran {
+            changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
+        }
+        let mut stamp_version = None;
+        if ran && pending.is_empty() {
+            config["migrationVersion"] = serde_json::json!(CURRENT_MIGRATION_VERSION);
+            stamp_version = Some(CURRENT_MIGRATION_VERSION);
+            changed = true;
+        }
+        if changed {
+            save_global_config_unlocked(&file, &config, &defaults, Some(&backup))?;
+        }
+        Ok(MigrationRun {
+            config_present: true,
+            ran,
+            changed,
+            stamp_version,
+            pending,
+            failures,
+        })
     })
 }
 
@@ -8934,27 +9072,16 @@ pub fn get_or_create_user_id(config: &mut serde_json::Value, seed: &[u8]) -> Str
 ///
 /// legacy's call MINTS AND PERSISTS on first use (`saveGlobalConfig(current =>
 /// ({ ...current, userID }))` inside `getOrCreateUserID`). The port reads a
-/// persisted `userID` when the resolved global config has one and otherwise
-/// mints EPHEMERALLY, in memory, never writing. That is a deliberate
-/// divergence enforced by existing fixtures, not an oversight:
-/// `tests/codeness_config_fixture.rs::unchanged()` (line ~67) asserts
-/// `rust/config.json` DOES NOT EXIST after credential-resolution `-p` runs —
-/// the ratified "dual store without writes" contract (see commit `8cab807`'s
-/// credential-deviation ledger entry). My first version persisted from this
-/// getter and polluted the developer's real `~/.codeness/config.json` during
-/// plain unit tests (measured: 64-hex `userID`, mtime 23:27:35); the second
-/// version added a startup persist-warm and that broke five of those
-/// fixtures' no-write contract (gate-6, `codeness_config_fixture.rs:67`). Both
-/// write paths are gone; reading stays.
+/// persisted `userID` when the resolved global config has one. When an
+/// existing profile has no identity, mint and persist it using the locked latest
+/// document, so concurrent processes converge on the same value. If reading or
+/// committing fails, retain an ephemeral in-memory id for this process.
 ///
-/// Wire consequence, stated honestly: a process whose config dir has no
-/// persisted `userID` sends a device id that changes every run, where legacy
-/// would send a stable one it just created. Anything that already has a
-/// `userID` (a real install that ran the interactive flows that do write
-/// global config — trust acceptance, tips recording) sends the stable value,
-/// matching legacy. Closing the remaining gap needs a decision about WHO may
-/// create the global config in this port, which belongs to the credential
-/// contract owner, not to a telemetry field.
+/// An absent profile is never created by this getter. This preserves the
+/// credential-resolution "dual store without writes" contract: headless runs
+/// against a fresh configuration directory must not create config.json just
+/// to obtain a telemetry identity. Such profiles send a different ephemeral
+/// device id on each run until an explicit writable flow creates the profile.
 pub fn process_device_id() -> String {
     static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHE
@@ -8986,7 +9113,15 @@ pub fn process_device_id() -> String {
                     // id lands on disk exactly like legacy's `getOrCreateUserID`.
                     let id = get_or_create_user_id(&mut config, &[]);
                     if file.is_file() {
-                        let _ = save_global_config(&file, &config, &defaults);
+                        // Return the identity chosen from the locked latest
+                        // document, including one another process just minted.
+                        if let Ok(persisted_id) =
+                            update_global_config(&file, &defaults, Some(&backup), |current| {
+                                Ok(get_or_create_user_id(current, &[]))
+                            })
+                        {
+                            return persisted_id;
+                        }
                     }
                     id
                 })
@@ -9024,23 +9159,106 @@ fn initialize_startup_global_config_at(
     let file = paths.codeness_home.join(".claude.json");
     let defaults = default_global_config();
     let backup_dir = paths.backup_dir();
-    let mut config = load_global_config(&file, &defaults, &backup_dir, now_ms).config;
-    let was_present = file.is_file();
-    if was_present && config.get("firstStartTime").is_some() {
-        return Ok(false);
+    config_transaction::run(&file, || {
+        let loaded = load_global_config(&file, &defaults, &backup_dir, now_ms);
+        for message in &loaded.messages {
+            eprintln!("codeness: {message}");
+        }
+        let mut config = loaded.config;
+        // Keep the tolerant read above for its corruption warning/backup, but
+        // never use its defaults as the source for overwriting an existing
+        // document. The strict reader distinguishes missing from malformed,
+        // non-object and unreadable files while this same document lock is held.
+        let was_present = config_transaction::read_object(&file)?.is_some();
+        if was_present && config.get("firstStartTime").is_some() {
+            return Ok(false);
+        }
+        record_first_start_time(&mut config, now_iso);
+        if was_present {
+            backup_config_file(
+                &file,
+                &backup_dir,
+                now_ms,
+                MIN_BACKUP_INTERVAL_MS,
+                MAX_BACKUPS,
+            )?;
+        }
+        save_global_config_unlocked(&file, &config, &defaults, None)?;
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
+mod startup_global_config_tests {
+    use super::*;
+
+    fn isolated_paths(home: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(home, home, home, home)
     }
-    record_first_start_time(&mut config, now_iso);
-    if was_present {
-        let _ = backup_config_file(
-            &file,
-            &backup_dir,
-            now_ms,
-            MIN_BACKUP_INTERVAL_MS,
-            MAX_BACKUPS,
-        );
+
+    #[test]
+    fn existing_damaged_documents_are_not_replaced_by_startup_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = dir.path().join(".claude.json");
+
+        for invalid in [b"{broken".as_slice(), b"[]", b"null", b"42"] {
+            fs::write(&file, invalid).unwrap();
+            assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").is_err());
+            assert_eq!(fs::read(&file).unwrap(), invalid);
+        }
     }
-    save_global_config_with_backup_dir(&file, &config, &defaults, None)?;
-    Ok(true)
+
+    #[test]
+    fn unreadable_existing_document_is_not_replaced_by_startup_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = dir.path().join(".claude.json");
+        fs::create_dir(&file).unwrap();
+
+        assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").is_err());
+        assert!(file.is_dir());
+    }
+
+    #[test]
+    fn failed_corruption_backup_still_prevents_startup_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = dir.path().join(".claude.json");
+        let original = b"{broken";
+        fs::write(&file, original).unwrap();
+        // The corruption recovery's best-effort backup cannot create this path.
+        fs::write(dir.path().join("backups"), b"not a directory").unwrap();
+
+        assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_prewrite_backup_prevents_startup_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = dir.path().join(".claude.json");
+        let original = br#"{"kept":true}"#;
+        fs::write(&file, original).unwrap();
+        // A file at the backup-directory path makes create_dir_all fail.
+        fs::write(dir.path().join("backups"), b"not a directory").unwrap();
+
+        assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn missing_document_still_initializes_from_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = dir.path().join(".claude.json");
+
+        assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").unwrap());
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(stored["firstStartTime"], "synthetic-time");
+        assert_eq!(stored["theme"], "dark");
+    }
 }
 
 /// `recordFirstStartTime` — writes the ISO timestamp exactly once.
@@ -17246,21 +17464,16 @@ pub fn update_github_repo_path_mapping(
     let file = paths.legacy_global_config_file();
     let defaults = default_global_config();
     let backup_dir = paths.codeness_home.join("backups");
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let loaded = load_global_config(&file, &defaults, &backup_dir, now_ms);
-    let mut config = loaded.config;
     let canonical = git_root
         .canonicalize()
         .unwrap_or_else(|_| git_root.to_path_buf());
     let path = canonical.to_string_lossy().into_owned();
-    if promote_github_repo_path_in(&mut config, repo, &path) {
-        save_global_config(&file, &config, &defaults)?;
-    }
-    Ok(())
+    update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        promote_github_repo_path_in(config, repo, &path);
+        Ok(())
+    })
 }
+
 
 
 
@@ -17564,9 +17777,9 @@ pub fn update_github_repo_path_mapping(
 
 /// Root of Codeness's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.codeness`.
 ///
-/// The Rust-only `CODENESS_CONFIG_DIR` does not move this tree: legacy's
-/// `getGlobalConfig` reads the Codeness/Claude config directory, and mixing the
-/// two would write credentials into a store no Codeness front end reads.
+/// `CODENESS_CONFIG_DIR` does not retarget this explicit read/CRUD root. Preserve
+/// its separation from the writable state override; the unpinned defaults may
+/// coincide, but this does not relax the resolver's credential isolation gate.
 pub fn codeness_custom_provider_root() -> Option<PathBuf> {
     if let Some(root) = env::var_os("CLAUDE_CONFIG_DIR") {
         let root = PathBuf::from(root);

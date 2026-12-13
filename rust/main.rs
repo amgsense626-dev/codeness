@@ -240,6 +240,7 @@ mod session_runner;
 mod settings_sync;
 mod skills;
 mod slash;
+mod startup_settings;
 mod stats_aggregate;
 mod streaming_tool_executor;
 mod structured_io;
@@ -307,8 +308,8 @@ mod workspaces;
 // Shared test-support: the writable, non-repository, run-stable scratch root
 // (`rust/test_support.rs`) that the bin's unit tests and the `tests/`
 // integration targets both reach. Test-only, so it never links into the CLI.
-
-                 
+#[cfg(test)]
+mod test_support;
 
 use std::{
     collections::HashSet,
@@ -1157,21 +1158,11 @@ fn save_cached_chrome_extension_installed(
     backup_dir: &std::path::Path,
     now_ms: u64,
 ) {
-    let mut loaded = config::load_global_config(global_file, defaults, backup_dir, now_ms).config;
-    if loaded
-        .get("cachedChromeExtensionInstalled")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        return;
-    }
-    loaded["cachedChromeExtensionInstalled"] = serde_json::Value::Bool(true);
-    let _ = config::save_global_config_with_backup_dir(
-        global_file,
-        &loaded,
-        defaults,
-        Some(backup_dir),
-    );
+    let _ = now_ms;
+    let _ = config::update_global_config(global_file, defaults, Some(backup_dir), |config| {
+        config["cachedChromeExtensionInstalled"] = serde_json::Value::Bool(true);
+        Ok(())
+    });
 }
 
 /// Resolve the credential half of `--teleport` from the same persisted
@@ -1955,8 +1946,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // Legacy `preAction -> init()` creates the global config (and backs up an
     // existing document) for both service commands and sessions. This is
     // deliberately before subcommand dispatch; `runMigrations` happens later.
-    if let Ok(paths) = config::SettingsPaths::resolve_with_settings(options.settings.as_deref()) {
-        let _ = config::initialize_startup_global_config(&paths);
+    match config::SettingsPaths::resolve_with_settings(options.settings.as_deref()) {
+        Ok(paths) => {
+            if let Err(error) = config::initialize_startup_global_config(&paths) {
+                eprintln!("codeness: could not initialize startup global config: {error:#}");
+            }
+        }
+        Err(_) => {
+            // The resolver error can contain a user-supplied settings path.
+            // Report the skipped initialization without echoing that path.
+            eprintln!("codeness: could not resolve startup settings paths; global config initialization skipped");
+        }
     }
     if let Some(command) = &options.command {
         if let cli_args::Command::Provider(args) = command {
@@ -2223,7 +2223,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     let interactive_flow = !options.print
         && !(options.input_format == InputFormat::StreamJson && !io::stdin().is_terminal());
-    let (mut settings, model_catalog) = Settings::load_for_session(&options, interactive_flow)?;
     // `updateGithubRepoPathMapping` (`src/interactiveHelpers.tsx:175`): the
     // interactive host records the current clone as the repo's most-recent
     // path so teleport/deep-link can offer it first. Print mode skips it, as
@@ -2339,26 +2338,18 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // (`!stdout.is_terminal()`) `Skipped(NonInteractive)` without a dialog or a
     // write, so a tty-stdin run with a piped stdout still resolves here exactly
     // as before, and the later terminal bail remains the user-visible error.
-    let trust = if interactive_flow {
-        let trust = resolve_workspace_trust_at_startup()?;
-        // STAGE 2b — legacy's interactive apply, `interactiveHelpers.tsx:184`,
-        // after the dialog and before its MCP prefetch (`main.tsx:2417`). Doing
-        // it here rather than after the registry exists both matches that order
-        // and keeps `env::set_var` off a process that already has MCP reader
-        // threads; `IS_DEMO` is the one outcome that must NOT apply it
-        // (`interactiveHelpers.tsx:105-108` returns before :184).
-        //
-        // WHAT THIS STILL CANNOT DO: the provider client was built from
-        // `Settings::load` above and is never rebuilt, so a project file that
-        // changes `ANTHROPIC_BASE_URL`/`CODENESS_MODEL` is only visible to
-        // hooks, tools and subagents from here on, not to the first request.
-        if post_dialog_env_should_apply(&trust) {
-            apply_full_settings_env(&options);
-        }
-        Some(trust)
-    } else {
-        None
-    };
+    // Resolve the provider/model snapshot only after the trusted environment is
+    // installed, and before ToolRegistry::open starts MCP reader threads. This
+    // avoids capturing a pre-trust route for the first foreground request.
+    // Headless startup has already applied its full environment in stage 2a;
+    // demo mode keeps its existing no-apply rule.
+    let (trust, (mut settings, model_catalog)) = startup_settings::resolve_after_trust(
+        interactive_flow,
+        resolve_workspace_trust_at_startup,
+        post_dialog_env_should_apply,
+        || apply_full_settings_env(&options),
+        || Settings::load_for_session(&options, interactive_flow),
+    )?;
     // The `headersHelper` trust verdict, resolved BEFORE the registry opens so
     // project/local helpers see the same answer legacy's
     // `getMcpHeadersFromHelper` would: headless skips the check, an accepted
@@ -3288,7 +3279,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 && slash::parse(prompt.trim()).is_some()
             {
                 // Legacy's headless print path advertises AND executes only the
-                // 14 commands in [`slash::HEADLESS_SLASH_COMMANDS`]; any other
+                // 15 commands in [`slash::HEADLESS_SLASH_COMMANDS`]; any other
                 // command-shaped input takes the unknown-skill path and ends in
                 // `result: "Unknown skill: <name>"` with rc 0 (probed
                 // 2026-11-24). Gating here, before dispatch, keeps the reduced
@@ -3349,7 +3340,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         // frame (rc 1, empty stderr) rather than losing the
                         // terminal event, and a headless consumer needs one.
                         let bundled = slash::headless_command_name(prompt.trim())
-                            .is_some_and(|name| LEGACY_BUNDLED_HEADLESS_SKILLS.contains(&name));
+                            .is_some_and(|name| output::HEADLESS_BUNDLED_SKILLS.contains(&name));
                         if bundled {
                             return Err(emit_unauthenticated_skill(
                                 &session_state,
@@ -3941,6 +3932,46 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 tty::InteractiveRequest::LoadModelPicker(_) => Ok(
                     tty::InteractiveReply::ModelCatalog(models.catalog(&options, &client)?),
                 ),
+                tty::InteractiveRequest::LoadEffortPicker => {
+                    let mut notes = Vec::new();
+                    if let Some(env) = model_runtime::EffortEnv::from_env() {
+                        notes.push(format!(
+                            "CLAUDE_CODE_EFFORT_LEVEL={} overrides this preference.",
+                            env.label()
+                        ));
+                    }
+                    if std::env::var("CLAUDE_CODE_DISABLE_THINKING")
+                        .is_ok_and(|value| config::is_env_truthy(&value))
+                    {
+                        notes.push("CLAUDE_CODE_DISABLE_THINKING is active.".into());
+                    }
+                    Ok(tty::InteractiveReply::EffortPicker {
+                        level: models.app_effort_level(),
+                        report: session_effort_report(&client, &registry).label(),
+                        override_note: (!notes.is_empty()).then(|| notes.join(" ")),
+                    })
+                }
+                tty::InteractiveRequest::SelectEffort(selection) => {
+                    let (level, saved) = apply_effort_selection(
+                        &selection,
+                        &mut options,
+                        &mut models,
+                        &mut session_state,
+                    )?;
+                    let preference = (level != "auto").then_some(level);
+                    registry.effort = models.request_effort();
+                    registry.rich |= preference.is_some();
+                    client.clear_effort_rejections();
+                    refresh_busy_effort(&client, &registry);
+                    let scope = if saved { "saved" } else { "this session only" };
+                    Ok(tty::InteractiveReply::EffortSelected {
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                        notice: format!(
+                            "Effort set to {level} ({scope}). {}",
+                            session_effort_report(&client, &registry).description()
+                        ),
+                    })
+                }
                 tty::InteractiveRequest::LoadExport => {
                     let session = session_state
                         .session
@@ -5665,19 +5696,6 @@ impl std::fmt::Display for HeadlessUnauthenticated {
 
 impl std::error::Error for HeadlessUnauthenticated {}
 
-/// The skill commands legacy advertises in a headless run but this port
-/// has no built-in handler for. Legacy's probe answer (2026-11-24, no key) is
-/// a synthetic assistant line plus `<result is_error:true stop_reason:
-/// "stop_sequence" num_turns:1>`, rc 1, and empty stderr; reproduced here so a
-/// headless consumer always receives a terminal `result` event.
-const LEGACY_BUNDLED_HEADLESS_SKILLS: [&str; 5] = [
-    "update-config",
-    "debug",
-    "simplify",
-    "batch",
-    "context-search",
-];
-
 /// Emit legacy's unauthenticated-skill terminal. Returns the marker error the
 /// caller propagates to `main` for rc 1 without extra stderr.
 fn emit_unauthenticated_skill(state: &SessionState, format: OutputFormat) -> Result<anyhow::Error> {
@@ -5996,20 +6014,12 @@ fn mark_onboarding_complete_if_configured(configured: bool) {
     // legacy read-only config would leave the wizard visible on the next line.
     let file = paths.native_config_file();
     let defaults = config::default_global_config();
-    let mut loaded =
-        config::load_global_config(&file, &defaults, &paths.codeness_home.join("backups"), 0);
-    if loaded
-        .config
-        .get("hasCompletedOnboarding")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        return;
-    }
-    complete_onboarding(&mut loaded.config);
-    // The existing provider configuration is already usable. Failure to record
-    // this convenience marker must not abort a session before its first paint.
-    let _ = config::save_global_config(&file, &loaded.config, &defaults);
+    let backup_dir = paths.backup_dir();
+    // A failure to persist this convenience marker must not abort a session.
+    let _ = config::update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        complete_onboarding(config);
+        Ok(())
+    });
 }
 
 /// Rebuild the live main client from the configuration `/login` just wrote.
@@ -6578,54 +6588,42 @@ fn persist_provider_api_key(options: &Options, provider_id: &str, api_key: &str)
             Settings::load_for_interactive(options)?.state_dir
         }
     };
-    let global_path = root.join(match catalog.backend {
-        config::ProviderCatalogBackend::Codeness => ".claude.json",
-        config::ProviderCatalogBackend::Native => "config.json",
-    });
+    if catalog.backend == config::ProviderCatalogBackend::Codeness {
+        return config::update_codeness_provider_api_key(&root, provider_id, api_key);
+    }
     let secure_path = root.join(".credentials.json");
-    let read_object = |path: &std::path::Path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}))
-    };
-    let global = read_object(&global_path);
-    let mut secure = read_object(&secure_path);
-    let mut providers = secure
-        .get("customApiEndpoint")
-        .and_then(|endpoint| endpoint.get("providers"))
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut found = false;
-    for provider in &mut providers {
-        if provider.get("id").and_then(serde_json::Value::as_str) == Some(provider_id) {
-            found = true;
-            if api_key.is_empty() {
-                provider
-                    .as_object_mut()
-                    .map(|object| object.remove("apiKey"));
-            } else {
-                provider["apiKey"] = serde_json::Value::String(api_key.to_owned());
+    auth::update_private_credential_document(&secure_path, |secure| {
+        let mut providers = secure
+            .get("customApiEndpoint")
+            .and_then(|endpoint| endpoint.get("providers"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut found = false;
+        for provider in &mut providers {
+            if provider.get("id").and_then(serde_json::Value::as_str) == Some(provider_id) {
+                found = true;
+                if api_key.is_empty() {
+                    if let Some(object) = provider.as_object_mut() {
+                        object.remove("apiKey");
+                    }
+                } else {
+                    provider["apiKey"] = serde_json::Value::String(api_key.to_owned());
+                }
             }
         }
-    }
-    if !found && !api_key.is_empty() {
-        providers.push(serde_json::json!({"id": provider_id, "apiKey": api_key}));
-    }
-    let next = serde_json::json!({
-        "currentProviderId": catalog.current_provider_id,
-        "providers": providers,
-    });
-    let persisted = custom_api_storage::persist_custom_api_providers(&next, &global);
-    if catalog.backend == config::ProviderCatalogBackend::Codeness {
-        let mut merged = global.clone();
-        config::merge_settings(&mut merged, &persisted.public_patch);
-        config::write_provider_json(&global_path, &merged, false)?;
-    }
-    secure["customApiEndpoint"] = persisted.secure_document;
-    config::write_provider_json(&secure_path, &secure, true)
+        if !found && !api_key.is_empty() {
+            providers.push(serde_json::json!({"id": provider_id, "apiKey": api_key}));
+        }
+        let next = serde_json::json!({
+            "currentProviderId": catalog.current_provider_id,
+            "providers": providers,
+        });
+        let persisted =
+            custom_api_storage::persist_custom_api_providers(&next, &serde_json::json!({}));
+        secure["customApiEndpoint"] = persisted.secure_document;
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8425,16 +8423,9 @@ fn usage_has_input_tokens(usage: Option<&serde_json::Value>) -> bool {
 /// `compact::estimate_rich_messages_tokens` intentionally ignores system
 /// messages because normal provider adapters move them to a separate system
 /// field. The no-usage preflight needs a conservative estimate of the complete
-/// request, so this private copy treats those blocks as user text without
-/// changing the caller's history.
+/// request, including those blocks without changing the caller's history.
 fn estimate_request_history_tokens(request_history: &[RichMessage]) -> i64 {
-    let mut countable = request_history.to_vec();
-    for message in &mut countable {
-        if message.role == "system" {
-            message.role = "user".into();
-        }
-    }
-    compact::estimate_rich_messages_tokens(&countable)
+    compact::estimate_request_messages_tokens(request_history)
 }
 
 fn estimate_request_tool_tokens(tools: &[ToolDefinition]) -> i64 {
@@ -13530,6 +13521,59 @@ struct SystemInitFacts {
     available_output_styles: Vec<String>,
 }
 
+/// The command-facing part of `system/init` and SDK `initialize`. Kept as one
+/// production collector so the slash-name and SDK-description projections use
+/// the same disabled-command gate and discovered catalog.
+struct SystemInitCommandFacts {
+    slash_commands: Vec<String>,
+    sdk_commands: Vec<crate::structured_io::SdkCommandInfo>,
+    skills: Vec<String>,
+}
+
+impl SystemInitCommandFacts {
+    fn collect(
+        options: &cli_args::Options,
+        project: &std::path::Path,
+        plugin_dirs: &[std::path::PathBuf],
+    ) -> Self {
+        // Disabled init discovery keeps the regular built-ins except the
+        // headless-only context-search compatibility command. The registry
+        // projection removes that command, Markdown commands, bundled skills
+        // and plugin skills from both init-facing command lists.
+        let command_catalog = command_registry::slash_surface_catalog_with_plugins(
+            project,
+            plugin_dirs,
+            options.disable_slash_commands,
+        );
+
+        let discovery = output::system_init_discovery_with_disabled_commands(
+            project,
+            options.disable_slash_commands,
+        );
+        let slash_commands = if options.print {
+            discovery.slash_commands
+        } else {
+            command_catalog
+                .iter()
+                .map(|command| command.name.clone())
+                .collect()
+        };
+
+        // The SDK initialize catalog mirrors the same command surface.
+        let sdk_commands: Vec<crate::structured_io::SdkCommandInfo> = command_catalog
+            .iter()
+            .filter(|command| !options.print || slash::headless_allows(&command.name))
+            .map(crate::structured_io::SdkCommandInfo::from_discovered)
+            .collect();
+
+        Self {
+            slash_commands,
+            sdk_commands,
+            skills: discovery.skills,
+        }
+    }
+}
+
 impl SystemInitFacts {
     #[allow(clippy::too_many_arguments)]
     fn collect(
@@ -13584,39 +13628,10 @@ impl SystemInitFacts {
         // The userInvocable !== false filters of systemInit.ts:69-71/:77-79:
         // catalog entries carry no such flag (skills are pre-filtered at
         // discovery, command_registry.rs:1092), skills keep theirs.
-        let command_catalog = command_registry::catalog_with_plugins(&cwd_path, plugin_dirs);
         // Legacy's headless print path shrinks the advertised surface to the 15
-        // commands it also executes (probed 2026-11-24:
-        // `slash_commands` is exactly [`slash::HEADLESS_SLASH_COMMANDS`], in
-        // that order). The interactive surface keeps the full catalog.
-        let discovery = output::system_init_discovery(&cwd_path);
-        let slash_commands: Vec<String> = if options.print {
-            discovery.slash_commands.clone()
-        } else {
-            command_catalog
-                .iter()
-                .map(|command| command.name.clone())
-                .collect()
-        };
-        // `SDKControlInitializeResponse.commands` carries the same catalog the
-        // init message names, with the description `formatDescriptionWithSource`
-        // adds (`print.ts:4454-4460`); headless filters it with the same surface.
-        let sdk_commands: Vec<crate::structured_io::SdkCommandInfo> = command_catalog
-            .iter()
-            .filter(|command| !options.print || slash::headless_allows(&command.name))
-            .map(crate::structured_io::SdkCommandInfo::from_discovered)
-            .chain(
-                (options.print
-                    && !command_catalog
-                        .iter()
-                        .any(|command| command.name == "context-search"))
-                .then(|| crate::structured_io::SdkCommandInfo {
-                    name: "context-search".into(),
-                    description: "Search context from past workspace sessions".into(),
-                    argument_hint: String::new(),
-                }),
-            )
-            .collect();
+        // commands it also executes; interactive init keeps the complete
+        // catalog except for commands removed by --disable-slash-commands.
+        let command_facts = SystemInitCommandFacts::collect(options, &cwd_path, plugin_dirs);
         // Legacy `skills` is `getSlashCommandToolSkills(cwd)` filtered again by
         // `userInvocable !== false` (`systemInit.ts:77-79`). That list is
         // `getCommands(cwd)` → `loadAllCommands` order, whose prompt-command
@@ -13638,7 +13653,7 @@ impl SystemInitFacts {
         // plugins enabled, so this does not change its bytes; a later lane
         // that wires plugin skills into the init surface must append them
         // here.
-        let skills = discovery.skills;
+        let skills = command_facts.skills;
         // Live-registry machine states; the wire `status` is legacy's
         // client.type enum (connected/needs-auth/disabled), NOT
         // status_text()'s user wording. Pending/failed are connect-attempt
@@ -13740,7 +13755,7 @@ impl SystemInitFacts {
             mcp,
             model: client.model(),
             permission_mode,
-            slash_commands,
+            slash_commands: command_facts.slash_commands,
             api_key_source,
             betas,
             cwd: cwd_path.display().to_string(),
@@ -13753,7 +13768,7 @@ impl SystemInitFacts {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("default")
                 .to_owned(),
-            sdk_commands,
+            sdk_commands: command_facts.sdk_commands,
             sdk_agents,
             sdk_models,
             sdk_account,
@@ -13819,6 +13834,137 @@ impl SystemInitFacts {
         // error must stay primary when stdout is gone
         // (public_chain_fixture::provider_stream_error_is_primary_when_stdout_is_closed).
         let _ = writer.write_system_init_stdout(&inputs);
+    }
+}
+
+#[cfg(test)]
+mod system_init_command_facts_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn options(disable_slash_commands: bool) -> cli_args::Options {
+        if disable_slash_commands {
+            <cli_args::Options as clap::Parser>::try_parse_from([
+                "codeness",
+                "--disable-slash-commands",
+            ])
+            .unwrap()
+        } else {
+            <cli_args::Options as clap::Parser>::try_parse_from(["codeness"]).unwrap()
+        }
+    }
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn interactive_init_catalog_gates_discovered_commands_and_keeps_context_search_consistent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let codeness_home = root.join("codeness-home");
+        let legacy_home = root.join("legacy-home");
+        let home = root.join("home");
+        let managed = root.join("managed");
+        let project = root.join("project");
+        let plugin = root.join("plugins").join("catalog-fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        write(
+            &project.join(".claude/commands/catalog-markdown.md"),
+            "---\ndescription: Project markdown command\n---\nRun the test command.\n",
+        );
+        write(
+            &plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"catalog-fixture","skills":"skills"}"#,
+        );
+        write(
+            &plugin.join("skills/plugin-skill/SKILL.md"),
+            "---\nname: plugin-skill\ndescription: Plugin skill for catalog test\n---\nPlugin skill body.\n",
+        );
+
+        let _env = env_guard::EnvGuard::set_multiple(&[
+            ("CODENESS_CONFIG_DIR", codeness_home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", legacy_home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("USER_TYPE", "ant"),
+            (
+                "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+                managed.to_str().unwrap(),
+            ),
+        ]);
+        let plugin_dirs = [plugin];
+
+        // Exercise the catalog collector used directly by SystemInitFacts::collect,
+        // including its real Markdown and plugin discovery inputs.
+        let enabled = SystemInitCommandFacts::collect(&options(false), &project, &plugin_dirs);
+        for name in [
+            "catalog-markdown",
+            "catalog-fixture:plugin-skill",
+            "context-search",
+        ] {
+            assert!(
+                enabled
+                    .slash_commands
+                    .iter()
+                    .any(|entry| entry.as_str() == name),
+                "{name}"
+            );
+            assert!(
+                enabled
+                    .sdk_commands
+                    .iter()
+                    .any(|entry| entry.name.as_str() == name),
+                "{name}"
+            );
+        }
+        assert!(
+            enabled
+                .slash_commands
+                .iter()
+                .any(|entry| entry.as_str() == "help")
+        );
+        assert!(
+            enabled
+                .sdk_commands
+                .iter()
+                .any(|entry| entry.name.as_str() == "help")
+        );
+
+        let disabled = SystemInitCommandFacts::collect(&options(true), &project, &plugin_dirs);
+        for name in [
+            "catalog-markdown",
+            "catalog-fixture:plugin-skill",
+            "context-search",
+        ] {
+            assert!(
+                !disabled
+                    .slash_commands
+                    .iter()
+                    .any(|entry| entry.as_str() == name),
+                "{name}"
+            );
+            assert!(
+                !disabled
+                    .sdk_commands
+                    .iter()
+                    .any(|entry| entry.name.as_str() == name),
+                "{name}"
+            );
+        }
+        assert!(
+            disabled
+                .slash_commands
+                .iter()
+                .any(|entry| entry.as_str() == "help")
+        );
+        assert!(
+            disabled
+                .sdk_commands
+                .iter()
+                .any(|entry| entry.name.as_str() == "help")
+        );
+        assert!(disabled.skills.is_empty());
     }
 }
 
@@ -16026,8 +16172,8 @@ fn restore_legacy_file_history(history: &mut file_history::FileHistory, session:
         Ok(transcript) => file_history::legacy_file_history_from_transcript(&transcript),
         Err(_) => file_history::LegacyFileHistoryLog::default(),
     };
-    // Legacy backups live under `getClaudeConfigHomeDir()` (CLAUDE_CONFIG_DIR,
-    // then ~/.codeness), which is not this history's Rust/CodeNess config dir.
+    // Legacy backups use `getClaudeConfigHomeDir()` (CLAUDE_CONFIG_DIR,
+    // then ~/.codeness), with a separate backup format from native history.
     let legacy_config =
         crate::session::legacy_config_home().unwrap_or_else(|_| history.config_dir().to_path_buf());
     if let Err(error) = history.resume_legacy_log_from(&legacy_config, &log) {
@@ -17161,6 +17307,13 @@ impl ToolRegistry {
             base_tools_denied = permissions::tools_denied_by_base_tools(&options.tools, &preset);
             definitions.retain(|item| !base_tools_denied.contains(&item.name));
         }
+        // Filter only after the pool is complete: this keeps the built-in Skill
+        // name reserved against MCP collisions while ensuring the request and
+        // system/init tool lists cannot expose its schema when disabled.
+        tools::remove_skill_tool_when_slash_commands_disabled(
+            &mut definitions,
+            options.disable_slash_commands,
+        );
         // Legacy orders the advertised set before adding the synthetic output
         // tool: `assembleToolPool` (src/tools.ts:345-366) and
         // `mergeAndFilterTools` (src/utils/toolPool.ts:55-79) keep built-ins as
@@ -17896,7 +18049,7 @@ fn run_import_legacy_providers_flag(from: &Option<std::path::PathBuf>, yes: bool
 
     // Preview what would be imported, with keys as fingerprints only.
     let (credentials, global) = legacy_config::read_legacy_documents(&legacy_root);
-    let import = legacy_config::import_legacy_providers(&credentials, &global);
+    let import = legacy_config::import_legacy_providers(&credentials, &global)?;
     let profiles = import
         .settings_file
         .get("providers")
@@ -18772,8 +18925,10 @@ fn resolve_workspace_trust_at_startup() -> Result<config::TrustOutcome> {
     if is_home_dir {
         return Ok(config::TrustOutcome::Trusted);
     }
-    let updated = mark_project_trusted(&global, &project_path)?;
-    config::save_global_config(&file, &updated, &defaults)?;
+    config::update_global_config(&file, &defaults, Some(&paths.backup_dir()), |current| {
+        *current = mark_project_trusted(current, &project_path)?;
+        Ok(())
+    })?;
     Ok(config::TrustOutcome::Trusted)
 }
 
@@ -23521,7 +23676,8 @@ fn run_executor_start<W: io::Write>(
     let pending_denial_ref = &pending_denial;
     let scoped = move |call: &tools::ToolCall,
                        registry: &mut ToolRegistry,
-                       progress: &mut dyn FnMut()| {
+                       progress: &mut dyn FnMut(),
+                       decision: permissions::PermissionDecision| {
         let snapshot = approvals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -23535,10 +23691,11 @@ fn run_executor_start<W: io::Write>(
         // result.
         if sdk_url {
             if let Some(sdk_permission) = sdk_permission.as_ref() {
+                let (_, ask_details) = policy.decide_call_detailed(call, &PermissionContext::default());
                 let dispatched = tool_loop::dispatch_call_via_sdk_permission(
                     call,
-                    &policy,
-                    &PermissionContext::default(),
+                    decision,
+                    ask_details.as_ref(),
                     |request, request_id| {
                         let mut remote = sdk_permission
                             .lock()
@@ -23577,10 +23734,7 @@ fn run_executor_start<W: io::Write>(
             // Without the shared handle the round-trip cannot be attempted;
             // refuse by name rather than falling through to the no-terminal
             // path the SDK host would never see.
-            if policy
-                .decide_call(call, &PermissionContext::default())
-                .outcome()
-                == permissions::PermissionOutcome::NeedsApproval
+            if decision.outcome() == permissions::PermissionOutcome::NeedsApproval
             {
                 *pending_denial_ref.borrow_mut() = permission_denial_for_status(
                     call,
@@ -23604,8 +23758,7 @@ fn run_executor_start<W: io::Write>(
             let prompt_mcp = prompt_mcp.clone();
             let dispatched = tool_loop::dispatch_call_with_permission_prompt(
                 call,
-                &policy,
-                &PermissionContext::default(),
+                decision,
                 Some(&prompt_mcp),
                 Some(prompt_tool),
                 &mut resolved_prompt_tool.borrow_mut(),
@@ -23634,28 +23787,19 @@ fn run_executor_start<W: io::Write>(
         // `PromptsUnavailable`/`AUTO_REJECT_MESSAGE`, which legacy
         // reserves for async subagents — see the pin cited above.
         if !can_prompt {
-            let dispatched = tool_loop::dispatch_calls_with(
-                std::slice::from_ref(call),
-                &policy,
-                &PermissionContext::default(),
-                |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
-            )
-            .remove(0);
+            let dispatched = tool_loop::dispatch_one(call, decision, |call| {
+                registry.execute_with_progress(call, cancel, Some(&mut *progress))
+            });
             *pending_denial_ref.borrow_mut() =
                 permission_denial_for_status(call, dispatched.status);
             return dispatched.result;
         }
         let approvals = approvals.clone();
         let roots = roots.clone();
-        let dispatched = tool_loop::dispatch_calls_with_approval(
-            std::slice::from_ref(call),
-            &policy,
-            &PermissionContext::default(),
+        let dispatched = tool_loop::dispatch_call_with_approval(
+            call,
+            decision,
             |call| {
-                // The dialog renders the policy's own ask text, so
-                // re-decide (pure, same inputs, same result) rather
-                // than inventing a message here.
-                let decision = policy.decide_call(call, &PermissionContext::default());
                 let subject = ["file_path", "notebook_path", "path"]
                     .iter()
                     .find_map(|key| call.input.get(*key).and_then(|v| v.as_str()));
@@ -23706,8 +23850,7 @@ fn run_executor_start<W: io::Write>(
                 }
             },
             |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
-        )
-        .remove(0);
+        );
         *pending_denial_ref.borrow_mut() =
             permission_denial_for_status(call, dispatched.status);
         dispatched.result
@@ -23839,7 +23982,9 @@ fn run_executor_start<W: io::Write>(
         // rules executes here and a deny never prompts
         // (`toolHooks.ts:378-385`, `:408-411`).
         let result = match decision.outcome() {
-            permissions::PermissionOutcome::NeedsApproval => scoped(&actual, registry, &mut tick),
+            permissions::PermissionOutcome::NeedsApproval => {
+                scoped(&actual, registry, &mut tick, decision)
+            }
             permissions::PermissionOutcome::Allow => {
                 tool_loop::dispatch_one(&actual, decision, |call| {
                     registry.execute_with_progress(call, cancel, Some(&mut tick))
@@ -26403,7 +26548,7 @@ fn import_legacy_reported(
 }
 
 /// Resolve a `--resume` argument that names neither a Rust-native session nor a
-/// unique Rust-native prefix: fall back to the legacy `~/.codeness` transcript store
+/// unique Rust-native prefix: fall back to the legacy-format `~/.codeness` transcript store
 /// and import it. The legacy source is only ever read.
 ///
 /// The lookup goes through the same walker the `/resume` picker lists from
@@ -26458,6 +26603,80 @@ fn resume_from_legacy(
         "--resume found no matching Rust-native or legacy session: {id}\nDid you mean one of these?\n  {}\nRun `codeness session list` to see all sessions.",
         suggestions.join("\n  ")
     )
+}
+
+fn apply_effort_selection(
+    selection: &tty::effort_picker::EffortSelection,
+    options: &mut Options,
+    models: &mut model_runtime::ModelRuntime,
+    session_state: &mut SessionState,
+) -> Result<(&'static str, bool)> {
+    let level =
+        cli_args::cli_effort_level(&selection.level).context("invalid effort level")?;
+    let preference = (level != "auto").then_some(level);
+    let previous_effort = session_state
+        .session
+        .as_ref()
+        .and_then(|session| session.metadata.effort_level.clone());
+    if session_state.session.is_some() {
+        session_state
+            .session
+            .as_mut()
+            .unwrap()
+            .metadata
+            .effort_level = Some(level.to_owned());
+        #[cfg(test)]
+        let save_result = effort_selection_tests::save_session_with_faults(session_state);
+        #[cfg(not(test))]
+        let save_result = session_state.save();
+        if let Err(error) = save_result {
+            session_state
+                .session
+                .as_mut()
+                .unwrap()
+                .metadata
+                .effort_level = previous_effort;
+            return Err(error).context("could not save selected effort level to session");
+        }
+    }
+    let saved = if selection.persist && level != "max" {
+        #[cfg(test)]
+        let settings_result = effort_selection_tests::set_effort_level_with_faults(
+            models,
+            options,
+            preference,
+        );
+        #[cfg(not(test))]
+        let settings_result = models.set_effort_level(options, preference);
+        match settings_result {
+            Ok(saved) => saved,
+            Err(error) => {
+                if session_state.session.is_some() {
+                    session_state
+                        .session
+                        .as_mut()
+                        .unwrap()
+                        .metadata
+                        .effort_level = previous_effort;
+                    #[cfg(test)]
+                    let rollback_result =
+                        effort_selection_tests::save_session_with_faults(session_state);
+                    #[cfg(not(test))]
+                    let rollback_result = session_state.save();
+                    if let Err(rollback_error) = rollback_result {
+                        return Err(error).context(format!(
+                            "could not restore session effort after the settings write failed: {rollback_error:#}"
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        models.apply_session_effort(options, preference);
+        false
+    };
+    Ok((level, saved))
 }
 
 impl SessionState {
@@ -26927,6 +27146,400 @@ impl SessionState {
 
 
 
+
+#[cfg(test)]
+mod effort_selection_tests {
+    use super::*;
+    use config::{ProviderCatalog, ProviderCatalogBackend, SettingsPaths};
+    use std::{cell::RefCell, collections::BTreeMap, path::Path};
+    use tty::effort_picker::EffortSelection;
+
+    const ORIGINAL_SETTINGS: &[u8] = br#"{
+    "effortLevel": "low",
+    "unrelated": "preserve me"
+}
+"#;
+    const SESSION_SAVE_ERROR: &str = "injected session save failure";
+    const SETTINGS_WRITE_ERROR: &str = "injected user settings write failure";
+    const ROLLBACK_SAVE_ERROR: &str = "injected session rollback save failure";
+
+    #[derive(Default)]
+    struct Faults {
+        session_save_calls: usize,
+        fail_session_save_on: Option<(usize, &'static str)>,
+        settings_write_error: Option<&'static str>,
+    }
+
+    thread_local! {
+        static FAULTS: RefCell<Faults> = RefCell::new(Faults::default());
+    }
+
+    struct FaultGuard;
+
+    impl FaultGuard {
+        fn new(faults: Faults) -> Self {
+            FAULTS.with(|slot| *slot.borrow_mut() = faults);
+            Self
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS.with(|slot| *slot.borrow_mut() = Faults::default());
+        }
+    }
+
+    pub(super) fn save_session_with_faults(session_state: &SessionState) -> Result<()> {
+        let failure = FAULTS.with(|slot| {
+            let mut faults = slot.borrow_mut();
+            faults.session_save_calls += 1;
+            faults.fail_session_save_on.and_then(|(call, message)| {
+                (call == faults.session_save_calls).then_some(message)
+            })
+        });
+        if let Some(message) = failure {
+            Err(anyhow::Error::msg(message))
+        } else {
+            session_state.save()
+        }
+    }
+
+    pub(super) fn set_effort_level_with_faults(
+        models: &mut model_runtime::ModelRuntime,
+        options: &mut Options,
+        level: Option<&str>,
+    ) -> Result<bool> {
+        let failure = FAULTS.with(|slot| slot.borrow().settings_write_error);
+        if let Some(message) = failure {
+            Err(anyhow::Error::msg(message))
+        } else {
+            models.set_effort_level(options, level)
+        }
+    }
+
+    fn session_save_calls() -> usize {
+        FAULTS.with(|slot| slot.borrow().session_save_calls)
+    }
+
+    fn options() -> Options {
+        let mut options = <Options as clap::Parser>::try_parse_from(["codeness"]).unwrap();
+        options.bare = true;
+        options
+    }
+
+    fn settings(root: &Path) -> Settings {
+        Settings {
+            api_format: ApiFormat::Anthropic,
+            provider: Some(provider_types::ProviderKind::Anthropic),
+            base_url: "https://example.invalid".into(),
+            model: "test-model".into(),
+            max_tokens: None,
+            api_key: String::new(),
+            bearer_auth: false,
+            headers: BTreeMap::new(),
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            data_dir: root.join("data"),
+        }
+    }
+
+    fn catalog() -> ProviderCatalog {
+        ProviderCatalog {
+            backend: ProviderCatalogBackend::Native,
+            current_provider_id: None,
+            providers: Vec::new(),
+        }
+    }
+
+    struct Fixture {
+        _env: env_guard::EnvGuard,
+        _temp: tempfile::TempDir,
+        paths: SettingsPaths,
+        settings: Settings,
+        catalog: ProviderCatalog,
+        options: Options,
+        models: model_runtime::ModelRuntime,
+        session_state: SessionState,
+        session_id: Option<String>,
+    }
+
+    impl Fixture {
+        fn new(with_session: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let env = env_guard::EnvGuard::set_multiple(&[
+                (
+                    "CODENESS_CONFIG_DIR",
+                    root.join("env-codeness-home").to_str().unwrap(),
+                ),
+                (
+                    "CLAUDE_CONFIG_DIR",
+                    root.join("env-legacy-home").to_str().unwrap(),
+                ),
+                ("CODENESS_MIRROR_LEGACY_SESSION", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", ""),
+            ]);
+            let paths = SettingsPaths::from_parts(
+                root.join("codeness-home"),
+                root.join("legacy-home"),
+                root.join("cwd"),
+                root.join("managed"),
+            );
+            let user_settings = paths.user_settings_file();
+            std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+            std::fs::write(user_settings, ORIGINAL_SETTINGS).unwrap();
+            let settings = settings(root);
+            let catalog = catalog();
+            let mut options = options();
+            options.effort = Some("low".into());
+            let models = model_runtime::ModelRuntime::with_catalog(
+                &options,
+                &settings,
+                paths.clone(),
+                catalog.clone(),
+            )
+            .unwrap();
+            let session_root = root.join("sessions");
+            let (locator, session, session_id) = if with_session {
+                let locator = SessionLocator::new(&session_root).unwrap();
+                let mut session = Session::new(None);
+                session.metadata.effort_level = Some("low".into());
+                let session_id = session.id.clone();
+                locator.save(&session).unwrap();
+                (Some(locator), Some(session), Some(session_id))
+            } else {
+                (None, None, None)
+            };
+            Self {
+                _env: env,
+                _temp: temp,
+                paths,
+                settings,
+                catalog,
+                options,
+                models,
+                session_state: SessionState { locator, session },
+                session_id,
+            }
+        }
+
+        fn apply(&mut self, level: &str, persist: bool) -> Result<(&'static str, bool)> {
+            apply_effort_selection(
+                &EffortSelection {
+                    level: level.into(),
+                    persist,
+                },
+                &mut self.options,
+                &mut self.models,
+                &mut self.session_state,
+            )
+        }
+
+        fn assert_runtime(&self, expected: &str) {
+            assert_eq!(self.options.effort.as_deref(), Some(expected));
+            assert_eq!(self.models.app_effort_level().as_deref(), Some(expected));
+            assert_eq!(self.models.request_effort().as_deref(), Some(expected));
+        }
+
+        fn assert_in_memory_session(&self, expected: &str) {
+            assert_eq!(
+                self.session_state
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .metadata
+                    .effort_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+
+        fn reload_session(&self) -> Session {
+            self.session_state
+                .locator
+                .as_ref()
+                .unwrap()
+                .load(self.session_id.as_deref().unwrap())
+                .unwrap()
+        }
+
+        fn assert_saved_session(&self, expected: &str) {
+            assert_eq!(
+                self.reload_session().metadata.effort_level.as_deref(),
+                Some(expected)
+            );
+        }
+
+        fn settings_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.paths.user_settings_file()).unwrap()
+        }
+
+        fn assert_settings_unchanged(&self) {
+            assert_eq!(self.settings_bytes(), ORIGINAL_SETTINGS);
+        }
+    }
+
+    fn assert_saved_and_restored(selection: EffortSelection, expected: &'static str) {
+        let mut fixture = Fixture::new(true);
+        fixture.assert_runtime("low");
+        fixture.assert_settings_unchanged();
+
+        let (level, saved) = fixture.apply(&selection.level, selection.persist).unwrap();
+        assert_eq!(level, expected);
+        assert!(!saved);
+        fixture.assert_runtime(expected);
+        fixture.assert_in_memory_session(expected);
+        fixture.assert_saved_session(expected);
+        fixture.assert_settings_unchanged();
+
+        let reloaded = fixture.reload_session();
+        let mut resumed_options = options();
+        apply_resumed_runtime_configuration(&mut resumed_options, Some(&reloaded));
+        assert_eq!(resumed_options.effort.as_deref(), Some(expected));
+        let resumed_models = model_runtime::ModelRuntime::with_catalog(
+            &resumed_options,
+            &fixture.settings,
+            fixture.paths.clone(),
+            fixture.catalog.clone(),
+        )
+        .unwrap();
+        assert_eq!(resumed_models.app_effort_level().as_deref(), Some(expected));
+        assert_eq!(resumed_models.request_effort().as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn session_only_selection_survives_reload_without_a_model_request() {
+        assert_saved_and_restored(
+            EffortSelection {
+                level: "high".into(),
+                persist: false,
+            },
+            "high",
+        );
+    }
+
+    #[test]
+    fn max_selection_survives_reload_without_a_model_request() {
+        assert_saved_and_restored(
+            EffortSelection {
+                level: "max".into(),
+                persist: false,
+            },
+            "max",
+        );
+    }
+
+    #[test]
+    fn max_selection_stays_session_only_even_when_persistence_is_requested() {
+        assert_saved_and_restored(
+            EffortSelection {
+                level: "max".into(),
+                persist: true,
+            },
+            "max",
+        );
+    }
+
+    #[test]
+    fn persistent_selection_with_session_updates_session_runtime_and_settings() {
+        let mut fixture = Fixture::new(true);
+        fixture.assert_runtime("low");
+        fixture.assert_in_memory_session("low");
+        fixture.assert_saved_session("low");
+        fixture.assert_settings_unchanged();
+
+        let (level, saved) = fixture.apply("high", true).unwrap();
+
+        assert_eq!(level, "high");
+        assert!(saved);
+        fixture.assert_runtime("high");
+        fixture.assert_in_memory_session("high");
+        fixture.assert_saved_session("high");
+        let settings_bytes = fixture.settings_bytes();
+        assert_ne!(settings_bytes, ORIGINAL_SETTINGS);
+        let user: serde_json::Value = serde_json::from_slice(&settings_bytes).unwrap();
+        assert_eq!(user["effortLevel"], "high");
+        assert_eq!(user["unrelated"], "preserve me");
+    }
+
+    #[test]
+    fn persistent_selection_without_a_session_updates_runtime_and_settings() {
+        let mut fixture = Fixture::new(false);
+
+        let (level, saved) = fixture.apply("high", true).unwrap();
+
+        assert_eq!(level, "high");
+        assert!(saved);
+        fixture.assert_runtime("high");
+        let user: serde_json::Value = serde_json::from_slice(&fixture.settings_bytes()).unwrap();
+        assert_eq!(user["effortLevel"], "high");
+        assert_eq!(user["unrelated"], "preserve me");
+    }
+
+    #[test]
+    fn failed_session_save_leaves_runtime_settings_and_metadata_unchanged() {
+        let mut fixture = Fixture::new(true);
+        let _faults = FaultGuard::new(Faults {
+            fail_session_save_on: Some((1, SESSION_SAVE_ERROR)),
+            ..Faults::default()
+        });
+
+        let error = fixture.apply("high", true).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("could not save selected effort level to session"));
+        assert!(message.contains(SESSION_SAVE_ERROR));
+        assert_eq!(session_save_calls(), 1);
+        fixture.assert_runtime("low");
+        fixture.assert_in_memory_session("low");
+        fixture.assert_saved_session("low");
+        fixture.assert_settings_unchanged();
+    }
+
+    #[test]
+    fn failed_settings_write_rolls_back_session_and_preserves_runtime() {
+        let mut fixture = Fixture::new(true);
+        let _faults = FaultGuard::new(Faults {
+            settings_write_error: Some(SETTINGS_WRITE_ERROR),
+            ..Faults::default()
+        });
+
+        let error = fixture.apply("high", true).unwrap_err();
+
+        assert!(format!("{error:#}").contains(SETTINGS_WRITE_ERROR));
+        assert_eq!(session_save_calls(), 2);
+        fixture.assert_runtime("low");
+        fixture.assert_in_memory_session("low");
+        fixture.assert_saved_session("low");
+        fixture.assert_settings_unchanged();
+    }
+
+    #[test]
+    fn failed_settings_write_and_rollback_leave_disk_new_but_memory_and_runtime_old() {
+        let mut fixture = Fixture::new(true);
+        fixture.assert_saved_session("low");
+        let _faults = FaultGuard::new(Faults {
+            fail_session_save_on: Some((2, ROLLBACK_SAVE_ERROR)),
+            settings_write_error: Some(SETTINGS_WRITE_ERROR),
+            ..Faults::default()
+        });
+
+        let error = fixture.apply("high", true).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains(SETTINGS_WRITE_ERROR), "{message}");
+        assert!(
+            message.contains("could not restore session effort after the settings write failed"),
+            "{message}"
+        );
+        assert!(message.contains(ROLLBACK_SAVE_ERROR), "{message}");
+        assert_eq!(session_save_calls(), 2);
+        fixture.assert_runtime("low");
+        fixture.assert_in_memory_session("low");
+        fixture.assert_saved_session("high");
+        fixture.assert_settings_unchanged();
+    }
+}
 
 fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
     let data_dir = Settings::session_data_dir(options)?;

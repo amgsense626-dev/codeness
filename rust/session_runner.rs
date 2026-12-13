@@ -16,6 +16,10 @@
 
           
 
+#[cfg(test)]
+#[path = "session_runner/tests.rs"]
+mod tests;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -31,6 +35,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MAX_ACTIVITIES: usize = 10;
 /// `MAX_STDERR_LINES` (`sessionRunner.ts:17`).
 pub const MAX_STDERR_LINES: usize = 10;
+/// Maximum UTF-8 payload bytes retained while reading one child stdout/stderr
+/// row. The newline and an optional CR before it are not part of the payload.
+/// This is a per-row bound, not a limit on the total transcript size.
+const MAX_SESSION_ROW_BYTES: usize = 1024 * 1024;
 
 // ─── Types mirrored from `src/bridge/types.ts` ──────────────────────────────
 
@@ -1427,27 +1435,107 @@ fn pid_text(pid: Option<u32>) -> String {
     }
 }
 
-fn pump_lines<R: BufRead>(mut reader: R, machine: Arc<Mutex<SessionMachine>>, is_stdout: bool) {
-    let mut line = String::new();
+/// Reads one line without allowing an unterminated or oversized child row to
+/// grow memory without bound. Returns `Some(true)` for a complete row within
+/// the payload limit, `Some(false)` for an oversized row that has been drained
+/// through its delimiter (or EOF), and `None` at EOF with no pending row.
+/// `line` contains bytes only for accepted rows. One extra byte is temporarily
+/// retained so a CR immediately before LF does not count against the payload.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    line.clear();
+    let mut oversized = false;
+    let mut read_any = false;
+
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if line.ends_with('\n') {
-                    line.pop();
-                    if line.ends_with('\r') {
-                        line.pop();
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !read_any {
+                return Ok(None);
+            }
+            if !oversized && line.len() > MAX_SESSION_ROW_BYTES {
+                oversized = true;
+                line.clear();
+            }
+            return Ok(Some(!oversized));
+        }
+
+        let newline_at = available.iter().position(|byte| *byte == b'\n');
+        let payload_len = newline_at.unwrap_or(available.len());
+        let consumed = payload_len + usize::from(newline_at.is_some());
+        read_any = true;
+
+        if !oversized {
+            let storage_limit = MAX_SESSION_ROW_BYTES + 1;
+            let remaining = storage_limit.saturating_sub(line.len());
+            let copied = payload_len.min(remaining);
+            line.extend_from_slice(&available[..copied]);
+            if copied < payload_len {
+                oversized = true;
+                line.clear();
+            }
+        }
+
+        reader.consume(consumed);
+
+        if newline_at.is_some() {
+            if !oversized && line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if !oversized && line.len() > MAX_SESSION_ROW_BYTES {
+                oversized = true;
+                line.clear();
+            }
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
+fn report_pump_row_error(machine: &Arc<Mutex<SessionMachine>>, is_stdout: bool, message: &str) {
+    let mut guard = lock(machine);
+    if is_stdout {
+        let on_debug = Arc::clone(&guard.on_debug);
+        on_debug(&format!("[bridge:session] {message}"));
+    } else {
+        // Keep an explicit bounded diagnostic in the stderr history rather
+        // than retaining any prefix of an invalid/oversized row as real data.
+        guard.on_stderr_line(message);
+    }
+}
+
+fn pump_lines<R: BufRead>(mut reader: R, machine: Arc<Mutex<SessionMachine>>, is_stdout: bool) {
+    let mut line = Vec::with_capacity(8192);
+    loop {
+        match read_bounded_line(&mut reader, &mut line) {
+            Ok(None) | Err(_) => break,
+            Ok(Some(false)) => {
+                let stream = if is_stdout { "stdout" } else { "stderr" };
+                report_pump_row_error(
+                    &machine,
+                    is_stdout,
+                    &format!("{stream} row exceeded {MAX_SESSION_ROW_BYTES}-byte limit; skipped"),
+                );
+            }
+            Ok(Some(true)) => match std::str::from_utf8(&line) {
+                Ok(line) => {
+                    let mut guard = lock(&machine);
+                    if is_stdout {
+                        guard.on_stdout_line(line);
+                    } else {
+                        guard.on_stderr_line(line);
                     }
                 }
-                let mut guard = lock(&machine);
-                if is_stdout {
-                    guard.on_stdout_line(&line);
-                } else {
-                    guard.on_stderr_line(&line);
+                Err(_) => {
+                    let stream = if is_stdout { "stdout" } else { "stderr" };
+                    report_pump_row_error(
+                        &machine,
+                        is_stdout,
+                        &format!("{stream} row contained invalid UTF-8; skipped"),
+                    );
                 }
-            }
-            Err(_) => break,
+            },
         }
     }
 }

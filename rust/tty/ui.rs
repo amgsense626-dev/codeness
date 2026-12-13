@@ -255,6 +255,11 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     // One rule decision for every modal: `limit < 4` cannot afford the blank
     // row plus rule codeness's `Pane` adds above a dialog.
     let rule = (limit >= 4).then_some(dim_style(state));
+    if let Some(picker) = &state.effort_picker {
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            picker.render(inner, &state.theme)
+        }));
+    }
     // Every modal is painted through the shared shell. `inset == 0`/`rule ==
     // None` leaves dialogs that own their header (pickers, search, the plugin
     // manager) byte-for-byte unchanged; the pane dialogs get the same rule and

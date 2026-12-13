@@ -6,6 +6,8 @@ use super::{
 };
 
 pub(super) mod matcher;
+#[cfg(test)]
+mod tests;
 
           
 use matcher::{Hit, Matches};

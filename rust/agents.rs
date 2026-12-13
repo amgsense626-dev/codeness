@@ -2223,7 +2223,7 @@ pub fn load_agents_from(
 /// * `cwd` - Current working directory
 /// * `home` - Home directory (optional)
 /// * `config_dir` - Config directory like `~/.codeness` (optional)
-/// * `legacy_home` - Legacy Claude config home (`$CLAUDE_CONFIG_DIR` or `~/.codeness`, optional)
+/// * `legacy_home` - Global config home (`$CLAUDE_CONFIG_DIR` or `~/.codeness`, optional)
 /// * `managed_dir` - Managed/policy settings directory (optional)
 ///
 /// # Returns

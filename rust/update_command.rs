@@ -29,10 +29,14 @@ fn save_install_method(config: &mut serde_json::Value, method: &str) {
     config["installMethod"] = serde_json::Value::String(method.to_owned());
     if let Ok(paths) = crate::config::SettingsPaths::resolve() {
         let file = paths.native_config_file();
-        let _ = crate::config::save_global_config(
+        let _ = crate::config::update_global_config(
             &file,
-            config,
             &crate::config::default_global_config(),
+            Some(&paths.backup_dir()),
+            |current| {
+                current["installMethod"] = serde_json::Value::String(method.to_owned());
+                Ok(())
+            },
         );
     }
 }

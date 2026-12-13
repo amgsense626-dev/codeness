@@ -871,7 +871,7 @@ pub fn entries_from_session_summaries(
 /// ([`crate::list_sessions::list_sessions_impl`]).
 ///
 /// The `/resume` picker shows both stores: the Rust-native session store and
-/// the legacy `~/.codeness/projects/<sanitized cwd>` transcripts the walker finds
+/// the legacy-shaped `~/.codeness/projects/<sanitized cwd>` transcripts the walker finds
 /// for the current project (and its git worktrees). Selecting a legacy row
 /// hands its id to `Action::Resume(Some(id))`, whose legacy fallback imports
 /// the transcript (`resume_from_legacy` in `main.rs`) and then restores it

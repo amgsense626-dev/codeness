@@ -28,7 +28,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -1420,6 +1420,22 @@ fn read_transcript_stream<R: Read>(
     max_bytes: u64,
     strict_utf8: bool,
 ) -> Result<LegacyTranscript> {
+    read_transcript_stream_with_line_limit(
+        path,
+        source,
+        max_bytes,
+        strict_utf8,
+        MAX_TRANSCRIPT_LINE_BYTES,
+    )
+}
+
+fn read_transcript_stream_with_line_limit<R: Read>(
+    path: &Path,
+    source: R,
+    max_bytes: u64,
+    strict_utf8: bool,
+    line_limit: usize,
+) -> Result<LegacyTranscript> {
     // Bound the raw reader before buffering/decoding so growth and even one
     // unterminated oversized record cannot cause unbounded reads. Validation
     // happens below the capped-line reader, including bytes it discards.
@@ -1433,10 +1449,10 @@ fn read_transcript_stream<R: Read>(
     let mut line = Vec::new();
     let mut consumed = 0u64;
     loop {
-        let (outcome, line_bytes) =
-            read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line).with_context(
-                || format!("could not read legacy JSONL transcript {}", path.display()),
-            )?;
+        let (outcome, line_bytes) = read_line_capped(&mut reader, line_limit, &mut line)
+            .with_context(|| {
+                format!("could not read legacy JSONL transcript {}", path.display())
+            })?;
         if outcome == LineOutcome::Eof {
             break;
         }
@@ -1450,7 +1466,6 @@ fn read_transcript_stream<R: Read>(
         match outcome {
             LineOutcome::Line => parser.push_encoded_line(&line),
             LineOutcome::Oversized => {
-                parser.lines_read += 1;
                 parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
                 // `line` was cleared when the cap was crossed, so the retained
                 // buffer is empty here; `line_bytes` is the record's consumed
@@ -1565,18 +1580,28 @@ impl<R: Read> Read for Utf8CheckedRead<R> {
 pub fn read_transcript_preview(path: &Path, max_bytes: u64) -> Result<LegacyTranscript> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
-    let mut truncated = metadata.len() > max_bytes;
+    let truncated = metadata.len() > max_bytes;
     let file = fs::File::open(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
-    let mut reader = std::io::BufReader::new(file.take(max_bytes.saturating_add(1)));
+    read_transcript_preview_stream(path, file, max_bytes, truncated, MAX_TRANSCRIPT_LINE_BYTES)
+}
+
+fn read_transcript_preview_stream<R: Read>(
+    path: &Path,
+    source: R,
+    max_bytes: u64,
+    mut truncated: bool,
+    line_limit: usize,
+) -> Result<LegacyTranscript> {
+    let mut reader = std::io::BufReader::new(source.take(max_bytes.saturating_add(1)));
     let mut parser = TranscriptParser::new(path);
     let mut line = Vec::new();
     let mut consumed = 0u64;
     loop {
-        let (outcome, line_bytes) =
-            read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line).with_context(
-                || format!("could not read legacy JSONL transcript {}", path.display()),
-            )?;
+        let (outcome, line_bytes) = read_line_capped(&mut reader, line_limit, &mut line)
+            .with_context(|| {
+                format!("could not read legacy JSONL transcript {}", path.display())
+            })?;
         if outcome == LineOutcome::Eof {
             break;
         }
@@ -1588,7 +1613,6 @@ pub fn read_transcript_preview(path: &Path, max_bytes: u64) -> Result<LegacyTran
         match outcome {
             LineOutcome::Line => parser.push_encoded_line(&line),
             LineOutcome::Oversized => {
-                parser.lines_read += 1;
                 parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
                 parser.push_oversized_line(line_bytes);
             }
@@ -1608,7 +1632,8 @@ enum LineOutcome {
     Oversized,
 }
 
-/// Read one physical line while retaining at most `limit` bytes.
+/// Read one physical line while retaining at most `limit` content bytes plus
+/// its possible CRLF terminator.
 ///
 /// `BufRead::read_until` grows its buffer to the size of the line, so a corrupt
 /// 40 MiB record inside an otherwise-small session would still be allocated in
@@ -1631,7 +1656,7 @@ fn read_line_capped<R: BufRead>(
                 return Ok((LineOutcome::Eof, 0));
             }
             return Ok((
-                if oversized {
+                if oversized || buffer.len() > limit {
                     LineOutcome::Oversized
                 } else {
                     LineOutcome::Line
@@ -1642,12 +1667,27 @@ fn read_line_capped<R: BufRead>(
         read_any = true;
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take = newline.map_or(available.len(), |index| index + 1);
-        if !oversized && buffer.len().saturating_add(take) > limit {
-            oversized = true;
-            buffer.clear();
-        }
         if !oversized {
-            buffer.extend_from_slice(&available[..take]);
+            let prospective_len = buffer.len().saturating_add(take);
+            let exceeds_limit = if let Some(newline) = newline {
+                let has_crlf = if newline == 0 {
+                    buffer.last() == Some(&b'\r')
+                } else {
+                    available[newline - 1] == b'\r'
+                };
+                prospective_len.saturating_sub(if has_crlf { 2 } else { 1 }) > limit
+            } else {
+                // A trailing CR may be the first half of a CRLF terminator.
+                // Keep at most that one extra byte until the next read or EOF.
+                let pending_cr = available[take - 1] == b'\r';
+                prospective_len > limit.saturating_add(if pending_cr { 1 } else { 0 })
+            };
+            if exceeds_limit {
+                oversized = true;
+                buffer.clear();
+            } else {
+                buffer.extend_from_slice(&available[..take]);
+            }
         }
         reader.consume(take);
         consumed = consumed.saturating_add(take);
@@ -1725,7 +1765,7 @@ fn read_transcript_bytes_bounded(
 /// the whole file, which is exactly [`read_transcript`]. A preserved-segment
 /// boundary leaves the offset at zero and needs no scan (`:3595-3601`).
 pub fn read_transcript_for_resume(path: &Path) -> Result<LegacyTranscript> {
-    let Some(scan) = read_transcript_for_load_if_large(path)? else {
+    let Some((scan, file_bound)) = read_transcript_for_load_if_large_with_bound(path)? else {
         return read_transcript(path);
     };
     // Parse the compact-boundary window directly instead of rebuilding the
@@ -1734,14 +1774,23 @@ pub fn read_transcript_for_resume(path: &Path) -> Result<LegacyTranscript> {
     // streaming reader. The window semantics are unchanged — metadata lines
     // recovered from `[0, boundary_start_offset)` are parsed first, then
     // everything from the last real boundary onward.
-    let mut parser = TranscriptParser::new(path);
-    if scan.boundary_start_offset > 0 {
-        for line in scan_pre_boundary_metadata(path, scan.boundary_start_offset)? {
-            parser.push_line(&line);
-        }
-    }
-    parser.push_bytes(&scan.post_boundary_buf);
-    Ok(parser.finish())
+    let pre_boundary = if scan.boundary_start_offset > 0 {
+        scan_pre_boundary_metadata(path, scan.boundary_start_offset)?
+    } else {
+        PreBoundaryMetadata::default()
+    };
+    let post_boundary_line_sources = source_line_provenance_for_load(
+        path,
+        scan.boundary_start_offset,
+        pre_boundary.source_lines,
+        file_bound,
+    )?;
+    Ok(parse_resume_window(
+        path,
+        pre_boundary,
+        &scan.post_boundary_buf,
+        &post_boundary_line_sources,
+    ))
 }
 
 /// The session-scoped entry types legacy still loads from before a compact
@@ -1760,27 +1809,214 @@ const PRE_BOUNDARY_METADATA_TYPES: [&str; 9] = [
 
 /// Forward scan of `[0, end_offset)` keeping only metadata-entry lines
 /// (`scanPreBoundaryMetadata`, `src/utils/sessionStorage.ts:3195-3260`).
-fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Result<Vec<String>> {
+#[derive(Default)]
+struct PreBoundaryMetadata {
+    /// Kept metadata paired with its original 1-based physical source line.
+    lines: Vec<(usize, String)>,
+    /// All physical records in the prefix, including ordinary records dropped
+    /// by the metadata filter.
+    source_lines: usize,
+}
+
+fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Result<PreBoundaryMetadata> {
     let file = fs::File::open(path)
         .with_context(|| format!("could not open legacy JSONL transcript {}", path.display()))?;
     let mut reader = std::io::BufReader::new(file.take(end_offset));
-    let mut lines = Vec::new();
+    let mut metadata = PreBoundaryMetadata::default();
     let mut buffer = Vec::new();
     loop {
         let (outcome, _) = read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut buffer)?;
         if outcome == LineOutcome::Eof {
             break;
         }
+        metadata.source_lines = metadata.source_lines.saturating_add(1);
         if outcome == LineOutcome::Oversized {
             continue;
         }
         let line = String::from_utf8_lossy(&buffer);
         let line = line.trim_end_matches(|character| character == '\r' || character == '\n');
-        if is_pre_boundary_metadata_line(line) {
-            lines.push(line.to_owned());
+        let detection_line = if metadata.source_lines == 1 {
+            strip_document_bom(line)
+        } else {
+            line
+        };
+        if is_pre_boundary_metadata_line(detection_line) {
+            metadata
+                .lines
+                .push((metadata.source_lines, line.to_owned()));
         }
     }
-    Ok(lines)
+    Ok(metadata)
+}
+
+fn parse_resume_window(
+    path: &Path,
+    pre_boundary: PreBoundaryMetadata,
+    post_boundary: &[u8],
+    post_boundary_line_sources: &PostBoundaryLineSources,
+) -> LegacyTranscript {
+    let mut parser = TranscriptParser::new(path);
+    for (source_line, line) in pre_boundary.lines {
+        parser.push_line_at(&line, source_line);
+    }
+    // The compact-boundary scan omitted ordinary pre-boundary rows. Keep the
+    // parser's source position separate from its count of fed rows so later
+    // quarantines retain physical-file line numbers.
+    parser.source_line = pre_boundary.source_lines;
+    parser.push_bytes_with_line_sources(post_boundary, post_boundary_line_sources);
+    parser.finish()
+}
+
+/// Compact provenance for the load scan's output rows. A bit per physical row
+/// marks removed attribution snapshots; ordinary rows remain in source order,
+/// and the last snapshot's source index is appended after them.
+#[derive(Default)]
+struct PostBoundaryLineSources {
+    source_lines_before: usize,
+    physical_lines: usize,
+    removed_snapshots: Vec<u8>,
+    snapshot_count: usize,
+    last_snapshot_offset: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+/// Best-effort guard for bounded rereads. Length/mtime detect ordinary changes,
+/// but do not guarantee a stable snapshot against same-length rewrites or path
+/// replacement that preserves the captured metadata.
+struct TranscriptFileBound {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl TranscriptFileBound {
+    fn matches(self, metadata: &fs::Metadata) -> bool {
+        metadata.len() == self.len
+            && self
+                .modified
+                .is_none_or(|modified| metadata.modified().ok() == Some(modified))
+    }
+}
+
+impl PostBoundaryLineSources {
+    #[cfg(test)]
+    fn contiguous(source_lines_before: usize, physical_lines: usize) -> Self {
+        Self {
+            source_lines_before,
+            physical_lines,
+            removed_snapshots: vec![0; physical_lines.div_ceil(8)],
+            snapshot_count: 0,
+            last_snapshot_offset: None,
+        }
+    }
+
+    fn is_snapshot(&self, offset: usize) -> bool {
+        self.removed_snapshots
+            .get(offset / 8)
+            .is_some_and(|byte| byte & (1 << (offset % 8)) != 0)
+    }
+
+    fn source_line_for_output(&self, output_index: usize, source_cursor: &mut usize) -> usize {
+        let retained_lines = self.physical_lines.saturating_sub(self.snapshot_count);
+        if output_index < retained_lines {
+            while *source_cursor < self.physical_lines && self.is_snapshot(*source_cursor) {
+                *source_cursor += 1;
+            }
+            if *source_cursor < self.physical_lines {
+                let source_offset = *source_cursor;
+                *source_cursor += 1;
+                return self
+                    .source_lines_before
+                    .saturating_add(source_offset)
+                    .saturating_add(1);
+            }
+        } else if output_index == retained_lines {
+            if let Some(snapshot_offset) = self.last_snapshot_offset {
+                return self
+                    .source_lines_before
+                    .saturating_add(snapshot_offset)
+                    .saturating_add(1);
+            }
+        }
+        self.source_lines_before
+            .saturating_add(output_index)
+            .saturating_add(1)
+    }
+}
+
+/// Recover physical source lines for `post_boundary_buf` without retaining a
+/// second copy of transcript records. The load scan removes all attribution
+/// snapshots except the last one and moves that row to EOF, so mirror only that
+/// filtering/reordering while streaming the source prefix bytes.
+fn source_line_provenance_for_load(
+    path: &Path,
+    start_offset: u64,
+    source_lines_before: usize,
+    file_bound: TranscriptFileBound,
+) -> Result<PostBoundaryLineSources> {
+    if file_bound.len > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} is {} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; source lines were not read",
+            path.display(),
+            file_bound.len
+        );
+    }
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("could not open legacy JSONL transcript {}", path.display()))?;
+    if !file_bound.matches(&file.metadata()?) || start_offset > file_bound.len {
+        bail!(
+            "legacy JSONL transcript {} changed while source line numbers were being recovered",
+            path.display()
+        );
+    }
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader =
+        std::io::BufReader::new(file.take(file_bound.len.saturating_sub(start_offset)));
+    let mut provenance = PostBoundaryLineSources {
+        source_lines_before,
+        ..PostBoundaryLineSources::default()
+    };
+    let mut prefix = Vec::with_capacity(ATTR_SNAP_PREFIX.len());
+
+    loop {
+        prefix.clear();
+        let mut read_any = false;
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            read_any = true;
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let take = newline.map_or(available.len(), |index| index + 1);
+            let prefix_bytes = (ATTR_SNAP_PREFIX.len() - prefix.len()).min(take);
+            prefix.extend_from_slice(&available[..prefix_bytes]);
+            reader.consume(take);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if !read_any {
+            break;
+        }
+        let offset = provenance.physical_lines;
+        if offset % 8 == 0 {
+            provenance.removed_snapshots.push(0);
+        }
+        provenance.physical_lines += 1;
+        if prefix.starts_with(ATTR_SNAP_PREFIX) {
+            provenance.removed_snapshots[offset / 8] |= 1 << (offset % 8);
+            provenance.snapshot_count += 1;
+            provenance.last_snapshot_offset = Some(offset);
+        }
+    }
+    let bounded_file = reader.into_inner();
+    if bounded_file.limit() != 0 || !file_bound.matches(&bounded_file.get_ref().metadata()?) {
+        bail!(
+            "legacy JSONL transcript {} changed while source line numbers were being recovered",
+            path.display()
+        );
+    }
+    Ok(provenance)
 }
 
 fn is_pre_boundary_metadata_line(line: &str) -> bool {
@@ -1964,11 +2200,21 @@ pub fn read_transcript_for_load(path: &Path, file_size: u64) -> Result<Transcrip
 /// here — legacy checks it at the call site (`:3582`) and it disables both this
 /// reader and the chain walk, so the owner of the load keeps that decision.
 pub fn read_transcript_for_load_if_large(path: &Path) -> Result<Option<TranscriptLoadScan>> {
-    let size = fs::metadata(path)
-        .with_context(|| format!("could not stat legacy JSONL transcript {}", path.display()))?
-        .len();
-    if size > SKIP_PRECOMPACT_THRESHOLD {
-        read_transcript_for_load(path, size).map(Some)
+    read_transcript_for_load_if_large_with_bound(path)
+        .map(|scan| scan.map(|(scan, _file_bound)| scan))
+}
+
+fn read_transcript_for_load_if_large_with_bound(
+    path: &Path,
+) -> Result<Option<(TranscriptLoadScan, TranscriptFileBound)>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not stat legacy JSONL transcript {}", path.display()))?;
+    let file_bound = TranscriptFileBound {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    if file_bound.len > SKIP_PRECOMPACT_THRESHOLD {
+        read_transcript_for_load(path, file_bound.len).map(|scan| Some((scan, file_bound)))
     } else {
         Ok(None)
     }
@@ -2241,6 +2487,9 @@ struct TranscriptParser<'a> {
     seen_uuids: HashSet<String>,
     /// Number of physical lines fed so far, 1-based for the next call.
     lines_read: usize,
+    /// 1-based physical line position in the original source. Unlike
+    /// `lines_read`, this can cross rows intentionally filtered from a resume.
+    source_line: usize,
     oversized_lines: usize,
     bytes_read: u64,
 }
@@ -2254,6 +2503,7 @@ impl<'a> TranscriptParser<'a> {
             metadata: LegacyMetadata::default(),
             seen_uuids: HashSet::new(),
             lines_read: 0,
+            source_line: 0,
             oversized_lines: 0,
             bytes_read: 0,
         }
@@ -2261,12 +2511,19 @@ impl<'a> TranscriptParser<'a> {
 
     /// Feed one decoded line with no trailing line ending.
     fn push_line(&mut self, line: &str) {
+        let source_line = self.source_line.saturating_add(1);
+        self.push_line_at(line, source_line);
+    }
+
+    /// Feed a retained line while preserving its original source position.
+    fn push_line_at(&mut self, line: &str, source_line: usize) {
         self.lines_read += 1;
+        self.source_line = source_line;
         if line.len() > MAX_TRANSCRIPT_LINE_BYTES {
-            self.push_oversized_line(line.len());
+            self.record_oversized_line(line.len());
             return;
         }
-        let line = if self.lines_read == 1 {
+        let line = if source_line == 1 {
             strip_document_bom(line)
         } else {
             line
@@ -2274,12 +2531,12 @@ impl<'a> TranscriptParser<'a> {
         if line.trim().is_empty() {
             return;
         }
-        match parse_entry(line, self.lines_read) {
+        match parse_entry(line, source_line) {
             Ok(entry) => {
                 if let Some(uuid) = &entry.uuid {
                     if !self.seen_uuids.insert(uuid.clone()) {
                         self.quarantine.push(QuarantinedEntry {
-                            line: self.lines_read,
+                            line: source_line,
                             reason: format!("duplicate uuid {uuid}"),
                             raw: quarantine_prefix(line),
                         });
@@ -2290,7 +2547,7 @@ impl<'a> TranscriptParser<'a> {
                 self.entries.push(entry);
             }
             Err(reason) => self.quarantine.push(QuarantinedEntry {
-                line: self.lines_read,
+                line: source_line,
                 reason,
                 raw: quarantine_prefix(line),
             }),
@@ -2303,9 +2560,15 @@ impl<'a> TranscriptParser<'a> {
     /// crossed — measuring `buffer.len()` there reports every oversized record
     /// as 0 bytes.
     fn push_oversized_line(&mut self, line_bytes: usize) {
+        self.lines_read += 1;
+        self.source_line = self.source_line.saturating_add(1);
+        self.record_oversized_line(line_bytes);
+    }
+
+    fn record_oversized_line(&mut self, line_bytes: usize) {
         self.oversized_lines += 1;
         self.quarantine.push(QuarantinedEntry {
-            line: self.lines_read,
+            line: self.source_line,
             reason: format!(
                 "line is {line_bytes} bytes, above the {MAX_TRANSCRIPT_LINE_BYTES}-byte record limit; it was skipped"
             ),
@@ -2318,10 +2581,16 @@ impl<'a> TranscriptParser<'a> {
     /// Only a `\r` immediately before `\n` is removed, exactly like
     /// `str::lines`; a lone trailing `\r` at EOF stays content.
     fn push_encoded_line(&mut self, bytes: &[u8]) {
+        let source_line = self.source_line.saturating_add(1);
+        self.push_encoded_line_at(bytes, source_line);
+    }
+
+    fn push_encoded_line_at(&mut self, bytes: &[u8], source_line: usize) {
         self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
         if bytes.len() > MAX_TRANSCRIPT_LINE_BYTES.saturating_add(2) {
             self.lines_read += 1;
-            self.push_oversized_line(bytes.len());
+            self.source_line = source_line;
+            self.record_oversized_line(bytes.len());
             return;
         }
         let mut line = bytes;
@@ -2332,20 +2601,29 @@ impl<'a> TranscriptParser<'a> {
             }
         }
         let decoded = String::from_utf8_lossy(line);
-        self.push_line(&decoded);
+        self.push_line_at(&decoded, source_line);
     }
 
-    /// Feed a byte buffer, splitting it the way `str::lines` does.
-    fn push_bytes(&mut self, bytes: &[u8]) {
+    fn push_bytes_with_line_sources(
+        &mut self,
+        bytes: &[u8],
+        source_lines: &PostBoundaryLineSources,
+    ) {
         let mut start = 0usize;
-        for (index, byte) in bytes.iter().enumerate() {
+        let mut output_index = 0usize;
+        let mut source_cursor = 0usize;
+        for (offset, byte) in bytes.iter().enumerate() {
             if *byte == b'\n' {
-                self.push_encoded_line(&bytes[start..=index]);
-                start = index + 1;
+                let source_line =
+                    source_lines.source_line_for_output(output_index, &mut source_cursor);
+                self.push_encoded_line_at(&bytes[start..=offset], source_line);
+                start = offset + 1;
+                output_index += 1;
             }
         }
         if start < bytes.len() {
-            self.push_encoded_line(&bytes[start..]);
+            let source_line = source_lines.source_line_for_output(output_index, &mut source_cursor);
+            self.push_encoded_line_at(&bytes[start..], source_line);
         }
     }
 
@@ -2376,6 +2654,299 @@ pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
         parser.push_line(line);
     }
     parser.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_and_preview_accept_maximum_content_with_line_endings() {
+        const PREFIX: &str = r#"{"type":"user","uuid":"max","message":{"content":""#;
+        const SUFFIX: &str = r#""}}"#;
+        let path = Path::new("max-line.jsonl");
+
+        // Exercise both regular termination and a CR/LF split across the
+        // production BufReader's 8 KiB fill boundary without a 32 MiB fixture.
+        for (ending, line_limit) in [("\n", 8 * 1024), ("\r\n", 8 * 1024 - 1), ("", 8 * 1024)] {
+            let content = "x".repeat(line_limit - PREFIX.len() - SUFFIX.len());
+            let record = format!("{PREFIX}{content}{SUFFIX}");
+            let input = format!("{record}{ending}");
+
+            let streamed = read_transcript_stream_with_line_limit(
+                path,
+                input.as_bytes(),
+                input.len() as u64,
+                false,
+                line_limit,
+            )
+            .expect("stream should accept a maximum-content record");
+            assert_eq!(streamed.entries.len(), 1, "ending {ending:?}");
+            assert_eq!(streamed.stats.oversized_lines, 0, "ending {ending:?}");
+            assert_eq!(streamed.quarantine.len(), 0, "ending {ending:?}");
+
+            let preview = read_transcript_preview_stream(
+                path,
+                input.as_bytes(),
+                input.len() as u64,
+                false,
+                line_limit,
+            )
+            .expect("preview should accept a maximum-content record");
+            assert_eq!(preview.entries.len(), 1, "ending {ending:?}");
+            assert_eq!(preview.stats.oversized_lines, 0, "ending {ending:?}");
+            assert_eq!(preview.quarantine.len(), 0, "ending {ending:?}");
+            assert!(!preview.stats.truncated, "ending {ending:?}");
+        }
+
+        let line_limit = 8 * 1024;
+        let over_limit_content = "x".repeat(line_limit + 1 - PREFIX.len() - SUFFIX.len());
+        let over_limit = format!("{PREFIX}{over_limit_content}{SUFFIX}");
+        for transcript in [
+            read_transcript_stream_with_line_limit(
+                path,
+                over_limit.as_bytes(),
+                over_limit.len() as u64,
+                false,
+                line_limit,
+            )
+            .expect("stream should skip a record one byte over the content cap"),
+            read_transcript_preview_stream(
+                path,
+                over_limit.as_bytes(),
+                over_limit.len() as u64,
+                false,
+                line_limit,
+            )
+            .expect("preview should skip a record one byte over the content cap"),
+        ] {
+            assert!(transcript.entries.is_empty());
+            assert_eq!(transcript.stats.oversized_lines, 1);
+            assert_eq!(transcript.quarantine.len(), 1);
+            assert_eq!(transcript.quarantine[0].line, 1);
+        }
+    }
+
+    #[test]
+    fn compact_resume_quarantine_lines_keep_original_source_offsets() {
+        let prefix = concat!(
+            "{\"type\":\"user\",\"uuid\":\"dropped-1\",\"message\":{\"content\":\"x\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"dropped-2\",\"message\":{\"content\":\"x\"}}\n",
+            "{\"type\":\"summary\",\"leafUuid\":\"leaf\",\"summary\":\"kept\"}\n",
+            "{\"type\":\"user\",\"uuid\":\"dropped-4\",\"message\":{\"content\":\"x\"}}\n",
+            "{\"type\":\"summary\" broken\n",
+        );
+        let mut file = tempfile::NamedTempFile::new().expect("temporary transcript");
+        std::io::Write::write_all(file.as_file_mut(), prefix.as_bytes()).expect("write fixture");
+
+        let pre_boundary = scan_pre_boundary_metadata(file.path(), prefix.len() as u64)
+            .expect("scan pre-boundary metadata");
+        assert_eq!(pre_boundary.source_lines, 5);
+        assert_eq!(
+            pre_boundary
+                .lines
+                .iter()
+                .map(|(line, _)| *line)
+                .collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+
+        let transcript = parse_resume_window(
+            file.path(),
+            pre_boundary,
+            b"not valid post-boundary JSON\n",
+            &PostBoundaryLineSources::contiguous(5, 1),
+        );
+        assert_eq!(
+            transcript
+                .quarantine
+                .iter()
+                .map(|entry| entry.line)
+                .collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+    }
+
+    #[test]
+    fn large_resume_preserves_source_lines_for_removed_and_reordered_snapshots() {
+        const PREFIX_ROW: &str =
+            "{\"type\":\"user\",\"uuid\":\"prefix\",\"message\":{\"content\":\"x\"}}\n";
+        let prefix_rows = (SKIP_PRECOMPACT_THRESHOLD as usize / PREFIX_ROW.len()) + 1;
+        let mut file = tempfile::NamedTempFile::new().expect("temporary transcript");
+        for _ in 0..prefix_rows {
+            file.write_all(PREFIX_ROW.as_bytes())
+                .expect("write prefix row");
+        }
+        file.write_all(
+            b"{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"boundary\"}\n",
+        )
+        .expect("write compact boundary");
+        file.write_all(b"{\"type\":\"attribution-snapshot\" broken\n")
+            .expect("write malformed snapshot");
+        file.write_all(b"not valid later row\n")
+            .expect("write malformed later row");
+
+        let transcript = read_transcript_for_resume(file.path())
+            .expect("large transcript should use compact-resume loading");
+        assert_eq!(
+            transcript
+                .quarantine
+                .iter()
+                .map(|entry| entry.line)
+                .collect::<Vec<_>>(),
+            vec![prefix_rows + 3, prefix_rows + 2]
+        );
+        assert_eq!(transcript.quarantine[0].raw, "not valid later row");
+        assert!(
+            transcript.quarantine[1]
+                .raw
+                .starts_with(r#"{"type":"attribution-snapshot" broken"#)
+        );
+    }
+
+    #[test]
+    fn source_line_provenance_is_bit_bounded_and_rejects_file_growth() {
+        let dense_rows = 64 * 1024;
+        let dense = vec![b'\n'; dense_rows];
+        let mut file = tempfile::NamedTempFile::new().expect("temporary transcript");
+        file.write_all(&dense).expect("write newline-dense fixture");
+        let metadata = file.as_file().metadata().expect("fixture metadata");
+        let file_bound = TranscriptFileBound {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        };
+        let provenance = source_line_provenance_for_load(file.path(), 0, 0, file_bound)
+            .expect("scan newline-dense fixture");
+        assert_eq!(provenance.physical_lines, dense_rows);
+        assert_eq!(provenance.removed_snapshots.len(), dense_rows.div_ceil(8));
+        assert!(provenance.removed_snapshots.len() <= dense.len() / 8 + 1);
+
+        file.write_all(b"growth\n").expect("append growth");
+        assert!(source_line_provenance_for_load(file.path(), 0, 0, file_bound).is_err());
+    }
+
+    #[test]
+    fn in_memory_and_streaming_parsers_quarantine_the_same_counterexamples() {
+        const ONE: &str = r#"{"type":"user","uuid":"one","message":{"content":"first"}}"#;
+        const TWO: &str = r#"{"type":"user","uuid":"two","message":{"content":"second"}}"#;
+        const DUPLICATE_ONE: &str =
+            r#"{"type":"user","uuid":"one","message":{"content":"replacement"}}"#;
+        const BOM_TWO: &str = concat!(
+            "\u{feff}",
+            r#"{"type":"user","uuid":"two","message":{"content":"second"}}"#
+        );
+
+        let cases: Vec<(&str, String, &[&str], &[(usize, &str)], usize)> = vec![
+            ("empty", String::new(), &[], &[], 0),
+            (
+                "partial JSON tail",
+                format!("{ONE}\n{{\"type\":\"user\""),
+                &["one"],
+                &[(2, "{\"type\":\"user\"")],
+                2,
+            ),
+            (
+                "malformed variants keep their valid neighbour",
+                format!("not json\n[]\n{{\"uuid\":1}}\n{ONE}"),
+                &["one"],
+                &[(1, "not json"), (2, "[]"), (3, "{\"uuid\":1}")],
+                4,
+            ),
+            (
+                "duplicate uuid does not replace the first entry",
+                format!("{ONE}\n{DUPLICATE_ONE}\n{TWO}"),
+                &["one", "two"],
+                &[(2, DUPLICATE_ONE)],
+                3,
+            ),
+            (
+                "only the document BOM is stripped and CRLF is accepted",
+                format!("\u{feff}{ONE}\r\n{BOM_TWO}"),
+                &["one"],
+                &[(2, BOM_TWO)],
+                2,
+            ),
+            (
+                "blank CRLF records are ignored",
+                format!("\r\n{ONE}\r\n\r\n{TWO}\r\n"),
+                &["one", "two"],
+                &[],
+                4,
+            ),
+            (
+                "valid final record needs no newline",
+                format!("{ONE}\n{TWO}"),
+                &["one", "two"],
+                &[],
+                2,
+            ),
+        ];
+
+        for (name, input, expected_ids, expected_quarantine, expected_lines) in cases {
+            let path = Path::new("memory.jsonl");
+            let in_memory = parse_transcript(path, &input);
+            let streamed =
+                read_transcript_stream(path, input.as_bytes(), MAX_TRANSCRIPT_READ_BYTES, false)
+                    .unwrap_or_else(|error| panic!("{name}: streaming read failed: {error:#}"));
+
+            assert_eq!(in_memory.quarantine, streamed.quarantine, "{name}");
+            assert_eq!(in_memory.stats, streamed.stats, "{name}");
+            assert_eq!(in_memory.entries.len(), streamed.entries.len(), "{name}");
+            for (left, right) in in_memory.entries.iter().zip(&streamed.entries) {
+                assert_eq!(left.raw, right.raw, "{name}");
+            }
+
+            for transcript in [&in_memory, &streamed] {
+                let ids = transcript
+                    .entries
+                    .iter()
+                    .map(|entry| entry.uuid.as_deref().expect("parsed entries are linked"))
+                    .collect::<Vec<_>>();
+                assert_eq!(ids.as_slice(), expected_ids, "{name}");
+                let quarantine = transcript
+                    .quarantine
+                    .iter()
+                    .map(|entry| (entry.line, entry.raw.as_str()))
+                    .collect::<Vec<_>>();
+                assert_eq!(quarantine.as_slice(), expected_quarantine, "{name}");
+                assert_eq!(transcript.stats.bytes_read, input.len() as u64, "{name}");
+                assert_eq!(transcript.stats.lines_read, expected_lines, "{name}");
+                assert_eq!(transcript.stats.entries, expected_ids.len(), "{name}");
+                assert_eq!(
+                    transcript.stats.quarantined,
+                    expected_quarantine.len(),
+                    "{name}"
+                );
+                assert_eq!(transcript.stats.oversized_lines, 0, "{name}");
+                assert!(!transcript.stats.truncated, "{name}");
+            }
+        }
+
+        let duplicate_input = format!("{ONE}\n{DUPLICATE_ONE}\n{TWO}");
+        let path = Path::new("memory.jsonl");
+        let in_memory = parse_transcript(path, &duplicate_input);
+        let streamed = read_transcript_stream(
+            path,
+            duplicate_input.as_bytes(),
+            MAX_TRANSCRIPT_READ_BYTES,
+            false,
+        )
+        .expect("duplicate UUID streaming read should succeed");
+        let first_raw = serde_json::from_str::<Value>(ONE).expect("first entry is valid JSON");
+        for transcript in [&in_memory, &streamed] {
+            let retained = transcript
+                .entries
+                .first()
+                .expect("the first duplicate UUID entry should be retained");
+            assert_eq!(retained.text_content(), "first");
+            assert_eq!(retained.raw, first_raw);
+            let quarantined = transcript
+                .quarantine
+                .first()
+                .expect("the second duplicate UUID entry should be quarantined");
+            assert_eq!(quarantined.raw, DUPLICATE_ONE);
+        }
+    }
 }
 
 fn quarantine_prefix(line: &str) -> String {
@@ -4152,8 +4723,8 @@ fn quote_json(name: &str) -> String {
 /// Append one entry to a Rust-owned JSONL transcript.
 ///
 /// * The destination must be inside `native_root` (the Rust `~/.codeness` data
-///   directory). A legacy `~/.codeness` path is rejected, so the write path can
-///   never mutate the read-only legacy store.
+///   directory). Paths outside that root are rejected, so the write path can
+///   never mutate an external source store.
 /// * The parent directory is created on demand (legacy `appendToFile` does the
 ///   same after an ENOENT).
 /// * The line is written with `O_APPEND` in a single write, so concurrent

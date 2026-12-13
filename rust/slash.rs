@@ -1116,6 +1116,62 @@ fn dispatch_mcp_prompt(
     Ok(Action::Prompt(sections.join("\n\n")))
 }
 
+#[cfg(test)]
+mod context_search_dispatch_tests {
+    use super::*;
+
+    fn install_disabled(disabled: bool) -> crate::commands::SlashRuntime {
+        crate::commands::install_slash_runtime(crate::commands::SlashRuntime {
+            disable_slash_commands: disabled,
+            ..crate::commands::SlashRuntime::default()
+        })
+    }
+
+    #[test]
+    fn context_search_is_a_regular_command_when_enabled_and_absent_when_disabled() {
+        let project = tempfile::tempdir().unwrap();
+        let name = crate::output::HEADLESS_CONTEXT_SEARCH_COMMAND;
+
+        let enabled_catalog =
+            command_registry::slash_surface_catalog_with_plugins(project.path(), &[], false);
+        let entry = enabled_catalog
+            .iter()
+            .find(|command| command.name == name)
+            .expect("context-search should be in the enabled regular command catalog");
+        assert_eq!(entry.source, "builtin");
+        assert_eq!(entry.kind, crate::commands::CommandType::Local);
+        assert_eq!(
+            entry.availability,
+            Availability::Unavailable("command handler is not implemented")
+        );
+        assert!(!crate::output::HEADLESS_BUNDLED_SKILLS.contains(&name));
+        assert!(crate::output::HEADLESS_BUNDLED_SKILLS.contains(&"debug"));
+
+        let previous = install_disabled(false);
+        let enabled_dispatch =
+            dispatch_with_roots("/context-search", None, project.path(), &[], &[]);
+        crate::commands::install_slash_runtime(previous);
+        let enabled_error = enabled_dispatch.expect_err("unimplemented regular command");
+        assert_eq!(
+            enabled_error.to_string(),
+            "/context-search is unavailable: command handler is not implemented"
+        );
+
+        let disabled_catalog =
+            command_registry::slash_surface_catalog_with_plugins(project.path(), &[], true);
+        assert!(!disabled_catalog.iter().any(|command| command.name == name));
+
+        let previous = install_disabled(true);
+        let disabled_dispatch =
+            dispatch_with_roots("/context-search", None, project.path(), &[], &[]);
+        crate::commands::install_slash_runtime(previous);
+        assert_eq!(
+            disabled_dispatch.unwrap_err().to_string(),
+            "unknown slash command /context-search"
+        );
+    }
+}
+
 
 
 

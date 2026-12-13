@@ -31,17 +31,19 @@ DIFF CONTENT:
 
 Review the complete diff above. This contains all code changes in the PR.
 
+INITIALIZATION AND READ-ONLY SCOPE:
+During initialization only, Bash may be used solely for the read-only git commands listed in `allowed-tools`: `git diff`, `git status`, `git log`, `git show`, and `git remote show`. The four blocks above are the required initialization inputs. After initialization, all analysis (including sub-tasks) is read-only: use the repository exploration tools, do not use Bash, and do not write to any files.
 
 OBJECTIVE:
 Perform a security-focused code review to identify HIGH-CONFIDENCE security vulnerabilities that could have real exploitation potential. This is not a general code review - focus ONLY on security implications newly added by this PR. Do not comment on existing security concerns.
 
 CRITICAL INSTRUCTIONS:
-1. MINIMIZE FALSE POSITIVES: Only flag issues where you're >80% confident of actual exploitability
+1. MINIMIZE FALSE POSITIVES: Only flag issues where confidence in actual exploitability is at least 0.8 (equivalently, confidence >= 8/10)
 2. AVOID NOISE: Skip theoretical issues, style concerns, or low-impact findings
 3. FOCUS ON IMPACT: Prioritize vulnerabilities that could lead to unauthorized access, data breaches, or system compromise
 4. EXCLUSIONS: Do NOT report the following issue types:
    - Denial of Service (DOS) vulnerabilities, even if they allow service disruption
-   - Secrets or sensitive data stored on disk (these are handled by other processes)
+   - Secrets or credentials stored on disk if they are otherwise secured (these are handled by other processes); hardcoded secrets in code, insecure secret storage, and secret logging remain in scope
    - Rate limiting or resource exhaustion issues
 
 SECURITY CATEGORIES TO EXAMINE:
@@ -124,16 +126,17 @@ SEVERITY GUIDELINES:
 
 CONFIDENCE SCORING:
 - 0.9-1.0: Certain exploit path identified, tested if possible
-- 0.8-0.9: Clear vulnerability pattern with known exploitation methods
-- 0.7-0.8: Suspicious pattern requiring specific conditions to exploit
-- Below 0.7: Don't report (too speculative)
+- 0.8 to <0.9: Clear vulnerability pattern with known exploitation methods
+- 0.7 to <0.8: Suspicious pattern requiring specific conditions to exploit
+- Confidence below 0.8: Don't report (too speculative)
+- REPORTING THRESHOLD: Report only findings where confidence >= 0.8 (equivalently, confidence >= 8/10).
 
 FINAL REMINDER:
 Focus on HIGH and MEDIUM findings only. Better to miss some theoretical issues than flood the report with false positives. Each finding should be something a security engineer would confidently raise in a PR review.
 
 FALSE POSITIVE FILTERING:
 
-> You do not need to run commands to reproduce the vulnerability, just read the code to determine if it is a real vulnerability. Do not use the bash tool or write to any files.
+> You do not need to run commands to reproduce the vulnerability, just read the code to determine if it is a real vulnerability. After initialization, do not use the bash tool or write to any files; all subsequent analysis must use read-only repository exploration tools.
 >
 > HARD EXCLUSIONS - Automatically exclude findings matching these patterns:
 > 1. Denial of Service (DOS) vulnerabilities or resource exhaustion attacks.
@@ -151,8 +154,8 @@ FALSE POSITIVE FILTERING:
 > 14. Including user-controlled content in AI system prompts is not a vulnerability.
 > 15. Regex injection. Injecting untrusted content into a regex is not a vulnerability.
 > 16. Regex DOS concerns.
-> 16. Insecure documentation. Do not report any findings in documentation files such as markdown files.
-> 17. A lack of audit logs is not a vulnerability.
+> 17. Insecure documentation. Do not report any findings in documentation files such as markdown files.
+> 18. A lack of audit logs is not a vulnerability.
 >
 > PRECEDENTS -
 > 1. Logging high value secrets in plaintext is a vulnerability. Logging URLs is assumed to be safe.
@@ -177,7 +180,7 @@ FALSE POSITIVE FILTERING:
 > For each finding, assign a confidence score from 1-10:
 > - 1-3: Low confidence, likely false positive or noise
 > - 4-6: Medium confidence, needs investigation
-> - 7-10: High confidence, likely true vulnerability
+> - 7-10: High confidence, likely true vulnerability; only findings with confidence >= 8/10 (equivalently, confidence >= 0.8) are reportable
 
 START ANALYSIS:
 
@@ -185,6 +188,6 @@ Begin your analysis now. Do this in 3 steps:
 
 1. Use a sub-task to identify vulnerabilities. Use the repository exploration tools to understand the codebase context, then analyze the PR changes for security implications. In the prompt for this sub-task, include all of the above.
 2. Then for each vulnerability identified by the above sub-task, create a new sub-task to filter out false-positives. Launch these sub-tasks as parallel sub-tasks. In the prompt for these sub-tasks, include everything in the "FALSE POSITIVE FILTERING" instructions.
-3. Filter out any vulnerabilities where the sub-task reported a confidence less than 8.
+3. Filter out any vulnerabilities where the sub-task reported confidence less than 8/10 (equivalently, confidence below 0.8).
 
 Your final reply must contain the markdown report and nothing else.

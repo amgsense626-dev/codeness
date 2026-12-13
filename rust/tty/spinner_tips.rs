@@ -35,7 +35,7 @@
 //! ## The config-key question
 //!
 //! `tips::` takes its two persisted facts as arguments, so no new accessor is
-//! needed: `crate::config::load_global_config` / `save_global_config` already
+//! needed: `crate::config::load_global_config` / `update_global_config` already
 //! exist and already take the config directory piecewise. The asymmetry that
 //! `GLOBAL_CONFIG_KEYS` invites one to misread is real in legacy and is not a
 //! write filter: `src/utils/config.ts:661-703` lists `tipsHistory` (`:679`) but
@@ -50,6 +50,9 @@ use std::path::{Path, PathBuf};
 use ratatui::text::{Line, Span};
 
 use crate::tips::{self, ContentEnv, RelevanceFacts, SpinnerTipsOverride};
+
+#[path = "../tip_persistence.rs"]
+mod persistence;
 
 /// Legacy's `spinnerTip === undefined` — no row at all.
 pub type MaybeTip = Option<String>;
@@ -149,33 +152,24 @@ impl TipStore {
         }
         self.history = history;
         if self.write_through {
-            self.persist();
+            self.persist(tip_id);
         }
         true
     }
 
-    fn persist(&self) {
+    fn persist(&self, tip_id: &str) {
         let defaults = crate::config::default_global_config();
-        let Some(mut config) = Self::load(&self.dir, &defaults) else {
-            return;
-        };
-        let Some(map) = config.as_object_mut() else {
-            return;
-        };
-        map.insert(
-            "numStartups".to_string(),
-            serde_json::Value::from(self.num_startups),
+        let _ = crate::config::update_global_config(
+            &Self::file(&self.dir),
+            &defaults,
+            Some(&self.dir.join("backups")),
+            |config| {
+                // Older sessions must not rewind the global clock or another
+                // session's more recent showing of this (or any other) tip.
+                persistence::record(config, tip_id, self.num_startups);
+                Ok(())
+            },
         );
-        map.insert(
-            "tipsHistory".to_string(),
-            serde_json::Value::Object(
-                self.history
-                    .iter()
-                    .map(|(id, at)| (id.clone(), serde_json::Value::from(*at)))
-                    .collect(),
-            ),
-        );
-        let _ = crate::config::save_global_config(&Self::file(&self.dir), &config, &defaults);
     }
 }
 
@@ -190,21 +184,15 @@ impl TipStore {
 /// concurrent writer that bumped first is not clobbered. Legacy has the same
 /// shape — `saveGlobalConfig` takes an updater over the locked current value
 /// (`src/utils/config.ts:834-860`).
-pub fn advance_startup_counter(dir: &Path, now_ms: u64) -> Option<u64> {
+pub fn advance_startup_counter(dir: &Path, _now_ms: u64) -> Option<u64> {
     let defaults = crate::config::default_global_config();
-    let backups = dir.join("backups");
-    let mut config =
-        crate::config::load_global_config(&dir.join("config.json"), &defaults, &backups, now_ms)
-            .config;
-    let current = config
-        .get("numStartups")
-        .and_then(serde_json::Value::as_u64)?;
-    let bumped = current.saturating_add(1);
-    config
-        .as_object_mut()?
-        .insert("numStartups".to_string(), serde_json::Value::from(bumped));
-    crate::config::save_global_config(&dir.join("config.json"), &config, &defaults).ok()?;
-    Some(bumped)
+    crate::config::update_global_config(
+        &dir.join("config.json"),
+        &defaults,
+        Some(&dir.join("backups")),
+        persistence::advance,
+    )
+    .ok()
 }
 
 /// What a tip needs besides the rotation state.

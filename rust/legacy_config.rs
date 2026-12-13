@@ -1,6 +1,6 @@
-//! Reversible compatibility mapping between the legacy Codeness provider store
+//! Reversible compatibility mapping between the legacy-format Codeness provider store
 //! and the Rust-native settings profile - audit step 3 of
-//! `docs/rust-rewrite/CODENESS_CONFIG_AUDIT.md` ("explicit compatibility source
+//! the provider configuration audit ("explicit compatibility source
 //! selection and reversible import/read-through strategy; preserve existing
 //! Rust configurations and do not write legacy files implicitly").
 //!
@@ -55,7 +55,7 @@
 //! selection changes back through `codeness_config::select_provider`
 //! (`config.rs:1059-1095`, id-only writes). That path already satisfies the
 //! audit's step 3 on selection explicitness, read-through, Rust-config
-//! preservation (a native route suppresses the Codeness root entirely,
+//! preservation (a native route suppresses the Codeness compatibility root entirely,
 //! `config.rs:943-967`) and no implicit legacy writes.
 //!
 //! Why not wired here: the only honest caller for this mapping is the config
@@ -82,8 +82,14 @@
 //! `codeness_config::Provider::api_format/wire_override`). Unknown camelCase keys
 //! and values a native field cannot hold (e.g. a numeric `baseURL` from the
 //! config-side spread at `customApiStorage.ts:219`, which legacy keeps raw)
-//! are preserved verbatim on the profile so export can restore them; the
-//! native parser ignores them (`SettingsFile` has no `deny_unknown_fields`).
+//! are preserved verbatim on the profile so export can restore them, except
+//! `providerRaw`, `api_key_env`, `api_format`, `headers`, and `max_tokens`.
+//! These native-only/import-internal fields have no legacy mapping and are
+//! discarded when encountered in external records. `providerRaw` is only
+//! synthesized internally for a non-string legacy `provider` value, and
+//! `api_format` is always derived from legacy routing fields. The native parser
+//! otherwise ignores unknown fields (`SettingsFile` has no
+//! `deny_unknown_fields`).
 //!
 //! ## Reversibility contract (tested, with these exact strengths)
 //!
@@ -119,11 +125,14 @@
 //!    which hard-bails on macOS. On Windows the sidecar may be legacy
 //!    plaintext (still readable) or the DPAPI envelope written by this port.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
+
+#[path = "legacy_sidecar.rs"]
+mod sidecar;
 
 /// Provider sidecars carry small JSON documents (ids, provider metadata, and
 /// API keys). The shared private-credential reader enforces this bound before
@@ -132,7 +141,7 @@ const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 /// Result of resolving where an explicit import should read from and write to.
 pub struct ImportTarget {
-    /// Legacy documents root (`CLAUDE_CONFIG_DIR` else `~/.codeness`).
+    /// Legacy-format documents root (`CLAUDE_CONFIG_DIR` else `~/.codeness`).
     pub legacy_root: PathBuf,
     /// Native home (`CODENESS_CONFIG_DIR` else `~/.codeness`).
     pub native_home: PathBuf,
@@ -144,7 +153,7 @@ pub struct ImportTarget {
 /// Resolve the import source and destination.
 ///
 /// Rules (mirroring `config.rs::codeness_root` and `SettingsPaths::resolve`):
-/// - Legacy root: `CLAUDE_CONFIG_DIR` (non-empty) else `~/.codeness`.
+/// - Legacy-format root: `CLAUDE_CONFIG_DIR` (non-empty) else `~/.codeness`.
 /// - Native home: `CODENESS_CONFIG_DIR` (non-empty) else `~/.codeness`.
 /// - When the native home is pinned (`CODENESS_CONFIG_DIR` set) the import is
 ///   refused unless the caller passes `allow_pinned: true` (the `--from`
@@ -277,7 +286,7 @@ pub fn parse_legacy_documents(credentials_src: &str, global_src: &str) -> (Value
 }
 
 /// File-system read-through for the import pipeline, using the legacy root
-/// contract (`codenessConfigDir.ts:4-9`: `CLAUDE_CONFIG_DIR ?? ~/.codeness`; the
+/// contract (`CLAUDE_CONFIG_DIR ?? ~/.codeness`; the
 /// caller supplies the resolved root).
 ///
 /// `.credentials.json` goes through the shared bounded/DPAPI reader: a legacy
@@ -357,31 +366,25 @@ pub fn read_legacy_documents_checked(root: &Path) -> anyhow::Result<(Value, Valu
 /// the new one, never a half-written document. Unlike ordinary settings,
 /// credential writes refuse a symlink: following one would let a planted link
 /// redirect a secret into an unrelated file.
+///
+/// Replace only the import-owned providers list in the latest decoded private
+/// object, under its stable document lock. Empty entries explicitly clear that
+/// list; an equal result does not rewrite. Other document/endpoint fields stay
+/// private and never enter the public-settings backup path. This transaction
+/// covers the sidecar only, not the separate settings write in the import.
 pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> anyhow::Result<()> {
-    let mut providers = Vec::with_capacity(secure_entries.len());
-    for entry in secure_entries {
-        let mut provider = Map::new();
-        if let Some(id) = entry.get("id") {
-            provider.insert("id".to_owned(), id.clone());
-        }
-        if let Some(key) = entry.get("apiKey") {
-            provider.insert("apiKey".to_owned(), key.clone());
-        }
-        providers.push(Value::Object(provider));
-    }
-    let mut endpoint = Map::new();
-    endpoint.insert("providers".to_owned(), Value::Array(providers));
-    let mut doc = Map::new();
-    doc.insert("customApiEndpoint".to_owned(), Value::Object(endpoint));
-    let value = Value::Object(doc);
     let path = native_home.join(".credentials.json");
-    // Refuse to replace an existing unreadable sidecar with a fresh one.
-    read_legacy_credentials(native_home)?;
-    let contents = serde_json::to_string(&value)?;
-    if let Some(warning) = crate::auth::write_private_credential_file(&path, contents.as_bytes())? {
-        eprintln!("{warning}");
+    // Preserve the existing refusal before the shared reader follows metadata,
+    // including a dangling link or an otherwise equal/no-op document.
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!(
+            "refusing to read provider credentials through symlink {}",
+            path.display()
+        );
     }
-    Ok(())
+    crate::auth::update_private_credential_document(&path, |document| {
+        sidecar::replace_providers(document, secure_entries)
+    })
 }
 
 /// Write the settings document (`~/.codeness/config.json`) with `providers` +
@@ -398,32 +401,16 @@ pub fn write_settings_document(native_home: &Path, settings_file: &Value) -> any
         bail!("refusing to write settings document containing apiKey: {text}");
     }
     let path = native_home.join("config.json");
-    let mut current = if path.is_file() {
-        let contents = std::fs::read_to_string(&path)
-            .with_context(|| format!("could not read settings {}", path.display()))?;
-        if contents.trim().is_empty() {
-            Value::Object(Map::new())
-        } else {
-            match serde_json::from_str::<Value>(&contents) {
-                Ok(value) => value,
-                Err(_) => bail!("Invalid JSON syntax in settings file at {}", path.display()),
-            }
-        }
-    } else {
-        Value::Object(Map::new())
-    };
-    if !current.is_object() {
-        current = Value::Object(Map::new());
-    }
-    crate::config::apply_settings_update(&mut current, settings_file);
-    crate::config::mark_internal_write(&path);
-    std::fs::create_dir_all(native_home)
-        .with_context(|| format!("could not create {}", native_home.display()))?;
-    let mut contents = serde_json::to_string_pretty(&current)?;
-    contents.push('\n');
-    // No mode override: legacy calls the writer without one (`settings.ts:500-503`).
-    crate::config::write_text_atomically(&path, contents.as_bytes())?;
-    Ok(())
+    crate::config::update_global_config(
+        &path,
+        &crate::config::default_global_config(),
+        Some(&native_home.join("backups")),
+        |current| {
+            crate::config::apply_settings_update(current, settings_file);
+            crate::config::mark_internal_write(&path);
+            Ok(())
+        },
+    )
 }
 
 /// Reject self-import before preview reads or final import writes. Canonical
@@ -471,7 +458,7 @@ pub fn run_import_legacy_providers(
         .collect();
 
     let (credentials, global) = read_legacy_documents_checked(legacy_root)?;
-    let import = import_legacy_providers(&credentials, &global);
+    let import = import_legacy_providers(&credentials, &global)?;
 
     // The settings document must contain no key material.
     let settings_text = serde_json::to_string(&import.settings_file)?;
@@ -524,13 +511,38 @@ pub struct RustCompatImport {
 /// `storage_data` is the parsed `.credentials.json`, `global_config` the
 /// parsed Codeness `.claude.json`; the merge itself is the ported legacy
 /// `readCustomApiProvidersStorage` (`customApiStorage.ts:213-242`).
-pub fn import_legacy_providers(storage_data: &Value, global_config: &Value) -> RustCompatImport {
+pub fn import_legacy_providers(
+    storage_data: &Value,
+    global_config: &Value,
+) -> anyhow::Result<RustCompatImport> {
     let merged =
         crate::custom_api_storage::read_custom_api_providers_storage(storage_data, global_config);
-    let providers = merged.get("providers").and_then(Value::as_array);
+    let providers = merged
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    // Native profiles require nonblank string ids, and those ids must be
+    // unique. Reject malformed records at the pure import boundary, before
+    // the caller can write either settings or credentials. Keep valid ids
+    // opaque: uniqueness is exact and does not normalize whitespace.
+    let mut seen_ids = HashSet::with_capacity(providers.len());
+    for entry in providers {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
+            bail!("provider id must be a nonempty string in legacy provider records");
+        };
+        if !seen_ids.insert(id) {
+            bail!("duplicate provider id in legacy provider records");
+        }
+    }
+
     let mut profiles = Vec::new();
     let mut secure_entries = Vec::new();
-    for entry in providers.into_iter().flatten() {
+    for entry in providers {
         let (profile, secure) = import_entry(entry);
         profiles.push(profile);
         if let Some(secure) = secure {
@@ -542,13 +554,16 @@ pub fn import_legacy_providers(storage_data: &Value, global_config: &Value) -> R
         settings_file.insert("current_provider_id".to_owned(), current.clone());
     }
     settings_file.insert("providers".to_owned(), Value::Array(profiles));
-    RustCompatImport {
+    Ok(RustCompatImport {
         settings_file: Value::Object(settings_file),
         secure_entries,
-    }
+    })
 }
 
-const KNOWN_LEGACY_KEYS: [&str; 8] = [
+// Explicitly handled and quarantined fields are listed here so they are not
+// copied as metadata. Native-only/import-internal controls have no correct
+// legacy mapping and must never be activated by raw unknown-field copying.
+const KNOWN_LEGACY_KEYS: [&str; 13] = [
     "id",
     "name",
     "provider",
@@ -557,6 +572,11 @@ const KNOWN_LEGACY_KEYS: [&str; 8] = [
     "apiKey",
     "model",
     "savedModels",
+    "providerRaw",
+    "api_key_env",
+    "api_format",
+    "headers",
+    "max_tokens",
 ];
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -634,8 +654,9 @@ fn import_entry(entry: &Value) -> (Value, Option<Value>) {
         .get("apiKey")
         .filter(|v| !v.is_null())
         .map(|key| json!({"id": entry.get("id").cloned().unwrap_or(Value::Null), "apiKey": key}));
-    // Unknown metadata survives untouched (the config-side `{...provider}`
-    // spread at `:220` keeps it in the merged document).
+    // Unrelated unknown metadata survives untouched (the config-side
+    // `{...provider}` spread at `:220` keeps it in the merged document).
+    // The reserved native controls are explicitly excluded here.
     if let Value::Object(map) = entry {
         for (key, value) in map {
             if !KNOWN_LEGACY_KEYS.contains(&key.as_str()) {

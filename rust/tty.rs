@@ -99,6 +99,7 @@ mod request_footer;
 mod turn_chrome;
 pub(crate) use live_controls::LiveControls;
 pub(crate) mod pending_effort;
+pub mod effort_picker;
 pub(crate) use ui::tool_activity::CreatedFile as CreatedFilePreview;
 mod live_review;
 mod multiline;
@@ -161,7 +162,12 @@ mod word_breaks;
 // LANE-TUI r80 keyboard/editing parity tests. A separate `#[cfg(test)]` file
 // because `tty.rs` is already over 24k lines; it drives the real
 // `InteractiveState` and is declared here so `cargo test` picks it up.
-
+#[cfg(test)]
+#[path = "tty/lane_r80_tests.rs"]
+mod lane_r80_tests;
+#[cfg(test)]
+#[path = "tty/lane_r117_tests.rs"]
+mod lane_r117_tests;
 
                    
 // W2-6: `useMaybeTruncateInput` hook wiring (`InteractiveState::apply` /
@@ -249,6 +255,8 @@ pub fn run_with_plugins(
                 anyhow::bail!("model picker is not supported by this interactive host")
             }
             InteractiveRequest::LoadProviderManager
+            | InteractiveRequest::LoadEffortPicker
+            | InteractiveRequest::SelectEffort(_)
             | InteractiveRequest::LoadExport
             | InteractiveRequest::LoadContext
             | InteractiveRequest::LoadStatus
@@ -6688,6 +6696,7 @@ pub enum InteractiveOutcome {
     /// `chat:modelPicker` / `chat:fastMode` / `chat:thinkingToggle`.
     ModelPicker,
     SelectModel(ModelPickerSelection),
+    SelectEffort(effort_picker::EffortSelection),
     ProviderManager(provider_manager::ProviderManagerAction),
     ModelTier(model_picker::ModelTier),
     AddDir {
@@ -7063,7 +7072,7 @@ impl SessionPickerState {
     /// legacy walker row is read through the same locator's read-only
     /// [`SessionLocator::read_legacy`](crate::session::SessionLocator::read_legacy)
     /// transcript parser. Previewing a legacy row never imports or writes it:
-    /// the file stays the read-only `~/.codeness` store.
+    /// the source file stays read-only.
     fn open_preview(&mut self) -> bool {
         let Some(entry) = self.selected().cloned() else {
             return false;
@@ -9467,7 +9476,7 @@ impl SettingsDialogState {
                     }
                     DialogOutcome::Redraw
                 } else {
-                    // The real codeness frame lets the outer `Settings` pane own
+                    // The codeness frame lets the outer `Settings` pane own
                     // this Esc, so `/config` exits with the Status dismissal.
                     // The Config-specific message is the Enter/close result.
                     DialogOutcome::Close(SETTINGS_DIALOG_DISMISSED)
@@ -12579,6 +12588,8 @@ pub enum InteractiveRequest {
         toggle: bool,
     },
     LoadModelPicker(ModelPickerOrigin),
+    LoadEffortPicker,
+    SelectEffort(effort_picker::EffortSelection),
     /// Bare `/export`: the host renders the active session to the dialog's
     /// initial content and default filename.
     LoadExport,
@@ -12649,6 +12660,15 @@ pub enum InteractiveReply {
         client: ClientIdentity,
     },
     ModelCatalog(ModelPickerCatalog),
+    EffortPicker {
+        level: Option<String>,
+        report: String,
+        override_note: Option<String>,
+    },
+    EffortSelected {
+        client: ClientIdentity,
+        notice: String,
+    },
     Export {
         content: String,
         filename: String,
@@ -15892,6 +15912,7 @@ pub struct InteractiveState {
     /// [`InteractiveRequest::CycleMode`], [`InteractiveRequest::SetBypass`] or `/plan`.
     pub permission_mode: permissions::PermissionMode,
     pub model_picker: Option<ModelPickerState>,
+    pub effort_picker: Option<effort_picker::EffortPickerState>,
     /// The session id the viewport was opened for. Kept so the `/rewind`
     /// picker can find the same persisted session the host is running,
     /// and refreshed after a `/resume` selection swaps conversations.
@@ -16530,6 +16551,7 @@ impl InteractiveState {
             ctrl_esc: DoublePress::default(),
             permission_mode: permissions::PermissionMode::Default,
             model_picker: None,
+            effort_picker: None,
             session_id: None,
             session_picker: None,
             rewind_picker: None,
@@ -16609,6 +16631,7 @@ impl InteractiveState {
             || self.plugin_manager.is_some()
             || self.feedback_dialog.is_some()
             || self.stats_dialog.is_some()
+            || self.effort_picker.is_some()
             || self.log_picker.is_some()
             || self.diff_dialog.is_some()
             || (self.model_tier.is_some() && self.model_picker.is_none())
@@ -17408,6 +17431,15 @@ impl InteractiveState {
 
      
 
+    #[cfg(test)]
+    fn apply_follow_scroll(&mut self) -> selection::FollowScroll {
+        let revision = group_revision();
+        let rows = self
+            .selection_viewport()
+            .map(|_| ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript));
+        self.apply_follow_scroll_with_rows(rows.as_deref(), revision)
+    }
+
     fn apply_follow_scroll_with_rows(
         &mut self,
         rows: Option<&[ui::TranscriptRow]>,
@@ -17784,6 +17816,7 @@ impl InteractiveState {
             && self.add_dir.is_none()
             && self.provider_manager.is_none()
             && self.model_picker.is_none()
+            && self.effort_picker.is_none()
             && self.session_picker.is_none()
             && self.rewind_picker.is_none()
             && self.help_dialog.is_none()
@@ -18033,6 +18066,9 @@ impl InteractiveState {
 
     /// An overlay owns all keyboard input before prompt/chord/vim handlers.
     pub fn map_key(&self, key: &KeyEvent) -> InputEvent {
+        if self.effort_picker.is_some() {
+            return map_overlay_key(key, false);
+        }
         if self.model_picker.is_some()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
             && key.modifiers == KeyModifiers::SHIFT
@@ -18537,6 +18573,25 @@ impl InteractiveState {
                 InteractiveOutcome::Redraw
             }
             None => InteractiveOutcome::Redraw,
+        }
+    }
+
+    fn apply_effort_picker(&mut self, event: InputEvent) -> InteractiveOutcome {
+        let Some(key) = Self::editor_key(event) else {
+            return InteractiveOutcome::Ignore;
+        };
+        match self.effort_picker.as_mut().unwrap().apply(key) {
+            effort_picker::EffortPickerOutcome::Redraw => InteractiveOutcome::Redraw,
+            effort_picker::EffortPickerOutcome::Ignore => InteractiveOutcome::Ignore,
+            effort_picker::EffortPickerOutcome::Select(selection) => {
+                InteractiveOutcome::SelectEffort(selection)
+            }
+            effort_picker::EffortPickerOutcome::Cancel => {
+                self.effort_picker = None;
+                self.status = None;
+                self.finish_submit();
+                InteractiveOutcome::Redraw
+            }
         }
     }
 
@@ -19847,6 +19902,9 @@ impl InteractiveState {
         use InteractiveOutcome as Outcome;
 
         if !matches!(event, InputEvent::Tick | InputEvent::Resize(..)) {
+            if self.effort_picker.is_some() {
+                return self.apply_effort_picker(event);
+            }
             if self.add_dir.is_some() {
                 return self.apply_add_dir(event);
             }
@@ -21151,6 +21209,7 @@ fn refresh_suggestions(
         || state.add_dir.is_some()
         || state.provider_manager.is_some()
         || state.model_picker.is_some()
+        || state.effort_picker.is_some()
     {
         return Ok(());
     }
@@ -24785,6 +24844,8 @@ impl LiveBand {
 
 
                                                                        
+            #[cfg(test)]
+            let size: io::Result<(u16, u16)> = Ok((80, 24));
             #[cfg(not(test))]
             let size = crossterm::terminal::size();
             if let Ok((width, height)) = size {
@@ -26770,12 +26831,20 @@ fn run_onboarding(config_home: &std::path::Path, provider_only: bool) -> Result<
         }
         anyhow::bail!("onboarding cancelled");
     };
-    let writes =
-        console_oauth_flow::onboarding_writes(&outcome, &loaded.config, env!("CARGO_PKG_VERSION"));
-    let mut merged = loaded.config.clone();
-    crate::config::merge_settings(&mut merged, &writes.config_patch);
-    crate::config::save_global_config(&config_file, &merged, &defaults)?;
-    merge_credentials_document(config_home, &writes.credentials_document)?;
+    let credentials_document = crate::config::update_global_config(
+        &config_file,
+        &defaults,
+        Some(&config_home.join("backups")),
+        |current| {
+            let writes = console_oauth_flow::onboarding_writes(
+                &outcome, current, env!("CARGO_PKG_VERSION"),
+            );
+            crate::config::merge_settings(current, &writes.config_patch);
+            Ok(writes.credentials_document)
+        },
+    )?;
+    // These remain two separate stores, not an atomic cross-document commit.
+    merge_credentials_document(config_home, &credentials_document)?;
     for (key, value) in console_oauth_flow::onboarding_runtime_env(&outcome) {
         // SAFETY: the wizard runs before any other thread is spawned.
         unsafe { std::env::set_var(key, value) };
@@ -26811,20 +26880,10 @@ fn merge_credentials_document(
     patch: &serde_json::Value,
 ) -> Result<()> {
     let path = config_home.join(".credentials.json");
-    let mut document = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    crate::config::merge_settings(&mut document, patch);
-    std::fs::create_dir_all(config_home)?;
-    std::fs::write(&path, serde_json::to_string(&document)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::auth::update_private_credential_document(&path, |document| {
+        crate::config::merge_settings(document, patch);
+        Ok(())
+    })
 }
 
 fn run_tui(
@@ -27653,6 +27712,8 @@ fn run_tui(
                                     && mount_feedback_dialog(&mut state, text.strip_prefix("/feedback").unwrap().trim_start()))
                                 || (matches!(&action, Ok(Action::Diff)) && mount_diff_dialog(&mut state))
                                 || (text.trim() == "/stats" && mount_stats_dialog(&mut state))
+                                || (matches!(&action, Ok(Action::Effort(argument)) if argument.trim().is_empty())
+                                    && mount_effort_picker(&mut state, handle))
                                 || (text.trim() == "/model-selection" && mount_model_tier(&mut state, handle))
                                 || (matches!(&action, Ok(Action::Provider(argument)) if argument.trim().is_empty())
                                 && mount_provider_manager(&mut state, handle))
@@ -27881,6 +27942,7 @@ fn run_tui(
                                 && state.add_dir.is_none()
                                 && state.provider_manager.is_none()
                                 && state.model_picker.is_none()
+                                && state.effort_picker.is_none()
                                 && state.session_picker.is_none()
                                 && state.rewind_picker.is_none()
                                 && state.help_dialog.is_none()
@@ -27952,6 +28014,16 @@ fn run_tui(
                                 )));
                             }
                         }
+                        InteractiveOutcome::SelectEffort(selection) => {
+                            let result = handle(InteractiveRequest::SelectEffort(selection));
+                            if let Some(notice) = apply_effort_selection_result(&mut state, result) {
+                                renderer.clear()?;
+                                disable_raw_mode()?;
+                                print_tui_system_message(&notice);
+                                enable_raw_mode()?;
+                                record_scrollback_entry(TranscriptEntry::system(format!("  ⎿  {notice}")));
+                            }
+                        }
                         InteractiveOutcome::ModelTier(tier) => {
                             if let Err(error) = load_model_picker(
                                 &mut state,
@@ -28021,7 +28093,7 @@ fn run_tui(
                             disable_raw_mode()?;
                             // A legacy walker row has no native session yet,
                             // so import its transcript (read-only on the
-                            // `~/.codeness` side) before the host's rename arm
+                            // source side) before the host's rename arm
                             // loads it by id. The title write itself stays on
                             // exactly the native path: `validate_session_name`
                             // -> load -> touch -> save.
@@ -29144,7 +29216,7 @@ fn load_session_picker(state: &mut InteractiveState) -> bool {
 
 /// Make a legacy walker row loadable by the host's native rename arm.
 ///
-/// The legacy `~/.codeness` transcript is the source of truth for an unimported
+/// The source transcript is the source of truth for an unimported
 /// row, and `SessionLocator::load` only reads the Rust-native store. This
 /// imports the row (the same read-only-on-the-source import the resume
 /// fallback uses) only when no native session with that id exists yet; the
@@ -29342,6 +29414,62 @@ fn mount_diff_dialog(state: &mut InteractiveState) -> bool {
 fn mount_stats_dialog(state: &mut InteractiveState) -> bool {
     state.stats_dialog = Some(stats_panel::StatsDialogState::open());
     true
+}
+
+fn mount_effort_picker(
+    state: &mut InteractiveState,
+    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+) -> bool {
+    match handle(InteractiveRequest::LoadEffortPicker) {
+        Ok(InteractiveReply::EffortPicker {
+            level,
+            report,
+            override_note,
+        }) => {
+            state.clear_chord();
+            state.ctrl_esc.reset();
+            state.ctrl_c.reset();
+            state.ctrl_d.reset();
+            state.exit = ExitState::default();
+            state.status = None;
+            state.overlay_scroll = None;
+            state.effort_picker = Some(effort_picker::EffortPickerState::new(
+                level.as_deref(),
+                report,
+                override_note,
+            ));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_effort_selection_result(
+    state: &mut InteractiveState,
+    reply: Result<InteractiveReply>,
+) -> Option<String> {
+    match reply {
+        Ok(InteractiveReply::EffortSelected { client, notice }) => {
+            state.identity.apply_client(client);
+            state.effort_picker = None;
+            state.status = None;
+            state.finish_submit();
+            let mut entry = TranscriptEntry::system(format!("  ⎿  {notice}"));
+            entry.in_scrollback = true;
+            state.push_transcript(entry);
+            Some(notice)
+        }
+        result => {
+            let message = match result {
+                Err(error) => format!("Could not set effort: {error:#}"),
+                _ => "The host did not acknowledge the effort selection.".into(),
+            };
+            if let Some(picker) = &mut state.effort_picker {
+                picker.set_error(message);
+            }
+            None
+        }
+    }
 }
 
 /// `/logs`: snapshot the error ring and name the debug log. The pane reads

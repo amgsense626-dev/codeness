@@ -1973,7 +1973,7 @@ pub struct Options {
     #[arg(long)]
     pub bare: bool,
     /// `--import-legacy-providers` (BLOCKERS B5, Option B): explicitly copy
-    /// provider profiles from the legacy `~/.codeness` home (or `--from <dir>`)
+    /// provider profiles from source documents (or `--from <dir>`)
     /// into `~/.codeness/config.json` and provider keys into
     /// `~/.codeness/.credentials.json` (0600). Legacy files are never touched.
     /// `apiKeyHelper` and `primaryApiKey` are never imported (B12 guard-wins).
@@ -1986,7 +1986,7 @@ pub struct Options {
     /// in `config.rs::codeness_root`.
     #[arg(
         long = "import-legacy-providers",
-        help = "Import provider profiles/keys from the legacy ~/.codeness home into ~/.codeness (explicit; legacy files untouched)"
+        help = "Import provider profiles/keys from source documents into ~/.codeness (explicit; source files untouched)"
     )]
     pub import_legacy_providers: bool,
     /// Explicit legacy source directory for `--import-legacy-providers`

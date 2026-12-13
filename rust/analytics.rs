@@ -42,7 +42,7 @@
 //! ```
 //!
 //! Nothing is sent. A second probe that set `NODE_ENV=production` (which
-//! `trackDatadogEvent` requires) and called the leaf transports *directly*,
+//! the legacy analytics helper requires) and called the leaf transports *directly*,
 //! bypassing the gutted dispatch, also recorded zero network attempts.
 //!
 //! The reason differs from telemetry's, and the difference is the whole point
@@ -888,7 +888,7 @@ pub enum TrackOutcome {
     Queued(DatadogLog),
 }
 
-/// `trackDatadogEvent`'s guard chain and record construction, minus the HTTP.
+/// The legacy analytics helper's guard chain and record construction, minus the HTTP.
 ///
 /// `initialized` is the `datadogInitialized` flag; legacy would lazily await
 /// `initializeDatadog()` when it is `None`, which is a network-side-effect

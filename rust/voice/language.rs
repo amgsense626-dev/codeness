@@ -198,7 +198,7 @@ impl LangHintCounters {
 /// `voice.ts:126-148`'s `langNote` for `/voice`'s enable arm, including the
 /// counter write legacy performs at `:139-145`.
 ///
-/// `paths` supplies the legacy global config (`~/.codeness/.claude.json`, or the
+/// `paths` supplies the legacy-shaped global config (`~/.codeness/.claude.json`, or the
 /// `CLAUDE_CONFIG_DIR` variant). An unreadable or absent config is treated as
 /// "no counters", so a first-ever enable shows the hint; a failed *write* is
 /// swallowed because legacy's `saveGlobalConfig` cannot fail the command either
@@ -211,24 +211,30 @@ pub fn enable_note(paths: &crate::config::SettingsPaths, language: Option<&str>)
     let stt = normalize_language(language);
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
-    // `getConfigBackupDir()` = `join(getClaudeConfigHomeDir(), 'backups')`
-    // (`config.ts:1399-1400`), i.e. the legacy home's own `backups/`.
-    let backup_dir = paths.legacy_home.join("backups");
-    let mut global = crate::config::load_global_config(&file, &defaults, &backup_dir, 0).config;
-    let counters = LangHintCounters::from_config(&global);
-    let note = dictation_language_note(
-        &stt,
-        counters.shown_count,
-        counters.last_language.as_deref(),
-    );
-    if let Some(state) = &note.persist {
-        LangHintCounters::apply(&mut global, state);
-        let _ = crate::config::save_global_config_with_backup_dir(
-            &file,
-            &global,
-            &defaults,
-            Some(&backup_dir),
-        );
-    }
-    note.note
+    let backup_dir = paths.backup_dir();
+    let make_note = |global: &serde_json::Value| {
+        let counters = LangHintCounters::from_config(global);
+        dictation_language_note(
+            &stt,
+            counters.shown_count,
+            counters.last_language.as_deref(),
+        )
+    };
+    // Keep the computed note even if commit fails; a cosmetic hint must not
+    // disable /voice. If load/lock fails, use a tolerant read for display only.
+    let mut computed_note = None;
+    let result =
+        crate::config::update_global_config(&file, &defaults, Some(&backup_dir), |global| {
+            let note = make_note(global);
+            if let Some(state) = &note.persist {
+                LangHintCounters::apply(global, state);
+            }
+            computed_note = Some(note.note);
+            Ok(())
+        });
+    let _ = result;
+    computed_note.unwrap_or_else(|| {
+        let global = crate::config::load_global_config(&file, &defaults, &backup_dir, 0).config;
+        make_note(&global).note
+    })
 }

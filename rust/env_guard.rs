@@ -8,6 +8,13 @@ use std::sync::MutexGuard;
 /// must hold for the duration of its observation.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lock_test_env() -> MutexGuard<'static, ()> {
+    #[cfg(test)]
+    {
+        // One mutex for the whole test binary: the bin's `test_support` and
+        // this guard must serialise the same process environment, and the
+        // `test_support` file is shared with integration-test crates.
+        crate::test_support::lock_test_env()
+    }
     
 
 

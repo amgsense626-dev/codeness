@@ -524,423 +524,414 @@ pub(super) use windows::reassert_owned;
 #[cfg(windows)]
 pub(super) use windows::suspend_owned;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::{Arc, Barrier, Mutex, TryLockError},
+        thread,
+    };
+
+    const HANDLE_A: isize = 0x101;
+    const HANDLE_B: isize = 0x202;
+    const ORIGINAL_A: u32 = 0x0185;
+    const ORIGINAL_B: u32 = 0x0042;
+    const LIVE_MODE: u32 = 0x0296;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum Call {
+        Read(isize),
+        Write(isize, u32),
+    }
+
+    #[derive(Default)]
+    struct SyntheticWin32 {
+        modes: HashMap<isize, u32>,
+        calls: Vec<Call>,
+        read_errors: VecDeque<&'static str>,
+        write_errors: VecDeque<&'static str>,
+    }
+
+    impl SyntheticWin32 {
+        fn with_mode(handle: isize, mode: u32) -> Self {
+            let mut console = Self::default();
+            console.modes.insert(handle, mode);
+            console
+        }
+
+        fn read(&mut self, handle: isize) -> io::Result<u32> {
+            self.calls.push(Call::Read(handle));
+            if let Some(message) = self.read_errors.pop_front() {
+                return Err(io::Error::other(message));
+            }
+            self.modes.get(&handle).copied().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "unknown synthetic handle")
+            })
+        }
+
+        fn write(&mut self, handle: isize, mode: u32) -> io::Result<()> {
+            self.calls.push(Call::Write(handle, mode));
+            if let Some(message) = self.write_errors.pop_front() {
+                return Err(io::Error::other(message));
+            }
+            let current = self.modes.get_mut(&handle).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "unknown synthetic handle")
+            })?;
+            *current = mode;
+            Ok(())
+        }
+
+        fn set_mode(&mut self, handle: isize, mode: u32) {
+            self.modes.insert(handle, mode);
+        }
+
+        fn mode(&self, handle: isize) -> u32 {
+            self.modes[&handle]
+        }
+
+        fn clear_calls(&mut self) {
+            self.calls.clear();
+        }
+    }
+
+    fn owned_mode(current: u32) -> u32 {
+        (current & !RAW_FLAGS) | VT_INPUT
+    }
+
+    fn acquire_synthetic(
+        owners: &Mutex<InputOwners>,
+        console: &Arc<Mutex<SyntheticWin32>>,
+        handle: isize,
+    ) -> io::Result<isize> {
+        acquire_input_owner(
+            owners,
+            || Ok(handle),
+            |handle| console.lock().unwrap().read(handle),
+            |handle, mode| console.lock().unwrap().write(handle, mode),
+        )
+    }
+
+    fn release_synthetic(
+        owners: &Mutex<InputOwners>,
+        console: &Arc<Mutex<SyntheticWin32>>,
+        handle: isize,
+    ) -> Result<(), InputReleaseError> {
+        release_input_owner(
+            owners,
+            handle,
+            |handle| console.lock().unwrap().read(handle),
+            |handle, mode| console.lock().unwrap().write(handle, mode),
+        )
+    }
+
+    fn recover_synthetic(
+        owners: &Mutex<InputOwners>,
+        console: &Arc<Mutex<SyntheticWin32>>,
+    ) -> io::Result<()> {
+        recover_input_owner(
+            owners,
+            |handle| console.lock().unwrap().read(handle),
+            |handle, mode| console.lock().unwrap().write(handle, mode),
+        )
+    }
+
+    #[test]
+    fn r04_acquire_release_schedule_has_single_reader_and_exact_baseline() {
+        let owners = Arc::new(Mutex::new(InputOwners::default()));
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console.lock().unwrap().clear_calls();
+
+        let read_captured = Arc::new(Barrier::new(2));
+        let resume_acquire = Arc::new(Barrier::new(2));
+        let release_started = Arc::new(Barrier::new(2));
+
+        let second = {
+            let owners = Arc::clone(&owners);
+            let read_console = Arc::clone(&console);
+            let write_console = Arc::clone(&console);
+            let read_captured = Arc::clone(&read_captured);
+            let resume_acquire = Arc::clone(&resume_acquire);
+            thread::spawn(move || {
+                acquire_input_owner(
+                    &owners,
+                    || Ok(HANDLE_A),
+                    move |handle| {
+                        let current = read_console.lock().unwrap().read(handle)?;
+                        read_captured.wait();
+                        resume_acquire.wait();
+                        Ok(current)
+                    },
+                    move |handle, mode| write_console.lock().unwrap().write(handle, mode),
+                )
+            })
+        };
+
+        read_captured.wait();
+        let read_holds_owner_lock = matches!(owners.try_lock(), Err(TryLockError::WouldBlock));
+
+        let first_release = {
+            let owners = Arc::clone(&owners);
+            let console = Arc::clone(&console);
+            let release_started = Arc::clone(&release_started);
+            thread::spawn(move || {
+                release_started.wait();
+                release_synthetic(&owners, &console, HANDLE_A)
+            })
+        };
+        release_started.wait();
+        resume_acquire.wait();
+
+        assert_eq!(second.join().unwrap().unwrap(), HANDLE_A);
+        first_release.join().unwrap().unwrap();
+        release_synthetic(&owners, &console, HANDLE_A).unwrap();
+
+        assert!(read_holds_owner_lock);
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(ORIGINAL_A)),
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(ORIGINAL_A)),
+                Call::Write(HANDLE_A, ORIGINAL_A),
+            ]
+        );
+        let owners = owners.lock().unwrap();
+        assert_eq!(owners.count, 0);
+        assert_eq!(owners.original, None);
+        assert_eq!(owners.handle, None);
+    }
+
+    #[test]
+    fn replacement_handle_cannot_join_or_release_active_owner() {
+        let owners = Mutex::new(InputOwners::default());
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        console.lock().unwrap().set_mode(HANDLE_B, ORIGINAL_B);
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console.lock().unwrap().clear_calls();
+
+        let error = acquire_synthetic(&owners, &console, HANDLE_B).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(console.lock().unwrap().calls.is_empty());
+
+        let error = release_synthetic(&owners, &console, HANDLE_B).unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!error.lease_released);
+        assert!(console.lock().unwrap().calls.is_empty());
+
+        release_synthetic(&owners, &console, HANDLE_A).unwrap();
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(console.lock().unwrap().mode(HANDLE_B), ORIGINAL_B);
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![Call::Write(HANDLE_A, ORIGINAL_A)]
+        );
+    }
+
+    #[test]
+    fn final_restore_failure_is_observable_and_retries_exact_baseline() {
+        let owners = Mutex::new(InputOwners::default());
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console.lock().unwrap().clear_calls();
+        console
+            .lock()
+            .unwrap()
+            .read_errors
+            .push_back("final restore unexpectedly read the mode");
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("final restore failed");
+
+        let error = release_synthetic(&owners, &console, HANDLE_A).unwrap_err();
+        assert_eq!(error.error.to_string(), "final restore failed");
+        assert!(error.lease_released);
+        {
+            let owners = owners.lock().unwrap();
+            assert_eq!(owners.count, 0);
+            assert_eq!(owners.original, Some(ORIGINAL_A));
+            assert_eq!(owners.handle, Some(HANDLE_A));
+            assert!(owners.reassert_pending);
+        }
+        assert_eq!(
+            console.lock().unwrap().mode(HANDLE_A),
+            owned_mode(ORIGINAL_A)
+        );
+
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("final recovery failed");
+        let error = recover_synthetic(&owners, &console).unwrap_err();
+        assert_eq!(error.to_string(), "final recovery failed");
+        assert_eq!(owners.lock().unwrap().original, Some(ORIGINAL_A));
+
+        recover_synthetic(&owners, &console).unwrap();
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![
+                Call::Write(HANDLE_A, ORIGINAL_A),
+                Call::Write(HANDLE_A, ORIGINAL_A),
+                Call::Write(HANDLE_A, ORIGINAL_A),
+            ]
+        );
+        let owners = owners.lock().unwrap();
+        assert_eq!(owners.original, None);
+        assert_eq!(owners.handle, None);
+        assert!(!owners.reassert_pending);
+    }
+
+    #[test]
+    fn nested_read_failure_is_observable_without_guessing_a_mode() {
+        let owners = Mutex::new(InputOwners::default());
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console.lock().unwrap().set_mode(HANDLE_A, LIVE_MODE);
+        console.lock().unwrap().clear_calls();
+        console
+            .lock()
+            .unwrap()
+            .read_errors
+            .push_back("nested mode read failed");
+
+        let error = release_synthetic(&owners, &console, HANDLE_A).unwrap_err();
+        assert_eq!(error.error.to_string(), "nested mode read failed");
+        assert!(error.lease_released);
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), LIVE_MODE);
+        assert_eq!(console.lock().unwrap().calls, vec![Call::Read(HANDLE_A)]);
+        {
+            let owners = owners.lock().unwrap();
+            assert_eq!(owners.count, 1);
+            assert_eq!(owners.original, Some(ORIGINAL_A));
+            assert!(owners.reassert_pending);
+        }
+
+        recover_synthetic(&owners, &console).unwrap();
+        release_synthetic(&owners, &console, HANDLE_A).unwrap();
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![
+                Call::Read(HANDLE_A),
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(LIVE_MODE)),
+                Call::Write(HANDLE_A, ORIGINAL_A),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_write_and_recovery_failures_remain_observable() {
+        let owners = Mutex::new(InputOwners::default());
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console.lock().unwrap().set_mode(HANDLE_A, LIVE_MODE);
+        console.lock().unwrap().clear_calls();
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("nested mode write failed");
+
+        let error = release_synthetic(&owners, &console, HANDLE_A).unwrap_err();
+        assert_eq!(error.error.to_string(), "nested mode write failed");
+        assert!(error.lease_released);
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), LIVE_MODE);
+        assert!(owners.lock().unwrap().reassert_pending);
+
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("nested recovery failed");
+        let error = recover_synthetic(&owners, &console).unwrap_err();
+        assert_eq!(error.to_string(), "nested recovery failed");
+        assert_eq!(owners.lock().unwrap().count, 1);
+        assert_eq!(owners.lock().unwrap().original, Some(ORIGINAL_A));
+        assert!(owners.lock().unwrap().reassert_pending);
+
+        recover_synthetic(&owners, &console).unwrap();
+        release_synthetic(&owners, &console, HANDLE_A).unwrap();
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(LIVE_MODE)),
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(LIVE_MODE)),
+                Call::Read(HANDLE_A),
+                Call::Write(HANDLE_A, owned_mode(LIVE_MODE)),
+                Call::Write(HANDLE_A, ORIGINAL_A),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_final_restore_precedes_replacement_handle_baseline() {
+        let owners = Mutex::new(InputOwners::default());
+        let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));
+        console.lock().unwrap().set_mode(HANDLE_B, ORIGINAL_B);
+        acquire_synthetic(&owners, &console, HANDLE_A).unwrap();
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("final restore failed");
+        let error = release_synthetic(&owners, &console, HANDLE_A).unwrap_err();
+        assert!(error.lease_released);
+
+        console
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back("old handle recovery failed");
+        let mut handle_lookups = 0;
+        let error = acquire_input_owner(
+            &owners,
+            || {
+                handle_lookups += 1;
+                Ok(HANDLE_B)
+            },
+            |handle| console.lock().unwrap().read(handle),
+            |handle, mode| console.lock().unwrap().write(handle, mode),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "old handle recovery failed");
+        assert_eq!(handle_lookups, 0);
+        assert_eq!(owners.lock().unwrap().handle, Some(HANDLE_A));
+        assert_eq!(owners.lock().unwrap().original, Some(ORIGINAL_A));
+
+        console.lock().unwrap().clear_calls();
+        assert_eq!(
+            acquire_synthetic(&owners, &console, HANDLE_B).unwrap(),
+            HANDLE_B
+        );
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(
+            console.lock().unwrap().mode(HANDLE_B),
+            owned_mode(ORIGINAL_B)
+        );
+        assert_eq!(
+            console.lock().unwrap().calls,
+            vec![
+                Call::Write(HANDLE_A, ORIGINAL_A),
+                Call::Read(HANDLE_B),
+                Call::Write(HANDLE_B, owned_mode(ORIGINAL_B)),
+            ]
+        );
+
+        release_synthetic(&owners, &console, HANDLE_B).unwrap();
+        assert_eq!(console.lock().unwrap().mode(HANDLE_A), ORIGINAL_A);
+        assert_eq!(console.lock().unwrap().mode(HANDLE_B), ORIGINAL_B);
+    }
+}

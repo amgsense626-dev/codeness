@@ -65,6 +65,8 @@ pub mod gates;
 // Test-only checked-in baselines for `tests/*_oracle.ts`; see the file header.
 // `pub(crate)` rather than private because its `#[cfg(test)]` consumers include
 // `crate::tools::synthetic_output`, which is not a descendant of this module.
+#[cfg(test)]
+pub(crate) mod golden;
 
                       
 pub mod image_resize;

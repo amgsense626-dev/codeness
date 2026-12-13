@@ -4,6 +4,9 @@ mod loader;
 mod locale;
 pub mod ui;
 
+#[cfg(test)]
+mod tests;
+
 pub use formatter::LocaleFormatter;
 pub use loader::TranslationLoader;
 pub use locale::{Locale, LocaleDetector};

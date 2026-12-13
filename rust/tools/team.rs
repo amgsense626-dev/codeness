@@ -100,7 +100,6 @@ impl TeamStore {
         Self { home: home.into() }
     }
 
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn home(&self) -> &Path {
         &self.home
     }
@@ -153,21 +152,74 @@ impl TeamStore {
             .with_context(|| format!("could not write team file {}", path.display()))
     }
 
+    fn reserve_lifecycle(&self, team_name: &str) -> Result<fs::File> {
+        let name = sanitize_name(team_name);
+        if name.is_empty() {
+            bail!("team name is required");
+        }
+        let root = self.home.join("teams");
+        fs::create_dir_all(&root)?;
+        let reservation = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(format!(".{name}.lock")))
+            .with_context(|| format!("could not open team lock for {team_name}"))?;
+        reservation
+            .try_lock()
+            .with_context(|| format!("could not reserve team name {team_name}; retry later"))?;
+        Ok(reservation)
+    }
+
+    fn initialize_team(
+        &self,
+        team_name: &str,
+        team_file: &Json,
+        team_tasks: &super::task_store::TaskStore,
+    ) -> Result<[u8; 16]> {
+        use std::io::Write;
+
+        let _reservation = self.reserve_lifecycle(team_name)?;
+        let dir = self.team_dir(team_name);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("could not create team directory {}", dir.display()))?;
+        let path = crate::fs_atomic::persist_destination(&self.team_file(team_name))?;
+        let parent = path.parent().context("team file has no parent")?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => bail!("team file already exists: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not inspect team file {}", path.display()));
+            }
+        }
+
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("could not stage team file {}", path.display()))?;
+        staged
+            .write_all(to_pretty_string(team_file).as_bytes())
+            .and_then(|()| staged.as_file().sync_all())
+            .with_context(|| format!("could not write team file {}", path.display()))?;
+        let mut generation = [0; 16];
+        getrandom::fill(&mut generation)
+            .map_err(|error| anyhow::anyhow!("could not generate team identity: {error}"))?;
+        crate::fs_atomic::write_atomic(&dir.join(".generation"), &generation, &Default::default())?;
+        team_tasks.reset()?;
+        staged
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not publish team file {}", path.display()))?;
+        Ok(generation)
+    }
+
     /// `cleanupTeamDirectories` for the parts this tree owns: remove the team
     /// directory and the team's task directory.
-    ///
-    /// Legacy is explicitly best-effort here — each `fs.rm(..., {recursive,
-    /// force})` sits in its own try/catch, logs, and never throws — so two
-    /// processes racing a `TeamDelete` both report `success: true`; the loser's
-    /// target is simply already gone. The pre-`exists()` check this used to do
-    /// was not equivalent: the directory can disappear between the check and
-    /// `remove_dir_all`, and the resulting `NotFound`/`ENOTEMPTY` became a hard
-    /// tool error where legacy reports success.
     ///
     /// Member worktrees belong to `EnterWorktree`/`ExitWorktree`; legacy only
     /// destroys a member worktree when the member recorded a `worktreePath`,
     /// which the Rust team file never writes.
-    pub fn cleanup_team_directories(&self, team_name: &str) -> Result<()> {
+    fn cleanup_team_directories(&self, team_name: &str) {
         remove_tree(&self.team_dir(team_name));
         // `getTasksDir(sanitizeName(teamName))` — sanitizePathComponent is a
         // no-op on an already-sanitized name.
@@ -177,7 +229,6 @@ impl TeamStore {
                 .join("tasks")
                 .join(sanitize_path_component(&sanitize_name(team_name))),
         );
-        Ok(())
     }
 
     /// `readMailbox` — `[]` for a missing or unparsable inbox. Parsed through the
@@ -395,6 +446,7 @@ pub struct TeamContext {
     /// `setLeaderTeamName`: the task list id (`sanitizeName(teamName)`) the
     /// leader writes tasks to.
     pub leader_task_list_id: Option<String>,
+    pub(crate) generation: Option<[u8; 16]>,
 }
 
 impl TeamContext {
@@ -451,6 +503,7 @@ fn legacy_path_string(path: &Path) -> String {
 fn create_team_with_model(
     store: &TeamStore,
     context: &TeamContext,
+    tasks: &super::task_store::TaskStore,
     input: &Value,
     session_id: &str,
     cwd: &Path,
@@ -510,9 +563,15 @@ fn create_team_with_model(
         .set("leadAgentId", lead_agent_id.as_str())
         .set("leadSessionId", session_id)
         .set("members", array([lead.finish()]));
-    store.write_team_file(&final_team_name, &team_file.finish())?;
-
     let task_list_id = sanitize_name(&final_team_name);
+    let active = sanitize_path_component(tasks.list_id());
+    if active == task_list_id || (cfg!(windows) && active.eq_ignore_ascii_case(&task_list_id)) {
+        bail!("Team name conflicts with the active task list; choose another team name");
+    }
+    let mut team_tasks = tasks.clone();
+    team_tasks.set_list_id(&task_list_id);
+    let generation = store.initialize_team(&final_team_name, &team_file.finish(), &team_tasks)?;
+
     let reported_path = legacy_path_string(&team_file_path);
     Ok(TeamCreateOutcome {
         team_name: final_team_name.clone(),
@@ -524,6 +583,7 @@ fn create_team_with_model(
             team_file_path: Some(reported_path.clone()),
             lead_agent_id: Some(lead_agent_id.clone()),
             leader_task_list_id: Some(task_list_id),
+            generation: Some(generation),
         },
         // `mapToolResultToToolResultBlockParam` JSON-stringifies the output
         // object, whose key order is the `data` literal's.
@@ -540,7 +600,7 @@ pub struct TeamCreateOutcome {
     pub team_name: String,
     pub team_file_path: String,
     pub lead_agent_id: String,
-    /// Task list id (`sanitizeName(teamName)`) the caller must reset + ensure.
+    /// Task list id (`sanitizeName(teamName)`) ready for the caller to adopt.
     pub task_list_id: String,
     pub context: TeamContext,
     /// The `tool_result` text (a JSON string, as legacy emits).
@@ -559,39 +619,48 @@ pub fn delete_team(store: &TeamStore, context: &TeamContext) -> Result<TeamDelet
             cleared: false,
         });
     };
-    if let Some(team_file) = store.read_team_file_json(&team_name) {
-        let active: Vec<String> = team_file
-            .get("members")
-            .and_then(Json::as_array)
-            .map(|members| {
-                members
-                    .iter()
-                    .filter_map(|member| {
-                        let name = member.get("name").and_then(Json::as_str)?;
-                        if name == TEAM_LEAD_NAME {
-                            return None;
-                        }
-                        // isActive === false means idle and must not block.
-                        let idle = matches!(member.get("isActive"), Some(Json::Bool(false)));
-                        if idle { None } else { Some(name.to_owned()) }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !active.is_empty() {
+    let _reservation = store.reserve_lifecycle(&team_name)?;
+    let path = store.team_file(&team_name);
+    let team_file: Value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid team file {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(TeamDeleteOutcome {
-                success: false,
-                message: format!(
-                    "Cannot cleanup team with {} active member(s): {}. Use requestShutdown to gracefully terminate teammates first.",
-                    active.len(),
-                    active.join(", ")
-                ),
+                success: true,
+                message: format!("Team \"{team_name}\" is already absent; released binding"),
                 team_name: Some(team_name),
-                cleared: false,
+                cleared: true,
             });
         }
+        Err(error) => return Err(error).with_context(|| format!("could not read {}", path.display())),
+    };
+    let generation = context.generation.context("missing team identity")?;
+    if team_file["name"].as_str() != Some(team_name.as_str())
+        || fs::read(store.team_dir(&team_name).join(".generation"))? != generation
+    {
+        bail!("Team \"{team_name}\" changed since creation; refusing to delete it");
     }
-    store.cleanup_team_directories(&team_name)?;
+    let members = team_file["members"].as_array().context("invalid team members")?;
+    let mut active = Vec::new();
+    for member in members {
+        let name = member["name"].as_str().context("invalid team member name")?;
+        if name != TEAM_LEAD_NAME && member["isActive"] != false {
+            active.push(name);
+        }
+    }
+    if !active.is_empty() {
+        return Ok(TeamDeleteOutcome {
+            success: false,
+            message: format!(
+                "Cannot cleanup team with {} active member(s): {}. Use requestShutdown to gracefully terminate teammates first.",
+                active.len(),
+                active.join(", ")
+            ),
+            team_name: Some(team_name),
+            cleared: false,
+        });
+    }
+    store.cleanup_team_directories(&team_name);
     Ok(TeamDeleteOutcome {
         success: true,
         message: format!("Cleaned up directories and worktrees for team \"{team_name}\""),
@@ -846,13 +915,8 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
     })
 }
 
-/// `TeamCreateTool`'s execution against the session state: write the team file,
-/// reset + rebind the team's task list, and adopt the new team context.
-///
-/// Legacy order is `writeTeamFileAsync`, `registerTeamForSessionCleanup`,
-/// `resetTaskList`, `ensureTasksDir`, `setLeaderTeamName`. The session cleanup
-/// registration has no Rust equivalent yet, so a team created here is only
-/// removed by an explicit `TeamDelete`.
+/// Publish the team only after the task reset succeeds, so a failed reset
+/// leaves the session bindings unchanged and the same name available for retry.
 pub fn create(
     store: &TeamStore,
     context: &mut TeamContext,
@@ -862,15 +926,9 @@ pub fn create(
     cwd: &Path,
     lead_model: Option<&str>,
 ) -> Result<String> {
-    let outcome = create_team_with_model(store, context, input, session_id, cwd, lead_model)?;
-    *context = outcome.context.clone();
-    // `setLeaderTeamName(sanitizeName(teamName))` is what makes later TaskCreate
-    // calls land in the team's list; the store binding is the Rust equivalent.
-    tasks.set_list_id(&outcome.task_list_id);
-    // `resetTaskList` then `ensureTasksDir`, so numbering starts at 1 for the
-    // new team and the directory exists for a teammate that polls immediately.
-    tasks.reset()?;
-    tasks.ensure_dir()?;
+    let outcome = create_team_with_model(store, context, tasks, input, session_id, cwd, lead_model)?;
+    *context = outcome.context;
+    tasks.set_list_id(outcome.task_list_id);
     Ok(outcome.message)
 }
 

@@ -93,6 +93,9 @@ const TOKEN_COUNT_THINKING_BUDGET: u64 = 1024;
 /// and it is never absent — unlike the normal path, which omits the header when
 /// the beta list is empty.
 const TOKEN_COUNTING_BETA: &str = "token-counting-2024-11-01";
+
+#[path = "token_count.rs"]
+mod token_count;
 const FAST_MODE_BETA_HEADER: &str = "fast-mode-2026-02-01";
 const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: Duration = Duration::from_secs(30 * 60);
 const FAST_MODE_SHORT_RETRY_THRESHOLD: Duration = Duration::from_secs(20);
@@ -8057,25 +8060,29 @@ impl ApiClient {
         // its own budget, independent of the run's — while keeping the run's
         // backoff schedule.
         let retry = RetryPolicy {
-            max_retries: 1,
+            max_retries: token_count::MAX_RETRIES,
             ..self.retry.clone()
         };
 
-        // Call async implementation via runtime bridge
-        crate::runtime::block_on(Self::count_tokens_async(
-            endpoint,
-            body,
-            betas,
-            credential.api_key.clone(),
-            credential.bearer_auth,
-            self.session_id.clone(),
-            self.settings
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            retry,
-        ))
+        // Reuse the inference client's transport and request decoration: counting
+        // must honor the same proxy, CA, mTLS identity and captured timeout.
+        // Each attempt shares self.timeout from connect through body completion,
+        // rather than restarting a client-only timeout on every blocking read.
+        token_count::send(
+            self.timeout,
+            || self.count_tokens_request(&endpoint, &body, &credential, &betas),
+            |event, attempt| match event {
+                token_count::RetryEvent::Transport(error)
+                    if request_error_kind(error).retryable() =>
+                {
+                    Some(retry.delay(attempt + 1))
+                }
+                token_count::RetryEvent::Response(response) => {
+                    retry.status_delay(response.status(), response.headers(), attempt)
+                }
+                token_count::RetryEvent::Transport(_) => None,
+            },
+        )
     }
 
     /// The counting POST, rebuilt per attempt so a retry cannot reissue a
@@ -8120,96 +8127,6 @@ impl ApiClient {
         url.set_query(Some("beta=true"));
         Ok(url)
     }
-
-    /// Async implementation of token counting using async reqwest client.
-    /// Called via `runtime::block_on()` from the blocking `count_messages_tokens_with_api`.
-    async fn count_tokens_async(
-        endpoint: Url,
-        body: Value,
-        betas: Vec<String>,
-        api_key: String,
-        bearer_auth: bool,
-        session_id: Option<String>,
-        headers: Vec<(String, String)>,
-        retry: RetryPolicy,
-    ) -> Option<usize> {
-        let client = AsyncClient::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(request_timeout())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(20)
-            .user_agent(user_agent())
-            .build()
-            .ok()?;
-
-        let mut attempt = 0usize;
-        loop {
-            let mut request = client.post(endpoint.clone());
-
-            // Authorization
-            if bearer_auth {
-                request = request.bearer_auth(&api_key);
-            } else {
-                request = request.header("x-api-key", &api_key);
-            }
-            request = request.header("anthropic-version", "2023-06-01");
-
-            // Beta header and body
-            request = request
-                .header("anthropic-beta", betas.join(","))
-                .header("content-type", "application/json")
-                .header("x-app", "cli");
-
-            // Session ID
-            if let Some(ref sid) = session_id {
-                request = request.header(SESSION_ID_HEADER, sid);
-            }
-
-            // Custom headers
-            for (name, value) in &headers {
-                request = request.header(name.as_str(), value.as_str());
-            }
-
-            let payload = crate::json::to_string_js(&body).ok()?;
-            request = request.body(payload);
-
-            let response = match request.send().await {
-                Ok(resp) => resp,
-                Err(error)
-                    if attempt < retry.max_retries && request_error_kind(&error).retryable() =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(retry.delay(attempt)).await;
-                    continue;
-                }
-                Err(_) => return None,
-            };
-
-            if let Some(delay) = retry.status_delay(response.status(), response.headers(), attempt)
-            {
-                if attempt < retry.max_retries {
-                    attempt += 1;
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                // Exhausted retries, fall through to return None
-            }
-
-            if !response.status().is_success() {
-                return None;
-            }
-
-            let bytes = match response.bytes().await {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-
-            let text = String::from_utf8_lossy(&bytes);
-            return serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|body| legacy_counted_input_tokens(&body));
-        }
-    }
 }
 
 /// Legacy `hasThinkingBlocks` (`src/services/tokenEstimation.ts:38-56`): an
@@ -8231,35 +8148,6 @@ fn legacy_has_thinking_blocks(messages: &[Value]) -> bool {
                     })
                 })
     })
-}
-
-/// Legacy's `typeof response.input_tokens !== 'number'` guard
-/// (`src/services/tokenEstimation.ts:189-193`), whose two named shapes are the
-/// Vertex client throwing and Bedrock succeeding with
-/// `{Output: {__type: 'com.amazon.coral.service#UnknownOperationException'}}`.
-///
-/// Anything that is not a JSON number — a missing key, `null`, a string, a
-/// non-object body — is legacy's `null`. A JSON number outside `usize`'s range
-/// is still "a number" to legacy, so it is not folded into that case: the value
-/// is rounded up, which preserves legacy's only use of it
-/// (`count > maxTokens`, `src/utils/mcpValidation.ts:172`), and a non-positive
-/// one saturates to 0, which that comparison also rejects.
-fn legacy_counted_input_tokens(body: &Value) -> Option<usize> {
-    let number = body.get("input_tokens")?;
-    if !number.is_number() {
-        return None;
-    }
-    if let Some(count) = number.as_u64() {
-        return Some(count as usize);
-    }
-    let float = number.as_f64()?;
-    if !float.is_finite() {
-        return None;
-    }
-    if float <= 0.0 {
-        return Some(0);
-    }
-    Some(float.ceil() as usize)
 }
 
 /// Legacy `isFirstPartyAnthropicBaseUrl()` (`src/utils/model/providers.ts:25-38`):
@@ -9232,6 +9120,8 @@ fn is_loopback_base(base: &Url) -> bool {
 
 fn http_client_builder(timeout: Duration, base: &Url) -> Result<reqwest::blocking::ClientBuilder> {
     let mut builder = Client::builder()
+        // Provider credentials and request bodies stay on the configured endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(30))
@@ -9653,7 +9543,7 @@ impl StreamIdleStats {
 /// separate `STALL_THRESHOLD_MS` accounting deliberately skips TTFB).
 #[derive(Debug, Clone, Copy)]
 struct StreamIdleWatchdog {
-    /// `None` = disabled, legacy's `streamWatchdogEnabled === false`.
+    /// `None` = disabled; the CodeNess port represents the legacy disabled state with no timeout.
     timeout: Option<Duration>,
 }
 
@@ -9662,7 +9552,7 @@ impl StreamIdleWatchdog {
         Self { timeout }
     }
 
-    /// Legacy `streamWatchdogEnabled` gates the whole feature, and the timeout is
+    /// In the CodeNess port, the legacy stream-watchdog flag gates the feature, and the timeout is
     /// read from `CLAUDE_STREAM_IDLE_TIMEOUT_MS` whether or not it is used —
     /// exactly as legacy evaluates both at `claude.ts:2007-2011`.
     fn from_env() -> Self {

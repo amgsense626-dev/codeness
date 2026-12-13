@@ -231,7 +231,7 @@ pub fn dispatch_call(
     dispatch_one(call, permissions.decide_call(call, context), execute)
 }
 
-/// Decide and dispatch one call, resolving an `Ask` through `approve`.
+/// Dispatch the composed decision without re-evaluating the policy.
 ///
 /// The approver is consulted only when the policy outcome is `NeedsApproval`;
 /// an `Allow`, `Deny` or `Unknown` outcome is never re-opened.
@@ -244,22 +244,17 @@ pub fn dispatch_call(
 /// one.
 pub fn dispatch_call_with_approval(
     call: &ToolCall,
-    permissions: &Permissions,
-    context: &PermissionContext,
+    decision: PermissionDecision,
     approve: impl FnOnce(&ToolCall) -> ApprovalOutcome,
     execute: impl FnOnce(&ToolCall) -> ToolResult,
 ) -> DispatchResult {
-    let mut approval = None;
-    let decision = permissions.decide_with_approval(call, context, |call| {
-        let answer = approve(call);
-        approval = Some(answer);
-        answer
-    });
-    let decision = match approval {
-        Some(ApprovalOutcome::Unavailable) => {
-            decision.with_reason(DecisionReason::PromptsUnavailable)
+    let decision = if decision.outcome() == PermissionOutcome::NeedsApproval {
+        match approve(call) {
+            ApprovalOutcome::Unavailable => decision.with_reason(DecisionReason::PromptsUnavailable),
+            answer => decision.resolve(answer),
         }
-        _ => decision,
+    } else {
+        decision
     };
     dispatch_one(call, decision, execute)
 }
@@ -280,31 +275,7 @@ pub fn dispatch_calls_with(
         .collect()
 }
 
-/// As [`dispatch_calls_with`], but resolving `Ask` outcomes through `approve`
-/// so a session with an interactive prompt never needs a second pass.
-pub fn dispatch_calls_with_approval(
-    calls: &[ToolCall],
-    permissions: &Permissions,
-    context: &PermissionContext,
-    mut approve: impl FnMut(&ToolCall) -> ApprovalOutcome,
-    mut execute: impl FnMut(&ToolCall) -> ToolResult,
-) -> Vec<DispatchResult> {
-    calls
-        .iter()
-        .map(|call| {
-            dispatch_call_with_approval(
-                call,
-                permissions,
-                context,
-                |call| approve(call),
-                |call| execute(call),
-            )
-        })
-        .collect()
-}
-
-/// Decide and dispatch one call, resolving `Ask` through the
-/// `--permission-prompt-tool` consumer.
+/// Resolve a composed `Ask` through the `--permission-prompt-tool` consumer.
 ///
 /// This is the [`crate::permission_prompt`] consumer the turn loop was missing:
 /// when `prompt_tool` is `Some`, an `Ask` is *not* left as
@@ -343,8 +314,7 @@ pub fn dispatch_calls_with_approval(
 /// `NeedsApproval` outcome survives unchanged.
 pub fn dispatch_call_with_permission_prompt(
     call: &ToolCall,
-    permissions: &Permissions,
-    context: &PermissionContext,
+    decision: PermissionDecision,
     registry: Option<&Arc<Mutex<McpRegistry>>>,
     prompt_tool: Option<&str>,
     resolved_prompt_tool: &mut Option<String>,
@@ -355,14 +325,12 @@ pub fn dispatch_call_with_permission_prompt(
     let Some(prompt_tool) = prompt_tool else {
         return dispatch_call_with_approval(
             call,
-            permissions,
-            context,
+            decision,
             |_| ApprovalOutcome::Unavailable,
             execute,
         );
     };
     let registry = registry.expect("a prompt tool requires the MCP registry");
-    let decision = permissions.decide_call(call, context);
     if decision.outcome() != PermissionOutcome::NeedsApproval {
         return dispatch_one(call, decision, execute);
     }
@@ -385,7 +353,7 @@ pub fn dispatch_call_with_permission_prompt(
         tool_name: &call.name,
         input: &call.input,
         tool_use_id: Some(&call.id),
-        force_decision: None,
+        force_decision: Some(decision),
     };
     let answer =
         match can_use_tool_with_registry(registry, &name, &params, &mut || decision, is_aborted) {
@@ -437,7 +405,7 @@ pub fn dispatch_call_with_permission_prompt(
     }
 }
 
-/// Decide and dispatch one call, resolving an `Ask` through the SDK socket.
+/// Resolve a composed `Ask` through the SDK socket.
 ///
 /// This is the turn-loop caller [`crate::permission_prompt::can_use_tool_via_structured_io`]
 /// was missing: `--sdk-url` forces the `'stdio'` strategy
@@ -462,8 +430,8 @@ pub fn dispatch_call_with_permission_prompt(
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_call_via_sdk_permission(
     call: &ToolCall,
-    permissions: &Permissions,
-    context: &PermissionContext,
+    decision: PermissionDecision,
+    ask_details: Option<&crate::permissions::PermissionAskDetails>,
     mut round_trip: impl FnMut(
         &CanUseToolRequest,
         Option<&str>,
@@ -472,7 +440,6 @@ pub fn dispatch_call_via_sdk_permission(
     abort_session: impl FnOnce(),
     execute: impl FnOnce(&ToolCall) -> ToolResult,
 ) -> DispatchResult {
-    let (decision, ask_details) = permissions.decide_call_detailed(call, context);
     if decision.outcome() != PermissionOutcome::NeedsApproval {
         return dispatch_one(call, decision, execute);
     }

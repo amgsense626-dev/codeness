@@ -1,7 +1,10 @@
-﻿//! Compatibility with Codeness's global metadata and secure provider store.
+//! Codeness global metadata and secure provider store.
 //! Selection writes change IDs only; provider credentials never enter public DTOs.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -259,6 +262,102 @@ pub(super) fn read_all(root: &Path) -> anyhow::Result<Providers> {
     ))
 }
 
+// Match config_transaction::acquire's one-level leaf-symlink / canonical-parent
+// rule, including dangling links. This is a lock key, not general file identity.
+fn provider_lock_key(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved = match fs::read_link(path) {
+        Ok(link) if link.is_absolute() => link,
+        Ok(link) => parent.join(link),
+        Err(_) => path.to_path_buf(),
+    };
+    let resolved_parent = resolved
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let target = fs::canonicalize(resolved_parent)?.join(
+        resolved
+            .file_name()
+            .context("config path has no file name")?,
+    );
+    let mut name = target
+        .file_name()
+        .context("config path has no file name")?
+        .to_os_string();
+    name.push(".lock");
+    Ok(target.with_file_name(name))
+}
+
+fn distinct_provider_lock_keys(private: &Path, public: &Path) -> Result<()> {
+    if private == public {
+        bail!("Codeness provider documents resolve to the same sibling lock");
+    }
+    Ok(())
+}
+
+fn reject_linked_provider_leaf(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            let reparse = {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let reparse = false;
+            if metadata.file_type().is_symlink() || reparse {
+                bail!(
+                    "refusing linked/reparse Codeness provider document or lock: {}",
+                    path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).context("could not inspect Codeness provider document or lock");
+        }
+    }
+    Ok(())
+}
+
+fn checked_provider_lock_keys(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    let private = root.join(".credentials.json");
+    let public = root.join(".claude.json");
+    let private_key = provider_lock_key(&private)?;
+    let public_key = provider_lock_key(&public)?;
+    distinct_provider_lock_keys(&private_key, &public_key)?;
+    // Unlike the lock resolver, the public atomic writer replaces a final
+    // symlink itself. Reject these leaves instead of locking a different target.
+    // Parent aliases are canonicalized above; hard links and hostile path swaps
+    // are not covered by this cooperating-writer protocol.
+    for path in [&private, &public, &private_key, &public_key] {
+        reject_linked_provider_leaf(path)?;
+    }
+    Ok((private_key, public_key))
+}
+
+fn with_provider_documents_locked<T>(root: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    // The existing lock helper also creates its parent before resolving it.
+    fs::create_dir_all(root)?;
+    let keys = checked_provider_lock_keys(root)?;
+    // Match main::persist_provider_api_key: private first, then public. Neither
+    // the action nor its writers may reacquire these locks through update_*.
+    crate::config::with_document_lock(&root.join(".credentials.json"), || {
+        if checked_provider_lock_keys(root)? != keys {
+            bail!("Codeness provider lock paths changed during acquisition");
+        }
+        crate::config::with_document_lock(&root.join(".claude.json"), || {
+            if checked_provider_lock_keys(root)? != keys {
+                bail!("Codeness provider lock paths changed during acquisition");
+            }
+            action()
+        })
+    })
+}
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(super) fn read_current(root: &Path) -> anyhow::Result<Option<Provider>> {
     Ok(read_all(root)?.current().cloned())
@@ -278,6 +377,34 @@ pub(super) fn read_current(root: &Path) -> anyhow::Result<Option<Provider>> {
 /// Matching is by exact id and never falls back to the first entry — borrowing
 /// another profile's credential would send the wrong account's key. Duplicate
 /// ids resolve the way the JS `Map` merge does: the last row wins.
+pub(super) fn read_native_stored_api_key(root: &Path, id: &str) -> Option<String> {
+    match read_secure_json(&root.join(".credentials.json")) {
+        Ok(credentials) => private_key_for_provider(&credentials, id),
+        Err(error) => {
+            eprintln!("Warning: could not read the stored provider credential: {error:#}");
+            None
+        }
+    }
+}
+
+/// Native profile ids are opaque strings, not legacy-normalized ids. Reject
+/// blank ids as the native validator does, but never trim a valid identity.
+fn private_key_for_provider(credentials: &Value, id: &str) -> Option<String> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    let entry = credentials
+        .get("customApiEndpoint")
+        .and_then(|endpoint| endpoint.get("providers"))
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?;
+    string(entry, "apiKey").filter(|key| !key.trim().is_empty())
+}
+
+/// Compatibility catalogs normalize ids in provider_list. Preserve that lookup
+/// policy here; native consumers must use read_native_stored_api_key instead.
 pub(super) fn read_stored_api_key(root: &Path, id: &str) -> Option<String> {
     match read_stored_api_key_checked(root, id) {
         Ok(key) => key,
@@ -290,9 +417,13 @@ pub(super) fn read_stored_api_key(root: &Path, id: &str) -> Option<String> {
 
 fn read_stored_api_key_checked(root: &Path, id: &str) -> Result<Option<String>> {
     let credentials = read_secure_json(&root.join(".credentials.json"))?;
+    Ok(private_key_for_legacy_provider(&credentials, id))
+}
+
+fn private_key_for_legacy_provider(credentials: &Value, id: &str) -> Option<String> {
     let wanted = id.trim();
     if wanted.is_empty() {
-        return Ok(None);
+        return None;
     }
     let Some(entry) = credentials
         .get("customApiEndpoint")
@@ -305,9 +436,9 @@ fn read_stored_api_key_checked(root: &Path, id: &str) -> Result<Option<String>> 
                 .find(|entry| string(entry, "id").is_some_and(|stored| stored.trim() == wanted))
         })
     else {
-        return Ok(None);
+        return None;
     };
-    Ok(string(entry, "apiKey").filter(|key| !key.trim().is_empty()))
+    string(entry, "apiKey").filter(|key| !key.trim().is_empty())
 }
 
 pub(super) fn write_json_atomic(path: &Path, value: &Value, secure: bool) -> Result<()> {
@@ -384,6 +515,16 @@ fn select_provider_with_writer(
     id: &str,
     mut write: impl FnMut(&Path, &Value, bool) -> Result<()>,
 ) -> Result<()> {
+    with_provider_documents_locked(root, || {
+        select_provider_unlocked_with_writer(root, id, &mut write)
+    })
+}
+
+fn select_provider_unlocked_with_writer(
+    root: &Path,
+    id: &str,
+    mut write: impl FnMut(&Path, &Value, bool) -> Result<()>,
+) -> Result<()> {
     let catalog = read_all(root)?;
     if !catalog.entries.iter().any(|entry| entry.id == id) {
         bail!("unknown Codeness provider id: {id}");
@@ -392,6 +533,26 @@ fn select_provider_with_writer(
     let secure_path = root.join(".credentials.json");
     let (global_original, mut global) = selection_document(&global_path)?;
     let mut secure = secure_document(&secure_path)?;
+    apply_provider_selection(&mut global, &mut secure, id)?;
+
+    // Both locks remain held through the returned-error rollback. This still
+    // is not a crash-safe transaction across the two files. Injected writers
+    // must not reenter a locking writer, and Err must mean no target commit.
+    write(&global_path, &global, false)?;
+    if let Err(error) = write(&secure_path, &secure, true) {
+        let rollback = rollback_public_document_unlocked(&global_path, global_original.as_deref());
+        return match rollback {
+            Ok(()) => Err(error)
+                .context("could not save secure provider selection; global selection restored"),
+            Err(rollback) => Err(error).context(format!(
+                "could not save secure provider selection; global rollback also failed: {rollback}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn apply_provider_selection(global: &mut Value, secure: &mut Value, id: &str) -> Result<()> {
     global.as_object_mut().expect("validated object").insert(
         "currentCustomApiProviderId".to_owned(),
         Value::String(id.to_owned()),
@@ -406,21 +567,197 @@ fn select_provider_with_writer(
         .context("customApiEndpoint must be a JSON object")?
         .insert("currentProviderId".to_owned(), Value::String(id.to_owned()));
 
-    // Each replacement is atomic. A returned second-store error rolls back the
-    // first store; this is not a crash-safe transaction across the two files.
-    write(&global_path, &global, false)?;
-    if let Err(error) = write(&secure_path, &secure, true) {
-        let rollback = match global_original {
-            Some(contents) => write_bytes_atomic(&global_path, &contents, false),
-            None => fs::remove_file(&global_path).map_err(anyhow::Error::from),
-        };
+    Ok(())
+}
+
+// Preserve the original bytes, not a parsed/reserialized approximation. The
+// caller retains both locks, so a cooperating writer cannot publish between
+// the original snapshot and this returned-error compensation.
+fn rollback_public_document_unlocked(path: &Path, original: Option<&[u8]>) -> Result<()> {
+    rollback_public_document_with(
+        original,
+        |contents| write_bytes_atomic(path, contents, false),
+        || fs::remove_file(path).map_err(anyhow::Error::from),
+    )
+}
+
+fn rollback_public_document_with(
+    original: Option<&[u8]>,
+    restore: impl FnOnce(&[u8]) -> Result<()>,
+    remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match original {
+        Some(contents) => restore(contents),
+        None => remove(),
+    }
+}
+
+/// Edit a key against the current raw stores, not a catalog captured by the UI.
+/// The caller supplies an exact provider id; key edits never select a provider.
+pub(crate) fn update_provider_api_key(root: &Path, id: &str, api_key: &str) -> Result<()> {
+    with_provider_documents_locked(root, || update_provider_api_key_unlocked(root, id, api_key))
+}
+
+fn update_provider_api_key_unlocked(root: &Path, id: &str, api_key: &str) -> Result<()> {
+    let global_path = root.join(".claude.json");
+    let secure_path = root.join(".credentials.json");
+    let (global_original, mut global) = selection_document(&global_path)?;
+    let mut secure = secure_document(&secure_path)?;
+    apply_provider_api_key(&mut global, &mut secure, id, api_key)?;
+
+    // Like selection/list persistence, both guards cover the second commit and
+    // returned-error compensation. Low-level writers must remain nonlocking.
+    write_json_atomic(&global_path, &global, false)?;
+    if let Err(error) = write_json_atomic(&secure_path, &secure, true) {
+        let rollback = rollback_public_document_unlocked(&global_path, global_original.as_deref());
         return match rollback {
             Ok(()) => Err(error)
-                .context("could not save secure provider selection; global selection restored"),
+                .context("could not save secure provider key; global provider metadata restored"),
             Err(rollback) => Err(error).context(format!(
-                "could not save secure provider selection; global rollback also failed: {rollback}"
+                "could not save secure provider key; global rollback also failed: {rollback}"
             )),
         };
+    }
+    Ok(())
+}
+
+// Key editing cannot safely normalize malformed rows or synthetic legacy ids
+// and then serialize them back. Validate raw identities without dropping rows.
+fn key_edit_rows<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a [Value]> {
+    let Some(value) = value else {
+        return Ok(&[]);
+    };
+    let rows = value
+        .as_array()
+        .with_context(|| format!("{field} must be a JSON array"))?;
+    for row in rows {
+        let id = row
+            .as_object()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.trim() == *id);
+        if id.is_none() {
+            bail!(
+                "{field} key edits require object rows with explicit nonempty unpadded string ids"
+            );
+        }
+    }
+    Ok(rows)
+}
+
+fn apply_provider_api_key(
+    global: &mut Value,
+    secure: &mut Value,
+    id: &str,
+    api_key: &str,
+) -> Result<()> {
+    let global_object = global
+        .as_object()
+        .context("configuration must be a JSON object")?;
+    let secure_object = secure
+        .as_object()
+        .context("secure provider credentials must be a JSON object")?;
+    let public_rows = key_edit_rows(
+        global_object.get("customApiProviders"),
+        "customApiProviders",
+    )?;
+    let endpoint = secure_object
+        .get("customApiEndpoint")
+        .map(|value| {
+            value
+                .as_object()
+                .context("customApiEndpoint must be a JSON object")
+        })
+        .transpose()?;
+    let private_rows = key_edit_rows(
+        endpoint.and_then(|endpoint| endpoint.get("providers")),
+        "customApiEndpoint.providers",
+    )?;
+    let matches = |row: &&Value| row.get("id").and_then(Value::as_str) == Some(id);
+    let public_target = public_rows.iter().filter(matches).collect::<Vec<_>>();
+    let private_target_exists = private_rows
+        .iter()
+        .any(|row| row.get("id").and_then(Value::as_str) == Some(id));
+    if public_target.is_empty() && !private_target_exists {
+        bail!("unknown Codeness provider id: {id}");
+    }
+
+    // A new private row would otherwise mask public savedModels with [] in
+    // merge(). Carry that one effective field without rebuilding either list.
+    let shadow_models = if !private_target_exists && !api_key.is_empty() {
+        let models = saved_models(&public_target[0]["savedModels"]);
+        if public_target
+            .iter()
+            .any(|row| saved_models(&row["savedModels"]) != models)
+        {
+            bail!("cannot key-edit duplicate public provider ids with different savedModels");
+        }
+        Some(models)
+    } else {
+        None
+    };
+
+    // All identity/shape checks precede mutation. Do not replace raw provider
+    // objects: their unknown fields (including private-only extras) stay put.
+    if let Some(rows) = global
+        .as_object_mut()
+        .expect("validated object")
+        .get_mut("customApiProviders")
+        .and_then(Value::as_array_mut)
+    {
+        for row in rows {
+            if row.get("id").and_then(Value::as_str) == Some(id) {
+                row.as_object_mut()
+                    .expect("validated object")
+                    .remove("apiKey");
+            }
+        }
+    }
+    if private_target_exists {
+        for row in secure["customApiEndpoint"]["providers"]
+            .as_array_mut()
+            .expect("validated array")
+        {
+            if row.get("id").and_then(Value::as_str) == Some(id) {
+                let row = row.as_object_mut().expect("validated object");
+                if api_key.is_empty() {
+                    row.remove("apiKey");
+                } else {
+                    row.insert("apiKey".into(), Value::String(api_key.to_owned()));
+                }
+            }
+        }
+    } else if let Some(models) = shadow_models {
+        let endpoint = secure
+            .as_object_mut()
+            .expect("validated object")
+            .entry("customApiEndpoint")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .expect("validated object");
+        endpoint
+            .entry("providers")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .expect("validated array")
+            .push(serde_json::json!({"id": id, "apiKey": api_key, "savedModels": models}));
+    }
+
+    // Reuse the real legacy approval fold, but NEVER commit its normalized
+    // provider lists or selection. Only the effective current key is needed.
+    let catalog = merge(global, secure);
+    if let Some(current) = catalog.current() {
+        let next = serde_json::json!({
+            "currentProviderId": current.id,
+            "providers": [{"id": current.id, "apiKey": current.api_key}],
+        });
+        let approval = crate::custom_api_storage::persist_custom_api_providers(&next, global);
+        if let Some(responses) = approval.public_patch.get("customApiKeyResponses") {
+            global
+                .as_object_mut()
+                .expect("validated object")
+                .insert("customApiKeyResponses".into(), responses.clone());
+        }
     }
     Ok(())
 }
@@ -431,6 +768,19 @@ fn select_provider_with_writer(
 /// the public store keeps the provider list without `apiKey`, the secure store
 /// keeps the full entries, and both name the same current provider.
 pub(crate) fn upsert_custom_api_provider(
+    root: &Path,
+    kind: Option<ProviderKind>,
+    responses: Option<bool>,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<Provider> {
+    with_provider_documents_locked(root, || {
+        upsert_custom_api_provider_unlocked(root, kind, responses, base_url, api_key, model)
+    })
+}
+
+fn upsert_custom_api_provider_unlocked(
     root: &Path,
     kind: Option<ProviderKind>,
     responses: Option<bool>,
@@ -474,7 +824,7 @@ pub(crate) fn upsert_custom_api_provider(
         providers.entries.push(entry.clone());
     }
     providers.current_id = Some(entry.id.clone());
-    persist_providers(root, &providers)?;
+    persist_providers_unlocked(root, &providers)?;
     Ok(entry)
 }
 
@@ -519,6 +869,23 @@ pub(crate) fn add_provider(
     if name.is_empty() || name.chars().any(char::is_control) {
         bail!("provider name must be nonempty and have no control characters");
     }
+    provider_format(format)?;
+    with_provider_documents_locked(root, || {
+        add_provider_unlocked(root, name, format, base_url, model)
+    })
+}
+
+fn add_provider_unlocked(
+    root: &Path,
+    name: &str,
+    format: &str,
+    base_url: &str,
+    model: &str,
+) -> Result<Provider> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        bail!("provider name must be nonempty and have no control characters");
+    }
     let (kind, responses) = provider_format(format)?;
     let mut providers = read_all(root)?;
     let id = format!(
@@ -542,7 +909,7 @@ pub(crate) fn add_provider(
     if providers.current_id.is_none() {
         providers.current_id = Some(id);
     }
-    persist_providers(root, &providers)?;
+    persist_providers_unlocked(root, &providers)?;
     Ok(entry)
 }
 
@@ -551,23 +918,48 @@ pub(crate) fn rename_provider(root: &Path, target: &str, name: &str) -> Result<(
     if name.is_empty() || name.chars().any(char::is_control) {
         bail!("provider name must be nonempty and have no control characters");
     }
+    with_provider_documents_locked(root, || rename_provider_unlocked(root, target, name))
+}
+
+fn rename_provider_unlocked(root: &Path, target: &str, name: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        bail!("provider name must be nonempty and have no control characters");
+    }
     let mut providers = read_all(root)?;
     let index = resolve_provider(&providers, target)?;
     providers.entries[index].name = name.to_owned();
-    persist_providers(root, &providers)
+    persist_providers_unlocked(root, &providers)
 }
 
 pub(crate) fn remove_provider(root: &Path, target: &str) -> Result<()> {
+    with_provider_documents_locked(root, || remove_provider_unlocked(root, target))
+}
+
+fn remove_provider_unlocked(root: &Path, target: &str) -> Result<()> {
     let mut providers = read_all(root)?;
     let index = resolve_provider(&providers, target)?;
     let removed = providers.entries.remove(index);
     if providers.current_id.as_deref() == Some(removed.id.as_str()) {
         providers.current_id = providers.entries.first().map(|entry| entry.id.clone());
     }
-    persist_providers(root, &providers)
+    persist_providers_unlocked(root, &providers)
 }
 
 pub(crate) fn set_provider(
+    root: &Path,
+    target: &str,
+    name: Option<&str>,
+    format: Option<&str>,
+    base_url: Option<Option<&str>>,
+    model: Option<Option<&str>>,
+) -> Result<()> {
+    with_provider_documents_locked(root, || {
+        set_provider_unlocked(root, target, name, format, base_url, model)
+    })
+}
+
+fn set_provider_unlocked(
     root: &Path,
     target: &str,
     name: Option<&str>,
@@ -607,13 +999,29 @@ pub(crate) fn set_provider(
             }
         }
     }
-    persist_providers(root, &providers)
+    persist_providers_unlocked(root, &providers)
 }
 
 /// Mirror `add-model` / `remove-model` onto a Codeness provider when the store has
 /// an entry at `target` (1-based index or id); otherwise report `None` so the
 /// native-only config keeps working.
 pub(crate) fn try_update_saved_model(
+    root: &Path,
+    target: &str,
+    model: &str,
+    add: bool,
+    create: bool,
+) -> Result<Option<(Provider, bool)>> {
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("model id must be nonempty");
+    }
+    with_provider_documents_locked(root, || {
+        try_update_saved_model_unlocked(root, target, model, add, create)
+    })
+}
+
+fn try_update_saved_model_unlocked(
     root: &Path,
     target: &str,
     model: &str,
@@ -664,7 +1072,7 @@ pub(crate) fn try_update_saved_model(
     }
     let updated = entry.clone();
     let is_current = providers.current_id.as_deref() == Some(updated.id.as_str());
-    persist_providers(root, &providers)?;
+    persist_providers_unlocked(root, &providers)?;
     Ok(Some((updated, is_current)))
 }
 
@@ -743,12 +1151,33 @@ fn provider_json(provider: &Provider, include_key: bool) -> Value {
     Value::Object(object)
 }
 
-fn persist_providers(root: &Path, providers: &Providers) -> Result<()> {
+// Only mutation inners holding both document locks may call this function.
+fn persist_providers_unlocked(root: &Path, providers: &Providers) -> Result<()> {
     let global_path = root.join(".claude.json");
     let secure_path = root.join(".credentials.json");
     let (global_original, mut global) = selection_document(&global_path)?;
     let mut secure = secure_document(&secure_path)?;
+    apply_provider_list(&mut global, &mut secure, providers)?;
 
+    write_json_atomic(&global_path, &global, false)?;
+    if let Err(error) = write_json_atomic(&secure_path, &secure, true) {
+        let rollback = rollback_public_document_unlocked(&global_path, global_original.as_deref());
+        return match rollback {
+            Ok(()) => Err(error)
+                .context("could not save secure provider list; global provider list restored"),
+            Err(rollback) => Err(error).context(format!(
+                "could not save secure provider list; global rollback also failed: {rollback}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn apply_provider_list(
+    global: &mut Value,
+    secure: &mut Value,
+    providers: &Providers,
+) -> Result<()> {
     let public = providers
         .entries
         .iter()
@@ -787,19 +1216,9 @@ fn persist_providers(root: &Path, providers: &Providers) -> Result<()> {
             .unwrap_or(Value::Null),
     );
 
-    write_json_atomic(&global_path, &global, false)?;
-    if let Err(error) = write_json_atomic(&secure_path, &secure, true) {
-        let rollback = match global_original {
-            Some(contents) => write_bytes_atomic(&global_path, &contents, false),
-            None => fs::remove_file(&global_path).map_err(anyhow::Error::from),
-        };
-        return match rollback {
-            Ok(()) => Err(error)
-                .context("could not save secure provider list; global provider list restored"),
-            Err(rollback) => Err(error).context(format!(
-                "could not save secure provider list; global rollback also failed: {rollback}"
-            )),
-        };
-    }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/codeness_transaction_regressions.rs"]
+mod transaction_regressions;

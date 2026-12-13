@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import stat
@@ -18,6 +19,123 @@ ARCHIVE_ROOT = "codeness-source"
 
 class ArchiveError(ValueError):
     """Raised when an export contains an unreviewed, changed, or linked file."""
+
+
+def production_members_from_exporter(text: str) -> frozenset[str]:
+    """Read only the exporter's fixed declarations; never import/evaluate code."""
+    required = {"ROOT_INPUTS", "PUBLISHED_SCRIPTS", "ASSETS", "RUNTIME_RS", "PUBLICATION_INPUTS"}
+    declarations = {}
+    try:
+        tree = ast.parse(text)
+        for statement in tree.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id in required:
+                    if target.id in declarations or len(statement.targets) != 1:
+                        raise ValueError("policy declaration must be unique with one simple target")
+                    declarations[target.id] = statement.value
+        if set(declarations) != required:
+            raise ValueError("missing policy declaration")
+
+        # The policy names and builtin constructor may only be bound by the
+        # five reviewed module-level assignments below. Walk every scope and
+        # binding form so augmented/annotated/tuple/conditional assignments,
+        # deletes, imports, arguments, comprehensions, patterns, and other
+        # shadowing cannot silently change what the exporter would publish.
+        allowed_targets = {
+            target
+            for statement in tree.body
+            if isinstance(statement, ast.Assign)
+            for target in statement.targets
+            if isinstance(target, ast.Name) and target.id in required
+        }
+        forbidden = required | {"frozenset"}
+        bindings = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bindings.append((node.id, node))
+            elif isinstance(node, ast.arg):
+                bindings.append((node.arg, node))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bindings.append((node.name, node))
+            elif isinstance(node, ast.alias):
+                bindings.append((node.asname or node.name.split(".", 1)[0], node))
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bindings.append((node.name, node))
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                bindings.extend((name, node) for name in node.names)
+            elif isinstance(node, ast.MatchAs) and node.name:
+                bindings.append((node.name, node))
+            elif isinstance(node, ast.MatchStar) and node.name:
+                bindings.append((node.name, node))
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                bindings.append((node.rest, node))
+            elif isinstance(node, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)):
+                bindings.append((node.name, node))
+        for name, binding in bindings:
+            if name in forbidden and binding not in allowed_targets:
+                raise ValueError(f"unsupported binding of policy name: {name}")
+
+        # frozenset must be the builtin constructor at each declaration site,
+        # not a similarly named call or another expression with side effects.
+        for name, expression in declarations.items():
+            if not (isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name)
+                    and expression.func.id == "frozenset" and len(expression.args) == 1
+                    and not expression.keywords):
+                raise ValueError("policy must use the builtin frozenset constructor")
+        allowed = set()
+        for name, expression in declarations.items():
+            value = expression.args[0]
+            if name == "RUNTIME_RS":
+                if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                        and value.func.attr == "split" and not value.args and not value.keywords
+                        and isinstance(value.func.value, ast.Constant)
+                        and isinstance(value.func.value.value, str)):
+                    raise ValueError("runtime policy must split a literal string")
+                members = value.func.value.value.split()
+            elif name == "ASSETS":
+                if not isinstance(value, ast.GeneratorExp) or len(value.generators) != 1:
+                    raise ValueError("asset policy must use the reviewed literal generator")
+                generator = value.generators[0]
+                if not (isinstance(generator.target, ast.Name) and not generator.ifs and not generator.is_async
+                        and isinstance(generator.iter, ast.Tuple)
+                        and isinstance(value.elt, ast.BinOp) and isinstance(value.elt.op, ast.Add)
+                        and isinstance(value.elt.left, ast.Constant) and value.elt.left.value == "rust/prompts/"
+                        and isinstance(value.elt.right, ast.Name) and value.elt.right.id == generator.target.id):
+                    raise ValueError("changed asset policy expression")
+                filenames = ast.literal_eval(generator.iter)
+                if not all(isinstance(item, str) for item in filenames):
+                    raise ValueError("asset filenames must be literal strings")
+                members = ["rust/prompts/" + item for item in filenames]
+            else:
+                if not isinstance(value, ast.Set):
+                    raise ValueError("policy members must be a literal set")
+                members = ast.literal_eval(value)
+            if not members or not all(isinstance(item, str) and item for item in members):
+                raise ValueError("policy members must be nonempty strings")
+            allowed.update(members)
+        return frozenset(allowed)
+    except (SyntaxError, ValueError, TypeError) as error:
+        raise ArchiveError(f"unsupported exporter production policy: {error}") from error
+
+
+def load_production_members() -> frozenset[str]:
+    # Trust the reviewed tool installed beside this archiver, not source/export
+    # inputs or sys.path. AST parsing cannot execute that tool's Python code.
+    exporter = Path(__file__).with_name("export-source.py")
+    reject_links(exporter)
+    try:
+        text = exporter.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ArchiveError(f"cannot read sibling exporter policy: {error}") from error
+    return production_members_from_exporter(text)
+
+
+def validate_production_members(names: set[str], allowed: frozenset[str]) -> None:
+    """Pure membership check; subsets remain valid for synthetic/minimal exports."""
+    if set(names) - allowed:
+        raise ArchiveError("source manifest contains a non-production source member")
 
 
 def reject_stream_paths(path: Path) -> None:
@@ -48,13 +166,27 @@ def reject_links(path: Path) -> None:
             raise ArchiveError(f"symlink/reparse-point paths are not allowed: {entry}")
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(value: str | bytes) -> Any:
+    """Parse JSON while rejecting duplicate keys in every object."""
+    return json.loads(value, object_pairs_hook=_unique_json_object)
+
+
 def read_manifest(source: Path) -> tuple[dict[str, str], bytes]:
     manifest_path = source / MANIFEST_NAME
     reject_links(manifest_path)
     try:
         raw = manifest_path.read_bytes()
-        record: Any = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        record = strict_json_loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
         raise ArchiveError(f"cannot read source manifest: {error}") from error
     if not isinstance(record, dict) or record.get("schema_version") != 1:
         raise ArchiveError("unsupported source manifest")
@@ -88,6 +220,17 @@ def source_files(source: Path) -> dict[str, Path]:
     return found
 
 
+def validate_file_set(actual: set[str], expected: set[str], description: str) -> None:
+    if actual == expected:
+        return
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    raise ArchiveError(
+        f"{description} (missing={len(missing)}, extra={len(extra)}) "
+        f"missing paths={missing[:10]!r}, extra paths={extra[:10]!r}"
+    )
+
+
 def verified_payload(source: Path) -> dict[str, bytes]:
     reject_stream_paths(source)
     source = source.absolute()
@@ -96,12 +239,10 @@ def verified_payload(source: Path) -> dict[str, bytes]:
     if not source.is_dir():
         raise ArchiveError("source export is not a directory")
     hashes, manifest = read_manifest(source)
+    validate_production_members(set(hashes), load_production_members())
     actual = source_files(source)
     expected_names = set(hashes) | {MANIFEST_NAME}
-    if set(actual) != expected_names:
-        missing = expected_names - set(actual)
-        extra = set(actual) - expected_names
-        raise ArchiveError(f"source export file set differs from the manifest (missing={len(missing)}, extra={len(extra)})")
+    validate_file_set(set(actual), expected_names, "source export file set differs from the manifest")
     payload: dict[str, bytes] = {}
     for name, digest in hashes.items():
         data = actual[name].read_bytes()

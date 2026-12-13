@@ -555,6 +555,65 @@ struct BitmapInfoHeader {
     bi_clr_important: u32,
 }
 
+const DIB_BITS_PER_PIXEL: u16 = 32;
+const MAX_BITMAP_DIMENSION: i32 = 16_384;
+const MAX_DIB_ALLOCATION_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+struct DibLayout {
+    height: u32,
+    image_size: u32,
+    header_size: usize,
+    allocation_size: usize,
+}
+
+fn checked_dib_layout(width: i32, height: i32) -> Option<DibLayout> {
+    if width <= 0
+        || height <= 0
+        || width > MAX_BITMAP_DIMENSION
+        || height > MAX_BITMAP_DIMENSION
+    {
+        return None;
+    }
+    checked_dib_layout_usize(usize::try_from(width).ok()?, usize::try_from(height).ok()?)
+}
+
+fn checked_dib_layout_usize(width: usize, height: usize) -> Option<DibLayout> {
+    let stride = width.checked_mul(usize::from(DIB_BITS_PER_PIXEL / 8))?;
+    let image_size = stride.checked_mul(height)?;
+    let header_size = std::mem::size_of::<BitmapInfoHeader>();
+    let allocation_size = header_size.checked_add(image_size)?;
+    if allocation_size > MAX_DIB_ALLOCATION_BYTES {
+        return None;
+    }
+    Some(DibLayout {
+        height: u32::try_from(height).ok()?,
+        image_size: u32::try_from(image_size).ok()?,
+        header_size,
+        allocation_size,
+    })
+}
+
+fn rgb32_bitmap_info_header(width: i32, height: i32) -> BitmapInfoHeader {
+    BitmapInfoHeader {
+        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        bi_width: width,
+        bi_height: height,
+        bi_planes: 1,
+        bi_bit_count: DIB_BITS_PER_PIXEL,
+        bi_compression: BI_RGB,
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    }
+}
+
+fn dib_write_is_complete(lines: i32, expected_height: u32) -> bool {
+    u32::try_from(lines).ok() == Some(expected_height)
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn OpenClipboard(owner: *mut c_void) -> i32;
@@ -640,16 +699,29 @@ impl Win32Clipboard {
     /// existing retry behavior.
     pub(crate) fn try_read_text(&self) -> ClipboardTextRead {
         read_clipboard_text_once(
-            || unsafe { OpenClipboard(null_mut()) != 0 },
-            || unsafe {
-                CloseClipboard();
-            },
-            || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 },
             || {
+                // SAFETY: A null owner is accepted by `OpenClipboard`.
+                unsafe { OpenClipboard(null_mut()) != 0 }
+            },
+            || {
+                // SAFETY: `read_clipboard_text_once` calls this only after a
+                // successful open, and calls it exactly once.
+                unsafe {
+                    CloseClipboard();
+                }
+            },
+            || {
+                // SAFETY: Format availability has no pointer preconditions.
+                unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+            },
+            || {
+                // SAFETY: The clipboard is open for the duration of this read.
                 let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
                 if handle.is_null() {
                     None
                 } else {
+                    // SAFETY: `handle` is the live global-memory handle returned
+                    // by `GetClipboardData`; it remains valid until close.
                     unsafe { unicode_text(handle) }
                 }
             },
@@ -660,8 +732,11 @@ impl Win32Clipboard {
     /// it. `None` means the clipboard could not be opened at all.
     fn with_open<T>(read: impl FnOnce() -> T) -> Option<T> {
         for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
+            // SAFETY: A null owner is accepted by `OpenClipboard`.
             if unsafe { OpenClipboard(null_mut()) } != 0 {
                 let value = read();
+                // SAFETY: This branch owns one successful clipboard open, and
+                // closes it before returning.
                 unsafe {
                     CloseClipboard();
                 }
@@ -682,25 +757,36 @@ impl Win32Clipboard {
     /// possible. Side-effecting by design — tests must not call it.
     pub fn write_text(&self, text: &str) -> bool {
         Self::with_open(|| {
+            // SAFETY: `with_open` owns a successful clipboard open here.
             if unsafe { EmptyClipboard() } == 0 {
                 return false;
             }
             let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = units.len() * std::mem::size_of::<u16>();
+            // SAFETY: `bytes` is the requested allocation size; a null result is
+            // handled before the handle is used.
             let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
             if handle.is_null() {
                 return false;
             }
+            // SAFETY: `handle` is a live movable global-memory allocation.
             let pointer = unsafe { GlobalLock(handle) };
             if pointer.is_null() {
+                // SAFETY: Locking failed, so this thread still owns `handle` and
+                // must release it.
                 unsafe {
                     GlobalFree(handle);
                 }
                 return false;
             }
+            // SAFETY: The locked allocation is `units.len()` UTF-16 units long,
+            // the source is valid for that length, and the regions do not
+            // overlap. The handle remains locked until the copy finishes.
             unsafe {
                 std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
                 GlobalUnlock(handle);
+                // Clipboard ownership transfers only on success; on failure the
+                // caller still owns and frees the handle.
                 let stored = SetClipboardData(CF_UNICODETEXT, handle);
                 if stored.is_null() {
                     GlobalFree(handle);
@@ -724,7 +810,10 @@ impl ClipboardReader for Win32Clipboard {
         Self::with_open(|| {
             [CF_DIB, CF_DIBV5, CF_BITMAP]
                 .iter()
-                .any(|format| unsafe { IsClipboardFormatAvailable(*format) } != 0)
+                .any(|format| {
+                    // SAFETY: Format availability has no pointer preconditions.
+                    unsafe { IsClipboardFormatAvailable(*format) != 0 }
+                })
         })
         .unwrap_or(false)
     }
@@ -732,20 +821,28 @@ impl ClipboardReader for Win32Clipboard {
     fn read_image_dib(&self) -> Option<Vec<u8>> {
         Self::with_open(|| {
             for format in [CF_DIB, CF_DIBV5] {
+                // SAFETY: Format availability has no pointer preconditions.
                 if unsafe { IsClipboardFormatAvailable(format) } == 0 {
                     continue;
                 }
+                // SAFETY: The clipboard remains open while the handle is used.
                 let handle = unsafe { GetClipboardData(format) };
                 if handle.is_null() {
                     continue;
                 }
+                // SAFETY: `handle` is the live global-memory handle returned by
+                // `GetClipboardData`; it is copied before the clipboard closes.
                 if let Some(bytes) = unsafe { global_bytes(handle) } {
                     return Some(bytes);
                 }
             }
+            // SAFETY: Format availability has no pointer preconditions.
             if unsafe { IsClipboardFormatAvailable(CF_BITMAP) } != 0 {
+                // SAFETY: The clipboard remains open while the handle is used.
                 let bitmap = unsafe { GetClipboardData(CF_BITMAP) };
                 if !bitmap.is_null() {
+                    // SAFETY: `bitmap` is the `HBITMAP` returned for `CF_BITMAP`
+                    // and remains valid until this open clipboard is closed.
                     return unsafe { dib_from_bitmap(bitmap) };
                 }
             }
@@ -756,13 +853,17 @@ impl ClipboardReader for Win32Clipboard {
 
     fn read_file_paths(&self) -> Vec<PathBuf> {
         Self::with_open(|| {
+            // SAFETY: Format availability has no pointer preconditions.
             if unsafe { IsClipboardFormatAvailable(CF_HDROP) } == 0 {
                 return Vec::new();
             }
+            // SAFETY: The clipboard remains open while the handle is used.
             let drop = unsafe { GetClipboardData(CF_HDROP) };
             if drop.is_null() {
                 return Vec::new();
             }
+            // SAFETY: `drop` is the live `HDROP` returned for `CF_HDROP` and is
+            // queried only before the clipboard closes.
             unsafe { hdrop_paths(drop) }
         })
         .unwrap_or_default()
@@ -770,13 +871,17 @@ impl ClipboardReader for Win32Clipboard {
 
     fn read_text(&self) -> Option<String> {
         Self::with_open(|| {
+            // SAFETY: Format availability has no pointer preconditions.
             if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
                 return None;
             }
+            // SAFETY: The clipboard remains open while the handle is used.
             let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
             if handle.is_null() {
                 return None;
             }
+            // SAFETY: `handle` is the live global-memory handle returned by
+            // `GetClipboardData`; it is copied before the clipboard closes.
             unsafe { unicode_text(handle) }
         })
         .flatten()
@@ -784,16 +889,25 @@ impl ClipboardReader for Win32Clipboard {
 }
 
 /// Copy a clipboard global-memory payload out while the clipboard is open.
+///
+/// # Safety
+/// `handle` must be a live clipboard global-memory handle. It remains owned by
+/// the clipboard and must stay valid until this function returns.
 unsafe fn global_bytes(handle: *mut c_void) -> Option<Vec<u8>> {
+    // SAFETY: `handle` is valid by the caller's contract.
     let size = unsafe { GlobalSize(handle) };
     if size == 0 {
         return None;
     }
+    // SAFETY: `handle` is a live movable global-memory allocation.
     let pointer = unsafe { GlobalLock(handle) };
     if pointer.is_null() {
         return None;
     }
+    // SAFETY: A successful lock exposes exactly `size` readable bytes, and the
+    // handle stays locked while the slice is copied.
     let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
+    // SAFETY: This function locked `handle` above and unlocks it exactly once.
     unsafe {
         GlobalUnlock(handle);
     }
@@ -801,21 +915,30 @@ unsafe fn global_bytes(handle: *mut c_void) -> Option<Vec<u8>> {
 }
 
 /// `CF_UNICODETEXT` → `String`, stopping at the first NUL.
+///
+/// # Safety
+/// `handle` must be a live `CF_UNICODETEXT` global-memory handle that remains
+/// valid until this function returns.
 unsafe fn unicode_text(handle: *mut c_void) -> Option<String> {
+    // SAFETY: `handle` is valid by the caller's contract.
     let size = unsafe { GlobalSize(handle) } / 2;
     if size == 0 {
         return None;
     }
+    // SAFETY: `handle` is a live movable global-memory allocation.
     let pointer = unsafe { GlobalLock(handle) };
     if pointer.is_null() {
         return None;
     }
+    // SAFETY: A successful lock exposes at least `size * 2` readable bytes, and
+    // the handle stays locked until after the UTF-16 units are copied.
     let units = unsafe { std::slice::from_raw_parts(pointer as *const u16, size) };
     let end = units
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(units.len());
     let text = String::from_utf16_lossy(&units[..end]);
+    // SAFETY: This function locked `handle` above and unlocks it exactly once.
     unsafe {
         GlobalUnlock(handle);
     }
@@ -823,16 +946,25 @@ unsafe fn unicode_text(handle: *mut c_void) -> Option<String> {
 }
 
 /// `CF_HDROP` → the dropped paths, in clipboard order.
+///
+/// # Safety
+/// `drop` must be a live `HDROP` obtained from the open clipboard.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 unsafe fn hdrop_paths(drop: *mut c_void) -> Vec<PathBuf> {
+    // SAFETY: `drop` is valid by the caller's contract; the count query uses a
+    // null output pointer and requires no output buffer.
     let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
     let mut paths = Vec::with_capacity(count as usize);
     for index in 0..count {
+        // SAFETY: `index` is in the reported range and this length query uses a
+        // null output pointer.
         let length = unsafe { DragQueryFileW(drop, index, null_mut(), 0) };
         if length == 0 {
             continue;
         }
         let mut buffer = vec![0u16; length as usize + 1];
+        // SAFETY: `buffer` has `length + 1` writable UTF-16 units, matching the
+        // capacity passed to `DragQueryFileW`; `drop` and `index` remain valid.
         let written = unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), length + 1) };
         buffer.truncate(written as usize);
         paths.push(PathBuf::from(String::from_utf16_lossy(&buffer)));
@@ -846,6 +978,9 @@ unsafe fn hdrop_paths(drop: *mut c_void) -> Vec<PathBuf> {
 /// header (and `biSizeImage`), then once into the pixel buffer. The header is
 /// written to the front of the result so [`dib_to_png`] sees a plain
 /// `BITMAPINFOHEADER + pixels` payload.
+/// # Safety
+/// `bitmap` must be a valid `HBITMAP` obtained from the open clipboard and must
+/// not be selected into a device context.
 unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
     let mut source = Bitmap {
         bm_type: 0,
@@ -857,6 +992,8 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
         bm_bits: null_mut(),
     };
     let object_size = std::mem::size_of::<Bitmap>() as i32;
+    // SAFETY: `bitmap` is valid by the caller's contract, and `source` is a
+    // writable `Bitmap` of exactly `object_size` bytes.
     let got = unsafe {
         GetObjectW(
             bitmap,
@@ -864,81 +1001,222 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
             &mut source as *mut Bitmap as *mut c_void,
         )
     };
-    if got == 0 || source.bm_width <= 0 || source.bm_height <= 0 {
+    if got == 0 {
         return None;
     }
     let width = source.bm_width;
     let height = source.bm_height;
+    let layout = checked_dib_layout(width, height)?;
 
+    // SAFETY: A null window handle requests a device context for the screen.
     let device_context = unsafe { GetDC(null_mut()) };
     if device_context.is_null() {
         return None;
     }
 
-    let mut header = BitmapInfoHeader {
-        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-        bi_width: width,
-        bi_height: height,
-        bi_planes: 1,
-        bi_bit_count: 32,
-        bi_compression: BI_RGB,
-        bi_size_image: 0,
-        bi_x_pels_per_meter: 0,
-        bi_y_pels_per_meter: 0,
-        bi_clr_used: 0,
-        bi_clr_important: 0,
-    };
+    let mut header = rgb32_bitmap_info_header(width, height);
     let info = &mut header as *mut BitmapInfoHeader as *mut c_void;
 
+    // SAFETY: The DC and bitmap are valid, `info` points to a writable header,
+    // and a null pixel pointer requests the header without writing pixel data.
     let lines = unsafe {
         GetDIBits(
             device_context,
             bitmap,
             0,
-            height as u32,
+            layout.height,
             null_mut(),
             info,
             DIB_RGB_COLORS,
         )
     };
     if lines == 0 {
+        // SAFETY: `device_context` came from `GetDC(NULL)` above and is released
+        // exactly once on this path.
         unsafe {
             ReleaseDC(null_mut(), device_context);
         }
         return None;
     }
 
-    let stride = width as usize * 4;
-    let image_size = stride * height as usize;
-    let header_size = std::mem::size_of::<BitmapInfoHeader>();
-    let mut dib = vec![0u8; header_size + image_size];
-    header.bi_size_image = image_size as u32;
-    let bits = unsafe { dib.as_mut_ptr().add(header_size) as *mut c_void };
+    let mut dib = vec![0u8; layout.allocation_size];
+    header.bi_size_image = layout.image_size;
+    // SAFETY: The checked layout reserves `header_size` bytes followed by the
+    // complete pixel buffer, so this offset is within the allocation.
+    let bits = unsafe { dib.as_mut_ptr().add(layout.header_size) as *mut c_void };
+    // SAFETY: The DC and bitmap remain valid, `info` is writable, and `bits`
+    // points to the allocated `image_size`-byte pixel region described by it.
     let lines = unsafe {
         GetDIBits(
             device_context,
             bitmap,
             0,
-            height as u32,
+            layout.height,
             bits,
             info,
             DIB_RGB_COLORS,
         )
     };
+    // SAFETY: `device_context` came from `GetDC(NULL)` above and is released
+    // exactly once after the second conversion attempt.
     unsafe {
         ReleaseDC(null_mut(), device_context);
     }
-    if lines == 0 {
+    if !dib_write_is_complete(lines, layout.height) {
         return None;
     }
+    // SAFETY: The source is a valid `BitmapInfoHeader`, the destination has at
+    // least `header_size` bytes, and the stack header cannot overlap the Vec.
     unsafe {
         std::ptr::copy_nonoverlapping(
             &header as *const BitmapInfoHeader as *const u8,
             dib.as_mut_ptr(),
-            header_size,
+            layout.header_size,
         );
     }
     Some(dib)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_struct_layout_matches_c_abi() {
+        assert_eq!(std::mem::size_of::<BitmapInfoHeader>(), 40);
+        let bitmap_size = if cfg!(target_pointer_width = "64") {
+            32
+        } else {
+            24
+        };
+        assert_eq!(std::mem::size_of::<Bitmap>(), bitmap_size);
+    }
+
+    #[test]
+    fn rgb32_layout_and_decoder_regression() {
+        let layout = checked_dib_layout(2, 1).expect("2x1 RGB32 layout");
+        assert_eq!(
+            layout,
+            DibLayout {
+                height: 1,
+                image_size: 8,
+                header_size: 40,
+                allocation_size: 48,
+            }
+        );
+
+        let mut header = rgb32_bitmap_info_header(2, 1);
+        header.bi_size_image = layout.image_size;
+        // SAFETY: `header` is a live `BitmapInfoHeader`, and the slice reads
+        // exactly its initialized `header_size` bytes without extending its life.
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &header as *const BitmapInfoHeader as *const u8,
+                layout.header_size,
+            )
+        };
+        let mut dib = header_bytes.to_vec();
+        dib.resize(layout.allocation_size, 0);
+        dib[layout.header_size..].copy_from_slice(&[
+            255, 0, 0, 0, // Blue in BGRX order; the fourth byte is padding.
+            0, 255, 0, 255, // Green; nonzero padding must not become alpha.
+        ]);
+
+        let png = dib_to_png(&dib).expect("RGB32 DIB decodes to PNG");
+        let rgba = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .expect("PNG decodes")
+            .to_rgba8();
+        assert_eq!(rgba.dimensions(), (2, 1));
+        assert_eq!(rgba.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(rgba.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn dib_layout_rejects_excess_dimensions_and_bytes() {
+        for (width, height) in [
+            (0, 1),
+            (1, 0),
+            (-1, 1),
+            (1, -1),
+            (MAX_BITMAP_DIMENSION + 1, 1),
+            (1, MAX_BITMAP_DIMENSION + 1),
+            (i32::MAX, i32::MAX),
+            (MAX_BITMAP_DIMENSION, MAX_BITMAP_DIMENSION),
+        ] {
+            assert_eq!(
+                checked_dib_layout(width, height),
+                None,
+                "{width}x{height} must be rejected"
+            );
+        }
+
+        assert!(checked_dib_layout(MAX_BITMAP_DIMENSION, 1).is_some());
+        assert!(checked_dib_layout(MAX_BITMAP_DIMENSION - 1, 4096).is_some());
+        assert_eq!(checked_dib_layout(MAX_BITMAP_DIMENSION, 4096), None);
+    }
+
+    #[test]
+    fn dib_layout_rejects_checked_arithmetic_overflow() {
+        assert_eq!(checked_dib_layout_usize(usize::MAX, 1), None);
+        assert_eq!(checked_dib_layout_usize(usize::MAX / 4, 2), None);
+        assert_eq!(checked_dib_layout_usize(usize::MAX / 4, 1), None);
+        assert_eq!(checked_dib_layout_usize(1, usize::MAX), None);
+    }
+
+    #[test]
+    fn second_get_dibits_rejects_short_writes() {
+        let height = 4;
+        assert!(dib_write_is_complete(4, height));
+        for lines in [-1, 0, 1, 3, 5] {
+            assert!(
+                !dib_write_is_complete(lines, height),
+                "reported lines {lines} must not satisfy height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn dib_layout_property_matches_u128_oracle() {
+        let dimensions = [
+            i32::MIN,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            4095,
+            4096,
+            MAX_BITMAP_DIMENSION - 1,
+            MAX_BITMAP_DIMENSION,
+            MAX_BITMAP_DIMENSION + 1,
+            i32::MAX,
+        ];
+        for width in dimensions {
+            for height in dimensions {
+                let dimensions_valid = width > 0
+                    && height > 0
+                    && width <= MAX_BITMAP_DIMENSION
+                    && height <= MAX_BITMAP_DIMENSION;
+                let image_size = if dimensions_valid {
+                    width as u128 * u128::from(DIB_BITS_PER_PIXEL / 8) * height as u128
+                } else {
+                    0
+                };
+                let allocation_size = image_size + std::mem::size_of::<BitmapInfoHeader>() as u128;
+                let should_fit = dimensions_valid
+                    && allocation_size <= MAX_DIB_ALLOCATION_BYTES as u128
+                    && image_size <= u32::MAX as u128;
+                let actual = checked_dib_layout(width, height);
+                assert_eq!(actual.is_some(), should_fit, "{width}x{height}");
+                if let Some(layout) = actual {
+                    assert_eq!(layout.height, height as u32);
+                    assert_eq!(u128::from(layout.image_size), image_size);
+                    assert_eq!(layout.allocation_size as u128, allocation_size);
+                    assert_eq!(layout.header_size, std::mem::size_of::<BitmapInfoHeader>());
+                }
+            }
+        }
+    }
 }
 
 

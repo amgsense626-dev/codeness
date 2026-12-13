@@ -1,6 +1,6 @@
 Usage: codeness [options] [prompt]
 
-Legacy TypeScript CLI retained during the CodeNess Rust migration
+Legacy TypeScript CLI retained during the Codeness Rust migration
 
 Arguments:
   prompt                                            Your prompt

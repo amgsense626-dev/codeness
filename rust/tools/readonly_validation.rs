@@ -3175,81 +3175,354 @@ impl ReadOnlyMatcher {
     }
 }
 
-/// `^jq(?!\s+.*(?:-f\b|--from-file|--rawfile|--slurpfile|--run-tests|-L\b|--library-path|\benv\b|\$ENV\b))(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+(?:=\S+)?))*(?:\s+'[^'`]*'|\s+"[^"`]*"|\s+[^-\s'"][^\s]*)+\s*$`
-/// — with the negative lookahead evaluated by [`jq_lookahead_dangerous`].
+struct JqCommandArgv {
+    tokens: Vec<String>,
+    uncertain: bool,
+    has_shell_operator: bool,
+}
+
+struct JqOptionScan {
+    dangerous: bool,
+    filter_index: Option<usize>,
+}
+
+/// Parse the initial jq command segment. Shell expansion and globs are
+/// uncertain because they can change argv after this classifier runs.
+fn jq_command_argv(command: &str) -> Result<JqCommandArgv, ()> {
+    let mut uncertain = jq_has_shell_expansion_or_unbalanced_quotes(command);
+    let Ok(shell_tokens) = parse_shell_tokens(command, &preserve_env) else {
+        return Err(());
+    };
+    // Stop at a shell operator/comment, but retain and inspect the jq segment
+    // before it. This also avoids mistaking a later command's flags for jq's.
+    let mut tokens = Vec::new();
+    let mut has_shell_operator = false;
+    for token in shell_tokens {
+        match token {
+            ShellToken::Str(text) => tokens.push(text),
+            ShellToken::Glob(text) => {
+                uncertain = true;
+                tokens.push(text);
+            }
+            ShellToken::Op(_) => {
+                has_shell_operator = true;
+                break;
+            }
+            ShellToken::Comment(_) => break,
+        }
+    }
+    Ok(JqCommandArgv {
+        tokens,
+        uncertain,
+        has_shell_operator,
+    })
+}
+
+/// Scan jq argv in parser order for file-reading or file-loaded-code options.
+/// jq short bundles are inspected character-by-character, so `-nfpayload.jq`
+/// still sets `FROM_FILE` before jq rejects the remaining characters. Value-
+/// taking options consume their operands first, and a standalone `--` ends
+/// option parsing only if it was not consumed as an operand. Tokenization,
+/// shell expansion and globs that cannot be classified are denied
+/// conservatively; this never executes jq or opens a path.
+pub(super) fn jq_has_forbidden_file_option(command: &str) -> bool {
+    let Ok(argv) = jq_command_argv(command) else {
+        // Do not let malformed argv skip the jq gate.
+        return true;
+    };
+    if argv.tokens.first().map(String::as_str) != Some("jq") {
+        return false;
+    }
+    argv.uncertain || jq_option_scan(&argv.tokens).dangerous
+}
+
+/// Return the first filter and whether argv is dangerous or not safely
+/// classified. The option state is shared by the complete validator and
+/// read-only matcher.
+fn jq_option_scan(tokens: &[String]) -> JqOptionScan {
+    let mut index = 1;
+    let mut filter_index = None;
+    while let Some(arg) = tokens.get(index).map(String::as_str) {
+        // jq checks for a standalone terminator before parsing any option.
+        if arg == "--" {
+            if filter_index.is_none() && index + 1 < tokens.len() {
+                filter_index = Some(index + 1);
+            }
+            return JqOptionScan {
+                dangerous: false,
+                filter_index,
+            };
+        }
+
+        // Existing deny behavior for flags that load code, modules or data.
+        // These are recognized before operand handling because the flag itself
+        // is forbidden even though jq would also consume following values.
+        if [
+            "--from-file",
+            "--rawfile",
+            "--slurpfile",
+            "--argfile",
+            "--library-path",
+            "--run-tests",
+        ]
+        .iter()
+        .any(|option| arg == *option || arg.starts_with(&format!("{option}=")))
+        {
+            return JqOptionScan {
+                dangerous: true,
+                filter_index,
+            };
+        }
+
+        // Long options with operands consume those argv entries even when the
+        // value starts with '-' or is exactly '--'.
+        if matches!(arg, "--arg" | "--argjson") {
+            if index + 2 >= tokens.len() {
+                return JqOptionScan {
+                    dangerous: true,
+                    filter_index,
+                };
+            }
+            index += 3;
+            continue;
+        }
+        if arg == "--indent" {
+            if index + 1 >= tokens.len() {
+                return JqOptionScan {
+                    dangerous: true,
+                    filter_index,
+                };
+            }
+            index += 2;
+            continue;
+        }
+        if matches!(arg, "--args" | "--jsonargs") {
+            // jq's outer argv loop tests option-ness BEFORE consulting these
+            // modes, so later dash-prefixed values still undergo option parsing.
+            index += 1;
+            continue;
+        }
+
+        if let Some(long) = arg.strip_prefix("--") {
+            // These long options do not take argv operands. Listing the known
+            // safe forms lets the scanner fail closed on unknown option syntax
+            // without treating an option value as though it were another flag.
+            if matches!(
+                long,
+                "slurp"
+                    | "raw-input"
+                    | "null-input"
+                    | "raw-output"
+                    | "raw-output0"
+                    | "join-output"
+                    | "compact-output"
+                    | "color-output"
+                    | "monochrome-output"
+                    | "ascii-output"
+                    | "sort-keys"
+                    | "unbuffered"
+                    | "stream"
+                    | "stream-errors"
+                    | "seq"
+                    | "binary"
+                    | "tab"
+                    | "exit-status"
+                    | "args"
+                    | "jsonargs"
+                    | "help"
+                    | "version"
+                    | "build-configuration"
+                    | "debug-dump-disasm"
+                    | "debug-trace"
+                    | "debug-trace=all"
+            ) {
+                index += 1;
+                continue;
+            }
+            // Unknown or malformed long options are not a safely classified
+            // argv shape. In particular --arg=value does not silently skip
+            // what jq might interpret as data.
+            return JqOptionScan {
+                dangerous: true,
+                filter_index,
+            };
+        }
+
+        if let Some(short) = arg.strip_prefix('-')
+            && short
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+        {
+            for option in short.chars() {
+                if option == 'f' {
+                    return JqOptionScan {
+                        dangerous: true,
+                        filter_index,
+                    };
+                }
+                if option == 'L' {
+                    // -L consumes the rest of this argv token or its next token;
+                    // the legacy gate rejects the library-path option itself.
+                    return JqOptionScan {
+                        dangerous: true,
+                        filter_index,
+                    };
+                }
+                if !matches!(
+                    option,
+                    's' | 'r'
+                        | 'j'
+                        | 'c'
+                        | 'C'
+                        | 'M'
+                        | 'a'
+                        | 'S'
+                        | 'R'
+                        | 'n'
+                        | 'e'
+                        | 'b'
+                        | 'h'
+                        | 'V'
+                ) {
+                    // jq will reject an unrecognized short-option character.
+                    // Fail closed rather than accidentally treating an attached
+                    // script path as an input path or filter.
+                    return JqOptionScan {
+                        dangerous: true,
+                        filter_index,
+                    };
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        // Non-option argv entries may be the filter, input paths, or --args
+        // values. jq still checks later argv entries for options, so continue.
+        if filter_index.is_none() {
+            filter_index = Some(index);
+        }
+        index += 1;
+    }
+    JqOptionScan {
+        dangerous: false,
+        filter_index,
+    }
+}
+
+fn jq_option_scan_is_dangerous(tokens: &[String]) -> bool {
+    jq_option_scan(tokens).dangerous
+}
+
+/// Extract only the filter argument for jq's `system()` check. An uncertain
+/// shell parse or option scan is returned as `None` so the caller fails closed.
+pub(super) fn jq_filter_for_system_check(command: &str) -> Option<String> {
+    let argv = jq_command_argv(command).ok()?;
+    if argv.tokens.first().map(String::as_str) != Some("jq")
+        || argv.uncertain
+        || argv.has_shell_operator
+    {
+        return None;
+    }
+    let scan = jq_option_scan(&argv.tokens);
+    if scan.dangerous {
+        return None;
+    }
+    Some(
+        scan.filter_index
+            .and_then(|index| argv.tokens.get(index))
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
+
+/// Classify jq argv before checking the bounded read-only command shape. Option
+/// flags are interpreted only in option position; after `--`, even a token
+/// spelled `--rawfile` is filter/input text rather than an option.
 fn jq_is_read_only(command: &str) -> bool {
     if !command.starts_with("jq") {
         return false;
     }
-    let rest: String = command.chars().skip(2).collect();
-    if jq_lookahead_dangerous(&rest) {
+    let Ok(argv) = jq_command_argv(command) else {
+        return false;
+    };
+    if argv.tokens.first().map(String::as_str) != Some("jq")
+        || argv.uncertain
+        || argv.has_shell_operator
+        || jq_option_scan_is_dangerous(&argv.tokens)
+        || jq_lookahead_dangerous(&argv.tokens)
+    {
         return false;
     }
+
+    // Keep the old bounded shell-text shape check, but allow jq's flags to
+    // appear between positional arguments as jq's argv parser permits. The
+    // option-state scan above handles consumed operands and `--` before this
+    // shape-only regex runs.
     cached_regex(
-        r#"^(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+(?:=\S+)?))*(?:\s+'[^'`]*'|\s+"[^"`]*"|\s+[^-\s'"][^\s]*)+\s*$"#,
+        r#"^jq(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+(?:=\S+)?|--|'[^'`]*'|"[^"`]*"|[^-\s'"][^\s]*))+\s*$"#,
     )
-    .is_match(&rest)
+    .is_match(command)
 }
 
-/// The negative lookahead `(?!\s+.*(?:-f\b|--from-file|--rawfile|--slurpfile|
-/// --run-tests|-L\b|--library-path|\benv\b|\$ENV\b))` evaluated at the start of
-/// the jq arguments.
-fn jq_lookahead_dangerous(rest: &str) -> bool {
-    let chars: Vec<char> = rest.chars().collect();
-    for start in 0..chars.len() {
-        if !super::bash_semantics::is_js_whitespace(chars[start]) {
+/// Preserve the legacy `env` / `$ENV` read-only exclusions using decoded argv.
+/// File-loading flags are handled separately by the option-state scan above.
+fn jq_lookahead_dangerous(tokens: &[String]) -> bool {
+    tokens.iter().skip(1).any(|token| jq_token_uses_env(token))
+}
+
+fn jq_token_uses_env(token: &str) -> bool {
+    if let Some(position) = token.find("$ENV") {
+        let after = token[position + "$ENV".len()..].chars().next();
+        if after.is_none_or(|c| !is_js_word_char(c)) {
+            return true;
+        }
+    }
+
+    let mut search_from = 0;
+    while let Some(relative) = token[search_from..].find("env") {
+        let position = search_from + relative;
+        let before = token[..position].chars().next_back();
+        let after = token[position + 3..].chars().next();
+        if before.is_none_or(|c| !is_js_word_char(c))
+            && after.is_none_or(|c| !is_js_word_char(c))
+        {
+            return true;
+        }
+        search_from = position + 3;
+    }
+    false
+}
+
+/// `$name`, command substitution, unquoted globs and unterminated shell quoting
+/// make the eventual jq argv uncertain. Single-quoted jq source is literal
+/// shell text.
+fn jq_has_shell_expansion_or_unbalanced_quotes(command: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for c in command.chars() {
+        if escaped {
+            escaped = false;
             continue;
         }
-        // `.*` cannot cross a newline in JavaScript.
-        let mut j = start + 1;
-        while j < chars.len() && chars[j] != '\n' {
-            if jq_forbidden_at(&chars, j) {
-                return true;
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        match c {
+            '\'' if quote != Some('"') => {
+                quote = if quote == Some('\'') { None } else { Some('\'') };
             }
-            j += 1;
-        }
-    }
-    false
-}
-
-/// Whether one of the lookahead alternatives begins at `index` (with the
-/// trailing `\b` word boundaries of the legacy pattern).
-fn jq_forbidden_at(chars: &[char], index: usize) -> bool {
-    let text: String = chars[index..].iter().collect();
-    const PLAIN: &[&str] = &[
-        "--from-file",
-        "--rawfile",
-        "--slurpfile",
-        "--run-tests",
-        "--library-path",
-    ];
-    for token in PLAIN {
-        if text.starts_with(token) {
-            return true;
-        }
-    }
-    // `-f\b`, `-L\b`, `$ENV\b`: a word boundary after the token.
-    for token in ["-f", "-L", "$ENV"] {
-        if let Some(rest) = text.strip_prefix(token) {
-            let next = rest.chars().next();
-            if next.is_none() || !is_js_word_char(next.unwrap()) {
-                return true;
+            '"' if quote != Some('\'') => {
+                quote = if quote == Some('"') { None } else { Some('"') };
             }
+            '$' | '`' if quote != Some('\'') => return true,
+            '*' | '?' | '[' | ']' if quote.is_none() => return true,
+            _ => {}
         }
     }
-    // `\benv\b`: word boundaries on both sides. The left side is guaranteed
-    // by the preceding `.*` ending at a whitespace-run boundary? No — the
-    // legacy `.*` can end mid-word, so both boundaries are checked here.
-    if let Some(position) = text.find("env") {
-        let before = text[..position].chars().next_back();
-        let after = text[position + 3..].chars().next();
-        let before_boundary = before.is_none() || !is_js_word_char(before.unwrap());
-        let after_boundary = after.is_none() || !is_js_word_char(after.unwrap());
-        if before_boundary && after_boundary {
-            return true;
-        }
-    }
-    false
+    quote.is_some() || escaped
 }
 
 fn is_js_word_char(c: char) -> bool {

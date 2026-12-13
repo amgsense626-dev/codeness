@@ -386,7 +386,7 @@ impl PermissionDecision {
                 // `filesystem.ts:1057`/`:1071`/`:635`. With no input at hand the
                 // block could not have fired, so the default is unreachable in
                 // practice and is kept as the safe fallback.
-                Some(DecisionReason::PathSafety(block)) => file_subject(tool_name, input)
+                Some(DecisionReason::PathSafety(block)) => file_subject(tool_name, input, None)
                     .map(|(_, subject)| block.message(&subject))
                     .unwrap_or_else(|| create_permission_request_message(tool_name, None)),
                 _ => tool_ask_message(tool_name, input)
@@ -2043,7 +2043,8 @@ pub fn tools_denied_by_base_tools(
 
 /// The input field a tool's content rule is matched against, for the tools
 /// whose rule content is the input itself (`FileReadTool.ts:396`,
-/// `FileEditTool.ts:123`, `GrepTool.ts:199`, `GlobTool.ts:92`).
+/// `FileEditTool.ts:123`, `GrepTool.ts:199`, `GlobTool.ts:92`, and LSP's
+/// `filePath`).
 fn rule_content(name: &str, input: Option<&serde_json::Value>) -> Option<String> {
     let value = |field: &str| {
         input
@@ -2053,9 +2054,24 @@ fn rule_content(name: &str, input: Option<&serde_json::Value>) -> Option<String>
     };
     match name {
         "Read" | "Edit" | "Write" => value("file_path"),
+        "LSP" => value("filePath"),
         "NotebookEdit" => value("notebook_path"),
         "Glob" | "Grep" => value("pattern"),
         _ => None,
+    }
+}
+
+/// The search root used by `Read(...)` rules and read-path safety checks: the
+/// supplied path, or the session cwd when it is omitted and roots are wired.
+/// The search pattern remains the subject of `Glob(...)`/`Grep(...)`.
+fn search_path_rule_content(
+    input: Option<&serde_json::Value>,
+    file_roots: Option<&FilePathRoots>,
+) -> Option<String> {
+    let input = input?;
+    match input.get("path") {
+        Some(path) => path.as_str().map(str::to_owned),
+        None => file_roots.map(|roots| roots.cwd.clone()),
     }
 }
 
@@ -2306,7 +2322,7 @@ fn is_claude_config_path(path: &str, settings_files: &[String], project_dirs: &[
     }
 
     // `getSettingsPaths().some(...)` (`:217-221`): equality with each source's
-    // settings file, including the legacy fork's `~/.codeness/settings.json`, the
+    // settings file, including `~/.codeness/settings.json`, the
     // native `~/.codeness/config.json`, the canonical user file, project, local,
     // managed and (when attached) the `--settings` file.
     if settings_files.iter().any(|file| file == &candidate) {
@@ -2926,13 +2942,22 @@ fn file_subject_platform() -> (bool, bool) {
 /// The subject of a path-rule tool call, raw as `tool.getPath(input)` returns it
 /// (`FileEditTool.ts:112-114`, `FileWriteTool.ts:122-124`,
 /// `NotebookEditTool.ts:122-124`).
-fn file_subject(name: &str, input: Option<&serde_json::Value>) -> Option<(PathAccess, String)> {
+fn file_subject(
+    name: &str,
+    input: Option<&serde_json::Value>,
+    file_roots: Option<&FilePathRoots>,
+) -> Option<(PathAccess, String)> {
     let access = match name {
-        "Read" => PathAccess::ReadFrom,
+        "Read" | "LSP" | "Glob" | "Grep" => PathAccess::ReadFrom,
         "Edit" | "Write" | "NotebookEdit" => PathAccess::WriteTo,
         _ => return None,
     };
-    Some((access, rule_content(name, input)?))
+    let subject = if matches!(name, "Glob" | "Grep") {
+        search_path_rule_content(input, file_roots)
+    } else {
+        rule_content(name, input)
+    }?;
+    Some((access, subject))
 }
 
 /// The refusal legacy applies to a file subject because of *how it is spelled*.
@@ -2978,7 +3003,7 @@ pub(crate) fn file_subject_path_safety_block(
     input: Option<&serde_json::Value>,
     roots: Option<&FilePathRoots>,
 ) -> Option<PathSafetyBlock> {
-    let (access, subject) = file_subject(name, input)?;
+    let (access, subject) = file_subject(name, input, roots)?;
     let (platform_windows, platform_wsl) = file_subject_platform();
     // Legacy's `getPathsForPermissionCheck` list, not the spelled subject: a
     // symlink to `.git/config` must be refused for what it resolves to.
@@ -3486,8 +3511,9 @@ fn pattern_root(pattern: &str, roots: &FilePathRoots) -> Option<(String, String)
     Some((stripped, normalize_posix_path(&roots.cwd)))
 }
 
-/// Tool names whose rule content is a *path* subject rather than a command, a
-/// domain or a search pattern, and the rule-tool names each one accepts.
+/// Tool names whose calls have a *path* subject, and the rule-tool names each
+/// path accepts. `Glob`/`Grep` also have their own pattern-based content rules;
+/// those are kept separate from this path-family mapping.
 ///
 /// Legacy folds every file tool into a rule family, but the families are NOT
 /// interchangeable about *how* they match:
@@ -3495,7 +3521,8 @@ fn pattern_root(pattern: &str, roots: &FilePathRoots) -> Option<(String, String)
 /// * `checkReadPermissionForTool` is what `Read` (`FileReadTool.ts:400`),
 ///   `Glob` (`GlobTool.ts:137`), `Grep` (`GrepTool.ts:235`) and `LSP` call, and
 ///   its deny step runs `matchingRuleForInput` over the tool's `getPath` with
-///   the `Read(...)` rules (`filesystem.ts:919-953`, `:1084-1101`).
+///   the `Read(...)` rules (`filesystem.ts:919-953`, `:1084-1101`). LSP's
+///   `getPath` is `filePath` rather than `file_path`.
 /// * `checkWritePermissionForTool` is what `Edit` (`FileEditTool.ts:127`),
 ///   `Write` (`FileWriteTool.ts:137`) and `NotebookEdit`
 ///   (`NotebookEditTool.ts:127`) call, keyed by the `Edit(...)` rules
@@ -3503,13 +3530,12 @@ fn pattern_root(pattern: &str, roots: &FilePathRoots) -> Option<(String, String)
 ///   `Edit(secrets/**)` deny also blocks a `Write` to that path — and, because
 ///   the two lookups are separate, a `Read(...)` deny never covers an edit.
 ///
-/// `Glob`/`Grep` deliberately stay out of the gitignore family: their rule
-/// subject is the search `pattern` (their `getPath` returns `path ?? cwd`,
-/// `GlobTool.ts:88-90`), and legacy matches their rules with
-/// `preparePermissionMatcher` → `matchWildcardPattern` (`GlobTool.ts:92-94`,
-/// `GrepTool.ts:199-201`), which is the wildcard path in
-/// [`content_rule_matches`]. Wiring the gitignore matcher there would change
-/// the subject out from under a rule that was written for the pattern string.
+/// `Glob`/`Grep` use their `pattern` for rules written under their own names;
+/// legacy matches those with `preparePermissionMatcher` → `matchWildcardPattern`
+/// (`GlobTool.ts:92-94`, `GrepTool.ts:199-201`). Separately, a `Read(...)` rule
+/// and read-path safety check use an explicitly supplied `path` (their
+/// `getPath` falls back to cwd when omitted). The separate match branch below
+/// keeps the gitignore path matcher from changing the own-name pattern subject.
 ///
 /// A tool also keeps honouring rules written under its own name. Legacy would
 /// leave a `Write(...)` rule inert (`getPatternsByRoot` only ever asks for
@@ -3518,13 +3544,16 @@ fn pattern_root(pattern: &str, roots: &FilePathRoots) -> Option<(String, String)
 /// a superset of legacy's on the tool-name axis only; the deny-beats-grant axis
 /// is untouched, since every bucket runs the same matcher.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub const FILE_PATH_RULE_TOOLS: &[&str] = &["Read", "Edit", "Write", "NotebookEdit"];
+pub const FILE_PATH_RULE_TOOLS: &[&str] =
+    &["Read", "Edit", "Write", "NotebookEdit", "LSP", "Glob", "Grep"];
 
 /// The rule-tool names whose path rules govern `name`, or `None` when `name`
 /// is not a path tool. See [`FILE_PATH_RULE_TOOLS`].
 fn path_rule_tools_for(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "Read" => Some(&["Read"]),
+        "LSP" => Some(&["Read"]),
+        "Glob" | "Grep" => Some(&["Read"]),
         "Edit" => Some(&["Edit"]),
         "Write" => Some(&["Write", "Edit"]),
         "NotebookEdit" => Some(&["NotebookEdit", "Edit"]),
@@ -3576,7 +3605,7 @@ fn content_rule_matches(
             // `SECRETS/**` matched `secrets/x.txt` and `secrets/**` matched
             // `SECRETS/x.txt` even though this legacy path is not gated on
             // Windows.
-            if path_rule_tools_for(name).is_some() {
+            if path_rule_tools_for(name).is_some() && !matches!(name, "Glob" | "Grep") {
                 if let Some(roots) = file_roots {
                     // Legacy loops `pathsToCheck` (original + symlink chain)
                     // before matching each rule (`filesystem.ts:1084`,
@@ -3596,6 +3625,32 @@ fn content_rule_matches(
                 }
             }
         }
+    }
+}
+
+/// Match a `Read(...)` rule against Glob/Grep's path (defaulting to cwd when
+/// omitted and roots are available). Unlike those tools' own-name rules, this
+/// subject is a filesystem path and therefore uses the same rooted gitignore
+/// matcher as the other Read-family tools when roots are available.
+fn search_path_rule_matches(
+    content: &str,
+    input: Option<&serde_json::Value>,
+    file_roots: Option<&FilePathRoots>,
+) -> bool {
+    let Some(path) = search_path_rule_content(input, file_roots) else {
+        return false;
+    };
+    if let Some(roots) = file_roots {
+        return permission_check_paths(&path, roots)
+            .iter()
+            .any(|path| file_rule_matches(content, path, roots, true));
+    }
+    match parse_permission_rule(content) {
+        ShellPermissionRule::Exact(pattern) => path == pattern,
+        ShellPermissionRule::Prefix(prefix) => {
+            path == prefix || path.starts_with(&format!("{prefix} "))
+        }
+        ShellPermissionRule::Wildcard(pattern) => match_wildcard_pattern(pattern, &path, false),
     }
 }
 
@@ -3620,7 +3675,10 @@ fn matches_rule(
     match content {
         None => tool_rule_matches(&rule_tool, name),
         Some(content) => {
-            let owned = rule_tool == crate::tools::canonical_tool_name(name);
+            // LSP's content rules belong to the Read path family, not to a
+            // separate `LSP(...)` alias. Its `filePath` is still extracted by
+            // `content_rule_matches` when a Read(...) rule reaches it below.
+            let owned = name != "LSP" && rule_tool == crate::tools::canonical_tool_name(name);
             if owned {
                 return content_rule_matches(name, &content, input, file_roots, intent);
             }
@@ -3628,8 +3686,14 @@ fn matches_rule(
             // (`Edit` covering `Write`/`NotebookEdit`); every other tool keeps
             // requiring an exact tool-name match, so no rule leaks across.
             path_rule_tools_for(name)
-                .is_some_and(|tools| tools.iter().any(|tool| *tool == rule_tool))
-                && content_rule_matches(name, &content, input, file_roots, intent)
+                .filter(|tools| tools.iter().any(|tool| *tool == rule_tool))
+                .is_some_and(|_| {
+                    if matches!(name, "Glob" | "Grep") {
+                        search_path_rule_matches(&content, input, file_roots)
+                    } else {
+                        content_rule_matches(name, &content, input, file_roots, intent)
+                    }
+                })
         }
     }
 }
@@ -4825,27 +4889,22 @@ impl Permissions {
         ) {
             return self.ask(DecisionReason::AskRule);
         }
-        // Legacy's READ pre-blocks (`checkReadPermissionForTool` steps 1-2,
-        // `filesystem.ts:1050-1079`) run INSIDE step 1c, so a hit short-circuits
-        // the content deny (`:1081`) and content ask (`:1103`) below it — a UNC
-        // or non-canonical read asks even when a `Read(...)` deny would have
-        // matched. But that ask carries `decisionReason.type: 'other'`, which
-        // the outer pipeline's 1f/1g gates do NOT return early on
-        // (`permissions.ts:1244-1259`); it falls through to step 2b
-        // `toolAlwaysAllowedRule` (`:1284-1297`), so a CONTENT-FREE whole-tool
-        // allow — `--allowed-tools Read`, `alwaysAllowRules` — RESCUES it. That
-        // is why the read block is evaluated into a variable surfaced AFTER the
-        // grant checks below, not returned here. The WRITE block is the
-        // opposite: `checkPathSafetyForAutoEdit` sets `type: 'safetyCheck'`
-        // (`filesystem.ts:1332-1336`), caught at 1g, so no grant rescues it and
-        // it stays returned in place.
-        let read_block = if name == "Read" {
+        // Read/Glob/Grep's path-safety ask is a non-terminal tool ask: legacy
+        // lets a whole-tool grant rescue it, but not a content grant. Defer it
+        // until the grant stage below, after the normal content-rule checks.
+        let read_block = if matches!(name, "Read" | "Glob" | "Grep") {
             file_subject_path_safety_block(name, input, self.file_roots.as_ref())
         } else {
             None
         };
-        // Legacy step 1c content-deny, skipped when the read block fired (its
-        // pre-blocks precede the deny inside `checkReadPermissionForTool`).
+        // Keep LSP's existing early path-safety behavior; no whole-tool grant
+        // rescue is inferred for it without a prior contract proving that path.
+        if name == "LSP"
+            && let Some(block) =
+                file_subject_path_safety_block(name, input, self.file_roots.as_ref())
+        {
+            return self.ask(DecisionReason::PathSafety(block));
+        }
         if read_block.is_none()
             && self.any_rule_matches(
                 self.denied_tools.iter().map(String::as_str),
@@ -4868,9 +4927,6 @@ impl Permissions {
                 return self.ask(DecisionReason::PathSafety(block));
             }
         }
-        // Content ask rules: legacy's read step 4 / write step 2, both behind the
-        // corresponding deny step. The read step is skipped when the read block
-        // fired (it precedes step 4 inside `checkReadPermissionForTool`).
         if read_block.is_none()
             && self.any_rule_matches(
                 self.ask_rules.iter().map(String::as_str),
@@ -4927,19 +4983,6 @@ impl Permissions {
             }
         }
 
-        // Legacy's allow rules come in TWO places with different precedence
-        // against the read block, so they are split like the deny/ask buckets:
-        //  * the CONTENT-FREE whole-tool allow is outer step 2b
-        //    `toolAlwaysAllowedRule` (`permissions.ts:1284-1297`), which a
-        //    `type: 'other'` read-block ask falls through to, so it RESCUES the
-        //    block — this is the `--allowed-tools Read` case the integration
-        //    harness exercises;
-        //  * a CONTENT allow (`Read(secrets/**)`) is `matchingRuleForInput`
-        //    step 8 INSIDE `checkReadPermissionForTool` (`filesystem.ts:1160`),
-        //    which the block's early return at `:1055`/`:1069` skips, so it does
-        //    NOT rescue and is evaluated only when the block is silent.
-        // A grant only ever *allows*: a tool matching no grant rule falls
-        // through, never denied for the absence of a grant.
         if read_block.is_none()
             && self.any_rule_matches(
                 self.grant_rules.iter().map(String::as_str),
@@ -4971,12 +5014,9 @@ impl Permissions {
         {
             return PermissionDecision::Allow;
         }
-        // Legacy step 3: the read block's `type: 'other'` ask surfaces here,
-        // only if no content-free whole-tool grant rescued it above.
         if let Some(block) = read_block {
             return self.ask(DecisionReason::PathSafety(block));
         }
-
         if let Some(decision) = self.overrides.get(name) {
             return match decision {
                 Decision::Allow => PermissionDecision::Allow,
@@ -6061,6 +6101,433 @@ impl PlanModeState {
 impl Default for PlanModeState {
     fn default() -> Self {
         Self::new(std::env::temp_dir().join("codeness-plans"))
+    }
+}
+
+#[cfg(test)]
+mod lsp_path_permission_tests {
+    use super::*;
+
+    #[test]
+    fn read_content_deny_matches_lsp_file_path() {
+        let permissions = Permissions::default().with_permission_rules([PermissionRule {
+            source: PermissionRuleSource::Command,
+            behavior: PermissionRuleBehavior::Deny,
+            rule: "Read(secret/**)".to_owned(),
+        }]);
+        let call = ToolCall {
+            id: "lsp-denied-path".to_owned(),
+            name: "LSP".to_owned(),
+            input: serde_json::json!({
+                "operation": "hover",
+                "filePath": "secret/credentials.txt",
+                "line": 1,
+                "character": 1,
+            }),
+        };
+
+        assert_eq!(
+            permissions.decide_call(&call, &PermissionContext::default()),
+            PermissionDecision::Deny
+        );
+    }
+
+    #[test]
+    fn unc_lsp_file_path_requires_approval() {
+        let call = ToolCall {
+            id: "lsp-unc-path".to_owned(),
+            name: "LSP".to_owned(),
+            input: serde_json::json!({
+                "operation": "hover",
+                "filePath": r"\\server\share\source.rs",
+                "line": 1,
+                "character": 1,
+            }),
+        };
+
+        let decision = Permissions::default().decide_call(&call, &PermissionContext::default());
+        assert_eq!(
+            decision.reason(),
+            Some(DecisionReason::PathSafety(PathSafetyBlock {
+                access: PathAccess::ReadFrom,
+                pattern: PathSafetyPattern::UncPath,
+            }))
+        );
+    }
+}
+
+#[cfg(test)]
+mod glob_grep_read_path_permission_tests {
+    use super::*;
+
+    fn search_call(name: &str, pattern: &str, path: &str, id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: serde_json::json!({"pattern": pattern, "path": path}),
+        }
+    }
+
+    fn search_call_without_path(name: &str, pattern: &str, id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: serde_json::json!({"pattern": pattern}),
+        }
+    }
+
+    fn search_roots(cwd: &str, settings_root: &str) -> FilePathRoots {
+        FilePathRoots {
+            cwd: cwd.to_owned(),
+            home: "C:/Users/test".to_owned(),
+            settings_root: settings_root.to_owned(),
+        }
+    }
+
+    fn read_deny(rule: &str) -> Permissions {
+        Permissions::default().with_permission_rules([PermissionRule {
+            source: PermissionRuleSource::Command,
+            behavior: PermissionRuleBehavior::Deny,
+            rule: rule.to_owned(),
+        }])
+    }
+
+    #[test]
+    fn read_content_deny_matches_explicit_glob_and_grep_paths() {
+        let permissions = read_deny("Read(secret)");
+        for (name, pattern) in [("Glob", "*.rs"), ("Grep", "credential")] {
+            let call = search_call(name, pattern, "secret", "read-path-deny");
+            assert_eq!(
+                permissions.decide_call(&call, &PermissionContext::default()),
+                PermissionDecision::Deny,
+                "Read(...) must apply to {name}'s explicit path"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_glob_and_grep_paths_match_read_deny_and_ask_rules_at_cwd() {
+        let roots = search_roots("C:/workspace", "C:/");
+        for (behavior, expected) in [
+            (PermissionRuleBehavior::Deny, PermissionDecision::Deny),
+            (
+                PermissionRuleBehavior::Ask,
+                PermissionDecision::NeedsApproval,
+            ),
+        ] {
+            let permissions = Permissions::default()
+                .with_permission_rules([PermissionRule {
+                    source: PermissionRuleSource::Command,
+                    behavior,
+                    rule: "Read(/workspace/**)".to_owned(),
+                }])
+                .with_file_roots(roots.clone());
+            for (name, pattern) in [("Glob", "*.rs"), ("Grep", "credential")] {
+                let call = search_call_without_path(name, pattern, "omitted-search-path");
+                assert_eq!(
+                    permissions.decide_call(&call, &PermissionContext::default()),
+                    expected,
+                    "Read({behavior:?}) must match {name}'s omitted path at cwd"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_search_path_uses_unc_cwd_for_read_safety() {
+        let permissions = Permissions::default().with_file_roots(search_roots(
+            "//server/share/workspace",
+            "//server/share",
+        ));
+        for (name, pattern) in [("Glob", "*.rs"), ("Grep", "credential")] {
+            let call = search_call_without_path(name, pattern, "unc-omitted-search-path");
+            let decision = permissions.decide_call(&call, &PermissionContext::default());
+            assert_eq!(decision, PermissionDecision::NeedsApproval, "{name}");
+            assert_eq!(
+                decision.reason(),
+                Some(DecisionReason::PathSafety(PathSafetyBlock {
+                    access: PathAccess::ReadFrom,
+                    pattern: PathSafetyPattern::UncPath,
+                })),
+                "{name} must apply read-path UNC safety to cwd"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_search_path_overrides_cwd_fallback() {
+        let call = search_call("Glob", "*.rs", "C:/public", "explicit-search-path");
+        let permissions = read_deny("Read(/workspace/**)")
+            .with_file_roots(search_roots("C:/workspace", "C:/"));
+
+        assert_eq!(
+            permissions.decide_call(&call, &PermissionContext::default()),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn unc_explicit_glob_and_grep_paths_require_approval() {
+        for (name, pattern) in [("Glob", "*.rs"), ("Grep", "credential")] {
+            let call = search_call(
+                name,
+                pattern,
+                r"\\server\share\credentials.rs",
+                "unc-read-path",
+            );
+            let decision =
+                Permissions::default().decide_call(&call, &PermissionContext::default());
+            assert_eq!(decision, PermissionDecision::NeedsApproval, "{name}");
+            assert_eq!(
+                decision.reason(),
+                Some(DecisionReason::PathSafety(PathSafetyBlock {
+                    access: PathAccess::ReadFrom,
+                    pattern: PathSafetyPattern::UncPath,
+                })),
+                "{name} must report the read-path UNC block"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_and_grep_rules_still_match_their_patterns() {
+        for (name, pattern, rule) in [
+            ("Glob", "secret", "Glob(secret)"),
+            ("Grep", "credential", "Grep(credential)"),
+        ] {
+            let call = search_call_without_path(name, pattern, "own-pattern-rule");
+            assert_eq!(
+                read_deny(rule)
+                    .with_file_roots(search_roots("C:/workspace", "C:/"))
+                    .decide_call(&call, &PermissionContext::default()),
+                PermissionDecision::Deny,
+                "{name}(...) must still match the search pattern, not the path"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_search_path_without_roots_does_not_infer_process_cwd() {
+        let call = search_call_without_path("Glob", "*.rs", "unwired-search-path");
+        assert_eq!(
+            read_deny("Read(/workspace/**)")
+                .decide_call(&call, &PermissionContext::default()),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn bare_read_rule_does_not_match_glob_or_grep_as_whole_tools() {
+        let permissions = read_deny("Read");
+        for (name, pattern) in [("Glob", "*.rs"), ("Grep", "credential")] {
+            let call = search_call(name, pattern, "public", "whole-tool-read-rule");
+            assert_eq!(
+                permissions.decide_call(&call, &PermissionContext::default()),
+                PermissionDecision::Allow,
+                "bare Read must not apply to {name}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_path_safety_grant_tests {
+    use super::*;
+
+    fn rule(behavior: PermissionRuleBehavior, rule: &str) -> PermissionRule {
+        PermissionRule {
+            source: PermissionRuleSource::Command,
+            behavior,
+            rule: rule.to_owned(),
+        }
+    }
+
+    fn unc_roots() -> FilePathRoots {
+        FilePathRoots {
+            cwd: "//server/share/workspace".to_owned(),
+            home: "C:/Users/test".to_owned(),
+            settings_root: "//server/share".to_owned(),
+        }
+    }
+
+    fn call(name: &str, input: serde_json::Value, id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input,
+        }
+    }
+
+    #[test]
+    fn read_whole_tool_grant_rescues_unc_path_safety_ask() {
+        let permissions = Permissions::default()
+            .with_permission_rules([rule(PermissionRuleBehavior::Allow, "Read")]);
+        let call = call(
+            "Read",
+            serde_json::json!({"file_path": r"\\server\share\secret.txt"}),
+            "read-unc-whole-tool-grant",
+        );
+
+        assert_eq!(
+            permissions.decide_call(&call, &PermissionContext::default()),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn glob_and_grep_whole_tool_grants_rescue_unc_cwd_and_path_safety_asks() {
+        for name in ["Glob", "Grep"] {
+            let permissions = Permissions::default()
+                .with_permission_rules([rule(PermissionRuleBehavior::Allow, name)]);
+
+            let explicit_unc_path = call(
+                name,
+                serde_json::json!({
+                    "pattern": "*.rs",
+                    "path": r"\\server\share\workspace\source.rs",
+                }),
+                "search-unc-path-whole-tool-grant",
+            );
+            assert_eq!(
+                permissions.decide_call(&explicit_unc_path, &PermissionContext::default()),
+                PermissionDecision::Allow,
+                "{name} whole-tool grant should rescue an explicit UNC path"
+            );
+
+            let unc_cwd = call(
+                name,
+                serde_json::json!({"pattern": "*.rs"}),
+                "search-unc-cwd-whole-tool-grant",
+            );
+            assert_eq!(
+                permissions
+                    .with_file_roots(unc_roots())
+                    .decide_call(&unc_cwd, &PermissionContext::default()),
+                PermissionDecision::Allow,
+                "{name} whole-tool grant should rescue an UNC cwd"
+            );
+        }
+    }
+
+    #[test]
+    fn matching_read_content_grant_does_not_rescue_read_glob_or_grep_unc_cwd() {
+        let permissions = Permissions::default()
+            .with_permission_rules([rule(PermissionRuleBehavior::Allow, "Read(secret/**)")])
+            .with_file_roots(unc_roots());
+
+        let safe_permissions = Permissions::default()
+            .with_permission_rules([rule(PermissionRuleBehavior::Allow, "Read(secret/**)")])
+            .with_file_roots(FilePathRoots {
+                cwd: "C:/workspace".to_owned(),
+                home: "C:/Users/test".to_owned(),
+                settings_root: "C:/".to_owned(),
+            });
+        let safe_read = call(
+            "Read",
+            serde_json::json!({"file_path": "secret/credentials.txt"}),
+            "matching-content-grant-control",
+        );
+        assert_eq!(
+            safe_permissions.decide_call(&safe_read, &PermissionContext::default()),
+            PermissionDecision::Allow,
+            "the content grant must match the same path when path safety is not triggered"
+        );
+
+        for (name, input) in [
+            (
+                "Read",
+                serde_json::json!({"file_path": "secret/credentials.txt"}),
+            ),
+            (
+                "Glob",
+                serde_json::json!({"pattern": "*.txt", "path": "secret/credentials.txt"}),
+            ),
+            (
+                "Grep",
+                serde_json::json!({"pattern": "credential", "path": "secret/credentials.txt"}),
+            ),
+        ] {
+            let call = call(name, input, "unc-content-grant");
+            let decision = permissions.decide_call(&call, &PermissionContext::default());
+            assert_eq!(decision, PermissionDecision::NeedsApproval, "{name}");
+            assert_eq!(
+                decision.reason(),
+                Some(DecisionReason::PathSafety(PathSafetyBlock {
+                    access: PathAccess::ReadFrom,
+                    pattern: PathSafetyPattern::UncPath,
+                })),
+                "{name} should retain the UNC path-safety ask"
+            );
+        }
+    }
+
+    #[test]
+    fn content_deny_and_ask_still_precede_whole_tool_grants() {
+        for (behavior, expected) in [
+            (PermissionRuleBehavior::Deny, PermissionDecision::Deny),
+            (
+                PermissionRuleBehavior::Ask,
+                PermissionDecision::NeedsApproval,
+            ),
+        ] {
+            for name in ["Read", "Glob", "Grep"] {
+                let permissions = Permissions::default()
+                    .with_permission_rules([
+                        rule(PermissionRuleBehavior::Allow, name),
+                        rule(behavior, "Read(secret/**)"),
+                    ])
+                    .with_file_roots(FilePathRoots {
+                        cwd: "C:/workspace".to_owned(),
+                        home: "C:/Users/test".to_owned(),
+                        settings_root: "C:/".to_owned(),
+                    });
+                let input = if name == "Read" {
+                    serde_json::json!({"file_path": "secret/credentials.txt"})
+                } else {
+                    serde_json::json!({
+                        "pattern": "credential",
+                        "path": "secret/credentials.txt",
+                    })
+                };
+                let call = call(name, input, "content-restriction-before-grant");
+
+                assert_eq!(
+                    permissions.decide_call(&call, &PermissionContext::default()),
+                    expected,
+                    "{name} content {behavior:?} must not be bypassed by a whole-tool grant"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_glob_and_grep_unc_paths_without_grants_still_ask() {
+        let permissions = Permissions::default();
+        let calls = [
+            call(
+                "Read",
+                serde_json::json!({"file_path": r"\\server\share\source.rs"}),
+                "read-unc-no-grant",
+            ),
+            call(
+                "Glob",
+                serde_json::json!({"pattern": "*.rs", "path": r"\\server\share\source.rs"}),
+                "glob-unc-no-grant",
+            ),
+            call(
+                "Grep",
+                serde_json::json!({"pattern": "source", "path": r"\\server\share\source.rs"}),
+                "grep-unc-no-grant",
+            ),
+        ];
+
+        for call in calls {
+            assert_eq!(
+                permissions.decide_call(&call, &PermissionContext::default()),
+                PermissionDecision::NeedsApproval,
+                "{} without a grant", call.name
+            );
+        }
     }
 }
 

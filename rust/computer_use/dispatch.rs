@@ -218,12 +218,21 @@ const BATCHABLE_ACTIONS: [&str; 16] = [
 #[cfg(not(test))]
 static MOUSE_BUTTON_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+std::thread_local! {
+    static MOUSE_BUTTON_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 
 
 
  
 
 fn mouse_button_held() -> bool {
+    #[cfg(test)]
+    {
+        MOUSE_BUTTON_HELD.with(std::cell::Cell::get)
+    }
     #[cfg(not(test))]
     {
         MOUSE_BUTTON_HELD.load(Ordering::SeqCst)
@@ -235,6 +244,10 @@ fn mouse_button_held() -> bool {
 }
 
 fn set_mouse_button_held(held: bool) {
+    #[cfg(test)]
+    {
+        MOUSE_BUTTON_HELD.with(|slot| slot.set(held));
+    }
     #[cfg(not(test))]
     {
         MOUSE_BUTTON_HELD.store(held, Ordering::SeqCst);

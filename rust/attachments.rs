@@ -1322,11 +1322,18 @@ pub fn extract_mcp_resource_mentions(content: &str) -> Vec<String> {
         while end < chars.len() && !is_js_whitespace(chars[end]) {
             end += 1;
         }
+        // Every candidate is a prefix of this run: its first colon is either
+        // this same colon or absent. Cache the search instead of rescanning
+        // each prefix (quadratic for e.g. `@a-a-a-...` without a colon).
+        // Preserve the existing first-colon rule, including rejecting a run
+        // that starts with `:`, even if it contains another colon later.
+        let first_colon = chars[index + 1..end].iter().position(|c| *c == ':');
         let mut matched: Option<usize> = None;
         let mut candidate = end;
         while candidate > index + 1 {
             if js_word_boundary_at(&chars, candidate)
-                && resource_colon_ok(&chars[index + 1..candidate])
+                && first_colon
+                    .is_some_and(|colon| colon > 0 && colon + 1 < candidate - (index + 1))
             {
                 matched = Some(candidate);
                 break;
@@ -1342,14 +1349,6 @@ pub fn extract_mcp_resource_mentions(content: &str) -> Vec<String> {
         }
     }
     uniq(out)
-}
-
-/// `[^\s]+:[^\s]+` over the candidate body: a colon with non-empty neighbours.
-fn resource_colon_ok(body: &[char]) -> bool {
-    match body.iter().position(|c| *c == ':') {
-        Some(colon) => colon > 0 && colon + 1 < body.len(),
-        None => false,
-    }
 }
 
 /// `extractAgentMentions` (attachments.ts:2800-2826).
@@ -8508,7 +8507,7 @@ pub const FILE_WRITE_TOOL_NAME: &str = "Write";
 ///
 /// One legacy leg is deliberately NOT applied: the `allowedTools` filter. Legacy
 /// reads it from `getCurrentProjectConfig()` — the LEGACY fork's project entry in
-/// `~/.codeness`'s global config, keyed by the canonical git root — and this build
+/// the global config, keyed by the canonical git root — and this build
 /// never writes that document. Filtering against a record this CLI does not own
 /// would make the prompt depend on a foreign file, and the empty-`allowedTools`
 /// answer below is what legacy renders for a project that never set one. When

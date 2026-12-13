@@ -13,9 +13,10 @@
 //!
 //! The session keeps one [`WorktreeSession`] record and `ExitWorktree` refuses
 //! to touch anything outside it — which is why `remove` needs `discard_changes`
-//! when the worktree is dirty or ahead of the recorded baseline. Both tools move
-//! the workspace root, so neither is parallel-batchable.
+//! when the worktree is dirty or has commits not reachable from the launch
+//! branch. Both tools move the workspace root, so neither is parallel-batchable.
 use super::workspace::Workspace;
+use super::worktree_safety;
 use crate::hooks::{HookBaseInput, HookCommand, HookContext, HookEvent, ProcessHooks};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -174,16 +175,6 @@ pub fn worktree_path_for(repo_root: &Path, slug: &str) -> PathBuf {
         .join(flatten_slug(slug))
 }
 
-/// `HEAD` values this tool hands back to git as a revision. `original_head_commit`
-/// round-trips through the session transcript, so a tampered record must not be
-/// able to turn `git rev-list` into an option parse.
-fn is_valid_git_sha(value: &str) -> bool {
-    (value.len() == 40 || value.len() == 64)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 /// Allowlist for a branch we are willing to delete. This is stricter than git's
 /// own `check-ref-format` in the places that matter for an argv position: no
 /// leading dash, no parent traversal, no control/space characters.
@@ -246,42 +237,17 @@ fn path_identity(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| absolute_path(path))
 }
 
-/// A git-created worktree may only be removed when the record still names the
-/// exact location this tool derives from the repository and slug. The record is
-/// attacker-controlled session data; without this check a forged
-/// `worktree_path` / `worktree_name` pair could direct `git worktree remove` at
-/// another tree under the same repository.
+/// A git-created worktree may only be resumed, switched into, or removed when
+/// the record still names the location this tool derives from the repository
+/// and slug. The record is attacker-controlled session data; without this check
+/// a forged `worktree_path` / `worktree_name` pair could direct Git at another
+/// tree under the same repository.
 ///
-/// Both `.claude` (this port) and `.codeness` (the legacy brand the prompt text
-/// mentions) are accepted as managed roots so a resumed legacy record is still
-/// removable; anything else is refused.
+/// Both `.claude` (the existing worktree layout) and `.codeness` (the branded
+/// managed root) are accepted. The slug and containment checks apply to either
+/// root; anything else is refused.
 fn ensure_contained_worktree(repository: &Path, name: &str, path: &Path) -> Result<()> {
-    validate_worktree_slug(name)?;
-    let leaf = flatten_slug(name);
-    let repository = absolute_path(repository);
-    let actual = absolute_path(path);
-    let candidates: Vec<PathBuf> = [".claude", ".codeness"]
-        .iter()
-        .map(|dir| repository.join(dir).join("worktrees").join(&leaf))
-        .collect();
-
-    if candidates.iter().any(|candidate| candidate == &actual) {
-        return Ok(());
-    }
-    let actual_identity = path_identity(&actual);
-    if candidates
-        .iter()
-        .any(|candidate| path_identity(candidate) == actual_identity)
-    {
-        return Ok(());
-    }
-
-    bail!(
-        "Refusing to remove worktree outside the managed roots for {}: {} (record name {:?})",
-        display_path(&repository).display(),
-        path.display(),
-        name
-    )
+    worktree_safety::ensure_contained_worktree(repository, name, path).map_err(anyhow::Error::msg)
 }
 
 /// What `EnterWorktree` records for the session (`WorktreeSession`,
@@ -305,9 +271,9 @@ pub struct WorktreeSession {
     /// `saveWorktreeState` writes carries it (`sessionStorage.ts:2947`), and a
     /// resumed session must round-trip what it recorded.
     pub original_branch: Option<String>,
-    /// `originalHeadCommit` — the baseline `ExitWorktree` counts unmerged
-    /// commits against. `None` (the hook-based-VCS case) makes a removal fail
-    /// closed.
+    /// `originalHeadCommit` — the baseline `ExitWorktree` falls back to when
+    /// no launch branch was recorded. `None` (the hook-based-VCS case) makes a
+    /// removal fail closed.
     pub original_head_commit: Option<String>,
     /// The repository the worktree was created in, needed for `git worktree remove`.
     pub repository: String,
@@ -549,7 +515,8 @@ fn rev_parse_head(cwd: &Path) -> Option<String> {
 }
 
 /// `getOrCreateWorktree`'s git branch: add a worktree at HEAD on a fresh branch,
-/// or resume the existing one. Returns `(path, branch, head, existed)`.
+/// resume an existing directory, or check out a surviving named branch at its
+/// existing tip. Returns `(path, branch, head, existed)`.
 pub fn create_worktree(
     repo_root: &Path,
     slug: &str,
@@ -562,6 +529,7 @@ pub fn create_worktree(
     let repo_absolute = absolute_path(&repo_root);
     let path = display_path(&worktree_path_for(&repo_root, slug));
     let branch = worktree_branch_name(slug);
+    ensure_contained_worktree(&repo_absolute, slug, &path)?;
     if path.join(".git").exists() {
         // Resume path: legacy reads HEAD without re-adding. A `.git` marker git
         // cannot resolve is a damaged/stale tree, not a resumable worktree; do
@@ -607,24 +575,16 @@ pub fn create_worktree(
             parent_real.display()
         );
     }
-    // Drop admin entries whose working directories vanished; otherwise a stale
-    // registration can make `worktree add` fail for a name that is otherwise free.
-    let _ = git(&["worktree", "prune"], &repo_root);
-    // `-B` resets the branch if it survived an earlier directory removal, which
-    // is what legacy relies on when reusing a named worktree.
-    let path_text = path.to_string_lossy().into_owned();
-    let output = git_with_lock_retry(
-        &["worktree", "add", "-B", &branch, "--", &path_text, "HEAD"],
-        &repo_root,
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if let Err(error) =
+        worktree_safety::create_worktree_preserving_branch(&repo_root, &path, &branch)
+    {
         // No orphaned directory on a partial `add`: remove only empty
         // directories this call could have created, never anything with content.
         remove_empty_dirs(&path, &repo_absolute);
         let _ = git(&["worktree", "prune"], &repo_root);
-        bail!("git worktree add failed: {stderr}");
+        bail!("{error}");
     }
+    ensure_contained_worktree(&repo_absolute, slug, &path)?;
     let head = rev_parse_head(&path);
     Ok((path, branch, head, false))
 }
@@ -646,54 +606,20 @@ fn remove_empty_dirs(start: &Path, stop: &Path) {
     }
 }
 
-/// `countWorktreeChanges`: `(uncommitted files, commits since the baseline)`.
-/// `None` means state cannot be trusted — legacy treats that as "unknown, assume
-/// unsafe" and refuses a removal that lacks `discard_changes`.
+/// `countWorktreeChanges`: `(uncommitted files, commits not reachable from the
+/// original launch branch)`. The baseline is used only when that branch is
+/// unavailable in the session record. `None` means state cannot be trusted —
+/// removal without `discard_changes` fails closed.
 pub fn count_worktree_changes(
     worktree_path: &Path,
     original_head_commit: Option<&str>,
+    original_branch: Option<&str>,
 ) -> Result<Option<(usize, usize)>> {
-    // A worktree directory that vanished makes `git` fail to spawn (the cwd no
-    // longer exists). That is exactly the "state cannot be trusted" answer, not
-    // an error the caller must abort on: `exit` still needs to prune the stale
-    // registration when the user supplied `discard_changes`.
-    let status = match git(
-        &["--no-optional-locks", "status", "--porcelain"],
+    Ok(worktree_safety::count_worktree_changes(
         worktree_path,
-    ) {
-        Ok(output) => output,
-        Err(_) => return Ok(None),
-    };
-    if !status.status.success() {
-        return Ok(None);
-    }
-    let changed_files = String::from_utf8_lossy(&status.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    let Some(baseline) = original_head_commit else {
-        // git status succeeded, so this is a git tree, but without a baseline
-        // the commit count is unknowable. Fail closed rather than claim 0.
-        return Ok(None);
-    };
-    if !is_valid_git_sha(baseline) {
-        // A tampered transcript must not turn the rev-list argument into an
-        // option (e.g. `--all..HEAD`).
-        return Ok(None);
-    }
-    let range = format!("{baseline}..HEAD");
-    let rev_list = match git(&["rev-list", "--count", range.as_str()], worktree_path) {
-        Ok(output) => output,
-        Err(_) => return Ok(None),
-    };
-    if !rev_list.status.success() {
-        return Ok(None);
-    }
-    let commits = String::from_utf8_lossy(&rev_list.stdout)
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(0);
-    Ok(Some((changed_files, commits)))
+        original_head_commit,
+        original_branch,
+    ))
 }
 
 /// `git worktree remove`, with `--force` when work is being discarded.
@@ -1103,6 +1029,7 @@ pub fn enter_with_hooks(
     // de-verbatim'd first, because `git -C \\?\C:\…` is not a path git accepts.
     let original_branch = crate::session::current_git_branch(&display_path(&repository));
     let (path, branch, head, _) = create_worktree(&repository, &slug)?;
+    ensure_contained_worktree(&repository, &slug, &path)?;
     // Legacy does `process.chdir` + `setCwd`; the Rust equivalent moves the
     // workspace root so every file tool follows it.
     workspace.switch_root(&path)?;
@@ -1686,7 +1613,14 @@ pub fn exit_with_hooks(
     };
     let worktree_path = PathBuf::from(&record.worktree_path);
     let repository = PathBuf::from(&record.repository);
-    let counted = count_worktree_changes(&worktree_path, record.original_head_commit.as_deref())?;
+    if !record.hook_based {
+        ensure_contained_worktree(&repository, &record.worktree_name, &worktree_path)?;
+    }
+    let counted = count_worktree_changes(
+        &worktree_path,
+        record.original_head_commit.as_deref(),
+        record.original_branch.as_deref(),
+    )?;
 
     if action == "remove" && !discard {
         match counted {
@@ -1726,6 +1660,9 @@ pub fn exit_with_hooks(
     let (changed_files, commits) = counted.unwrap_or((0, 0));
 
     if action == "keep" {
+        if !record.hook_based {
+            ensure_contained_worktree(&repository, &record.worktree_name, &worktree_path)?;
+        }
         // `cleanupWorktree` chdirs to `originalCwd` before either arm
         // (`src/utils/worktree.ts:823`); the tool root alone is not enough
         // because hooks and children read the process cwd.

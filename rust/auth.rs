@@ -376,10 +376,10 @@ pub struct AuthStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_type: Option<String>,
     /// Whether an OAuth bearer credential is resolvable for the Rust provider,
-    /// from the environment or from a Rust-persisted `oauth.json`. A false here
-    /// means "no usable OAuth credential right now", not "the OAuth flow is
-    /// unsupported" — `auth login --manual` and `auth login --refresh-token`
-    /// both work and flip this to true on success.
+    /// from the environment, native `oauth.json`, or an allowed upstream Claude
+    /// Code record. A false here means "no usable OAuth credential right now",
+    /// not "the OAuth flow is unsupported" — `auth login --manual` and
+    /// `auth login --refresh-token` both work and flip this to true on success.
     pub oauth_supported: bool,
     pub persistent_credentials: bool,
     pub config_dir: String,
@@ -397,7 +397,7 @@ struct StoredOAuth {
     // (`accessToken`/`refreshToken`/`expiresAt` in **milliseconds**). The
     // aliases below let a restored legacy-shaped record in `~/.codeness`
     // be read; serialisation stays snake_case so new writes are unchanged.
-    // This does not read `~/.codeness` credentials — the file must already be
+    // This does not read `.credentials.json` — the file must already be
     // the Rust-native `oauth.json`.
     #[serde(alias = "accessToken")]
     access_token: String,
@@ -989,7 +989,7 @@ fn api_provider_properties(provider: LegacyApiProvider) -> Vec<AuthTextProperty>
 }
 
 /// `isRunningOnHomespace()` (`src/utils/envUtils.ts:118-123`), which suppresses
-/// legacy's `CODENESS_API_KEY` fallback row.
+/// the `CODENESS_API_KEY` fallback row.
 fn is_running_on_homespace() -> bool {
     env::var("USER_TYPE").is_ok_and(|value| value == "ant")
         && crate::config::env_truthy("COO_RUNNING_ON_HOMESPACE")
@@ -1062,6 +1062,8 @@ fn request_refresh_token_body(refresh_token: &str, scope: &str) -> Result<serde_
     let token_url = configured_token_url()?;
     let endpoint = validate_oauth_endpoint(&token_url)?;
     let response = reqwest::blocking::Client::builder()
+        // Never replay refresh credentials at a redirected endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(OAUTH_TOKEN_TIMEOUT_SECS))
         .build()?
         .post(endpoint)
@@ -1675,16 +1677,7 @@ const MAX_OAUTH_EXPIRES_IN_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 /// A credential file is a single small object. The cap applies before parsing,
 /// so a corrupt or replaced file cannot force a large allocation.
-const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
-
-/// New credential files wrap the JSON payload in a DPAPI envelope. The marker
-/// and scheme are deliberately distinct from the legacy plaintext record so a
-/// reader can migrate old files without guessing from the presence of token
-/// fields.
-const CREDENTIAL_ENVELOPE_FIELD: &str = "codenessCredential";
-const CREDENTIAL_ENVELOPE_VERSION: u32 = 1;
-const DPAPI_CURRENT_USER_PROTECTION: &str = "dpapi-current-user";
-const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"codeness.credential.v1";
+const MAX_UPSTREAM_OAUTH_BYTES: u64 = 256 * 1024;
 
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
@@ -1750,6 +1743,8 @@ pub struct ReqwestTokenTransport;
 impl TokenTransport for ReqwestTokenTransport {
     fn post_json(&self, request: &TokenRequest) -> Result<TokenEndpointReply> {
         let response = reqwest::blocking::Client::builder()
+            // Authorization codes and PKCE verifiers must not follow redirects.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(OAUTH_TOKEN_TIMEOUT_SECS))
             .build()?
             .post(&request.url)
@@ -2350,206 +2345,88 @@ fn receive_oauth_callback(
 /// is tightened; the parent directory keeps the inherited ACL, so every write
 /// re-applies this step.
 fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'static str>> {
-    write_private_credential_file(path, contents)
+    // SettingsResolver applies this limit to the on-disk file before decoding
+    // its DPAPI envelope. Check both the JSON payload and the encoded envelope
+    // before creating a temporary file, so an oversized profile cannot replace
+    // credentials the resolver can still read.
+    let protected = credential_document::encode_bounded_credential_document(
+        contents,
+        crate::config::MAX_OAUTH_FILE_BYTES,
+    )?;
+    write_atomic_private_credential_file(path, &protected)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CredentialDocument<'a> {
-    codeness_credential: CredentialEnvelope<'a>,
+#[path = "credential_document.rs"]
+mod credential_document;
+use credential_document::encode_credential_document;
+
+/// Redact the legacy plaintext managed key before creating config backups.
+pub(crate) fn redact_config_backup(bytes: &[u8]) -> Result<Vec<u8>> {
+    credential_document::redact_config_backup(bytes)
 }
 
-#[derive(Serialize)]
-struct CredentialEnvelope<'a> {
-    version: u32,
-    protection: &'a str,
-    payload: &'a str,
+pub(crate) fn protect_global_config(config: &serde_json::Value) -> Result<serde_json::Value> {
+    credential_document::protect_global_config(config)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredCredentialEnvelope {
-    version: u32,
-    protection: String,
-    payload: String,
-}
-
-#[cfg(windows)]
-pub mod dpapi {
-    use super::DPAPI_CREDENTIAL_ENTROPY;
-    use anyhow::{Context, Result, bail};
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-
-    #[repr(C)]
-    struct DataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CryptProtectData(
-            data_in: *const DataBlob,
-            description: *const u16,
-            optional_entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            data_in: *const DataBlob,
-            description: *mut *mut u16,
-            optional_entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    }
-
-    fn blob(bytes: &[u8]) -> Result<DataBlob> {
-        let length = u32::try_from(bytes.len())
-            .context("credential payload exceeded the Windows DPAPI size limit")?;
-        Ok(DataBlob {
-            cb_data: length,
-            pb_data: if bytes.is_empty() {
-                null_mut()
-            } else {
-                bytes.as_ptr().cast_mut()
-            },
-        })
-    }
-
-    fn copy_output(output: DataBlob) -> Vec<u8> {
-        let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: successful DPAPI calls return a LocalAlloc buffer of
-            // exactly `cb_data` bytes.
-            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec()
-        };
-        if !output.pb_data.is_null() {
-            // SAFETY: DPAPI allocated this buffer with LocalAlloc.
-            unsafe {
-                std::ptr::write_bytes(output.pb_data, 0, output.cb_data as usize);
-                LocalFree(output.pb_data.cast());
+/// Rewrite only this document's regular backup files; do not delete unrelated
+/// backups or hide a malformed/read-only file that needs manual cleanup.
+fn sanitize_managed_key_backups(paths: &crate::config::SettingsPaths) -> Result<()> {
+    let file = paths.legacy_global_config_file();
+    let name = file
+        .file_name()
+        .context("global config has no file name")?
+        .to_string_lossy();
+    let backup_dir = paths.backup_dir();
+    let mut candidates = Vec::new();
+    if backup_dir.is_dir() {
+        for entry in fs::read_dir(&backup_dir)? {
+            let entry = entry?;
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            if entry_name.starts_with(&format!("{name}.backup."))
+                || entry_name.starts_with(&format!("{name}.corrupted."))
+            {
+                candidates.push(entry.path());
             }
         }
-        bytes
     }
-
-    pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
-        protect_with(plaintext, DPAPI_CREDENTIAL_ENTROPY)
+    if let Some(parent) = file.parent() {
+        if parent != backup_dir {
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                if entry_name == format!("{name}.backup")
+                    || entry_name.starts_with(&format!("{name}.backup."))
+                {
+                    candidates.push(entry.path());
+                }
+            }
+        }
     }
-
-    pub(super) fn protect_with(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
-        let input = blob(plaintext)?;
-        let entropy = blob(entropy_bytes)?;
-        let mut output = DataBlob {
-            cb_data: 0,
-            pb_data: null_mut(),
-        };
-        // SAFETY: all pointers reference live inputs/outputs for the duration of
-        // the call, and no UI prompt is permitted.
-        let protected = unsafe {
-            CryptProtectData(
-                &input,
-                null(),
-                &entropy,
-                null_mut(),
-                null_mut(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if protected == 0 {
+    for path in candidates {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
             bail!(
-                "Windows DPAPI encryption failed: {}. Run 'codeness auth login' again to re-create the credential file.",
-                std::io::Error::last_os_error()
+                "refusing to rewrite non-regular config backup {}",
+                path.display()
             );
         }
-        Ok(copy_output(output))
-    }
-
-    pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
-        unprotect_with(ciphertext, DPAPI_CREDENTIAL_ENTROPY)
-    }
-
-    fn unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
-        let input = blob(ciphertext)?;
-        let entropy = blob(entropy_bytes)?;
-        let mut output = DataBlob {
-            cb_data: 0,
-            pb_data: null_mut(),
-        };
-        // SAFETY: all pointers reference live inputs/outputs for the duration of
-        // the call, and no UI prompt is permitted.
-        let plaintext = unsafe {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                &entropy,
-                null_mut(),
-                null_mut(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if plaintext == 0 {
-            bail!(
-                "Windows DPAPI decryption failed: {}. The credential file may belong to a different Windows user or machine; run 'codeness auth login' again to re-authenticate.",
-                std::io::Error::last_os_error()
-            );
+        let bytes = fs::read(&path)?;
+        let redacted = redact_config_backup(&bytes)
+            .with_context(|| format!("could not sanitize config backup {}", path.display()))?;
+        if redacted != bytes {
+            crate::config::write_text_atomically(&path, &redacted)?;
         }
-        Ok(copy_output(output))
     }
+    Ok(())
 }
 
-#[cfg(windows)]
-fn protect_credential_payload(plaintext: &[u8]) -> Result<Vec<u8>> {
-    dpapi::protect(plaintext)
-}
-
-#[cfg(windows)]
-fn unprotect_credential_payload(ciphertext: &[u8]) -> Result<Vec<u8>> {
-    dpapi::unprotect(ciphertext)
-}
-
-#[cfg(not(windows))]
-fn protect_credential_payload(_plaintext: &[u8]) -> Result<Vec<u8>> {
-    bail!("Windows DPAPI credential protection is unavailable on this target")
-}
-
-#[cfg(not(windows))]
-fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
-    bail!("Windows DPAPI credential protection is unavailable on this target")
-}
-
-fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
-}
-
-fn encode_credential_document(contents: &[u8]) -> Result<Vec<u8>> {
-    let encrypted = protect_credential_payload(contents)
-        .context("could not protect credential payload with Windows DPAPI")?;
-    let payload = URL_SAFE_NO_PAD.encode(encrypted);
-    let document = CredentialDocument {
-        codeness_credential: CredentialEnvelope {
-            version: CREDENTIAL_ENVELOPE_VERSION,
-            protection: DPAPI_CURRENT_USER_PROTECTION,
-            payload: &payload,
-        },
-    };
-    serde_json::to_vec(&document).context("could not serialize the protected credential envelope")
+fn warn_unsanitized_managed_key_backups(paths: &crate::config::SettingsPaths) {
+    if let Err(error) = sanitize_managed_key_backups(paths) {
+        eprintln!(
+            "Warning: a historical config backup could not be sanitized ({error:#}); it may still contain a plaintext API key. Review those backups manually."
+        );
+    }
 }
 
 /// Read a credential file with a hard size bound. A protected envelope is
@@ -2580,67 +2457,7 @@ pub(crate) fn read_private_credential_file(
             path.display()
         );
     }
-    let document = strip_utf8_bom(&bytes);
-    let value: serde_json::Value = serde_json::from_slice(document)
-        .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?;
-    // Unknown credential envelopes must not fall through as plaintext objects.
-    // Only the current marker and entropy are supported; never retry old formats.
-    if value.as_object().is_some_and(|object| {
-        object
-            .keys()
-            .any(|field| field != CREDENTIAL_ENVELOPE_FIELD && field.ends_with("Credential"))
-    }) {
-        bail!(
-            "unsupported protected credential envelope in {what} {}; {recovery}",
-            path.display()
-        );
-    }
-    let envelope_value = value.get(CREDENTIAL_ENVELOPE_FIELD);
-    let Some(envelope_value) = envelope_value else {
-        return Ok(document.to_vec());
-    };
-    let envelope: StoredCredentialEnvelope = serde_json::from_value(envelope_value.clone())
-        .with_context(|| {
-            format!(
-                "invalid protected credential envelope in {what} {}; {recovery}",
-                path.display()
-            )
-        })?;
-    if envelope.version != CREDENTIAL_ENVELOPE_VERSION {
-        bail!(
-            "{what} {} uses unsupported protected-credential version {}; {recovery}",
-            path.display(),
-            envelope.version
-        );
-    }
-    if envelope.protection != DPAPI_CURRENT_USER_PROTECTION {
-        bail!(
-            "{what} {} uses an unsupported credential protection scheme; {recovery}",
-            path.display()
-        );
-    }
-    let encrypted = URL_SAFE_NO_PAD
-        .decode(envelope.payload.as_bytes())
-        .with_context(|| {
-            format!(
-                "protected {what} {} has an invalid payload encoding; {recovery}",
-                path.display()
-            )
-        })?;
-    let plaintext = unprotect_credential_payload(&encrypted)
-        .with_context(|| {
-            format!(
-                "could not decrypt protected {what} {} for the current Windows user; {recovery}",
-                path.display()
-            )
-        })?;
-    if plaintext.len() as u64 > max_bytes {
-        bail!(
-            "decrypted {what} {} exceeded the {max_bytes}-byte limit; {recovery}",
-            path.display()
-        );
-    }
-    Ok(plaintext)
+    credential_document::decode_credential_document(&bytes, path, max_bytes, what, recovery)
 }
 
 /// Shared private-file writer for credentials owned by this CLI. The plaintext
@@ -2653,6 +2470,44 @@ pub(crate) fn write_private_credential_file(
 ) -> Result<Option<&'static str>> {
     let protected = encode_credential_document(contents)?;
     write_atomic_private_credential_file(path, &protected)
+}
+
+/// Merge an owned private JSON store, preserving decoded existing fields.
+/// This is deliberately not update_global_config: credentials must never enter
+/// global-config backups or be parsed as an opaque DPAPI envelope by a caller.
+pub(crate) fn update_private_credential_document<T>(
+    path: &Path,
+    update: impl FnOnce(&mut serde_json::Value) -> Result<T>,
+) -> Result<T> {
+    const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
+    crate::config::with_document_lock(path, || {
+        let mut document = match fs::metadata(path) {
+            Ok(_) => {
+                let bytes = read_private_credential_file(
+                    path,
+                    MAX_DOCUMENT_BYTES,
+                    "provider credentials",
+                    "restore the private store before changing providers",
+                )?;
+                credential_document::private_object(&bytes)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(error) => return Err(error).context("could not read private credential store"),
+        };
+        let before = document.clone();
+        let result = update(&mut document)?;
+        if document != before {
+            let contents = serde_json::to_vec(&document)?;
+            let protected = credential_document::encode_bounded_credential_document(
+                &contents,
+                MAX_DOCUMENT_BYTES,
+            )?;
+            if let Some(warning) = write_atomic_private_credential_file(path, &protected)? {
+                eprintln!("{warning}");
+            }
+        }
+        Ok(result)
+    })
 }
 
 fn write_atomic_private_credential_file(
@@ -2748,6 +2603,133 @@ fn persist_oauth(stored: &StoredOAuth) -> Result<()> {
     clear_upstream_oauth_logged_out(&config_dir)
 }
 
+#[cfg(test)]
+mod oauth_persistence_size_tests {
+    use super::*;
+
+    fn native_oauth_document_with_size(size: usize) -> Vec<u8> {
+        const PREFIX: &[u8] = br#"{"access_token":"synthetic-token","padding":""#;
+        const SUFFIX: &[u8] = b"\"}";
+        assert!(size >= PREFIX.len() + SUFFIX.len());
+        let mut contents = Vec::with_capacity(size);
+        contents.extend_from_slice(PREFIX);
+        contents.resize(size - SUFFIX.len(), b'x');
+        contents.extend_from_slice(SUFFIX);
+        contents
+    }
+
+    fn synthetic_oauth(display_name: String) -> StoredOAuth {
+        StoredOAuth {
+            access_token: "synthetic-access-token".to_owned(),
+            refresh_token: Some("synthetic-refresh-token".to_owned()),
+            expires_at: Some(1_900_000_000),
+            scopes: vec!["user:profile".to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: Some(OauthAccountInfo {
+                account_uuid: "synthetic-account".to_owned(),
+                email_address: "synthetic@example.invalid".to_owned(),
+                display_name: Some(display_name),
+                ..OauthAccountInfo::default()
+            }),
+        }
+    }
+
+    fn serialized(record: &StoredOAuth) -> Vec<u8> {
+        crate::json::to_string_js(record)
+            .expect("serialize synthetic OAuth record")
+            .into_bytes()
+    }
+
+    #[test]
+    fn native_oauth_reader_accepts_a_document_at_the_file_size_limit() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        fs::write(
+            directory.path().join("oauth.json"),
+            native_oauth_document_with_size(crate::config::MAX_OAUTH_FILE_BYTES as usize),
+        )
+        .expect("write synthetic OAuth document");
+
+        assert!(read_stored_oauth(directory.path()).is_ok());
+    }
+
+    #[test]
+    fn native_oauth_reader_rejects_a_document_one_byte_over_the_file_size_limit() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        fs::write(
+            directory.path().join("oauth.json"),
+            native_oauth_document_with_size(crate::config::MAX_OAUTH_FILE_BYTES as usize + 1),
+        )
+        .expect("write synthetic OAuth document");
+
+        assert!(read_stored_oauth(directory.path()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oauth_below_resolver_file_limit_round_trips_from_temp_path() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let path = directory.path().join("oauth.json");
+        let record = synthetic_oauth("x".repeat(40 * 1024));
+
+        write_oauth_credentials(&path, &serialized(&record))
+            .expect("write bounded synthetic OAuth record");
+
+        assert!(
+            fs::metadata(&path).expect("OAuth file metadata").len()
+                <= crate::config::MAX_OAUTH_FILE_BYTES
+        );
+        let contents = read_private_credential_file(
+            &path,
+            crate::config::MAX_OAUTH_FILE_BYTES,
+            "OAuth credentials",
+            "test recovery",
+        )
+        .expect("read through the resolver's file-size limit");
+        let decoded: StoredOAuth =
+            serde_json::from_slice(&contents).expect("parse round-tripped OAuth record");
+        assert_eq!(decoded.access_token, record.access_token);
+        assert_eq!(decoded.refresh_token, record.refresh_token);
+        assert_eq!(
+            decoded.account.and_then(|account| account.display_name),
+            record.account.and_then(|account| account.display_name)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oauth_envelope_expansion_counts_against_resolver_file_limit() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let path = directory.path().join("oauth.json");
+        let record = synthetic_oauth("x".repeat(50 * 1024));
+        let contents = serialized(&record);
+        assert!(contents.len() as u64 <= crate::config::MAX_OAUTH_FILE_BYTES);
+
+        assert!(write_oauth_credentials(&path, &contents).is_err());
+        assert!(!path.exists(), "oversized envelope must not be written");
+    }
+
+    #[test]
+    fn oversized_oauth_write_does_not_replace_existing_credentials() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let path = directory.path().join("oauth.json");
+        let existing_bytes = b"synthetic existing credential bytes";
+        fs::write(&path, existing_bytes).expect("seed synthetic existing bytes");
+        let oversized = synthetic_oauth("x".repeat(80 * 1024));
+        let oversized_contents = serialized(&oversized);
+        assert!(oversized_contents.len() as u64 > crate::config::MAX_OAUTH_FILE_BYTES);
+
+        assert!(write_oauth_credentials(&path, &oversized_contents).is_err());
+
+        let after = fs::read(&path).expect("read preserved bytes");
+        assert_eq!(
+            after.as_slice(),
+            existing_bytes.as_slice(),
+            "an oversized synthetic payload must not replace prior bytes"
+        );
+    }
+}
+
 /// `authLogout` (`src/cli/handlers/auth.ts:321-329`) calls `performLogout`,
 /// whose `clearAuthRelatedCaches` (`commands/logout/logout.tsx:51-71`) clears
 /// both cached enterprise surfaces: the remote-managed-settings file
@@ -2768,7 +2750,9 @@ fn logout_command(args: &[String]) -> Result<()> {
         fs::remove_file(&oauth_path)?;
     }
     mark_upstream_oauth_logged_out(&config_dir)?;
+    let mut removed_managed_key = false;
     if let Ok(paths) = crate::config::SettingsPaths::resolve() {
+        removed_managed_key = clear_managed_api_key(&paths)?;
         let remote = crate::remote_settings_sync::settings_path(&paths.legacy_home);
         let _ = crate::remote_settings_sync::delete_settings_file(&remote);
         // `clearPolicyLimitsCache` swallows every unlink error, ENOENT
@@ -2781,6 +2765,8 @@ fn logout_command(args: &[String]) -> Result<()> {
         "{}",
         if removed {
             "Removed Rust OAuth credentials."
+        } else if removed_managed_key {
+            "Removed managed API key."
         } else {
             "No Rust-persistent credentials are currently managed by CodeNess."
         }
@@ -2800,10 +2786,10 @@ fn logout_command(args: &[String]) -> Result<()> {
 pub fn inspect() -> Result<AuthStatus> {
     let config_dir = config_dir()?;
     let provider = read_provider(&config_dir)?;
-    // A Claude Code sign-in at the standard location is a usable credential
-    // too; report it so `auth status` and the first-run banner agree with the
-    // request path.
-    let stored_record = usable_oauth_record(&config_dir);
+    // Native OAuth remains usable on every route. A Claude Code sign-in at the
+    // standard location is also usable on the first-party route; report both so
+    // `auth status` and the first-run banner agree with the request path.
+    let stored_record = request_usable_oauth_record(&config_dir);
     let stored = stored_record.as_ref().map(|(record, _)| record);
     let persistent_credentials = stored.is_some();
 
@@ -2887,7 +2873,7 @@ fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
     let path = config_dir.join("oauth.json");
     let contents = read_private_credential_file(
         &path,
-        MAX_STORED_OAUTH_BYTES,
+        crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
         "run `codeness auth login` to replace the file",
     )?;
@@ -2987,7 +2973,7 @@ fn read_upstream_oauth_records(home: &Path) -> Vec<LocatedOAuth> {
         let path = home.join(name);
         let Ok(contents) = read_private_credential_file(
             &path,
-            MAX_STORED_OAUTH_BYTES,
+            MAX_UPSTREAM_OAUTH_BYTES,
             "Claude Code credentials",
             "sign in with Claude Code again",
         ) else {
@@ -3057,7 +3043,9 @@ fn oauth_candidates(config_dir: &Path) -> Vec<LocatedOAuth> {
 /// The Rust-native `oauth.json` in [`config_dir`] owns the credential when it
 /// has one. Otherwise an existing Claude Code sign-in at
 /// [`upstream_claude_config_home`] is reused, so a user who already
-/// authenticated Claude Code is not asked to sign in again.
+/// authenticated Claude Code is not asked to sign in again. This general-purpose
+/// reader has no base-URL gate; request/status callers use
+/// [`request_usable_oauth_record`] to gate only the upstream fallback.
 fn usable_oauth_record(config_dir: &Path) -> Option<(StoredOAuth, &'static str)> {
     if let Ok(record) = read_stored_oauth(config_dir) {
         if stored_oauth_is_usable(&record) {
@@ -3068,10 +3056,398 @@ fn usable_oauth_record(config_dir: &Path) -> Option<(StoredOAuth, &'static str)>
     Some((located.record, located.provenance.label()))
 }
 
+/// Request/status OAuth lookup. Native `oauth.json` is checked without a
+/// base-URL gate. Only after it is missing or unusable does the environment URL
+/// policy apply to the upstream Claude Code fallback. Explicit environment
+/// OAuth is handled separately by the callers and keeps its custom-URL exemption.
+fn request_usable_oauth_record(config_dir: &Path) -> Option<(StoredOAuth, &'static str)> {
+    if let Ok(record) = read_stored_oauth(config_dir) {
+        if stored_oauth_is_usable(&record) {
+            return Some((record, "Rust oauth.json"));
+        }
+    }
+    if !crate::config::environment_stored_oauth_base_url_is_allowed() {
+        return None;
+    }
+    let located = upstream_oauth_record(config_dir, usable_for_inference)?;
+    Some((located.record, located.provenance.label()))
+}
+
+#[cfg(test)]
+mod stored_oauth_base_url_tests {
+    use super::*;
+    use std::{
+        ffi::OsString,
+        path::Path,
+        sync::MutexGuard,
+    };
+
+    const ENV_NAMES: &[&str] = &[
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CODENESS_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "CODENESS_BEDROCK_BEARER_TOKEN",
+        "CODENESS_VERTEX_ACCESS_TOKEN",
+        "CODENESS_BASE_URL",
+        "CODENESS_API_FORMAT",
+        "CODENESS_PROVIDER",
+        "OPENAI_BASE_URL",
+        "GEMINI_BASE_URL",
+        "BEDROCK_BASE_URL",
+        "VERTEX_BASE_URL",
+        "CLAUDE_CODE_COMPATIBLE_API_PROVIDER",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_REMOTE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SIMPLE",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+        "COO_RUNNING_ON_HOMESPACE",
+        "CI",
+        "NODE_ENV",
+        "USER_TYPE",
+        "CODENESS_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "USERPROFILE",
+        "HOME",
+    ];
+
+    struct IsolatedEnvironment {
+        saved: Vec<(&'static str, Option<OsString>)>,
+        allowed_sources: Vec<crate::config::SettingSource>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl IsolatedEnvironment {
+        fn new() -> Self {
+            let lock = crate::env_guard::lock_test_env();
+            let saved = ENV_NAMES
+                .iter()
+                .map(|name| (*name, env::var_os(name)))
+                .collect();
+            for name in ENV_NAMES {
+                // SAFETY: the binary-wide test environment lock is held.
+                unsafe { env::remove_var(name) };
+            }
+            let allowed_sources = crate::config::allowed_setting_sources();
+            crate::config::set_allowed_setting_sources(&[]);
+            Self {
+                saved,
+                allowed_sources,
+                _lock: lock,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            // SAFETY: this guard owns the binary-wide test environment lock.
+            unsafe { env::set_var(name, value) };
+        }
+
+        fn set_path(&self, name: &str, value: &Path) {
+            // SAFETY: this guard owns the binary-wide test environment lock.
+            unsafe { env::set_var(name, value) };
+        }
+
+        fn remove(&self, name: &str) {
+            // SAFETY: this guard owns the binary-wide test environment lock.
+            unsafe { env::remove_var(name) };
+        }
+    }
+
+    impl Drop for IsolatedEnvironment {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.drain(..) {
+                // SAFETY: the lock is still owned by self while values restore.
+                match value {
+                    Some(value) => unsafe { env::set_var(name, value) },
+                    None => unsafe { env::remove_var(name) },
+                }
+            }
+            crate::config::set_allowed_setting_sources(&self.allowed_sources);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StoredLocation {
+        Native,
+        Upstream,
+    }
+
+    impl StoredLocation {
+        fn token(self) -> &'static str {
+            match self {
+                Self::Native => "synthetic-native-oauth",
+                Self::Upstream => "synthetic-upstream-oauth",
+            }
+        }
+
+        fn source(self) -> &'static str {
+            match self {
+                Self::Native => "Rust oauth.json",
+                Self::Upstream => "Claude Code oauth",
+            }
+        }
+
+        fn is_available(self, upstream_allowed: bool) -> bool {
+            match self {
+                Self::Native => true,
+                Self::Upstream => upstream_allowed,
+            }
+        }
+
+        fn write(self, native: &Path, upstream: &Path) {
+            std::fs::create_dir_all(native).expect("native config dir");
+            std::fs::create_dir_all(upstream).expect("upstream config dir");
+            std::fs::write(native.join("config.json"), "{}").expect("synthetic config");
+            match self {
+                Self::Native => std::fs::write(
+                    native.join("oauth.json"),
+                    format!(
+                        r#"{{"access_token":"{}","scopes":["user:inference"]}}"#,
+                        self.token()
+                    ),
+                )
+                .expect("synthetic native OAuth"),
+                Self::Upstream => std::fs::write(
+                    upstream.join(".credentials.json"),
+                    format!(
+                        r#"{{"claudeAiOauth":{{"accessToken":"{}","scopes":["user:inference"]}}}}"#,
+                        self.token()
+                    ),
+                )
+                .expect("synthetic upstream OAuth"),
+            }
+        }
+    }
+
+    fn synthetic_paths(
+        root: &Path,
+        native: &Path,
+        upstream: &Path,
+    ) -> crate::config::SettingsPaths {
+        crate::config::SettingsPaths::from_parts(
+            native,
+            upstream,
+            root.join("cwd"),
+            root.join("managed"),
+        )
+    }
+
+    #[test]
+    fn stored_oauth_base_url_policy_cases() {
+        for (base_url, expected) in [
+            ("https://api.anthropic.com", true),
+            ("https://api.anthropic.com/v1", true),
+            ("https://api.anthropic.com/v1/", true),
+            ("https://api.anthropic.com:443/v1", true),
+            ("http://api.anthropic.com", false),
+            ("https://api.anthropic.com:444", false),
+            ("https://api.anthropic.com.evil.test", false),
+            ("https://user@api.anthropic.com", false),
+            ("https://api.anthropic.com?next=proxy.test", false),
+            ("https://api.anthropic.com#proxy.test", false),
+            ("https://api.anthropic.com/proxy", false),
+            ("https://proxy.example.test", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                crate::config::upstream_oauth_base_url_is_allowed(base_url),
+                expected,
+                "base URL {base_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_oauth_matrix_matches_status_preflight_and_request() {
+        let environment = IsolatedEnvironment::new();
+        let base_cases = [
+            ("default", None, None, true),
+            (
+                "first-party",
+                None,
+                Some("https://api.anthropic.com/v1"),
+                true,
+            ),
+            ("custom", None, Some("https://proxy.example.test"), false),
+            ("empty", None, Some(""), false),
+            (
+                "codeness-custom-precedence",
+                Some("https://proxy.example.test"),
+                Some("https://api.anthropic.com"),
+                false,
+            ),
+            (
+                "codeness-first-party-precedence",
+                Some("https://api.anthropic.com"),
+                Some("https://proxy.example.test"),
+                true,
+            ),
+        ];
+        let environment_cases = [
+            None,
+            Some(("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-claude-env-oauth")),
+            Some(("ANTHROPIC_AUTH_TOKEN", "synthetic-anthropic-env-oauth")),
+        ];
+
+        for (base_label, codeness_base_url, anthropic_base_url, upstream_allowed) in base_cases {
+            for stored in [StoredLocation::Native, StoredLocation::Upstream] {
+                for environment_oauth in environment_cases {
+                    let root = tempfile::tempdir().expect("synthetic test root");
+                    let native = root.path().join("codeness");
+                    let upstream = root.path().join("claude");
+                    stored.write(&native, &upstream);
+                    let paths = synthetic_paths(root.path(), &native, &upstream);
+                    let case = format!(
+                        "base={base_label}, stored={stored:?}, environment={environment_oauth:?}"
+                    );
+
+                    for name in [
+                        "CODENESS_BASE_URL",
+                        "ANTHROPIC_BASE_URL",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                        "ANTHROPIC_AUTH_TOKEN",
+                    ] {
+                        environment.remove(name);
+                    }
+                    if let Some(base_url) = codeness_base_url {
+                        environment.set("CODENESS_BASE_URL", base_url);
+                    }
+                    if let Some(base_url) = anthropic_base_url {
+                        environment.set("ANTHROPIC_BASE_URL", base_url);
+                    }
+                    if let Some((name, token)) = environment_oauth {
+                        environment.set(name, token);
+                    }
+                    environment.set_path("CODENESS_CONFIG_DIR", &native);
+                    environment.set_path("CLAUDE_CONFIG_DIR", &upstream);
+                    environment.set_path("USERPROFILE", root.path());
+                    environment.set_path("HOME", root.path());
+
+                    let effective_base_url = codeness_base_url
+                        .or(anthropic_base_url)
+                        .unwrap_or(crate::config::DEFAULT_ANTHROPIC_BASE_URL);
+                    let stored_available = stored.is_available(upstream_allowed);
+                    assert_eq!(
+                        crate::config::environment_stored_oauth_base_url_is_allowed(),
+                        upstream_allowed,
+                        "{case}"
+                    );
+                    let request_credential = crate::config::anthropic_oauth_credential(
+                        effective_base_url,
+                        || Some(native.clone()),
+                    );
+                    let status = inspect().expect(&case);
+                    let token_source = auth_token_source(false, &paths, &native);
+                    let turn_has_credential =
+                        turn_has_credential(false, false, &paths, &native, false);
+                    let expected = environment_oauth
+                        .map(|(_, token)| token.to_owned())
+                        .or_else(|| stored_available.then(|| stored.token().to_owned()));
+                    let expected_oauth_source = environment_oauth
+                        .map(|(name, _)| name)
+                        .or_else(|| stored_available.then(|| stored.source()));
+                    let expected_source = environment_oauth.map_or(
+                        if stored_available { "claude.ai" } else { "none" },
+                        |(name, _)| name,
+                    );
+                    let expected_method = if environment_oauth.is_some() {
+                        "oauth_token"
+                    } else if stored_available {
+                        "stored_credentials"
+                    } else {
+                        "none"
+                    };
+
+                    assert_eq!(request_credential, expected, "{case}");
+                    assert_eq!(token_source, expected_source, "{case}");
+                    assert_eq!(turn_has_credential, expected.is_some(), "{case}");
+                    assert_eq!(status.logged_in, expected.is_some(), "{case}");
+                    assert_eq!(status.auth_method, expected_method, "{case}");
+                    assert_eq!(status.api_key_source, None, "{case}");
+                    assert_eq!(status.persistent_credentials, stored_available, "{case}");
+                    assert_eq!(status.oauth_supported, expected.is_some(), "{case}");
+                    assert_eq!(
+                        status.oauth_token_source.as_deref(),
+                        expected_oauth_source,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        usable_oauth_record(&native)
+                            .map(|(record, _)| record.access_token)
+                            .as_deref(),
+                        Some(stored.token()),
+                        "general-purpose reader must remain ungated: {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_store_wins_when_upstream_store_is_also_present() {
+        let environment = IsolatedEnvironment::new();
+        let root = tempfile::tempdir().expect("synthetic test root");
+        let native = root.path().join("codeness");
+        let upstream = root.path().join("claude");
+        StoredLocation::Native.write(&native, &upstream);
+        StoredLocation::Upstream.write(&native, &upstream);
+        let paths = synthetic_paths(root.path(), &native, &upstream);
+        environment.set("CODENESS_BASE_URL", "https://proxy.example.test");
+        environment.set_path("CODENESS_CONFIG_DIR", &native);
+        environment.set_path("CLAUDE_CONFIG_DIR", &upstream);
+        environment.set_path("USERPROFILE", root.path());
+        environment.set_path("HOME", root.path());
+
+        let credential = crate::config::anthropic_oauth_credential(
+            "https://proxy.example.test",
+            || Some(native.clone()),
+        );
+        let status = inspect().expect("native and upstream stores");
+        let (record, source) = request_usable_oauth_record(&native).expect("native record");
+
+        assert_eq!(credential.as_deref(), Some(StoredLocation::Native.token()));
+        assert_eq!(record.access_token, StoredLocation::Native.token());
+        assert_eq!(source, "Rust oauth.json");
+        assert_eq!(status.oauth_token_source.as_deref(), Some("Rust oauth.json"));
+        assert_eq!(status.auth_method, "stored_credentials");
+        assert!(status.logged_in);
+        assert!(status.oauth_supported);
+        assert!(status.persistent_credentials);
+        assert_eq!(auth_token_source(false, &paths, &native), "claude.ai");
+        assert!(turn_has_credential(false, false, &paths, &native, false));
+    }
+
+    #[test]
+    fn environment_oauth_does_not_resolve_config_home() {
+        let environment = IsolatedEnvironment::new();
+        for (name, token) in [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-claude-env-oauth"),
+            ("ANTHROPIC_AUTH_TOKEN", "synthetic-anthropic-env-oauth"),
+        ] {
+            environment.set(name, token);
+            let credential = crate::config::anthropic_oauth_credential("", || {
+                panic!("environment OAuth must not resolve a config home")
+            });
+            assert_eq!(credential.as_deref(), Some(token), "environment {name}");
+            environment.remove(name);
+        }
+    }
+}
+
 /// An access token inherited from Claude Code's config home, if any.
 ///
 /// `SettingsResolver` uses this after its own `oauth.json` read so the request
-/// credential matches what [`turn_has_credential`] already accepted.
+/// credential matches what [`turn_has_credential`] already accepted. Its caller
+/// applies the base-URL predicate to this upstream fallback; native OAuth is
+/// resolved separately without that predicate.
 pub(crate) fn upstream_oauth_token(config_dir: &Path) -> Option<String> {
     upstream_oauth_record(config_dir, usable_for_inference)
         .map(|located| located.record.access_token)
@@ -3769,9 +4145,11 @@ fn auth_token_source(
     // `shouldUseClaudeAIAuth(scopes)` plus an access token; the
     // `isAnthropicAuthEnabled` gates belong to `isClaudeAISubscriber` and are
     // applied by [`stored_claude_ai_subscriber`] instead. The record may live
-    // in this CLI's `oauth.json` or in an existing Claude Code sign-in.
+    // in this CLI's `oauth.json` or in an existing Claude Code sign-in. Native
+    // OAuth is not URL-gated; only the upstream sign-in is withheld from a
+    // custom or empty base URL.
     if stored_claude_ai_token(
-        usable_oauth_record(config_dir)
+        request_usable_oauth_record(config_dir)
             .map(|(record, _)| record)
             .as_ref(),
     ) {
@@ -3793,7 +4171,7 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 /// extension: the two credential names this port documents for its own users
 /// — `CODENESS_API_KEY` and `ANTHROPIC_API_KEY` — count as authentication.
 /// The legacy audit refused them because the fork it was compared against read
-/// only `CODENESS_API_KEY`; for a standalone CodeNess install, a user who exported
+/// only the product-specific API key; for a standalone CodeNess install, a user who exported
 /// one of those keys must not be told "Not logged in" after the TUI painted
 /// "Ready".
 ///
@@ -4419,61 +4797,89 @@ fn is_valid_api_key(api_key: &str) -> bool {
         })
 }
 
-/// Legacy `saveApiKey`'s config-store arm (`src/utils/auth.ts:1098-1164`):
-/// validate the key, write `primaryApiKey` into the global config, and append
-/// its `normalizeApiKeyForConfig` suffix to
-/// `customApiKeyResponses.approved`. Legacy also tries the macOS keychain
-/// first; that arm is not ported, and its own failure path is exactly this
-/// config write. Any error here fails the caller's login.
+/// Save the managed Console key as a current-user DPAPI envelope. Only its
+/// approved fingerprint remains plaintext in the ordinary configuration.
 fn store_primary_api_key(api_key: &str, paths: &crate::config::SettingsPaths) -> Result<()> {
     if !is_valid_api_key(api_key) {
         bail!(
             "Invalid API key format. API key must contain only alphanumeric characters, dashes, and underscores."
         );
     }
+    let protected = credential_document::encode_managed_key(api_key)?;
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
-    let backup_dir = paths.codeness_home.join("backups");
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0);
-    let loaded = crate::config::load_global_config(&file, &defaults, &backup_dir, now_ms);
-    for message in &loaded.messages {
-        eprintln!("{message}");
+    let backup_dir = paths.backup_dir();
+    crate::config::update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        let object = config
+            .as_object_mut()
+            .context("global config is not a JSON object")?;
+        object.insert("primaryApiKey".to_owned(), protected);
+        let normalized = normalize_api_key_for_config(api_key);
+        let responses = object
+            .entry("customApiKeyResponses")
+            .or_insert_with(|| serde_json::json!({ "approved": [], "rejected": [] }));
+        let responses = responses
+            .as_object_mut()
+            .context("customApiKeyResponses is not a JSON object")?;
+        let approved = responses
+            .entry("approved")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let approved = approved
+            .as_array_mut()
+            .context("customApiKeyResponses.approved is not a JSON array")?;
+        if api_key.len() > 20
+            && !approved
+                .iter()
+                .any(|value| value.as_str() == Some(normalized.as_str()))
+        {
+            approved.push(serde_json::Value::String(normalized));
+        }
+        responses
+            .entry("rejected")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        credential_document::remove_raw_key_approvals(config, api_key);
+        Ok(())
+    })
+    .with_context(|| format!("could not persist the API key to {}", file.display()))?;
+    warn_unsanitized_managed_key_backups(paths);
+    Ok(())
+}
+
+fn migrate_plaintext_managed_key(
+    api_key: &str,
+    paths: &crate::config::SettingsPaths,
+) -> Result<()> {
+    let file = paths.legacy_global_config_file();
+    let defaults = crate::config::default_global_config();
+    let backup_dir = paths.backup_dir();
+    crate::config::update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        // Do not overwrite a concurrent login or logout with the old snapshot.
+        if config
+            .get("primaryApiKey")
+            .and_then(serde_json::Value::as_str)
+            == Some(api_key)
+        {
+            *config = credential_document::protect_global_config(config)?;
+        }
+        Ok(())
+    })?;
+    warn_unsanitized_managed_key_backups(paths);
+    Ok(())
+}
+
+fn clear_managed_api_key(paths: &crate::config::SettingsPaths) -> Result<bool> {
+    let file = paths.legacy_global_config_file();
+    if !file.is_file() {
+        return Ok(false);
     }
-    let mut config = loaded.config;
-    let object = config
-        .as_object_mut()
-        .context("global config is not a JSON object")?;
-    object.insert(
-        "primaryApiKey".to_owned(),
-        serde_json::Value::String(api_key.to_owned()),
-    );
-    let normalized = normalize_api_key_for_config(api_key);
-    let responses = object
-        .entry("customApiKeyResponses")
-        .or_insert_with(|| serde_json::json!({ "approved": [], "rejected": [] }));
-    let responses = responses
-        .as_object_mut()
-        .context("customApiKeyResponses is not a JSON object")?;
-    let approved = responses
-        .entry("approved")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let approved = approved
-        .as_array_mut()
-        .context("customApiKeyResponses.approved is not a JSON array")?;
-    if !approved
-        .iter()
-        .any(|value| value.as_str() == Some(normalized.as_str()))
-    {
-        approved.push(serde_json::Value::String(normalized));
-    }
-    responses
-        .entry("rejected")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    crate::config::save_global_config_with_backup_dir(&file, &config, &defaults, Some(&backup_dir))
-        .with_context(|| format!("could not persist the API key to {}", file.display()))
+    let defaults = crate::config::default_global_config();
+    let backup_dir = paths.backup_dir();
+    let removed =
+        crate::config::update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+            credential_document::remove_managed_key(config)
+        })?;
+    warn_unsanitized_managed_key_backups(paths);
+    Ok(removed)
 }
 
 /// Legacy `fileSuffixForOauthConfig` (`src/constants/oauth.ts:18-31`) with
@@ -5447,10 +5853,10 @@ pub struct AnthropicApiKey {
 ///    credential stores.
 /// 2. `preferThirdPartyAuthentication` (`:262-267`; `bootstrap/state.ts:1234-
 ///    1237` = non-interactive && not `claude-vscode`, passed in by the caller):
-///    env/custom-store key wins outright. The env half reads the canonical
-///    `CODENESS_API_KEY` once, with the same homespace suppression as transport.
+///    env/custom-store key wins outright. The env half reads
+///    `CODENESS_API_KEY`, matching the transport's product-specific key.
 /// 3. CI-or-test (`:269-301`): with no `CODENESS_API_KEY` and no OAuth env token
-///    legacy **throws** `CODENESS_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is
+///    authentication **throws** `CODENESS_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is
 ///    required`; this port returns that `Err` verbatim. An env key resolves to
 ///    `CODENESS_API_KEY`; an OAuth-token-only session resolves to `none` (this
 ///    function returns API keys only).
@@ -5546,8 +5952,7 @@ pub fn anthropic_api_key_with_source(
     } else {
         js_truthy_env("CODENESS_API_KEY")
     };
-    // One canonical environment source, still subject to homespace suppression,
-    // precedes the custom store. Bare/CI/helper and approval gates remain intact.
+    // An explicitly set CodeNess key outranks a stored custom-endpoint key.
     let effective = api_key_env
         .clone()
         .or_else(|| custom_api_key_from_store(&paths.legacy_home));
@@ -5619,14 +6024,14 @@ pub fn anthropic_api_key_with_source(
         });
     }
 
-    // 6. /login managed key (auth.ts:343-346 → auth.ts:1084-1089).
-    if let Some(key) = global_config
-        .get("primaryApiKey")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
+    // 6. /login managed key. Old plaintext values are migrated on use; a
+    // malformed/undecryptable envelope is an explicit error, never a fallback.
+    if let Some(key) = credential_document::decode_managed_key(global_config.get("primaryApiKey"))? {
+        if global_config.get("primaryApiKey").is_some_and(serde_json::Value::is_string) {
+            migrate_plaintext_managed_key(&key, paths)?;
+        }
         return Ok(AnthropicApiKey {
-            key: Some(key.to_owned()),
+            key: Some(key),
             source: "/login managed key",
         });
     }

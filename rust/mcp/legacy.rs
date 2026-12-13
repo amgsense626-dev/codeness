@@ -19841,10 +19841,9 @@ fn record_value(invocation: &mut McpInvocation, flag: &McpFlagSpec, value: Strin
 /// per-project entries (local scope) — legacy's `getGlobalClaudeFile()`
 /// (`src/utils/env.ts:18-33`).
 ///
-/// DIVERGENCE, so nobody "fixes" it by accident: legacy's file is
-/// `~/.codeness/.claude.json`, this CLI's is `~/.codeness/config.json`, because the
-/// Rust CLI deliberately never reads the legacy home (CLAUDE.md: "the Rust CLI
-/// uses `~/.codeness` and never reads old credentials automatically"). The
+/// DIVERGENCE, so nobody "fixes" it by accident: the legacy-shaped file is
+/// `~/.codeness/.claude.json`, this CLI's is `~/.codeness/config.json`. The
+/// shared default directory does not enable automatic old credential import. The
 /// NAME of the file is therefore legacy-shaped and the DIRECTORY is this
 /// port's own. What parity is about here is the SHAPE written into it — the
 /// `projects[<key>].mcpServers` / top-level `mcpServers` split, which is tested.

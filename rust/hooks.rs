@@ -852,7 +852,7 @@ fn parse_session_end_timeout_ms(raw: Option<&std::ffi::OsStr>) -> Duration {
  
 
 /// `getClaudeConfigHomeDir()` for this CLI: `$CODENESS_CONFIG_DIR` or
-/// `~/.codeness`. The Rust CLI never writes into the legacy `~/.codeness` tree.
+/// `~/.codeness`. No former-brand configuration tree is used.
 pub fn codeness_config_home() -> Option<PathBuf> {
     std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
@@ -7374,6 +7374,229 @@ pub fn skill_improvement_enabled(
     growthbook_copper_panda: bool,
 ) -> bool {
     feature_skill_improvement && growthbook_copper_panda
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    const SYNTHETIC_HEADER: &str = "synthetic-hook-header-not-a-credential";
+    const SYNTHETIC_BODY: &str = "synthetic-hook-body-marker";
+
+    struct LocalHttpServer {
+        address: SocketAddr,
+        requests: Arc<Mutex<Vec<Vec<u8>>>>,
+        stopping: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl LocalHttpServer {
+        fn spawn(response: String) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local HTTP server");
+            listener
+                .set_nonblocking(true)
+                .expect("make local HTTP listener nonblocking");
+            let address = listener.local_addr().expect("local HTTP server address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let worker_requests = Arc::clone(&requests);
+            let worker_stopping = Arc::clone(&stopping);
+            let worker = thread::spawn(move || {
+                while !worker_stopping.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .expect("set local HTTP read timeout");
+                            let request = read_request(&stream);
+                            worker_requests
+                                .lock()
+                                .expect("record local HTTP request")
+                                .push(request);
+                            stream
+                                .write_all(response.as_bytes())
+                                .expect("write local HTTP response");
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("local HTTP accept failed: {error}"),
+                    }
+                }
+            });
+            Self {
+                address,
+                requests,
+                stopping,
+                worker: Some(worker),
+            }
+        }
+
+        fn redirect(location: &str) -> Self {
+            Self::spawn(format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+        }
+
+        fn ok() -> Self {
+            Self::spawn(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    .to_owned(),
+            )
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/hook", self.address)
+        }
+
+        fn requests(&self) -> Vec<Vec<u8>> {
+            self.requests.lock().expect("read local HTTP requests").clone()
+        }
+    }
+
+    impl Drop for LocalHttpServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            if let Some(worker) = self.worker.take() {
+                worker.join().expect("join local HTTP server");
+            }
+        }
+    }
+
+    fn read_request(mut stream: &TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_len = None;
+        loop {
+            let read = stream.read(&mut chunk).expect("read local HTTP request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            assert!(request.len() <= 64 * 1024, "local HTTP request grew unexpectedly");
+            if expected_len.is_none()
+                && let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+            {
+                let body_start = header_end + 4;
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("request content length"))
+                    })
+                    .unwrap_or(0);
+                expected_len = Some(body_start + content_length);
+            }
+            if expected_len.is_some_and(|expected| request.len() >= expected) {
+                break;
+            }
+        }
+        request
+    }
+
+    fn execute_synthetic_hook(url: &str) -> Result<HookRunResult> {
+        let command = HookCommand::http(
+            url,
+            [
+                (
+                    "Authorization".to_owned(),
+                    format!("Bearer {SYNTHETIC_HEADER}"),
+                ),
+                ("X-Hook-Synthetic".to_owned(), SYNTHETIC_HEADER.to_owned()),
+            ],
+        )
+        .timeout(Duration::from_secs(2));
+        let cancelled = AtomicBool::new(false);
+        let context = HookContext {
+            cancelled: &cancelled,
+            timeout: Duration::from_secs(2),
+        };
+        ProcessHooks::new().execute_http(
+            &command,
+            HookEvent::PreToolUse,
+            &json!({"tool_input": {"synthetic": SYNTHETIC_BODY}}),
+            &context,
+        )
+    }
+
+    fn assert_synthetic_request(request: &[u8]) {
+        let request = String::from_utf8_lossy(request);
+        assert!(request.starts_with("POST /hook HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(SYNTHETIC_HEADER), "{request}");
+        assert!(request.contains(SYNTHETIC_BODY), "{request}");
+    }
+
+    #[test]
+    fn http_hook_redirect_matrix_stops_before_forwarding_sensitive_data() {
+        let loopback_target = LocalHttpServer::ok();
+        let destinations = [
+            "http://169.254.169.254:9/latest/meta-data".to_owned(),
+            "http://10.255.255.1:9/private".to_owned(),
+            "http://172.16.0.1:9/private".to_owned(),
+            "http://192.168.255.1:9/private".to_owned(),
+            loopback_target.url(),
+        ];
+        for destination in destinations {
+            let origin = LocalHttpServer::redirect(&destination);
+            let result = execute_synthetic_hook(&origin.url()).expect("redirect is a hook result");
+            assert_eq!(result.outcome, HookRunOutcome::NonBlockingError, "{destination}");
+            assert!(
+                result
+                    .system_messages
+                    .iter()
+                    .any(|message| message.contains("HTTP 307")),
+                "{destination}: {:?}",
+                result.system_messages
+            );
+            let origin_requests = origin.requests();
+            assert_eq!(origin_requests.len(), 1, "{destination}");
+            assert_synthetic_request(&origin_requests[0]);
+            assert!(
+                loopback_target.requests().is_empty(),
+                "redirect target received sensitive data: {destination}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_hook_private_literals_are_rejected_before_connect() {
+        for host in [
+            "169.254.169.254",
+            "10.255.255.1",
+            "172.16.0.1",
+            "192.168.255.1",
+        ] {
+            assert!(is_blocked_address(host), "{host}");
+            let result = execute_synthetic_hook(&format!("http://{host}:9/hook"))
+                .expect("private address is a hook result");
+            assert_eq!(result.outcome, HookRunOutcome::NonBlockingError, "{host}");
+            assert!(
+                result
+                    .system_messages
+                    .iter()
+                    .any(|message| message.contains("HTTP hook blocked")),
+                "{host}: {:?}",
+                result.system_messages
+            );
+        }
+        for host in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert!(!is_blocked_address(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn http_hook_direct_loopback_post_still_delivers_headers_and_body() {
+        let target = LocalHttpServer::ok();
+        let result = execute_synthetic_hook(&target.url()).expect("loopback hook succeeds");
+        assert_eq!(result.outcome, HookRunOutcome::Success);
+        let requests = target.requests();
+        assert_eq!(requests.len(), 1);
+        assert_synthetic_request(&requests[0]);
+    }
 }
 
 

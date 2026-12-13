@@ -4778,15 +4778,8 @@ fn estimate_subagent_request_tokens(
     messages: &[RichMessage],
     tools: &[ToolDefinition],
 ) -> Result<i64> {
-    let mut countable = crate::instruction_context::request_history(messages)?;
-    for message in &mut countable {
-        if message.role == "system" {
-            // The shared history estimator deliberately omits system-role
-            // messages. Re-label only this temporary counting copy.
-            message.role = "user".into();
-        }
-    }
-    let history = crate::compact::estimate_rich_messages_tokens(&countable);
+    let countable = crate::instruction_context::request_history(messages)?;
+    let history = crate::compact::estimate_request_messages_tokens(&countable);
     if tools.is_empty() {
         return Ok(history);
     }

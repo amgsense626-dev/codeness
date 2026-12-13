@@ -40,7 +40,7 @@ const SESSION_MIRROR_VERSION: u32 = 1;
  
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
-/// and falls back to `~/.codeness`.
+/// and falls back to `~/.codeness` in this build.
 pub const LEGACY_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 /// Legacy config home used when `CLAUDE_CONFIG_DIR` is unset.
 pub const LEGACY_HOME_DIR_NAME: &str = ".codeness";
@@ -238,7 +238,7 @@ pub fn resolve_session_path(root: &Path, id: &str) -> Result<PathBuf> {
     }
 }
 
-/// Legacy config home: `CLAUDE_CONFIG_DIR` or `~/.codeness`.
+/// Config home: `CLAUDE_CONFIG_DIR` or `~/.codeness`.
 ///
 /// Port of `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-14`):
 /// `(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.codeness')).normalize('NFC')`.
@@ -2705,19 +2705,9 @@ pub fn memory_detection_env_for_session(
     merged_settings: &Value,
 ) -> crate::memory_file_detection::MemoryDetectionEnv {
     let enabled = crate::prompt_memory::is_auto_memory_enabled(environment, merged_settings);
-    // `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-15`) — `CLAUDE_CONFIG_DIR`
-    // or `~/.codeness`. `legacy_config_home` is this tree's port of exactly that, and
-    // `MemoryDetectionEnv::config_dir` documents the same source.
-    //
-    // DISCLOSED, for the wire owner: this is legacy-faithful but it is NOT the
-    // tree the Rust binary writes. `~/.codeness/session-memory/` is never created by
-    // codeness, so in a Rust-native session the `detectSessionFileType`
-    // `/session-memory/` arm matches nothing and the count comes entirely from the
-    // `auto_mem_path` arm below. Whether a Rust-native session's own memory files
-    // should ALSO count as "session memory" is a product decision — widening
-    // `config_dir` to `~/.codeness` would emit a count legacy cannot produce for the
-    // same work — so it is left as legacy's spelling and flagged in
-    // `.lane/next-site.md` rather than decided here.
+    // Resolve the configured global home, defaulting to `~/.codeness`.
+    // `MemoryDetectionEnv::config_dir` uses the same root for session-memory
+    // classification; no former-brand directory is consulted.
     let config_dir = legacy_config_home()
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_else(|_| paths.legacy_home.to_string_lossy().into_owned());
@@ -4793,7 +4783,7 @@ impl SessionLocator {
         Ok(session)
     }
 
-    /// Load only Rust-native JSON. Legacy ~/.codeness state is never probed here.
+    /// Load only Rust-native JSON. Former-brand state is never probed here.
     pub fn load(&self, id: &str) -> Result<Session> {
         self.current.load(id)
     }
@@ -4897,7 +4887,7 @@ impl SessionLocator {
     /// (`main.rs:275-283`). That is a superset of the legacy reachable set
     /// (other repositories' sessions contribute too, which legacy would not
     /// see), so no worktree-path search is required here. The one class legacy
-    /// sees that this does not is a not-yet-imported `~/.codeness` transcript
+    /// sees that this does not is a not-yet-imported source transcript
     /// under a worktree's project directory; Rust only reads the legacy store
     /// on explicit import (`SessionLocator::load` never probes it).
     pub fn fork_for_branch(
@@ -5014,7 +5004,7 @@ impl SessionLocator {
 /// Legacy config home the visible transcript mirrors into.
 ///
 /// At runtime this is [`legacy_config_home`] — `CLAUDE_CONFIG_DIR` when set,
-/// otherwise `~/.codeness` — which is the same resolution legacy's
+/// otherwise `~/.codeness` — which is the resolution this build's
 /// `getProjectsDir()` uses (`src/utils/envUtils.ts:7-14`). Under `cfg(test)` the
 /// mirror is off unless `CODENESS_MIRROR_LEGACY_SESSION=1`: a unit test that
 /// saves a session must not write into the developer's real `~/.codeness`.
@@ -6613,8 +6603,8 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// on `remove_file`, so it refuses rather than destroying the legacy lock.
 /// Legacy sees `EEXIST` on `mkdir` and treats the lock as held. Neither side
 /// can corrupt the other; both simply wait for the other's home to empty. It is
-/// latent because the homes are disjoint by design: the legacy fork uses
-/// `~/.codeness` and the Rust CLI uses `~/.codeness` and never reads the old
+/// latent when the configured homes are disjoint: the Rust CLI uses
+/// `~/.codeness` by default and never reads former-brand
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.

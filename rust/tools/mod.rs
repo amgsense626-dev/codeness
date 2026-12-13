@@ -135,6 +135,7 @@ pub(crate) mod tool_search;
 mod web_fetch;
 mod web_search;
 mod workspace;
+mod worktree_safety;
 mod worktree_session;
 
 // These re-exports are the cross-domain handoff surface for the integration
@@ -2532,6 +2533,63 @@ pub fn definitions_for_session(swarms_enabled: bool, interactive: bool) -> Vec<T
     )
 }
 
+/// Remove the model-invoked Skill tool when slash commands are disabled.
+/// Apply this to the completed tool pool so later MCP/LSP additions cannot
+/// reintroduce a `Skill` schema into the request.
+pub fn remove_skill_tool_when_slash_commands_disabled(
+    definitions: &mut Vec<ToolDefinition>,
+    disabled: bool,
+) {
+    if disabled {
+        definitions.retain(|definition| definition.name != SKILL_TOOL_NAME);
+    }
+}
+
+#[cfg(test)]
+mod disable_slash_command_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_session_does_not_send_the_skill_schema() {
+        let mut enabled = definitions_for_session(false, false);
+        assert!(
+            enabled
+                .iter()
+                .any(|definition| definition.name == SKILL_TOOL_NAME)
+        );
+        remove_skill_tool_when_slash_commands_disabled(&mut enabled, false);
+        assert!(
+            enabled
+                .iter()
+                .any(|definition| definition.name == SKILL_TOOL_NAME)
+        );
+
+        remove_skill_tool_when_slash_commands_disabled(&mut enabled, true);
+        assert!(
+            !enabled
+                .iter()
+                .any(|definition| definition.name == SKILL_TOOL_NAME)
+        );
+        assert!(enabled.iter().any(|definition| definition.name == "Bash"));
+
+        // Exercise the actual request projection too: a disabled session's
+        // request must not carry Skill's input schema.
+        let request = crate::tool_discovery::request_tools(
+            &enabled,
+            &std::collections::HashSet::new(),
+            &[],
+            &std::collections::HashSet::new(),
+            false,
+            &crate::permissions::Permissions::default(),
+        );
+        assert!(
+            !request
+                .iter()
+                .any(|definition| definition.name == SKILL_TOOL_NAME)
+        );
+    }
+}
+
 /// [`definitions_for_session`] with the todo-v2 env input pinned, so the
 /// advertised set is a function of arguments alone. The tool-search verdict
 /// still comes from the live process — the fully-pinned form is
@@ -3166,9 +3224,9 @@ pub struct LocalTools {
     last_skill: Option<SkillInvocation>,
     /// `<home>` for the file-backed session state: the task list (`tasks/`),
     /// teams (`teams/`) and `Config`. `None` resolves it on first use from
-    /// `CODENESS_CONFIG_DIR` or `~/.codeness`. Legacy uses
-    /// `CLAUDE_CONFIG_DIR`/`~/.codeness`; CodeNess never reads that state
-    /// implicitly, so an old task list is not picked up by accident.
+    /// `CODENESS_CONFIG_DIR` or `~/.codeness`. This state uses the writable
+    /// home, not the separate `CLAUDE_CONFIG_DIR` override; old task lists
+    /// are not imported implicitly.
     config_home: Option<PathBuf>,
     /// Session id, which is the task-list id a standalone session falls back to.
     session_id: Option<String>,
@@ -3608,7 +3666,7 @@ impl LocalTools {
     ///
     /// A caller-bound directory always wins. Otherwise this resolves legacy
     /// `getProjectDir(getOriginalCwd())/getSessionId()/tool-results` from the
-    /// legacy config home (`CLAUDE_CONFIG_DIR` or `~/.codeness`), the canonicalized
+    /// legacy-shaped config home (`CLAUDE_CONFIG_DIR` or `~/.codeness`), the canonicalized
     /// workspace root (the port's `getOriginalCwd()`) and the bound session id,
     /// falling back to the lazily minted process id — the same inputs the MCP
     /// large-output installer resolves in `main.rs`.
@@ -4457,13 +4515,16 @@ impl LocalTools {
             }
             TEAM_CREATE_TOOL_NAME => {
                 let store = self.team_store()?;
-                let mut tasks = self.task_store()?;
                 let cwd = self.workspace.root().to_path_buf();
                 let session_id = self.session_id_label();
                 let mut shared = self
                     .team_context
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut tasks = TaskStore::new(
+                    store.home(),
+                    shared.resolve_task_list_id(&self.team_identity, &session_id),
+                );
                 let mut context = shared.clone();
                 let message = team::create(
                     &store,
@@ -4865,9 +4926,9 @@ impl LocalTools {
 /// The home for CodeNess's own file-backed session state:
 /// `CODENESS_CONFIG_DIR`, else `~/.codeness`.
 ///
-/// Deliberately *not* the legacy `CLAUDE_CONFIG_DIR`/`~/.codeness`: the Rust CLI
-/// keeps its task lists, teams and `Config` keys separate from the TypeScript
-/// fork's, so an old `~/.codeness/tasks` is never picked up implicitly.
+/// This writable state does not use the `CLAUDE_CONFIG_DIR` override or import
+/// old task lists implicitly. A shared default spelling does not change the
+/// explicit writable-home selection policy.
 fn default_config_home() -> Result<PathBuf> {
     match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),

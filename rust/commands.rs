@@ -29,8 +29,9 @@ pub struct CommandSpec {
 ///
 /// Every entry stays registered here — including the commands legacy removes
 /// while it builds its own list — because Rust resolves a typed `/name` through
-/// [`find_command`] and a registered command keeps its implemented behaviour
-/// instead of failing as an unknown command. Legacy gates a different surface:
+/// [`find_command`], preserving implemented behavior and reporting explicitly
+/// unavailable handlers instead of falling through as unknown commands. Legacy
+/// gates a different surface:
 /// `INTERNAL_ONLY_COMMANDS` is appended only when `USER_TYPE === 'ant'`
 /// (`src/commands.ts:351-353`) and the build-time `feature()` flags are resolved
 /// at module load, so a false flag spreads the entry away (`:70-84`, `:108`,
@@ -211,6 +212,14 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "context",
+        aliases: &[],
+        kind: CommandType::Local,
+    },
+    // Regular compatibility command advertised by the headless surface. Its
+    // implementation is not ported yet; command_registry marks it unavailable
+    // rather than routing it through bundled-skill handling.
+    CommandSpec {
+        name: "context-search",
         aliases: &[],
         kind: CommandType::Local,
     },
@@ -3397,49 +3406,24 @@ pub fn update_enabled_plugins_in(
     update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Result<()> {
     let config_path = config_home.join("config.json");
-    let mut value = match std::fs::read_to_string(&config_path) {
-        Ok(contents) => serde_json::from_str::<serde_json::Value>(&contents)
-            .with_context(|| format!("invalid configuration JSON at {}", config_path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", config_path.display()));
-        }
-    };
-    let object = value
-        .as_object_mut()
-        .context("plugin configuration must be a JSON object")?;
-    let mut enabled = object
-        .remove("enabledPlugins")
-        .or_else(|| object.remove("enabled_plugins"))
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    update(&mut enabled);
-    object.insert("enabledPlugins".into(), serde_json::Value::Object(enabled));
-    write_json_atomic(&config_path, &value)
-}
-
-fn write_json_atomic(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("JSON file has no parent directory: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(value, 2)?.into_bytes(),
+    crate::config::update_global_config(
+        &config_path,
+        &crate::config::default_global_config(),
+        Some(&config_home.join("backups")),
+        |value| {
+            let object = value
+                .as_object_mut()
+                .context("plugin configuration must be a JSON object")?;
+            let mut enabled = object
+                .remove("enabledPlugins")
+                .or_else(|| object.remove("enabled_plugins"))
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            update(&mut enabled);
+            object.insert("enabledPlugins".into(), serde_json::Value::Object(enabled));
+            Ok(())
+        },
     )
-    .with_context(|| format!("failed to write {}", temporary.display()))?;
-    let rename_result = std::fs::rename(&temporary, path).or_else(|error| {
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&temporary, path)
-        } else {
-            Err(error)
-        }
-    });
-    rename_result.with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -8051,13 +8035,11 @@ fn server_connect(args: &GenericArgs) -> Result<()> {
     Ok(())
 }
 
-const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
-
 fn read_oauth_credential_record(config_home: &Path) -> Result<serde_json::Value> {
     let path = config_home.join("oauth.json");
     let contents = crate::auth::read_private_credential_file(
         &path,
-        MAX_STORED_OAUTH_BYTES,
+        crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
         "run `codeness auth login` to replace the file",
     )?;
@@ -10188,23 +10170,24 @@ fn doctor_wrap_text(text: &str, width: usize) -> Vec<String> {
 fn doctor_persist_startup_config() -> Result<()> {
     let paths = crate::config::SettingsPaths::resolve()?;
     let file = paths.legacy_global_config_file();
-    let backup = paths.legacy_home.join("backups");
+    let backup = paths.backup_dir();
     let defaults = crate::config::default_global_config();
-    let mut config = crate::config::load_global_config(&file, &defaults, &backup, 0).config;
-    crate::config::get_or_create_user_id(&mut config, &[]);
-    let now = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    crate::config::record_first_start_time(&mut config, &now);
-    let startups = config
-        .get("numStartups")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    config["numStartups"] = serde_json::Value::from(startups + 1);
-    config["shiftEnterKeyBindingInstalled"] = serde_json::Value::Bool(true);
-    config["fallbackAvailableWarning"] = serde_json::Value::Bool(true);
-    config["installMethod"] = serde_json::Value::String("unknown".to_owned());
-    crate::config::save_global_config_with_backup_dir(&file, &config, &defaults, Some(&backup))
+    crate::config::update_global_config(&file, &defaults, Some(&backup), |config| {
+        crate::config::get_or_create_user_id(config, &[]);
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        crate::config::record_first_start_time(config, &now);
+        let startups = config
+            .get("numStartups")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        config["numStartups"] = serde_json::Value::from(startups.saturating_add(1));
+        config["shiftEnterKeyBindingInstalled"] = serde_json::Value::Bool(true);
+        config["fallbackAvailableWarning"] = serde_json::Value::Bool(true);
+        config["installMethod"] = serde_json::Value::String("unknown".to_owned());
+        Ok(())
+    })
 }
 
 /// The facts legacy's `Doctor` screen shows, as plain text.
@@ -10283,7 +10266,7 @@ pub fn doctor_report() -> Result<()> {
     println!("\u{2514} Search binary: {}", process_ripgrep_binary_row());
     println!(
         "\u{2514} Provider credentials: anthropic={}, openai={}, codeness={}, oauth_bearer={}",
-        credential_state(&["ANTHROPIC_API_KEY", "CODENESS_API_KEY"]),
+        credential_state(&["ANTHROPIC_API_KEY"]),
         credential_state(&["OPENAI_API_KEY"]),
         credential_state(&["CODENESS_API_KEY"]),
         credential_state(&["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"]),
@@ -11944,7 +11927,7 @@ fn sandbox_strip_quotes(value: &str) -> String {
 }
 
 /// The local settings path made relative to the working directory, with the
-/// host separator (Node `relative(cwd, …)`); the `.codeness` literal is the legacy
+/// host separator (Node `relative(cwd, …)`); the `.codeness` literal is the
 /// fallback for a missing path (sandbox-toggle.tsx:67-68).
 fn sandbox_local_settings_relative(paths: &crate::config::SettingsPaths) -> String {
     let relative = paths
@@ -13657,37 +13640,31 @@ pub(crate) fn persist_additional_directory(
     directory: &std::path::Path,
 ) -> Result<()> {
     let path = project.join(".codeness/settings.local.json");
-    let mut value = match std::fs::read_to_string(&path) {
-        Ok(contents) => serde_json::from_str::<serde_json::Value>(&contents)
-            .with_context(|| format!("invalid settings JSON at {}", path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()));
+    crate::config::update_global_config(&path, &serde_json::json!({}), None, |value| {
+        let root = value
+            .as_object_mut()
+            .context("settings must be a JSON object")?;
+        let permissions = root
+            .entry("permissions".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let permissions = permissions
+            .as_object_mut()
+            .context("settings permissions must be an object")?;
+        let directories = permissions
+            .entry("additionalDirectories".to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let directories = directories
+            .as_array_mut()
+            .context("additionalDirectories must be an array")?;
+        let text = directory.to_string_lossy().into_owned();
+        if !directories
+            .iter()
+            .any(|entry| entry.as_str() == Some(text.as_str()))
+        {
+            directories.push(serde_json::Value::String(text));
         }
-    };
-    let root = value
-        .as_object_mut()
-        .context("settings must be a JSON object")?;
-    let permissions = root
-        .entry("permissions".to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let permissions = permissions
-        .as_object_mut()
-        .context("settings permissions must be an object")?;
-    let directories = permissions
-        .entry("additionalDirectories".to_owned())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let directories = directories
-        .as_array_mut()
-        .context("additionalDirectories must be an array")?;
-    let text = directory.to_string_lossy().into_owned();
-    if !directories
-        .iter()
-        .any(|entry| entry.as_str() == Some(text.as_str()))
-    {
-        directories.push(serde_json::Value::String(text));
-    }
-    write_json_atomic(&path, &value)
+        Ok(())
+    })
 }
 
 /// Remove one workspace directory from the project-local settings files.
@@ -13712,26 +13689,26 @@ pub(crate) fn remove_additional_directory(
         if !path.is_file() {
             continue;
         }
-        let mut value = read_permission_settings_file(&path)?;
-        let Some(directories) = value
-            .get_mut("permissions")
-            .and_then(|permissions| permissions.get_mut("additionalDirectories"))
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            continue;
-        };
-        let before = directories.len();
-        directories.retain(|entry| {
-            let Some(entry) = entry.as_str() else {
-                return true;
-            };
-            let keys = comparison_keys(&lexical_absolute(&expand_user_path(entry)));
-            !keys.iter().any(|key| target_keys.contains(key))
-        });
-        if directories.len() != before {
-            write_json_atomic(&path, &value)?;
-            removed = true;
-        }
+        let changed =
+            crate::config::update_global_config(&path, &serde_json::json!({}), None, |value| {
+                let Some(directories) = value
+                    .get_mut("permissions")
+                    .and_then(|permissions| permissions.get_mut("additionalDirectories"))
+                    .and_then(serde_json::Value::as_array_mut)
+                else {
+                    return Ok(false);
+                };
+                let before = directories.len();
+                directories.retain(|entry| {
+                    let Some(entry) = entry.as_str() else {
+                        return true;
+                    };
+                    let keys = comparison_keys(&lexical_absolute(&expand_user_path(entry)));
+                    !keys.iter().any(|key| target_keys.contains(key))
+                });
+                Ok(directories.len() != before)
+            })?;
+        removed |= changed;
     }
     Ok(removed)
 }
@@ -14796,11 +14773,50 @@ fn browser_command(url: &str, env_browser: Option<&str>) -> (String, Vec<String>
 
  
 
+#[cfg(test)]
+thread_local! {
+    // Test-only seam. When armed on the current thread, `open_browser` records
+    // the command it would run and reports the given outcome instead of spawning
+    // a real browser, so no test can open a window. Thread-local, so parallel
+    // tests cannot interfere with each other.
+    static BROWSER_PROBE: std::cell::RefCell<Option<BrowserProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct BrowserProbe {
+    /// What an armed `open_browser` should report: `true` = launched.
+    succeeds: bool,
+    /// Every command recorded while armed, in call order.
+    calls: Vec<(String, Vec<String>)>,
+}
+
+#[cfg(test)]
+fn probe_browser_launch(program: &str, args: &[String]) -> Option<bool> {
+    BROWSER_PROBE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let probe = slot.as_mut()?;
+        probe.calls.push((program.to_owned(), args.to_vec()));
+        Some(probe.succeeds)
+    })
+}
+
 /// Spawn the planned command. In test builds the no-spawn seam replaces the
 /// spawn entirely, so a test can never open a real window: an armed probe
 /// records the command and reports its verdict, and an unarmed one fails
 /// loudly instead of launching.
 fn spawn_browser(program: &str, args: &[String]) -> Result<()> {
+    #[cfg(test)]
+    {
+        return match probe_browser_launch(program, args) {
+            Some(true) => Ok(()),
+            Some(false) => bail!("{program} exited with exit status: 1"),
+            None => bail!(
+                "test build refuses to launch a real browser ({program} {args:?}); arm the browser probe (arm_browser_probe) instead"
+            ),
+        };
+    }
     
 
 
@@ -15002,7 +15018,7 @@ pub fn ide_lock_directories() -> Vec<std::path::PathBuf> {
         directories.push(home.join("ide"));
     }
     if let Some(home) = crate::config::home_dir() {
-        for name in [".codeness", ".claude", ".codeness"] {
+        for name in [".codeness", ".claude"] {
             let path = home.join(name).join("ide");
             if !directories.contains(&path) {
                 directories.push(path);
@@ -16218,7 +16234,7 @@ pub fn stats_text(project: &std::path::Path) -> Result<String> {
 
     // The store summary above is Rust-native session data. Legacy `/stats`
     // (`src/commands/stats/stats.tsx` → `components/Stats.tsx:356-512`) renders
-    // `aggregateClaudeCodeStats`, whose source is the legacy `~/.codeness` (or
+    // `aggregateClaudeCodeStats`, whose source is the global `~/.codeness` (or
     // `$CLAUDE_CONFIG_DIR`) projects tree plus `stats-cache.json`. Append that
     // aggregate so `/stats` reports the data legacy computes; the framing above
     // is preserved.
@@ -16881,7 +16897,7 @@ pub fn commit_push_pr_prompt(
 pub struct SlashState {
     /// The working directory the command runs in.
     pub project: std::path::PathBuf,
-    /// The Rust configuration home (`~/.codeness`), never `~/.codeness`.
+    /// The Rust configuration home (`~/.codeness`).
     pub config_home: std::path::PathBuf,
     /// The Rust-native session/transcript data directory.
     pub data_dir: std::path::PathBuf,
@@ -17910,22 +17926,13 @@ pub fn remove_repo_path_from_mapping(
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
     let backup_dir = paths.codeness_home.join("backups");
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let mut config =
-        crate::config::load_global_config(&file, &defaults, &backup_dir, now_ms).config;
-    if !crate::config::remove_github_repo_path_in(&mut config, repo, path_to_remove) {
-        return Ok(false);
-    }
-    crate::config::save_global_config_with_backup_dir(
-        &file,
-        &config,
-        &defaults,
-        Some(&backup_dir),
-    )?;
-    Ok(true)
+    crate::config::update_global_config(&file, &defaults, Some(&backup_dir), |config| {
+        Ok(crate::config::remove_github_repo_path_in(
+            config,
+            repo,
+            path_to_remove,
+        ))
+    })
 }
 
 /// The cwd a deep link resolves to, mirroring `resolveCwd`
@@ -21835,7 +21842,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Rust home — drop the credentials, reset the custom-API and onboarding state,
 /// then delete the session transcripts, the file-history checkpoints and the
 /// global configuration file.
-/// `~/.codeness` is read-only to this CLI and is never touched.
+/// Former-brand configuration trees are never touched.
 pub struct WipeOutcome {
     pub message: String,
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -22993,7 +23000,7 @@ pub fn ultraplan_usage_text() -> String {
     .join("\n")
 }
 
-/// The legacy `~/.codeness` home, which this CLI reads but never writes.
+/// The global Codeness home used by source-document readers.
 fn legacy_config_dir() -> std::path::PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)

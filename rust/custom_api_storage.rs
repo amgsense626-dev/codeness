@@ -1,7 +1,7 @@
 //! Custom-API provider storage - the pure decision core of
 //! `src/utils/customApiStorage.ts` (355 physical lines).
 //!
-//! Legacy stores user-added model providers in TWO places - the Codeness global
+//! User-added model providers are stored in TWO places - the Codeness global
 //! config (`.claude.json`, `customApiProviders`/`currentCustomApiProviderId`,
 //! public metadata only, `apiKey` stripped at `customApiStorage.ts:294-324`)
 //! and the secure store (on this host `plainTextStorage.ts`, i.e.

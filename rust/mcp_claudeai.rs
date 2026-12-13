@@ -625,15 +625,12 @@ pub fn mark_claude_ai_mcp_connected_in_file(
     file: &Path,
     defaults: &Value,
     backup_dir: &Path,
-    now_ms: u64,
+    _now_ms: u64,
     name: &str,
 ) -> Result<bool> {
-    let mut config = crate::config::load_global_config(file, defaults, backup_dir, now_ms).config;
-    if !mark_claude_ai_mcp_connected_in_config(&mut config, name) {
-        return Ok(false);
-    }
-    crate::config::save_global_config(file, &config, defaults)?;
-    Ok(true)
+    crate::config::update_global_config(file, defaults, Some(backup_dir), |config| {
+        Ok(mark_claude_ai_mcp_connected_in_config(config, name))
+    })
 }
 
 /// `hasClaudeAiMcpEverConnected` (`claudeai.ts:162-164`) against the live

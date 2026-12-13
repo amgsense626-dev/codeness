@@ -474,7 +474,7 @@ fn stored_account_identity() -> Option<String> {
 fn stored_account_identity_at(dir: &Path) -> Option<String> {
     let contents = crate::auth::read_private_credential_file(
         &dir.join("oauth.json"),
-        256 * 1024,
+        crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
         "run `codeness auth login` to replace the file",
     )

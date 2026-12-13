@@ -1453,6 +1453,8 @@ pub fn rough_token_count_estimation(content: &str, bytes_per_token: i64) -> i64 
 }
 
 /// The shared integer form for callers that already know the UTF-16 length.
+/// `units` must not exceed `i64::MAX`; larger values wrap the final cast. Every
+/// valid Rust `str` satisfies the bound: UTF-16 units <= UTF-8 bytes <= `isize::MAX`.
 pub(crate) fn rough_token_count_utf16_units(units: usize, bytes_per_token: i64) -> i64 {
     let v = units as i128;
     let b = bytes_per_token.max(1) as i128;
@@ -3195,11 +3197,29 @@ fn count_tool_result_tokens(result: &crate::tools::ToolResult) -> i64 {
 /// [`estimator_block_tokens`] applies, including the zero contribution of
 /// `ToolReferences` and `InstructionAttachment` blocks.
 pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i64 {
+    estimate_rich_message_iter_tokens(
+        messages
+            .iter()
+            .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant")),
+    )
+}
+
+/// Estimate a complete request, including system messages, without copying its
+/// history. Unknown roles remain excluded, as in the transcript estimator.
+pub fn estimate_request_messages_tokens(messages: &[crate::api::RichMessage]) -> i64 {
+    estimate_rich_message_iter_tokens(
+        messages
+            .iter()
+            .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant" | "system")),
+    )
+}
+
+fn estimate_rich_message_iter_tokens<'a>(
+    messages: impl Iterator<Item = &'a crate::api::RichMessage>,
+) -> i64 {
     use crate::api::ContentBlock;
 
     let total = messages
-        .iter()
-        .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
         .fold(0i64, |total, msg| {
             let message_tokens = msg.content.iter().fold(0i64, |total, block| {
                 let tokens = match block {
@@ -3228,6 +3248,236 @@ pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i6
             total.saturating_add(message_tokens)
         });
     pad_token_estimate(total)
+}
+
+#[cfg(test)]
+mod token_estimation_invariant_tests {
+    use super::*;
+    use crate::api::{ContentBlock, RichMessage};
+    use crate::tools::{ToolCall, ToolResult};
+
+    fn independent_round(units: usize, bytes_per_token: i64) -> i128 {
+        let units = units as i128;
+        let b = bytes_per_token.max(1) as i128;
+        units / b + if 2 * (units % b) >= b { 1 } else { 0 }
+    }
+
+    fn assert_rough_matches_independent(text: &str, bytes_per_token: i64) -> i64 {
+        let units = text.encode_utf16().count();
+        let estimate = rough_token_count_estimation(text, bytes_per_token);
+        assert_eq!(
+            i128::from(estimate),
+            independent_round(units, bytes_per_token),
+            "text={text:?} bytes_per_token={bytes_per_token}"
+        );
+        assert!(estimate >= 0);
+        assert!(i128::from(estimate) <= units as i128);
+        estimate
+    }
+
+    #[test]
+    fn rough_estimate_empty_utf8_prefixes_are_monotonic_and_bounded() {
+        let text = concat!(
+            "\0",
+            "\u{7f}",
+            "\u{80}",
+            "\u{7ff}",
+            "\u{800}",
+            "\u{d7ff}",
+            "\u{e000}",
+            "\u{ffff}",
+            "\u{10000}",
+            "\u{10ffff}",
+            "e\u{301}"
+        );
+        for bytes_per_token in [i64::MIN, -1, 0, 1, 2, 3, 4, 5, 8, i64::MAX] {
+            assert_eq!(rough_token_count_estimation("", bytes_per_token), 0);
+            let mut previous = 0;
+            let mut end = 0;
+            for (index, ch) in text.char_indices() {
+                end = index + ch.len_utf8();
+                let estimate = assert_rough_matches_independent(&text[..end], bytes_per_token);
+                assert!(estimate >= previous);
+                previous = estimate;
+            }
+            assert_eq!(end, text.len());
+        }
+    }
+
+    #[test]
+    fn rough_estimate_long_inputs_and_large_feasible_unit_counts() {
+        let ascii = "x".repeat(16 * 1024 * 1024 + 3);
+        assert_rough_matches_independent(&ascii, 4);
+        let non_bmp = "🙂".repeat(1_000_000);
+        assert_eq!(non_bmp.len(), 4_000_000);
+        assert_eq!(non_bmp.encode_utf16().count(), 2_000_000);
+        assert_eq!(rough_token_count(&non_bmp), 500_000);
+
+        let max_units = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+        for bytes_per_token in [0, 1, 4, i64::MAX] {
+            assert_eq!(
+                i128::from(rough_token_count_utf16_units(max_units, bytes_per_token)),
+                independent_round(max_units, bytes_per_token)
+            );
+        }
+    }
+
+    #[test]
+    fn rough_estimate_dense_and_pseudorandom_unit_properties() {
+        for bytes_per_token in [1, 2, 3, 4, 5, 8, 64, i64::MAX] {
+            let mut previous = 0;
+            for units in 0..=4096usize {
+                let estimate = rough_token_count_utf16_units(units, bytes_per_token);
+                assert_eq!(
+                    i128::from(estimate),
+                    independent_round(units, bytes_per_token)
+                );
+                assert!(estimate >= previous);
+                assert!(i128::from(estimate) <= units as i128);
+                previous = estimate;
+            }
+        }
+
+        let max_units = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        for _ in 0..4096 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let units = (rng as usize) & max_units;
+            let bytes_per_token = ((rng >> 32) % 4097) as i64 + 1;
+            let estimate = rough_token_count_utf16_units(units, bytes_per_token);
+            assert_eq!(
+                i128::from(estimate),
+                independent_round(units, bytes_per_token)
+            );
+            assert!(i128::from(estimate) <= units as i128);
+            assert!(
+                estimate
+                    >= rough_token_count_utf16_units(
+                        units.saturating_sub(1),
+                        bytes_per_token
+                    )
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_equivalence_holds_before_rounding_only() {
+        let text = "aé汉🙂e\u{301}𝄞";
+        for (index, _) in text.char_indices().skip(1) {
+            let (head, tail) = text.split_at(index);
+            let units = utf16_length(head) + utf16_length(tail);
+            assert_eq!(units, utf16_length(text));
+            assert_eq!(
+                rough_token_count(text),
+                rough_token_count_utf16_units(units, 4)
+            );
+        }
+
+        assert_eq!(rough_token_count("aa"), 1);
+        assert_eq!(rough_token_count("a") + rough_token_count("a"), 0);
+        assert_eq!(rough_token_count("abab"), 1);
+        assert_eq!(rough_token_count("ab") + rough_token_count("ab"), 2);
+
+        let merged = [RichMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Text("abab".into())],
+            is_meta: None,
+        }];
+        let split = [RichMessage {
+            role: "user".into(),
+            content: vec![
+                ContentBlock::Text("ab".into()),
+                ContentBlock::Text("ab".into()),
+            ],
+            is_meta: None,
+        }];
+        assert_eq!(estimate_rich_messages_tokens(&merged), 2);
+        assert_eq!(estimate_rich_messages_tokens(&split), 3);
+    }
+
+    #[test]
+    fn request_estimate_is_monotonic_under_append_and_bounds_transcript_estimate() {
+        assert_eq!(estimate_rich_messages_tokens(&[]), 0);
+        assert_eq!(estimate_request_messages_tokens(&[]), 0);
+
+        let mut structured = ToolResult::success("structured", "ignored fallback");
+        structured.content_blocks = Some(vec![
+            serde_json::json!({"type":"text", "text":"ab"}),
+            serde_json::json!({"type":"image", "source":{"data":"AA=="}}),
+            serde_json::json!({"type":"unknown", "text":"ignored"}),
+        ]);
+        let blocks = vec![
+            ContentBlock::Text(String::new()),
+            ContentBlock::Text("ab".into()),
+            ContentBlock::Image("data:image/png;base64,AA==".into()),
+            ContentBlock::Document {
+                media_type: "application/pdf".into(),
+                data: "AA==".into(),
+            },
+            ContentBlock::ToolUse(ToolCall {
+                id: "use".into(),
+                name: "Read🙂".into(),
+                input: serde_json::json!({"path":"汉🙂"}),
+            }),
+            ContentBlock::ToolResult(ToolResult::success("result", "ab")),
+            ContentBlock::ToolResult(structured),
+            ContentBlock::ToolReferences {
+                id: "refs".into(),
+                names: vec!["Read".into()],
+            },
+            ContentBlock::InstructionAttachment {
+                path: "E:\\fixture\\MEMORY.md".into(),
+                content: "ignored".into(),
+            },
+            ContentBlock::Reasoning("ab".into()),
+            ContentBlock::ResponsesReasoning(
+                crate::api::ResponsesReasoningItem::received(&serde_json::json!({
+                    "type":"reasoning",
+                    "id":"rs-fixture",
+                    "encrypted_content":"fixture",
+                    "summary":[{"type":"summary_text", "text":"ab"}]
+                }))
+                .unwrap(),
+            ),
+            ContentBlock::Thinking {
+                thinking: "ab".into(),
+                signature: "ignored".into(),
+            },
+            ContentBlock::RedactedThinking { data: "ab".into() },
+        ];
+
+        for role in ["user", "assistant", "system", "unknown", "developer", ""] {
+            let mut history = Vec::new();
+            let mut previous_transcript = 0;
+            let mut previous_request = 0;
+            for (index, block) in blocks.iter().cloned().enumerate() {
+                history.push(RichMessage {
+                    role: role.into(),
+                    content: vec![block],
+                    is_meta: [None, Some(false), Some(true)][index % 3],
+                });
+                let transcript = estimate_rich_messages_tokens(&history);
+                let request = estimate_request_messages_tokens(&history);
+                assert!(transcript >= previous_transcript, "role={role:?} index={index}");
+                assert!(request >= previous_request, "role={role:?} index={index}");
+                assert!(request >= transcript, "role={role:?} index={index}");
+                previous_transcript = transcript;
+                previous_request = request;
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn arbitrary_unit_count_is_a_non_negativity_counterexample() {
+        // A valid str has at most isize::MAX bytes, and its UTF-16 length cannot
+        // exceed its UTF-8 byte length. The unit-only helper admits values above
+        // that single-string domain, so non-negativity does not extend to it.
+        assert_eq!(independent_round(usize::MAX, 1), usize::MAX as i128);
+        assert_eq!(rough_token_count_utf16_units(usize::MAX, 1), -1);
+    }
 }
 
 /// Apply time-based microcompaction in-place to a `RichMessage` conversation

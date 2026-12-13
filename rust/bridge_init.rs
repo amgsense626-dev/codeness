@@ -51,6 +51,8 @@
 
 use std::collections::HashSet;
 
+use anyhow::Context;
+
 use crate::words::{Rng, generate_short_word_slug};
 
 /// `TITLE_MAX_LEN` — `src/bridge/initReplBridge.ts:536`.
@@ -628,41 +630,38 @@ impl BridgeDeps for ProductionBridgeDeps {
             return;
         };
         let path = paths.legacy_global_config_file();
-        let mut value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-        if let Some(object) = value.as_object_mut() {
-            match config.bridge_oauth_dead_expires_at {
-                Some(expires_at) => {
-                    object.insert(
-                        "bridgeOauthDeadExpiresAt".to_owned(),
-                        serde_json::Value::from(expires_at),
-                    );
-                }
-                None => {
-                    object.remove("bridgeOauthDeadExpiresAt");
-                }
-            }
-            match config.bridge_oauth_dead_fail_count {
-                Some(count) => {
-                    object.insert(
-                        "bridgeOauthDeadFailCount".to_owned(),
-                        serde_json::Value::from(count),
-                    );
-                }
-                None => {
-                    object.remove("bridgeOauthDeadFailCount");
-                }
-            }
-        }
-        let parent = path.parent().map(std::path::Path::to_path_buf);
-        if let Some(parent) = parent {
-            let _ = std::fs::create_dir_all(&parent);
-        }
-        let _ = std::fs::write(
+        let _ = crate::config::update_global_config(
             &path,
-            serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned()),
+            &crate::config::default_global_config(),
+            Some(&paths.backup_dir()),
+            |value| {
+                let object = value
+                    .as_object_mut()
+                    .context("global config must be an object")?;
+                match config.bridge_oauth_dead_expires_at {
+                    Some(expires_at) => {
+                        object.insert(
+                            "bridgeOauthDeadExpiresAt".to_owned(),
+                            serde_json::Value::from(expires_at),
+                        );
+                    }
+                    None => {
+                        object.remove("bridgeOauthDeadExpiresAt");
+                    }
+                }
+                match config.bridge_oauth_dead_fail_count {
+                    Some(count) => {
+                        object.insert(
+                            "bridgeOauthDeadFailCount".to_owned(),
+                            serde_json::Value::from(count),
+                        );
+                    }
+                    None => {
+                        object.remove("bridgeOauthDeadFailCount");
+                    }
+                }
+                Ok(())
+            },
         );
     }
 

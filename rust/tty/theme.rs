@@ -287,8 +287,8 @@ impl Theme {
     /// Read the persisted `theme` setting **once** and resolve it.
     ///
     /// The same document the `/theme` setter writes: `config.json` under
-    /// [`crate::config::codeness_home`] — `$CODENESS_CONFIG_DIR`, else `~/.codeness`, never the
-    /// legacy `~/.codeness`. The key is read exactly as `commands.rs`'s private
+    /// [`crate::config::codeness_home`] — `$CODENESS_CONFIG_DIR`, else `~/.codeness`.
+    /// The key is read exactly as `commands.rs`'s private
     /// `config_string("theme")` reads it: a JSON string member named `theme`, anything else
     /// treated as unset (which is `'auto'`). So a theme set with `/theme` is what the next
     /// session resolves, and a hand-edited `"theme": 5` cannot wedge the renderer.

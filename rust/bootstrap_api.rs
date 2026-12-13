@@ -76,16 +76,11 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// The one bootstrap endpoint (`bootstrap.ts:63`).
 pub const BOOTSTRAP_PATH: &str = "/api/claude_cli/bootstrap";
 
-/// Stored OAuth records are small JSON documents. The DPAPI helper enforces
-/// this bound before parsing so a corrupt or replaced file cannot force an
-/// unbounded allocation.
-const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
-
 fn read_oauth_document(config_dir: &Path) -> Result<Value> {
     let path = config_dir.join("oauth.json");
     let contents = crate::auth::read_private_credential_file(
         &path,
-        MAX_STORED_OAUTH_BYTES,
+        crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
         "run `codeness auth login` to replace the file",
     )?;
@@ -450,19 +445,17 @@ pub fn global_config_file() -> PathBuf {
 
 /// `fetchBootstrapData` (`bootstrap.ts:114-141`): fetch, then persist the two
 /// caches only when at least one changed (lodash `isEqual` deep equality).
-/// Returns `true` when a write happened. Load/parse failures are a no-op (the
-/// global-config read recovers to defaults, and the fetched data is simply
-/// not persisted), matching legacy's try/catch + `logError` swallow.
+/// Returns `true` when a write happened. Read/parse/commit failures are returned
+/// for the caller to log and swallow; malformed data is never overwritten.
 pub fn fetch_and_store_bootstrap(
     file: &PathBuf,
     defaults: &Value,
     backup_dir: &std::path::Path,
     inputs: &BootstrapInputs,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Result<bool, BootstrapSkip> {
     let response = fetch_bootstrap(inputs)?;
 
-    let loaded = crate::config::load_global_config(file, defaults, backup_dir, now_ms);
     let client_data = response.client_data.clone();
     let additional_model_options: Vec<Value> = response
         .additional_model_options
@@ -476,33 +469,19 @@ pub fn fetch_and_store_bootstrap(
         })
         .collect();
 
-    let same_client_data = loaded.config.get("clientDataCache") == Option::as_ref(&client_data)
-        || (loaded
-            .config
-            .get("clientDataCache")
-            .is_none_or(Value::is_null)
-            && client_data.is_none());
-    let same_model_options = loaded.config.get("additionalModelOptionsCache")
-        == Some(&Value::Array(additional_model_options.clone()));
-
-    if same_client_data && same_model_options {
-        return Ok(false);
-    }
-
-    let mut config = loaded.config;
-    if let Value::Object(map) = &mut config {
-        map.insert(
-            "clientDataCache".to_owned(),
-            client_data.unwrap_or(Value::Null),
-        );
-        map.insert(
-            "additionalModelOptionsCache".to_owned(),
-            Value::Array(additional_model_options),
-        );
-    }
-    crate::config::save_global_config(file, &config, defaults)
-        .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))?;
-    Ok(true)
+    crate::config::update_global_config(file, defaults, Some(backup_dir), |config| {
+        let same_client_data = config.get("clientDataCache") == client_data.as_ref()
+            || (config.get("clientDataCache").is_none_or(Value::is_null) && client_data.is_none());
+        let model_options = Value::Array(additional_model_options);
+        let same_model_options = config.get("additionalModelOptionsCache") == Some(&model_options);
+        if same_client_data && same_model_options {
+            return Ok(false);
+        }
+        config["clientDataCache"] = client_data.unwrap_or(Value::Null);
+        config["additionalModelOptionsCache"] = model_options;
+        Ok(true)
+    })
+    .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))
 }
 
 /// The startup prefetch gate (`main.tsx:2345-2353`): skip when
@@ -563,13 +542,15 @@ pub fn run_startup_prefetch(
     let inputs = BootstrapInputs::live();
     let wrote = fetch_and_store_bootstrap(file, defaults, backup_dir, &inputs, now_ms)?;
     if throttle_ms > 0 {
-        let mut config =
-            crate::config::load_global_config(file, defaults, backup_dir, now_ms).config;
-        if let Value::Object(map) = &mut config {
-            map.insert("startupPrefetchedAt".to_owned(), json!(now_ms));
-        }
-        crate::config::save_global_config(file, &config, defaults)
-            .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))?;
+        crate::config::update_global_config(file, defaults, Some(backup_dir), |config| {
+            let previous = config
+                .get("startupPrefetchedAt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            config["startupPrefetchedAt"] = json!(previous.max(now_ms));
+            Ok(())
+        })
+        .map_err(|error| BootstrapSkip::RequestFailed(error.to_string()))?;
     }
     Ok(wrote)
 }

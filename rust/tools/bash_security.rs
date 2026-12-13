@@ -886,18 +886,17 @@ fn validate_jq_command(context: &ValidationContext) -> PermissionResult {
         return passthrough("Not jq");
     }
 
-    if cached_js_regex(r"\bsystem[\s]*\(").is_match(original) {
-        return ask("jq command contains system() function which executes arbitrary commands");
-    }
-
-    let after_jq: String = original.chars().skip(3).collect();
-    let after_jq = js_trim(&after_jq);
-    if cached_js_regex(r"(?:^|[\s])(?:-f\b|--from-file|--rawfile|--slurpfile|-L\b|--library-path)")
-        .is_match(after_jq)
-    {
+    if super::readonly_validation::jq_has_forbidden_file_option(original) {
         return ask(
             "jq command contains dangerous flags that could execute code or read arbitrary files",
         );
+    }
+
+    let Some(filter) = super::readonly_validation::jq_filter_for_system_check(original) else {
+        return ask("jq command contains system() function which executes arbitrary commands");
+    };
+    if cached_js_regex(r"\bsystem[\s]*\(").is_match(&filter) {
+        return ask("jq command contains system() function which executes arbitrary commands");
     }
 
     passthrough("jq command is safe")
