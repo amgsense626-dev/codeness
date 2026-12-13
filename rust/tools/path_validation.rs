@@ -1656,8 +1656,9 @@ fn check_dangerous_removal_paths(
                 message: Some(format!(
                     "Dangerous {name} operation detected: '{absolute_path}'\n\nThis command would remove a critical system directory. This requires explicit approval and cannot be auto-allowed by permission rules."
                 )),
-                decision_reason: Some(PermissionDecisionReason::Other {
+                decision_reason: Some(PermissionDecisionReason::SafetyCheck {
                     reason: format!("Dangerous {name} operation on critical path: {absolute_path}"),
+                    classifier_approvable: false,
                 }),
                 suggestions: Some(Vec::new()),
                 updated_input: None,

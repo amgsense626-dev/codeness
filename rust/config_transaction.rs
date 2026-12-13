@@ -46,20 +46,22 @@ pub(super) fn run_resolved_target<T>(
     action(&target)
 }
 
-/// Read/edit/commit all happen while the stable sibling lock is held. A no-op
-/// never calls commit, and a failed edit leaves the document untouched.
+/// Read/edit/commit all happen while the stable sibling lock is held. Load and
+/// commit receive the same resolved target, so a leaf symlink cannot replace
+/// the alias or split the lock. A no-op never calls commit, and a failed edit
+/// leaves the document untouched.
 pub(super) fn update<T>(
     path: &Path,
-    load: impl FnOnce() -> Result<serde_json::Value>,
+    load: impl FnOnce(&Path) -> Result<serde_json::Value>,
     edit: impl FnOnce(&mut serde_json::Value) -> Result<T>,
-    commit: impl FnOnce(&serde_json::Value) -> Result<()>,
+    commit: impl FnOnce(&Path, &serde_json::Value) -> Result<()>,
 ) -> Result<T> {
-    run(path, || {
-        let mut config = load()?;
+    run_resolved_target(path, |target| {
+        let mut config = load(target)?;
         let before = config.clone();
         let result = edit(&mut config)?;
         if config != before {
-            commit(&config)?;
+            commit(target, &config)?;
         }
         Ok(result)
     })

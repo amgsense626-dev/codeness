@@ -7406,6 +7406,12 @@ mod tests {
                 while !worker_stopping.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if worker_stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            stream
+                                .set_nonblocking(false)
+                                .expect("make accepted local HTTP stream blocking");
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(2)))
                                 .expect("set local HTTP read timeout");

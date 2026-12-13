@@ -25,6 +25,7 @@ DOC_SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
 TEMPLATE_SUFFIXES = {".json", ".toml", ".yaml", ".yml"}
 RUST_PROMPT_ROOTS = ("rust/prompts/",)
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "codex.md", "gemini.md", "skill.md", "copilot-instructions.md"}
+LOCAL_DOCUMENT_NAMES = {"architecture.md", "rules.md", "spec.md"}
 INSTRUCTION_TREES = {
     ".claude": {"agents", "commands", "rules", "skills"},
     ".codeness": {"agents", "commands", "rules", "skills"},
@@ -157,7 +158,7 @@ def local_agent_file(name: str) -> bool:
     parts = tuple(part.lower() for part in rel.parts)
     if rel.as_posix().lower() == ".agents/state/current.json":
         return True
-    # A README/instruction basename must not admit runtime state outside these trees.
+    # A README or explicit instruction/document basename must not admit runtime state outside these trees.
     for index, part in enumerate(parts[:-1]):
         # The production loader also probes this direct file in each project root.
         if part == ".codeness" and parts[index + 1:] == ("claude.md",):
@@ -165,7 +166,8 @@ def local_agent_file(name: str) -> bool:
         if part in SCOPED_INSTRUCTION_ROOTS and parts[index + 1] not in INSTRUCTION_TREES[part]:
             return False
     lower = rel.name.lower()
-    return (lower in INSTRUCTION_NAMES or lower.startswith("readme")
+    return (lower in INSTRUCTION_NAMES or lower in LOCAL_DOCUMENT_NAMES
+            or lower.startswith("readme")
             or lower.endswith(".instructions.md")
             or (rel.suffix.lower() in DOC_SUFFIXES and (
                 parts[0] == "docs"
@@ -247,6 +249,7 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
             "tracked_files_outside_manifest": sorted(tracked - expected),
             "manifest_files_not_tracked": sorted(expected - tracked),
             "local_only_file_count": sum(not row["tracked"] for row in rows),
+            "agent_facing_file_count": sum(row["agent_facing"] for row in rows),
             "claim_classification": "heuristic draft; labels do not establish truth, correctness, or completeness",
             "discovery_evidence": "file discovery only; does not prove prompt exposure or semantic correctness",
             "local_scan_boundary": "repository root only; selected docs/instruction/prompt files including docs/target and generated-name docs subdirectories; .codeness limited to CLAUDE.md and agents/commands/rules/skills and .agents to runtime/skills/state including state/current.json; no parent/user-home scan, Rust parsing, or linked-directory traversal",

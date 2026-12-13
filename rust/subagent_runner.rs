@@ -1997,7 +1997,7 @@ impl SubagentRunnerImpl {
                 &policy,
             );
             let mut request_messages = context.request_history(
-                &crate::tool_discovery::request_history(&messages, search_enabled),
+                crate::tool_discovery::request_history(&messages, search_enabled),
             );
             continuation.append_to_request(&mut request_messages);
             final_answer.prepare(

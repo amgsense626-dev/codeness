@@ -12,9 +12,7 @@ use serde_json::Value;
 use super::ApiFormat;
 use crate::provider_types::ProviderKind;
 
-/// Provider sidecars carry ids, provider metadata, and API keys. The shared
-/// private-credential reader enforces this bound before parsing and again after
-/// decryption.
+/// Bound both the stored provider sidecar and its decoded JSON on read and write.
 const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Default)]
@@ -449,7 +447,11 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> 
     if secure {
         // Never replace an unreadable credential sidecar with a fresh one.
         read_secure_json(path)?;
-        if let Some(warning) = crate::auth::write_private_credential_file(path, contents)? {
+        if let Some(warning) = crate::auth::write_bounded_private_credential_file(
+            path,
+            contents,
+            MAX_PROVIDER_CREDENTIAL_BYTES,
+        )? {
             eprintln!("{warning}");
         }
         return Ok(());

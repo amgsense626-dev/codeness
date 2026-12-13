@@ -2472,6 +2472,17 @@ pub(crate) fn write_private_credential_file(
     write_atomic_private_credential_file(path, &protected)
 }
 
+/// Match a bounded credential reader: reject oversize plaintext or envelopes
+/// before starting the atomic write.
+pub(crate) fn write_bounded_private_credential_file(
+    path: &Path,
+    contents: &[u8],
+    max_bytes: u64,
+) -> Result<Option<&'static str>> {
+    let protected = credential_document::encode_bounded_credential_document(contents, max_bytes)?;
+    write_atomic_private_credential_file(path, &protected)
+}
+
 /// Merge an owned private JSON store, preserving decoded existing fields.
 /// This is deliberately not update_global_config: credentials must never enter
 /// global-config backups or be parsed as an opaque DPAPI envelope by a caller.
@@ -2727,6 +2738,33 @@ mod oauth_persistence_size_tests {
             existing_bytes.as_slice(),
             "an oversized synthetic payload must not replace prior bytes"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod provider_credential_persistence_size_tests {
+    use super::fs;
+    use serde_json::json;
+
+    #[test]
+    fn provider_credential_envelope_over_limit_preserves_existing_bytes() {
+        let directory = tempfile::tempdir().expect("synthetic provider directory");
+        let path = directory.path().join(".credentials.json");
+        let existing = br#"{"account":{"preserve":true}}"#;
+        fs::write(&path, existing).expect("seed a readable synthetic sidecar");
+        // 800 KiB fits in plaintext, but base64 alone expands it past 1 MiB.
+        let replacement = json!({"customApiEndpoint":{"providers":[
+            {"id":"one", "apiKey":"x".repeat(800 * 1024)}
+        ]}});
+
+        let error = crate::config::write_provider_json(&path, &replacement, true)
+            .expect_err("oversized protected provider sidecar must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "protected private credential document exceeded the size limit"
+        );
+        let after = fs::read(&path).expect("read preserved fixture");
+        assert_eq!(after.as_slice(), existing);
     }
 }
 

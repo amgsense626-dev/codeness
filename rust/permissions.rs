@@ -3088,7 +3088,9 @@ pub(crate) fn file_subject_path_safety_block(
 /// `Read(**)`-style deny silently match nothing.
 fn normalize_posix_path(path: &str) -> String {
     let bytes = path.as_bytes();
-    let (prefix, rest) = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+    let (prefix, rest) = if path.starts_with("//") {
+        ("//".to_owned(), path.trim_start_matches('/'))
+    } else if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         // Drive root "C:" plus whatever separator form follows.
         (
             path[..2].to_ascii_uppercase(),
@@ -6528,6 +6530,125 @@ mod read_path_safety_grant_tests {
                 "{} without a grant", call.name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dangerous_removal_permission_tests {
+    use super::*;
+
+    const DANGEROUS_REMOVAL: &str = "rm -rf /tmp";
+    const SAFE_REMOVAL: &str = "rm -rf C:/synthetic-workspace/child";
+
+    fn call(command: &str) -> ToolCall {
+        ToolCall {
+            id: "dangerous-removal-regression".to_owned(),
+            name: "Bash".to_owned(),
+            input: serde_json::json!({"command": command}),
+        }
+    }
+
+    fn roots() -> FilePathRoots {
+        FilePathRoots {
+            cwd: "C:/synthetic-workspace".to_owned(),
+            home: "C:/Users/test".to_owned(),
+            settings_root: "C:/synthetic-workspace".to_owned(),
+        }
+    }
+
+    fn policy(mode: PermissionMode, grants: &[&str]) -> Permissions {
+        Permissions::for_mode(mode)
+            .with_grants(grants.iter().copied())
+            .with_file_roots(roots())
+    }
+
+    fn assert_explicit_approval_required(permissions: &Permissions, label: &str) {
+        let decision = permissions.decide_call(&call(DANGEROUS_REMOVAL), &PermissionContext::default());
+        assert_eq!(decision, PermissionDecision::NeedsApproval, "{label}");
+        assert_eq!(decision.reason(), Some(DecisionReason::ProcessCheck), "{label}");
+    }
+
+    #[test]
+    fn default_mode_grants_do_not_promote_dangerous_removal() {
+        for grants in [
+            &[][..],
+            &["Bash(rm:*)"][..],
+            &["Bash"][..],
+            &["Bash(rm:*)", "Bash"][..],
+        ] {
+            assert_explicit_approval_required(
+                &policy(PermissionMode::Default, grants),
+                &format!("default grants {grants:?}"),
+            );
+        }
+
+        for allowed in ["Bash(rm:*)", "Bash"] {
+            let permissions = Permissions::with_tool_filters(
+                Some([allowed]),
+                Vec::<String>::new(),
+            )
+            .with_file_roots(roots());
+            assert_explicit_approval_required(
+                &permissions,
+                &format!("default explicit tool filter {allowed}"),
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_mode_and_grants_do_not_promote_dangerous_removal() {
+        for grants in [
+            &[][..],
+            &["Bash(rm:*)"][..],
+            &["Bash"][..],
+            &["Bash(rm:*)", "Bash"][..],
+        ] {
+            assert_explicit_approval_required(
+                &policy(PermissionMode::BypassPermissions, grants),
+                &format!("bypass grants {grants:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn deny_rules_keep_priority_over_dangerous_removal_grants() {
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let permissions = policy(mode, &["Bash"]).with_permission_rules([PermissionRule {
+                source: PermissionRuleSource::Command,
+                behavior: PermissionRuleBehavior::Deny,
+                rule: "Bash(rm:*)".to_owned(),
+            }]);
+            let decision = permissions.decide_call(
+                &call(DANGEROUS_REMOVAL),
+                &PermissionContext::default(),
+            );
+            assert_eq!(decision, PermissionDecision::Deny, "{mode:?}");
+            assert_eq!(decision.reason(), Some(DecisionReason::DenyRule), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn matching_grant_allows_safe_control_but_dangerous_removal_needs_explicit_approval() {
+        let permissions = policy(PermissionMode::Default, &["Bash(rm:*)"]);
+        assert_eq!(
+            permissions.decide_call(&call(SAFE_REMOVAL), &PermissionContext::default()),
+            PermissionDecision::Allow,
+            "the same rm grant must remain effective for a non-critical path"
+        );
+        assert_eq!(
+            permissions.decide_with_approval(&call(DANGEROUS_REMOVAL), &PermissionContext::default(), |_| {
+                ApprovalOutcome::Approved
+            }),
+            PermissionDecision::Allow,
+            "an explicit approval may allow the dangerous command"
+        );
+        assert_eq!(
+            permissions.decide_with_approval(&call(DANGEROUS_REMOVAL), &PermissionContext::default(), |_| {
+                ApprovalOutcome::Rejected
+            }),
+            PermissionDecision::Deny,
+            "rejecting the explicit approval must deny the dangerous command"
+        );
     }
 }
 

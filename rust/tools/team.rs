@@ -205,12 +205,13 @@ impl TeamStore {
         getrandom::fill(&mut generation)
             .map_err(|error| anyhow::anyhow!("could not generate team identity: {error}"))?;
         crate::fs_atomic::write_atomic(&dir.join(".generation"), &generation, &Default::default())?;
-        team_tasks.reset()?;
-        staged
-            .persist_noclobber(&path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("could not publish team file {}", path.display()))?;
-        Ok(generation)
+        team_tasks.reset_then(|| {
+            staged
+                .persist_noclobber(&path)
+                .map_err(|error| error.error)
+                .with_context(|| format!("could not publish team file {}", path.display()))?;
+            Ok(generation)
+        })
     }
 
     /// `cleanupTeamDirectories` for the parts this tree owns: remove the team

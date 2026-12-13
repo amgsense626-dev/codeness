@@ -303,9 +303,10 @@ fn create_task_lock_file(path: &Path) -> std::io::Result<fs::File> {
 }
 
 fn reserve_task_for_reset(path: &Path) -> Result<(FileLock, fs::File)> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const DELETE: u32 = 0x0001_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     let lock = FileLock::acquire(path.with_extension("json.lock"))?;
@@ -314,10 +315,44 @@ fn reserve_task_for_reset(path: &Path) -> Result<(FileLock, fs::File)> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.permissions().readonly() {
+    if !metadata.is_file()
+        || metadata.permissions().readonly()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
         bail!("expected a writable regular task file");
     }
     Ok((lock, file))
+}
+
+// The destination must not be replaced, including on rollback. With flags = 0
+// MoveFileExW neither replaces a destination nor falls back to copying volumes.
+fn move_task_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let path = crate::fs_atomic::persist_destination(path)?;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NUL in task path",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let from = encode(from)?;
+    let to = encode(to)?;
+    // SAFETY: both buffers are NUL-terminated UTF-16 and live for the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn task_lock_contention_error(error: &anyhow::Error) -> bool {
@@ -774,34 +809,113 @@ impl TaskStore {
 
     /// `resetTaskList` — park the current high water mark and delete every task
     /// file. Dot-prefixed files (the mark and the lock) are preserved.
+    #[cfg(test)]
     pub fn reset(&self) -> Result<()> {
+        self.reset_then(|| Ok(()))
+    }
+
+    /// Hold the list and task locks through a related commit. Keep the old
+    /// files recoverable until the caller has successfully published its state.
+    pub(super) fn reset_then<T>(&self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
         self.ensure_dir()?;
         let _lock = FileLock::acquire(self.list_lock_path())?;
-        let entries = fs::read_dir(self.tasks_dir()).context("could not read task directory")?;
+        let dir = self.tasks_dir();
+        let quarantine = dir.join(".team-reset-pending");
+        match fs::symlink_metadata(&quarantine) {
+            Ok(_) => bail!("previous task reset needs recovery at {}", quarantine.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not inspect task reset directory {}", quarantine.display())
+                });
+            }
+        }
+        let entries = fs::read_dir(&dir).context("could not read task directory")?;
         let mut pending = Vec::new();
         for entry in entries {
             let entry = entry.context("could not read task directory entry")?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".json") && !name.starts_with('.') {
                 let path = entry.path();
-                let reservation = reserve_task_for_reset(&path)
-                    .with_context(|| format!("could not reset task file {name}"))?;
-                pending.push((path, reservation));
+                match reserve_task_for_reset(&path) {
+                    Ok(reservation) => pending.push((path, reservation)),
+                    Err(error)
+                        if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+                            cause.kind() == std::io::ErrorKind::NotFound
+                        }) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("could not reset task file {name}"));
+                    }
+                }
             }
         }
         let current_highest = self.highest_task_id_from_files()?;
         if current_highest > self.read_high_water_mark()? {
             self.write_high_water_mark(current_highest)?;
         }
-        for (path, _) in &pending {
-            if let Err(error) = fs::remove_file(path)
+        if pending.is_empty() {
+            return commit();
+        }
+
+        // Do not use a TempDir here: an interrupted or failed rollback must
+        // leave any remaining files available for recovery.
+        fs::create_dir(&quarantine).with_context(|| {
+            format!("could not create task reset staging directory {}", quarantine.display())
+        })?;
+        let mut moved = Vec::with_capacity(pending.len());
+        let result = (|| {
+            for (path, _) in &pending {
+                let name = path.file_name().context("task path has no file name")?;
+                let staged = quarantine.join(name);
+                move_task_noclobber(path, &staged)
+                    .with_context(|| format!("could not reset task file {}", path.display()))?;
+                moved.push((path.clone(), staged));
+            }
+            commit()
+        })();
+        let value = match result {
+            Ok(value) => value,
+            Err(original) => {
+                let mut failures = Vec::new();
+                for (path, staged) in moved.iter().rev() {
+                    if let Err(error) = move_task_noclobber(staged, path) {
+                        failures.push(format!("{}: {error}", path.display()));
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(original.context(format!(
+                        "could not restore tasks ({}); recovery files retained at {}",
+                        failures.join("; "),
+                        quarantine.display(),
+                    )));
+                }
+                return match fs::remove_dir(&quarantine) {
+                    Ok(()) => Err(original),
+                    Err(error) => Err(original.context(format!(
+                        "tasks restored, but could not remove {}: {error}",
+                        quarantine.display(),
+                    ))),
+                };
+            }
+        };
+        // The publish succeeded. Cleanup failure must not make the caller
+        // report that creating the team failed.
+        drop(pending);
+        for (_, staged) in moved {
+            if let Err(error) = fs::remove_file(&staged)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                return Err(error)
-                    .with_context(|| format!("could not reset task file {}", path.display()));
+                eprintln!("Task reset committed; could not remove {}: {error}", staged.display());
             }
         }
-        Ok(())
+        if let Err(error) = fs::remove_dir(&quarantine) {
+            eprintln!("Task reset committed; could not remove {}: {error}", quarantine.display());
+        }
+        Ok(value)
     }
 }
 

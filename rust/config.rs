@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::cli_args::Options;
+use crate::{cli_args::Options, config_transaction};
 use crate::i18n::Locale;
 
 // Re-export so callers can use crate::config::{ApiFormat, ProviderKind}.
@@ -18,9 +18,6 @@ pub use crate::provider_types::{ApiFormat, ProviderKind};
 #[path = "codeness_config.rs"]
 mod codeness_config;
 pub(crate) use codeness_config::update_provider_api_key as update_codeness_provider_api_key;
-
-#[path = "config_transaction.rs"]
-mod config_transaction;
 
 /// Resolves the user's home directory for Windows.
 ///
@@ -1464,8 +1461,8 @@ impl<'a> SettingsResolver<'a> {
                 };
                 config_transaction::update(
                     &path,
-                    || {
-                        config_transaction::read_object(&path)?
+                    |target| {
+                        config_transaction::read_object(target)?
                             .with_context(|| format!("settings disappeared: {}", path.display()))
                     },
                     |value| {
@@ -1483,9 +1480,9 @@ impl<'a> SettingsResolver<'a> {
                         value["current_provider_id"] = serde_json::json!(id);
                         Ok(())
                     },
-                    |value| {
+                    |target, value| {
                         let protected = crate::auth::protect_global_config(value)?;
-                        codeness_config::write_json_atomic(&path, &protected, false)
+                        codeness_config::write_json_atomic(target, &protected, false)
                     },
                 )
             }
@@ -8024,15 +8021,15 @@ pub fn update_global_config<T>(
 ) -> Result<T> {
     config_transaction::update(
         file,
-        || {
+        |target| {
             let mut config = defaults.clone();
-            if let Some(stored) = config_transaction::read_object(file)? {
+            if let Some(stored) = config_transaction::read_object(target)? {
                 merge_settings(&mut config, &stored);
             }
             Ok(config)
         },
         update,
-        |config| save_global_config_unlocked(file, config, defaults, backup_dir),
+        |target, config| save_global_config_unlocked(target, config, defaults, backup_dir),
     )
 }
 
@@ -9255,9 +9252,11 @@ mod startup_global_config_tests {
         let file = dir.path().join(".claude.json");
 
         assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").unwrap());
-        let stored: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(stored["firstStartTime"], "synthetic-time");
-        assert_eq!(stored["theme"], "dark");
+        assert!(stored.get("theme").is_none());
+        let loaded = load_global_config(&file, &default_global_config(), &paths.backup_dir(), 124);
+        assert_eq!(loaded.config["theme"], "dark");
     }
 }
 

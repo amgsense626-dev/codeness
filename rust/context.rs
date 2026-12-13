@@ -178,8 +178,8 @@ impl ConversationContext {
         self.user = Some(user_context(&combined, &date));
     }
 
-    pub fn request_history(&self, messages: &[RichMessage]) -> Vec<RichMessage> {
-        let mut result = messages.to_vec();
+    pub fn request_history(&self, messages: Vec<RichMessage>) -> Vec<RichMessage> {
+        let mut result = messages;
         if let Some(system) = &self.system {
             if let Some(message) = result.iter_mut().find(|message| message.role == "system") {
                 if let Some(ContentBlock::Text(text)) = message
@@ -475,6 +475,108 @@ fn truncate_git_status(status: &str) -> String {
     format!(
         "{prefix}\n... (truncated because it exceeds 2k characters. If you need more information, run \"git status\" using BashTool)"
     )
+}
+
+#[cfg(test)]
+mod request_history_tests {
+    use super::*;
+
+    fn context() -> ConversationContext {
+        ConversationContext {
+            user: Some("user context".into()),
+            system: Some("system context".into()),
+            files: Vec::new(),
+        }
+    }
+
+    fn message(role: &str, content: Vec<ContentBlock>) -> RichMessage {
+        RichMessage {
+            role: role.into(),
+            content,
+            is_meta: None,
+        }
+    }
+
+    fn text(role: &str, text: &str) -> RichMessage {
+        message(role, vec![ContentBlock::Text(text.into())])
+    }
+
+    fn assert_request_output(
+        context: &ConversationContext,
+        transcript: Vec<RichMessage>,
+        expected: Vec<RichMessage>,
+    ) {
+        let transcript_before = serde_json::to_vec(&transcript).unwrap();
+        let actual = context.request_history(transcript.to_vec());
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(serde_json::to_vec(&transcript).unwrap(), transcript_before);
+    }
+
+    #[test]
+    fn owned_request_history_preserves_output_and_original_transcript() {
+        assert_request_output(
+            &context(),
+            vec![
+                message(
+                    "system",
+                    vec![
+                        ContentBlock::Image("image".into()),
+                        ContentBlock::Text("base system".into()),
+                    ],
+                ),
+                text("user", "first"),
+                text("assistant", "answer"),
+                text("user", "current"),
+                RichMessage::meta_user("attachment"),
+            ],
+            vec![
+                message(
+                    "system",
+                    vec![
+                        ContentBlock::Image("image".into()),
+                        ContentBlock::Text("base system\n\nsystem context".into()),
+                    ],
+                ),
+                RichMessage::meta_user("user context"),
+                text("user", "first"),
+                text("assistant", "answer"),
+                RichMessage::meta_user("attachment"),
+                text("user", "current"),
+            ],
+        );
+
+        assert_request_output(
+            &context(),
+            vec![text("user", "current")],
+            vec![
+                text("system", "system context"),
+                RichMessage::meta_user("user context"),
+                text("user", "current"),
+            ],
+        );
+
+        assert_request_output(
+            &context(),
+            vec![
+                message("system", vec![ContentBlock::Image("image".into())]),
+                text("user", "current"),
+            ],
+            vec![
+                message(
+                    "system",
+                    vec![
+                        ContentBlock::Text("system context".into()),
+                        ContentBlock::Image("image".into()),
+                    ],
+                ),
+                RichMessage::meta_user("user context"),
+                text("user", "current"),
+            ],
+        );
+    }
 }
 
 

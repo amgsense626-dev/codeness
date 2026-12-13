@@ -77,6 +77,7 @@ mod command_registry;
 mod commands;
 mod commit_attribution;
 mod compact;
+mod config_transaction;
 mod computer_use;
 mod concurrency_utils;
 mod config;
@@ -13876,7 +13877,7 @@ mod system_init_command_facts_tests {
         );
         write(
             &plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"catalog-fixture","skills":"skills"}"#,
+            r#"{"name":"catalog-fixture","skills":"./skills"}"#,
         );
         write(
             &plugin.join("skills/plugin-skill/SKILL.md"),
@@ -16468,7 +16469,7 @@ impl ToolRegistry {
                 },
             );
         }
-        self.context.request_history(&request)
+        self.context.request_history(request)
     }
     /// Layer the current skill's grants onto `permissions`.
     ///

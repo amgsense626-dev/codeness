@@ -4798,3 +4798,7 @@ impl<'a> PackageManagerDetector<'a> {
 
 
  
+
+#[cfg(test)]
+#[path = "../tests/native_installer_update_regressions.rs"]
+mod update_regressions;

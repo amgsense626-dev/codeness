@@ -31,8 +31,55 @@ jobs:
           toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
           if toolchain != "1.100.1":
               raise SystemExit("source workflow and rust-toolchain.toml must pin Rust 1.100.1 together")
-          tracked = set(filter(None, subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")))
-          archive.validate_file_set(tracked, set(files) | {"SOURCE-MANIFEST.json"}, "tracked source files differ from the manifest")
+          tracked = set()
+          index = subprocess.check_output(["git", "ls-files", "--stage", "-z"]).decode("utf-8")
+          for entry in index.split("\0"):
+              if not entry:
+                  continue
+              metadata, name = entry.split("\t", 1)
+              mode, _, stage = metadata.split()
+              if mode not in {"100644", "100755"} or stage != "0":
+                  raise SystemExit(f"expected a regular, resolved Git file: {name} (mode {mode}, stage {stage})")
+              tracked.add(name)
+          development_inputs = {
+              ".github/workflows/development.yml",
+              "scripts/ab_prompt_experiment.py",
+              "scripts/check_iteration_state.py",
+              "scripts/check_storage_receipt.py",
+              "rust/attachments_corpus.rs",
+              "rust/bridge_api/tests.rs",
+              "rust/command_history/tests.rs",
+              "rust/computer_use/golden.rs",
+              "rust/files_metadata_response.rs",
+              "rust/i18n/tests.rs",
+              "rust/perf/README.md",
+              "rust/perf/hot_paths.rs",
+              "rust/session_runner/tests.rs",
+              "rust/team_secret_scanner_corpus.rs",
+              "rust/test_support.rs",
+              "rust/themes/tests.rs",
+              "rust/token_count_response.rs",
+              "rust/tools/bash_security_corpus.rs",
+              "rust/tools/lsp_tool/discovery_tests.rs",
+              "rust/tools/lsp_tool/tests.rs",
+              "rust/tools/powershell_ast_fixtures.json",
+              "rust/tools/powershell_readonly_corpus.rs",
+              "rust/tools/readonly_corpus.rs",
+              "rust/tty/lane_r117_tests.rs",
+              "rust/tty/lane_r80_tests.rs",
+              "rust/tty/transcript_find/tests.rs",
+              "rust/voice/tests.rs",
+              "rust/prompts/team_memory_prompt_default.txt",
+              "rust/prompts/team_memory_prompt_extra_guidelines.txt",
+              "rust/prompts/team_memory_prompt_marker_directory.txt",
+              "rust/prompts/team_memory_prompt_skip_index.txt",
+              "rust/prompts/team_memory_prompt_unusual_directories.txt",
+          }
+          production_tracked = {
+              name for name in tracked
+              if name not in development_inputs and not name.startswith("tests/")
+          }
+          archive.validate_file_set(production_tracked, set(files) | {"SOURCE-MANIFEST.json"}, "production tracked files differ from the manifest")
           root_inputs = {
               ".gitattributes", ".gitignore", ".github/workflows/source.yml",
               "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
@@ -271,7 +318,9 @@ jobs:
         run: |
           import importlib.util
           import json
+          import os
           import subprocess
+          import tomllib
           from pathlib import Path
 
           root = Path.cwd()
@@ -279,13 +328,13 @@ jobs:
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
           package = archive.strict_json_loads((root / "package.json").read_text(encoding="utf-8"))
-          version = package.get("legacyVersion")
-          if version is None:
-              version = package.get("version")
-          if not isinstance(version, str) or not version.strip() or any(ord(char) < 32 or ord(char) == 127 for char in version):
-              raise SystemExit("invalid CLI display version in package.json")
-          metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True, encoding="utf-8"))
-          binary = Path(metadata["target_directory"]) / "debug/codeness.exe"
+          cargo_version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          package_version = package.get("version")
+          if not isinstance(cargo_version, str) or not cargo_version.strip() or package_version != cargo_version:
+              raise SystemExit("Cargo.toml and package.json versions differ or are invalid")
+          if not isinstance(package.get("legacyVersion"), str) or not package["legacyVersion"].strip():
+              raise SystemExit("invalid legacy compatibility version in package.json")
+          binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/codeness.exe"
           help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
           expected_help = (root / "rust/prompts/top_level_help.txt").read_text(encoding="utf-8")
           if help_result.returncode != 0 or help_result.stdout != expected_help:
@@ -298,7 +347,7 @@ jobs:
           if help_all_result.returncode != 0 or "--effort" not in help_all_result.stdout:
               raise SystemExit(f"source binary --help-all omitted Rust extension options: {help_all_result.returncode}")
           result = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-          expected = f"{version} (CodeNess Legacy)"
+          expected = f"{cargo_version} (CodeNess Legacy)"
           if result.returncode != 0 or result.stdout.rstrip("\r\n") != expected:
               raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
           print(f"Verified source binary help and exact display version: {expected}")
@@ -419,4 +468,26 @@ jobs:
                   after = snapshot(home, allow_diagnostics=expected_code == 1)
                   if update.returncode != expected_code or diagnostic not in update.stdout + update.stderr or "Successfully updated" in update.stdout + update.stderr or before != after:
                       raise SystemExit(f"update argument handling failed: {arguments!r}, {update.returncode}, {update.stdout!r}, {update.stderr!r}, unchanged={before == after}")
+              install_dir = home / "install"
+              env["CODENESS_INSTALL_DIR"] = str(install_dir)
+              installed = install_dir / "codeness.exe"
+              def run_install(arguments, expected_code=0):
+                  result = subprocess.run([str(binary), *arguments], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+                  if result.returncode != expected_code:
+                      raise SystemExit(f"install failed: {arguments!r}, {result.returncode}, {result.stdout!r}, {result.stderr!r}")
+                  return result
+              run_install(["install"])
+              if not installed.is_file() or installed.read_bytes() != binary.read_bytes():
+                  raise SystemExit("initial install did not copy the exact verified binary")
+              installed.write_bytes(b"old-codeness-binary")
+              run_install(["install", "--force"])
+              if installed.read_bytes() != binary.read_bytes():
+                  raise SystemExit("forced install did not replace different old bytes")
+              refused = run_install(["install"], 1)
+              if "destination already exists" not in refused.stderr or installed.read_bytes() != binary.read_bytes():
+                  raise SystemExit("install without --force did not preserve the existing binary")
+              installed_version = subprocess.run([str(installed), "--version"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=10, check=False)
+              if installed_version.returncode != 0 or installed_version.stdout.rstrip("\r\n") != expected:
+                  raise SystemExit(f"installed binary version mismatch: {installed_version.returncode}, {installed_version.stdout!r}")
           print("Verified source-only update refuses without configuration changes")
+          print("Verified isolated initial, forced and refused installs with exact bytes")

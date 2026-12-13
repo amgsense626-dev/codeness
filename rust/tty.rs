@@ -23579,7 +23579,6 @@ pub(crate) fn report_system_result(text: &str) {
     // be written here; without a live band this is the line frontend, which
     // already prints its own spacing.
     if stream_band_live() {
-        use std::io::Write as _;
         with_band_output(|out| {
             let _ = write_output_spacer(out);
         });
@@ -26898,7 +26897,7 @@ fn run_tui(
     queue: &TurnQueue,
     live_controls: Option<LiveControls>,
 ) -> Result<()> {
-    use crossterm::event::{self, Event, KeyEventKind};
+    use crossterm::event::{Event, KeyEventKind};
     use crossterm::terminal::size;
     use self::{
         disable_composer_raw_mode as disable_raw_mode, enable_composer_raw_mode as enable_raw_mode,

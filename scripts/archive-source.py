@@ -239,7 +239,9 @@ def verified_payload(source: Path) -> dict[str, bytes]:
     if not source.is_dir():
         raise ArchiveError("source export is not a directory")
     hashes, manifest = read_manifest(source)
-    validate_production_members(set(hashes), load_production_members())
+    allowed = load_production_members()
+    validate_production_members(set(hashes), allowed)
+    validate_file_set(set(hashes), set(allowed), "source manifest differs from production policy")
     actual = source_files(source)
     expected_names = set(hashes) | {MANIFEST_NAME}
     validate_file_set(set(actual), expected_names, "source export file set differs from the manifest")

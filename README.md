@@ -10,7 +10,7 @@ CodeNess 把模型对话和本地开发工具放在同一个工作流中。你�
 
 > **项目状态：持续开发中，当前面向 Windows。** 本仓库发布 Rust CLI 源码及构建必需文件，需要自行编译；不是 Anthropic 或 OpenAI 的官方产品。模型服务、API 凭据及相应费用由使用者自行配置和承担。
 
-[快速开始](#快速开始) · [使用示例](#使用示例) · [模型接入](#模型接入) · [权限与数据](#权限与数据) · [开发与构建](#开发与构建)
+[快速开始](#快速开始) · [使用示例](#使用示例) · [模型接入](#模型接入) · [权限与数据](#权限与数据) · [开发与构建](#开发与构建) · [源码升级与回滚](#源码升级与回滚)
 
 ## 能做什么
 
@@ -40,14 +40,19 @@ CodeNess 把模型对话和本地开发工具放在同一个工作流中。你�
 ```powershell
 git clone https://github.com/amgsense626-dev/codeness.git
 cd codeness
+git rev-parse HEAD
 cargo build --locked --release --bin codeness
 
 $targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+$cliPath = Join-Path $targetDir 'release\codeness.exe'
+& $cliPath --version
+& $cliPath --help
 $env:Path = "$(Join-Path $targetDir 'release');$env:Path"
-codeness --help
 ```
 
-生成的程序位于 Cargo target 目录下的 `release\codeness.exe`。上面的 `PATH` 设置仅对当前终端生效；需要长期使用时，将该目录加入用户 `PATH`。构建 CLI 不需要 Node.js 或 npm。首次 release 编译可能较久，开发时可先使用下文的快速检查命令。
+上面的命令直接检查 Cargo target 目录下的 `release\codeness.exe`，最后一行只为当前终端设置 `PATH`。`--version` 显示 `CodeNess Legacy` 是[兼容行为](#版本与帮助)。构建 CLI 不需要 Node.js 或 npm。首次 release 编译可能较久，开发时可先使用下文的快速检查命令。
+
+**可选：安装到用户目录。** 首次安装运行 `& $cliPath install`，将当前程序复制到 `%USERPROFILE%\.local\bin\codeness.exe`。可在安装前用 `$env:CODENESS_INSTALL_DIR = 'D:\tools\codeness'` 指定其他目录。将安装目录加入用户 `PATH`，新开 PowerShell，用 `Get-Command codeness -All` 确认优先运行的是安装副本。
 
 若希望助手使用 PowerShell 执行命令，在启动前启用该工具（默认不开放）：
 
@@ -225,6 +230,37 @@ cargo build --locked --bin codeness
 
 </details>
 
+### 版本与帮助
+
+- 当前 `Cargo.toml` 的包版本和 `package.json` 的 `version` 均为 `0.2.0`。单独执行 `codeness --version` 输出 `0.2.0 (CodeNess Legacy)`；协议字段、指纹和 User-Agent 继续使用 `package.json` 中独立的 `legacyVersion`（当前为 `0.1.0-legacy`）。
+- 脚本应单独调用 `--version`，与其他参数混用时后缀可能变为 `(Claude Code)`。不同构建可能显示同一标签；要定位源码，请在构建时记录 `git rev-parse HEAD` 的提交号和 `Get-FileHash -LiteralPath $cliPath` 的 SHA-256。
+- `codeness --help` 是兼容旧版的顶层帮助，列出 `-c`、`--resume` 等常用选项。用 `codeness -p --help` 查看非交互模式的输出选项，用 `codeness --help-all` 查看 `--provider`、`--api-format`、`--base-url` 等 Rust 扩展参数。
+
+### 源码升级与回滚
+
+旧版帮助仍提到在线更新，但源码版的 `codeness update`（包括单独使用 `--update` 或 `--upgrade`）会以退出码 `1` 结束，不会下载安装包。`codeness up`（别名 `rollback`）也只是未实现的占位命令；回滚请按下方步骤手动还原备份。`install` 会复制正在运行的程序，不支持指定远端版本；已有目标需要显式加 `--force` 才会替换。
+
+1. **先备份。** 关闭正在运行的 CodeNess。用 `Get-Command codeness -All` 确认要升级的程序路径。直接使用构建产物时，重新编译就可能覆盖它，因此也要先备份。以下示例假设 `PATH` 中首个 `codeness.exe` 就是目标：
+
+   ```powershell
+   $oldExe = (Get-Command codeness.exe -CommandType Application -ErrorAction Stop).Source
+   $backup = Join-Path $env:USERPROFILE "codeness-$(Get-Date -Format yyyyMMdd-HHmmss).exe"
+   Copy-Item -LiteralPath $oldExe -Destination $backup -ErrorAction Stop
+   $backup
+   ```
+
+2. **更新并检查。** 回到 CodeNess 源码目录，确认在 `main` 分支且 `git status --short` 无输出，再运行 `git pull --ff-only`。审查变更后，重做[快速开始](#快速开始)中从 `git rev-parse HEAD` 到 `& $cliPath --help` 的步骤。逐条执行，失败即停，避免误用上次构建的文件。
+3. **切换程序。** 直接使用构建产物时无需安装。若使用安装副本，令安装目录指向 `$oldExe` 所在目录，再由**新构建**执行 `& $cliPath install --force`：
+
+   ```powershell
+   $env:CODENESS_INSTALL_DIR = Split-Path -Parent $oldExe
+   & $cliPath install --force
+   Get-FileHash -LiteralPath $cliPath, $oldExe | Select-Object Path, Hash
+   ```
+
+   确认两个文件的 SHA-256 一致。
+4. **失败时恢复。** 如果旧程序已被替换或丢失，关闭新程序，在同一终端运行 `Copy-Item -LiteralPath $backup -Destination $oldExe -Force -ErrorAction Stop`，再用 `& $oldExe --help` 检查。此操作只恢复可执行文件，不回退源码、配置或会话。
+
 ### 源码发布与测试范围
 
 本仓库是精简的 CLI 源码发布树，不包含开发测试夹具、基准材料、构建缓存或二进制制品。`SOURCE-MANIFEST.json` 记录发布成员和 SHA-256；导出脚本保留当前 README，不使用另一份内置模板覆盖它。
@@ -233,9 +269,6 @@ GitHub CI 验证文件清单和哈希，在隔离目录中检查、编译源码�
 
 ### 当前需要注意
 
-- 暂不提供可依赖的在线二进制自动更新；`codeness update` 会明确拒绝。升级时拉取源码、重新编译，关闭正在运行的旧程序后替换可执行文件。
-- 部分帮助文本和版本输出仍保留迁移期的 Legacy 命名。显示版本来自 `package.json` 的 `legacyVersion`，不一定等于 Cargo 包版本。
-- 普通 `--help` 尚未展示所有 Rust 扩展参数，完整参数可用 `codeness --help-all` 查看。
 - Remote Control 的 `--spawn=same-dir` 和 `--spawn=session` 已有实现；其 worktree 模式尚未接通，不应与其他 worktree 功能混淆。
 
 ## 反馈与许可

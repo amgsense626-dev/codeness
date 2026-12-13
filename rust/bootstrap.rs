@@ -70,21 +70,18 @@ impl DispatchTarget {
     }
 }
 
-/// The `--version` line printed by legacy's zero-import fast path
-/// (`entrypoints/cli.tsx:40`): `${MACRO.VERSION} (CodeNess Legacy)`.
-///
-/// Legacy only takes that path when `--version` is the SOLE argument. With any
-/// other token the request reaches commander's own `.version()` declaration
-/// (`src/main.tsx:3814`), whose label is `${MACRO.VERSION} (Claude Code)`.
-/// Both strings are measured; the split is the point.
+/// Both CLI labels identify the native build. Keep the historical suffixes
+/// for scripts that distinguish the standalone and commander paths.
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Standalone `--version`, `-v` or `-V`.
 pub fn version_line() -> String {
-    format!("{} (CodeNess Legacy)", legacy_version())
+    format!("{CLI_VERSION} (CodeNess Legacy)")
 }
 
-/// The version line commander prints when the scan reaches the flag with other
-/// arguments present (`src/main.tsx:3814`).
+/// Commander-style version output with other arguments present.
 pub fn commander_version_line() -> String {
-    format!("{} (Claude Code)", legacy_version())
+    format!("{CLI_VERSION} (Claude Code)")
 }
 
 /// The version line for `argv`, choosing legacy's fast-path spelling only for
@@ -97,27 +94,15 @@ pub fn version_line_for(argv: &[String]) -> String {
     }
 }
 
-/// `package.json`, embedded at compile time. Legacy derives its version from
-/// the same file the same way — `src/bootstrapMacro.ts:1` imports it and
-/// `:14` reads `pkg.legacyVersion ?? pkg.version`.
-///
-/// Embedding beats a literal or a `build.rs`: `package.json` is the one place
-/// a release is bumped, `Cargo.toml` stays free to differ mid-migration, and
-/// `include_str!` registers a real file dependency, so editing the version
-/// recompiles instead of going stale.
 const PACKAGE_JSON: &str = include_str!("../package.json");
 
-/// The bare version label legacy prints, mirroring `pkg.legacyVersion ??
-/// pkg.version` exactly. `package.json` — not `Cargo.toml` — is authoritative
-/// here: `legacyVersion` is the field `bootstrapMacro.ts` prefers, the
-/// fallback keeps the label defined if that field is dropped, and no legacy
-/// path ever reads the Cargo version. Parsing the embedded text with the
-/// crate's own JSON reader keeps this a faithful reading of the same file
-/// rather than a second copy that can drift.
+/// Compatibility version for protocol fields, fingerprints and user agents.
+/// Preserve `pkg.legacyVersion ?? pkg.version` (`src/bootstrapMacro.ts:14`)
+/// independently of the native CLI display version.
 pub fn legacy_version() -> String {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let pkg: serde_json::Value = serde_json::from_str(PACKAGE_JSON)
-            .expect("package.json must parse; it is the source of the --version label");
+            .expect("package.json must parse to read the compatibility version");
         package_version(&pkg)
             .expect("package.json needs a string `legacyVersion` or `version` field")
             .to_owned()

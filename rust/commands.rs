@@ -9442,25 +9442,14 @@ fn install_binary_from(
         .parent()
         .context("install destination has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".{}.install-{}",
-        destination
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("codeness"),
-        std::process::id()
-    ));
-    std::fs::copy(&source, &temporary)?;
-    if let Err(error) = std::fs::rename(&temporary, destination) {
-        if force && destination.exists() {
-            std::fs::remove_file(destination)?;
-            std::fs::rename(&temporary, destination)?;
-        } else {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-    }
-    Ok(())
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    crate::update_command::stage_update(&source, destination, now_ms, &|message| {
+        eprintln!("{message}");
+    })
 }
 
 /// The ambient facts [`crate::native_installer::check_install`] reads, split
