@@ -60,6 +60,10 @@
 //! * `axios` is replaced by `reqwest` blocking. Legacy axios `validateStatus`
 //!   is modelled by explicit status matching, and `response.ok` (200-299) by
 //!   the same range check.
+//! * Intentional security compatibility change: plaintext `ws://` and `http://`
+//!   remote endpoints are accepted only for loopback development hosts. Other
+//!   hosts require `wss://` or `https://`; rejection happens before credentials
+//!   or session content can be sent.
 //! * `JSON.stringify` insertion order is not reproduced for multi-key objects
 //!   because `serde_json`'s default map is ordered; every consumer parses the
 //!   frame, so the wire meaning is identical. Byte-level POST tests use
@@ -633,6 +637,37 @@ fn redact_url_for_error(url: &str) -> String {
     format!("{}://{}{}", parts.scheme, parts.authority, parts.path)
 }
 
+fn is_loopback_remote_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn ensure_remote_url_secure(raw: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|error| format!("Invalid remote transport URL: {error}"))?;
+    let secure_scheme = match url.scheme() {
+        "ws" => "wss",
+        "http" => "https",
+        _ => return Ok(()),
+    };
+    if url.host_str().is_some_and(is_loopback_remote_host) {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing plaintext remote transport to a non-loopback host: use {secure_scheme}://; {}:// is allowed only for loopback development",
+        url.scheme()
+    ))
+}
+
+fn insecure_remote_url_error(raw: &str) -> Option<io::Error> {
+    ensure_remote_url_secure(raw)
+        .err()
+        .map(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+}
+
 /// `convertSSEUrlToPostUrl` (`SSETransport.ts:704-711`): strip a `/stream`
 /// suffix; the POST endpoint is the origin plus the remaining pathname.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -746,6 +781,7 @@ pub fn select_transport_for_url(
     let Some(parts) = UrlParts::parse(url) else {
         return Err(format!("Invalid URL: {}", redact_url_for_error(url)));
     };
+    ensure_remote_url_secure(url)?;
 
     if flags.use_ccr_v2 {
         let scheme = match parts.scheme.as_str() {
@@ -897,6 +933,38 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+fn authorization_credential(headers: &[(String, String)]) -> Option<&str> {
+    let value = header_value(headers, "Authorization")?;
+    let credential = value.strip_prefix("Bearer ").unwrap_or(value);
+    (!credential.trim().is_empty()).then_some(credential)
+}
+
+fn install_refreshed_authorization(
+    headers: &mut Vec<(String, String)>,
+    fresh: Vec<(String, String)>,
+) -> bool {
+    let old_credential = authorization_credential(headers);
+    let Some(new_value) = header_value(&fresh, "Authorization").map(str::to_owned) else {
+        return false;
+    };
+    let Some(new_credential) = authorization_credential(&fresh).map(str::to_owned) else {
+        return false;
+    };
+    if old_credential == Some(new_credential.as_str()) {
+        return false;
+    }
+
+    let mut candidate = headers.clone();
+    merge_headers(&mut candidate, fresh);
+    if header_value(&candidate, "Authorization") != Some(new_value.as_str())
+        || authorization_credential(&candidate) != Some(new_credential.as_str())
+    {
+        return false;
+    }
+    *headers = candidate;
+    true
 }
 
 /// Process-wide session-ingress token written by the bridge driver.
@@ -1120,6 +1188,8 @@ pub enum PostOutcome {
     Delivered,
     /// No auth headers - the POST is skipped (`:573-578`).
     NoToken,
+    /// Plaintext non-loopback remote URL rejected before sending the body.
+    InsecureRemoteUrl,
     /// 4xx other than 429 - not retried (`:606-619`).
     Permanent(u16),
     /// Every retry failed or was retryable to the end (`:639-645`), or the
@@ -1355,6 +1425,9 @@ impl SseTransport {
     /// `connect` (`SSETransport.ts:231-333`). Starts the reader/reconnect
     /// thread; it never writes application frames.
     pub fn connect(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.url) {
+            return Err(error);
+        }
         if !matches!(self.shared.state(), SseState::Idle | SseState::Reconnecting) {
             return Ok(());
         }
@@ -1393,6 +1466,9 @@ impl SseTransport {
     /// `write` (`SSETransport.ts:572-653`): one POST per message, retrying 429
     /// and 5xx up to `post_max_retries`, never retrying other 4xx.
     pub fn write_message(&self, message: &Value) -> PostOutcome {
+        if ensure_remote_url_secure(&self.post_url).is_err() {
+            return PostOutcome::InsecureRemoteUrl;
+        }
         if self.shared.stopping() {
             return PostOutcome::Cancelled;
         }
@@ -1573,9 +1649,13 @@ impl IoTransport for SseTransport {
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let message: Value = serde_json::from_str(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        // Legacy `write` never throws; the outcome is logged.
+        // Other POST outcomes remain logged as in legacy; URL policy errors
+        // return above so callers can diagnose the intentional refusal.
         let _ = self.write_message(&message);
         Ok(())
     }
@@ -2497,6 +2577,9 @@ impl WsConnection {
     }
 
     pub fn connect(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.url) {
+            return Err(error);
+        }
         if !matches!(self.shared.state(), WsState::Idle | WsState::Reconnecting) {
             return Ok(());
         }
@@ -2582,6 +2665,7 @@ impl Drop for WsConnection {
 }
 
 fn ws_connect(url: &str, headers: &[(String, String)]) -> Result<WsSocket, String> {
+    ensure_remote_url_secure(url)?;
     let uri: tungstenite::http::Uri = url.parse().map_err(|error| {
         format!(
             "invalid WebSocket URL {}: {error}",
@@ -2617,6 +2701,7 @@ fn ws_reader_loop(
             return;
         }
 
+        let mut refreshed = false;
         match ws_connect(&url, &headers) {
             Ok(mut socket) => {
                 set_ws_read_timeout(&mut socket, timings.poll_ms);
@@ -2642,18 +2727,11 @@ fn ws_reader_loop(
                 let code = close_code.unwrap_or(1006);
                 *lock_recover(&shared.close_code) = Some(code);
 
-                // 4003 may be retried when refreshHeaders returns a new token
-                // (`WebSocketTransport.ts:427-455`).
-                let mut refreshed = false;
+                // 4003 may be retried only after a non-empty, different token
+                // is installed into the headers used by the next handshake.
                 if code == 4003 {
                     if let Some(refresh) = &refresh {
-                        let fresh = (refresh)();
-                        if header_value(&fresh, "Authorization")
-                            != header_value(&headers, "Authorization")
-                        {
-                            merge_headers(&mut headers, fresh);
-                            refreshed = true;
-                        }
+                        refreshed = install_refreshed_authorization(&mut headers, (refresh)());
                     }
                 }
                 if PERMANENT_CLOSE_CODES.contains(&code) && !refreshed {
@@ -2691,9 +2769,11 @@ fn ws_reader_loop(
         }
 
         attempts += 1;
-        if let Some(refresh) = &refresh {
-            let fresh = (refresh)();
-            merge_headers(&mut headers, fresh);
+        if !refreshed {
+            if let Some(refresh) = &refresh {
+                let fresh = (refresh)();
+                merge_headers(&mut headers, fresh);
+            }
         }
         shared.set_state(WsState::Reconnecting);
         let delay = reconnect_delay_ms(attempts, timings.base_ms, timings.max_ms, timings.jitter);
@@ -3101,6 +3181,9 @@ impl HybridTransport {
 
     /// `write` (`HybridTransport.ts:117-133`).
     pub fn write_message(&mut self, message: Value) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let is_stream_event = message.get("type").and_then(Value::as_str) == Some("stream_event");
         if is_stream_event {
             self.stream_event_buffer.push(message);
@@ -3121,6 +3204,9 @@ impl HybridTransport {
 
     /// `writeBatch` (`HybridTransport.ts:135-138`).
     pub fn write_batch(&mut self, messages: Vec<Value>) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let mut items = self.take_stream_events();
         items.extend(messages);
         self.uploader
@@ -3132,6 +3218,9 @@ impl HybridTransport {
 
     /// `flush` (`HybridTransport.ts:149-152`): buffer, enqueue, drain.
     pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let items = self.take_stream_events();
         self.uploader
             .enqueue(items)
@@ -3234,6 +3323,10 @@ impl RemoteTransport for HybridTransport {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "../tests/remote_transport_regressions.rs"]
+mod tests;
 
 
 

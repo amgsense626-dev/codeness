@@ -906,16 +906,18 @@ pub fn write_file_sync_and_flush(
 
 fn write_bytes_sync_and_flush(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let target = resolve_symlink_target(path)?;
+    let destination = crate::fs_atomic::persist_destination(&target)
+        .map_err(|error| legacy_write_error(error, &target))?;
 
     // `file.ts:388-404`: a stat failure other than ENOENT is thrown before any
     // write; only "does not exist" falls through to the new-file arm.
-    let existing = match std::fs::metadata(&target) {
+    let existing = match std::fs::metadata(&destination) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(legacy_write_error(error, &target)),
     };
 
-    let parent = target
+    let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
@@ -939,7 +941,9 @@ fn write_bytes_sync_and_flush(path: &Path, bytes: &[u8], mode: Option<u32>) -> s
         {
             apply_mode(temporary.as_file(), mode)?;
         }
-        temporary.persist(&target).map_err(|error| error.error)?;
+        temporary
+            .persist(&destination)
+            .map_err(|error| error.error)?;
         Ok(())
     })();
     atomic.map_err(|error| legacy_write_error(error, &target))

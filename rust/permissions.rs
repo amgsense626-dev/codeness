@@ -4,28 +4,25 @@
 //! a structured outcome and can decide whether an Ask outcome is interactive,
 //! non-interactive, or a mode-specific denial.
 //!
-//! This module also owns the permission *mode* state machine, because entering
-//! and leaving plan mode is a policy transition: [`PlanModeState`] tracks the
-//! mode and the plan file, and [`Permissions::apply_mode`] rebuilds the base
-//! decisions for a mode.
-use crate::tools::{ResolvedPathCheckResult, ToolCall};
-use serde::{Deserialize, Serialize};
+//! [`Permissions::apply_mode`] rebuilds the base decisions for a mode. Live
+//! plan-mode state and transitions belong to [`crate::plan_mode_state`].
+pub use crate::permission_mode::{PermissionMode, permission_mode_title};
+#[allow(unused_imports)]
+pub use crate::plan_mode_state::{PlanEntry, PlanExit, PlanModeState};
+#[allow(unused_imports)]
+pub use crate::permission_rules::{
+    ShellPermissionRule, has_wildcards, match_wildcard_pattern, parse_permission_rule,
+    permission_rule_extract_prefix,
+};
+use crate::permission_rules::cached_regex;
+use crate::tools::{
+    ResolvedPathCheckResult, ToolCall, powershell_mode_validation, powershell_path_validation,
+};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
-
-// The two PowerShell AST consumers live under `tools/` beside their TypeScript
-// counterparts, but are declared here rather than in `tools/mod.rs` because
-// this lane must not edit that file. `#[path]` keeps the file location intact;
-// the conventional placement is two `mod` lines in `tools/mod.rs`. They read
-// the AST's JSON form (`PsParsed` serialises to the shape legacy consumes)
-// because `tools::powershell_ast` is private to `tools`.
-#[path = "tools/powershell_mode_validation.rs"]
-mod powershell_mode_validation;
-#[path = "tools/powershell_path_validation.rs"]
-mod powershell_path_validation;
 
 // The workspace-trust enforcement seam ("is this workspace trusted, and may
 // this trust-sensitive action run?") lives in its own file for the same reason
@@ -468,48 +465,6 @@ pub enum ToolKind {
     Process,
 }
 
-/// The permission mode a session runs in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PermissionMode {
-    Default,
-    AcceptEdits,
-    Plan,
-    Auto,
-    BypassPermissions,
-    /// Headless mode: anything that would prompt is denied instead.
-    DontAsk,
-}
-
-impl PermissionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::Plan => "plan",
-            Self::Auto => "auto",
-            Self::BypassPermissions => "bypassPermissions",
-            Self::DontAsk => "dontAsk",
-        }
-    }
-
-    /// Parse the CLI spelling, accepting the kebab-case aliases.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "default" => Some(Self::Default),
-            "acceptEdits" | "accept-edits" => Some(Self::AcceptEdits),
-            "plan" => Some(Self::Plan),
-            "auto" => Some(Self::Auto),
-            "bypassPermissions" | "bypass-permissions" => Some(Self::BypassPermissions),
-            "dontAsk" | "dont-ask" => Some(Self::DontAsk),
-            _ => None,
-        }
-    }
-
-    pub fn is_plan(self) -> bool {
-        self == Self::Plan
-    }
-}
-
 /// `DENIAL_WORKAROUND_GUIDANCE` from `utils/messages.ts`.
 pub const DENIAL_WORKAROUND_GUIDANCE: &str = "IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed.";
 
@@ -559,128 +514,7 @@ pub fn with_memory_correction_hint(
     }
 }
 
-/// `hasWildcards` from `utils/permissions/shellRuleMatching.ts:54-78`.
-///
-/// A pattern ending in `:*` is the legacy prefix syntax rather than a
-/// wildcard, and `\*` is an escaped literal star (even backslash count).
-pub fn has_wildcards(pattern: &str) -> bool {
-    if pattern.ends_with(":*") {
-        return false;
-    }
-    let bytes = pattern.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'*' {
-            continue;
-        }
-        let mut backslashes = 0;
-        let mut cursor = index;
-        while cursor > 0 && bytes[cursor - 1] == b'\\' {
-            backslashes += 1;
-            cursor -= 1;
-        }
-        if backslashes % 2 == 0 {
-            return true;
-        }
-    }
-    false
-}
 
-/// `permissionRuleExtractPrefix` (`shellRuleMatching.ts:43-48`): the legacy
-/// `prefix:*` syntax. The prefix must be non-empty (`^(.+):\*$`).
-pub fn permission_rule_extract_prefix(rule: &str) -> Option<&str> {
-    rule.strip_suffix(":*").filter(|prefix| !prefix.is_empty())
-}
-
-/// The parsed shape of a rule's content, from `parsePermissionRule`
-/// (`shellRuleMatching.ts:159-184`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShellPermissionRule<'a> {
-    /// Exact command/path match.
-    Exact(&'a str),
-    /// Legacy `prefix:*` syntax: matches the prefix itself or `prefix …`.
-    Prefix(&'a str),
-    /// Wildcard pattern: an unescaped `*` anywhere but at `:*` end.
-    Wildcard(&'a str),
-}
-
-/// `parsePermissionRule`: prefix syntax first, then wildcard, else exact.
-pub fn parse_permission_rule(rule: &str) -> ShellPermissionRule<'_> {
-    if let Some(prefix) = permission_rule_extract_prefix(rule) {
-        return ShellPermissionRule::Prefix(prefix);
-    }
-    if has_wildcards(rule) {
-        return ShellPermissionRule::Wildcard(rule);
-    }
-    ShellPermissionRule::Exact(rule)
-}
-
-/// How many compiled rule regexes to keep. Permission rules are evaluated on
-/// every tool call; without a cache each evaluation paid a fresh
-/// `regex::Regex::new`, which is the expensive part of both the wildcard and
-/// the gitignore-path matchers. The bound keeps a hostile or generated settings
-/// file from growing the cache without limit.
-const REGEX_CACHE_CAPACITY: usize = 1024;
-
-/// One cached compile, keyed by the exact pattern source (flags included).
-/// `None` is a cached compile failure: a malformed rule must keep matching
-/// nothing and should not be recompiled on every tool call either.
-///
-/// The hit path is a single `HashMap` lookup plus an age-stamp update: the old
-/// `VecDeque` LRU used `iter().position(..)` on every hit, which made a cache
-/// hit O(capacity) (up to 1024 string comparisons per rule evaluation).
-/// `ages` maps the monotonic stamp to its key so eviction pops the true LRU
-/// entry in O(log n).
-struct CompiledRegexCache {
-    entries: HashMap<String, (Option<std::sync::Arc<regex::Regex>>, u64)>,
-    ages: BTreeMap<u64, String>,
-    clock: u64,
-}
-
-impl CompiledRegexCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            ages: BTreeMap::new(),
-            clock: 0,
-        }
-    }
-
-    /// `Some(value)` means the key was present (with `value == None` for a
-    /// cached failure); `None` means it must be compiled.
-    fn get(&mut self, key: &str) -> Option<Option<std::sync::Arc<regex::Regex>>> {
-        self.clock += 1;
-        let stamp = self.clock;
-        let (value, previous) = {
-            let entry = self.entries.get_mut(key)?;
-            let previous = entry.1;
-            entry.1 = stamp;
-            (entry.0.clone(), previous)
-        };
-        self.ages.remove(&previous);
-        self.ages.insert(stamp, key.to_owned());
-        Some(value)
-    }
-
-    fn put(&mut self, key: String, value: Option<std::sync::Arc<regex::Regex>>) {
-        self.clock += 1;
-        let stamp = self.clock;
-        if let Some((_, previous)) = self.entries.insert(key.clone(), (value, stamp)) {
-            self.ages.remove(&previous);
-        }
-        self.ages.insert(stamp, key);
-        while self.entries.len() > REGEX_CACHE_CAPACITY {
-            let Some((&oldest_stamp, _)) = self.ages.iter().next() else {
-                break;
-            };
-            if let Some(oldest_key) = self.ages.remove(&oldest_stamp) {
-                self.entries.remove(&oldest_key);
-            }
-        }
-    }
-}
-
-static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
-    std::sync::OnceLock::new();
 
 
 
@@ -703,99 +537,6 @@ static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
 
 
  
-
-fn compile_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
-    
-                             
-    regex::Regex::new(source).ok().map(std::sync::Arc::new)
-}
-
-/// Return the compiled form of `source`, compiling at most once per source (and
-/// caching failures as non-matches). A poisoned lock is recovered rather than
-/// propagated: a panic elsewhere must not turn every later rule into a
-/// non-match.
-fn cached_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
-    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(CompiledRegexCache::new()));
-    let mut guard = match cache.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(cached) = guard.get(source) {
-        return cached;
-    }
-    drop(guard);
-
-    let compiled = compile_regex(source);
-    let mut guard = match cache.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard.put(source.to_owned(), compiled.clone());
-    compiled
-}
-
-/// `matchWildcardPattern` (`shellRuleMatching.ts:90-154`), reproduced with the
-/// same transformation order so the accepted language is identical:
-///
-/// 1. trim the pattern; `\*` and `\\` become literal star/backslash,
-/// 2. escape regex specials except `*`, which becomes `.*` (dotAll: a wildcard
-///    may span newlines, so a heredoc body does not smuggle a second command),
-/// 3. a pattern whose only wildcard is a trailing ` *` also matches the bare
-///    prefix (`git *` matches `git`, but `a b  *` does not match `a b`),
-/// 4. full-string match; `PowerShell` passes `case_insensitive = true`
-///    (`powershellPermissions.ts:243`).
-pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bool) -> bool {
-    // Null-byte placeholders, same trick as the legacy module, so escaped
-    // stars survive the `*` -> `.*` rewrite.
-    const STAR: &str = "\u{0}ESCAPED_STAR\u{0}";
-    const BACKSLASH: &str = "\u{0}ESCAPED_BACKSLASH\u{0}";
-
-    let mut processed = String::new();
-    let mut chars = pattern.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek() {
-                Some('*') => {
-                    processed.push_str(STAR);
-                    chars.next();
-                    continue;
-                }
-                Some('\\') => {
-                    processed.push_str(BACKSLASH);
-                    chars.next();
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        processed.push(ch);
-    }
-
-    let unescaped_stars = processed.matches('*').count();
-    let mut escaped = String::new();
-    for ch in processed.chars() {
-        if ch == '*' {
-            escaped.push_str(".*");
-        } else if ".+?^${}()|[]\\".contains(ch) {
-            escaped.push('\\');
-            escaped.push(ch);
-        } else {
-            escaped.push(ch);
-        }
-    }
-    let mut regex_pattern = escaped.replace(STAR, "\\*").replace(BACKSLASH, "\\\\");
-    if regex_pattern.ends_with(" .*") && unescaped_stars == 1 {
-        regex_pattern.truncate(regex_pattern.len() - 3);
-        regex_pattern.push_str("( .*)?");
-    }
-
-    let flags = if case_insensitive { "(?si)" } else { "(?s)" };
-    let source = format!("{flags}^{regex_pattern}$");
-    // The pattern is fully escaped, so a compile error is unreachable; a rule
-    // that cannot compile must not match rather than grant. The cache makes the
-    // normal path compile once per rule rather than once per tool call.
-    cached_regex(&source).is_some_and(|regex| regex.is_match(command))
-}
 
 /// `SkillTool.checkPermissions` rule matching (`SkillTool.ts:451-467`).
 ///
@@ -920,19 +661,6 @@ fn shell_rule_matches_one(
         ShellPermissionRule::Wildcard(pattern) => {
             match_wildcard_pattern(pattern, value, case_insensitive)
         }
-    }
-}
-
-/// `permissionModeTitle` (`PermissionMode.ts:123-125`): the title used inside
-/// approval messages, e.g. `Current permission mode (Plan Mode) requires …`.
-pub fn permission_mode_title(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Default => "Default",
-        PermissionMode::AcceptEdits => "Accept edits",
-        PermissionMode::Plan => "Plan Mode",
-        PermissionMode::BypassPermissions => "Bypass Permissions",
-        PermissionMode::DontAsk => "Don't Ask",
-        PermissionMode::Auto => "Auto mode",
     }
 }
 
@@ -5961,149 +5689,6 @@ fn resolve_for_comparison(path: &str) -> String {
             .into_owned()
     };
     resolved.replace('\\', "/").to_lowercase()
-}
-
-/// Plan-mode state: the current mode, the mode to restore on exit, and the plan
-/// file the model writes while planning.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlanModeState {
-    mode: PermissionMode,
-    pre_plan_mode: Option<PermissionMode>,
-    has_exited_plan_mode: bool,
-    in_agent_context: bool,
-    plans_directory: PathBuf,
-    plan_slug: Option<String>,
-}
-
-/// Outcome of entering plan mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanEntry {
-    /// Plan mode was entered; the previous mode is remembered.
-    Entered,
-    /// Plan mode was already active, so nothing changed.
-    AlreadyActive,
-}
-
-/// Outcome of leaving plan mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlanExit {
-    /// The mode restored after leaving plan mode.
-    pub restored: PermissionMode,
-    /// True the first time a session leaves plan mode.
-    pub first_exit: bool,
-}
-
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-impl PlanModeState {
-    pub fn new(plans_directory: PathBuf) -> Self {
-        Self {
-            mode: PermissionMode::Default,
-            pre_plan_mode: None,
-            has_exited_plan_mode: false,
-            in_agent_context: false,
-            plans_directory,
-            plan_slug: None,
-        }
-    }
-
-    pub fn mode(&self) -> PermissionMode {
-        self.mode
-    }
-
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    pub fn pre_plan_mode(&self) -> Option<PermissionMode> {
-        self.pre_plan_mode
-    }
-
-    pub fn has_exited_plan_mode(&self) -> bool {
-        self.has_exited_plan_mode
-    }
-
-    pub fn set_mode(&mut self, mode: PermissionMode) {
-        self.mode = mode;
-        if mode != PermissionMode::Plan {
-            self.pre_plan_mode = None;
-        }
-    }
-
-    pub fn plans_directory(&self) -> &Path {
-        &self.plans_directory
-    }
-
-    pub fn set_plans_directory(&mut self, directory: PathBuf) {
-        self.plans_directory = directory;
-    }
-
-    pub fn plan_slug(&self) -> Option<&str> {
-        self.plan_slug.as_deref()
-    }
-
-    pub fn set_plan_slug(&mut self, slug: Option<String>) {
-        self.plan_slug = slug;
-    }
-
-    pub fn in_agent_context(&self) -> bool {
-        self.in_agent_context
-    }
-
-    pub fn set_in_agent_context(&mut self, value: bool) {
-        self.in_agent_context = value;
-    }
-
-    /// `getPlanFilePath`: `<plansDirectory>/<slug>.md`, or `None` when no slug
-    /// has been assigned to this session yet.
-    pub fn plan_file_path(&self) -> Option<PathBuf> {
-        self.plan_slug
-            .as_ref()
-            .map(|slug| crate::plans::plan_file_path(&self.plans_directory, slug, None))
-    }
-
-    /// `getPlan`: the current plan file contents, if it exists.
-    pub fn read_plan(&self) -> Option<String> {
-        let path = self.plan_file_path()?;
-        fs::read_to_string(path).ok()
-    }
-
-    /// Write the plan to the session's plan file, creating the directory.
-    pub fn write_plan(&self, content: &str) -> anyhow::Result<PathBuf> {
-        let path = self
-            .plan_file_path()
-            .ok_or_else(|| anyhow::anyhow!("no plan file is assigned to this session"))?;
-        crate::plans::write_plan_file(&path, content)?;
-        Ok(path)
-    }
-
-    /// `prepareContextForPlanMode` + `setMode('plan')`.
-    pub fn enter(&mut self) -> anyhow::Result<PlanEntry> {
-        if self.in_agent_context {
-            anyhow::bail!("EnterPlanMode tool cannot be used in agent contexts");
-        }
-        if self.mode == PermissionMode::Plan {
-            return Ok(PlanEntry::AlreadyActive);
-        }
-        self.pre_plan_mode = Some(self.mode);
-        self.mode = PermissionMode::Plan;
-        Ok(PlanEntry::Entered)
-    }
-
-    /// Leave plan mode, restoring the mode recorded on entry.
-    pub fn exit(&mut self) -> PlanExit {
-        let restored = self.pre_plan_mode.unwrap_or(PermissionMode::Default);
-        let first_exit = !self.has_exited_plan_mode;
-        self.has_exited_plan_mode = true;
-        self.mode = restored;
-        self.pre_plan_mode = None;
-        PlanExit {
-            restored,
-            first_exit,
-        }
-    }
-}
-
-impl Default for PlanModeState {
-    fn default() -> Self {
-        Self::new(std::env::temp_dir().join("codeness-plans"))
-    }
 }
 
 #[cfg(test)]

@@ -117,6 +117,7 @@ rust/git_diff.rs
 rust/git_operation.rs
 rust/git_state.rs
 rust/github_oauth.rs
+rust/headless_policy.rs
 rust/hooks.rs
 rust/i18n/config.rs
 rust/i18n/formatter.rs
@@ -155,14 +156,18 @@ rust/model_catalog.rs
 rust/model_runtime.rs
 rust/model_tiers.rs
 rust/model_tiers/routes.rs
+rust/mtls.rs
 rust/native_installer.rs
 rust/output.rs
 rust/output_styles.rs
 rust/perf/mod.rs
+rust/permission_mode.rs
 rust/permission_prompt.rs
+rust/permission_rules.rs
 rust/permission_updates.rs
 rust/permissions.rs
 rust/plan_file.rs
+rust/plan_mode_state.rs
 rust/plans.rs
 rust/platform.rs
 rust/plugin_grammar.rs
@@ -173,6 +178,7 @@ rust/prompt_environment.rs
 rust/prompt_memory.rs
 rust/prompt_shell.rs
 rust/prompt_suggestion.rs
+rust/proxy_bypass.rs
 rust/provider_types.rs
 rust/providers.rs
 rust/pty.rs
@@ -193,13 +199,17 @@ rust/session_log.rs
 rust/session_memory.rs
 rust/session_runner.rs
 rust/settings_sync.rs
+rust/skill_source.rs
 rust/skills.rs
 rust/slash.rs
 rust/startup_settings.rs
+rust/startup_environment.rs
+rust/startup_dispatch.rs
 rust/stats_aggregate.rs
 rust/streaming_tool_executor.rs
 rust/structured_io.rs
 rust/subagent_runner.rs
+rust/subprocess_env.rs
 rust/swarm/mod.rs
 rust/swarm/permission_bridge.rs
 rust/swarm/runner.rs
@@ -281,6 +291,7 @@ rust/tools/web_search.rs
 rust/tools/workspace.rs
 rust/tools/worktree_safety.rs
 rust/tools/worktree_session.rs
+rust/transport_deadline.rs
 rust/trusted_device.rs
 rust/tty.rs
 rust/tty/add_dir.rs
@@ -391,6 +402,7 @@ rust/voice/stt.rs
 rust/web_setup.rs
 rust/windows_process.rs
 rust/words.rs
+rust/worktree_git.rs
 rust/workspace_trust.rs
 rust/workspaces.rs
 """.split())
@@ -399,6 +411,7 @@ rust/workspaces.rs
 # or README that can silently overwrite a reviewed change on the next export.
 PUBLICATION_INPUTS = frozenset({
     "README.md", ".gitignore", ".gitattributes", ".github/workflows/source.yml",
+    "docs/licensing-options.md", "docs/product-capabilities.md",
 })
 
 

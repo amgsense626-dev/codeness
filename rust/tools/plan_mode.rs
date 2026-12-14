@@ -2,11 +2,12 @@
 //!
 //! Ported from `src/tools/EnterPlanModeTool/EnterPlanModeTool.ts` and
 //! `src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.ts`. The mode transition
-//! itself lives in [`crate::permissions::PlanModeState`]; these functions
+//! itself lives in [`crate::plan_mode_state::PlanModeState`]; these functions
 //! validate the call, drive the transition, and produce the exact
 //! `tool_result` text the legacy tools return.
 use super::workspace::Workspace;
-use crate::permissions::{PermissionMode, PlanEntry, PlanModeState};
+use crate::permission_mode::PermissionMode;
+use crate::plan_mode_state::{PlanEntry, PlanModeState};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 

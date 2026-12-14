@@ -63,6 +63,8 @@ pub struct SkillDefinition {
     pub allowed_tools: Vec<String>,
     /// The skill's `shell:` frontmatter: which tool the `!` blocks use.
     pub shell: Option<crate::hooks::HookShell>,
+    /// Discovery-root provenance used by the prompt-shell trust gate.
+    pub source: Option<crate::skills::SkillSource>,
     pub argument_names: Vec<String>,
     pub model: Option<String>,
     pub when_to_use: Option<String>,
@@ -181,6 +183,7 @@ impl SkillForkContext<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct SkillSources {
     dirs: Vec<PathBuf>,
+    sources: Vec<Option<crate::skills::SkillSource>>,
     session_id: Option<String>,
     loaded: Option<Vec<SkillDefinition>>,
     /// The `clearSkillCaches()` half of legacy's skill reload. Legacy watches
@@ -197,6 +200,7 @@ impl SkillSources {
     pub fn new(dirs: Vec<PathBuf>) -> Self {
         Self {
             detector: crate::skills::SkillChangeDetector::new(dirs.clone()),
+            sources: vec![None; dirs.len()],
             dirs,
             session_id: None,
             loaded: None,
@@ -204,14 +208,21 @@ impl SkillSources {
     }
 
     /// Default discovery roots — delegated to
-    /// [`crate::skills::skill_roots`] so the `Skill` tool, `/` dispatch and the
+    /// [`crate::skills::skill_roots_tagged`] so the `Skill` tool, `/` dispatch and the
     /// command catalog cannot disagree about which directory a skill lives in.
     /// Order matters: [`SkillSources::discover`] keeps the first match per name,
     /// which is legacy's first-wins over
     /// `[managed, user, ...project, ...additional]`
     /// (`src/skills/loadSkillsDir.ts:717-723`, `src/commands.ts:700`).
     pub fn default_for(root: &Path) -> Self {
-        Self::new(crate::skills::skill_roots(root))
+        let roots = crate::skills::skill_roots_tagged(root);
+        let dirs: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+        let mut sources = Self::new(dirs);
+        sources.sources = roots
+            .iter()
+            .map(|root| root.provenance.map(|provenance| provenance.source))
+            .collect();
+        sources
     }
 
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -220,9 +231,22 @@ impl SkillSources {
     }
 
     pub fn add_dir(&mut self, dir: PathBuf) {
+        self.add_dir_with_source(dir, None);
+    }
+
+    pub(crate) fn add_plugin_dir(&mut self, dir: PathBuf) {
+        self.add_dir_with_source(dir, Some(crate::skills::SkillSource::Plugin));
+    }
+
+    fn add_dir_with_source(
+        &mut self,
+        dir: PathBuf,
+        source: Option<crate::skills::SkillSource>,
+    ) {
         if !self.dirs.contains(&dir) {
             self.detector.add_root(dir.clone());
             self.dirs.push(dir);
+            self.sources.push(source);
             self.loaded = None;
         }
     }
@@ -237,6 +261,8 @@ impl SkillSources {
 
     /// Scan the configured directories. Directories that do not exist are
     /// skipped; a malformed `SKILL.md` is skipped rather than aborting the scan.
+    /// Canonical containment, the regular-file/exact-name checks and the 1 MiB
+    /// ceiling match [`crate::skills::discover_tagged`].
     ///
     /// Before serving the memoized list, poll the skill-change detector and
     /// take a settled reload batch. A change on disk drops the cache, so a
@@ -264,10 +290,13 @@ impl SkillSources {
         }
         if self.loaded.is_none() {
             let mut found: Vec<SkillDefinition> = Vec::new();
-            for dir in &self.dirs {
+            for (index, dir) in self.dirs.iter().enumerate() {
                 if !dir.is_dir() {
                     continue;
                 }
+                let Ok(canonical_root) = dir.canonicalize() else {
+                    continue;
+                };
                 let entries = fs::read_dir(dir).with_context(|| {
                     format!("could not read skills directory {}", dir.display())
                 })?;
@@ -280,9 +309,27 @@ impl SkillSources {
                     if !manifest.is_file() {
                         continue;
                     }
-                    let Ok(content) = fs::read_to_string(&manifest) else {
+                    let Ok(canonical) = manifest.canonicalize() else {
                         continue;
                     };
+                    if !canonical.starts_with(&canonical_root)
+                        || !canonical.is_file()
+                        || canonical.file_name().and_then(|name| name.to_str()) != Some("SKILL.md")
+                    {
+                        continue;
+                    }
+                    let Ok(metadata) = fs::metadata(&canonical) else {
+                        continue;
+                    };
+                    if metadata.len() > 1024 * 1024 {
+                        continue;
+                    }
+                    let Ok(content) = fs::read_to_string(&canonical) else {
+                        continue;
+                    };
+                    if content.len() > 1024 * 1024 {
+                        continue;
+                    }
                     let Ok(definition) = parse_skill(&manifest, &content) else {
                         continue;
                     };
@@ -290,6 +337,8 @@ impl SkillSources {
                         .iter()
                         .any(|existing| existing.name == definition.name)
                     {
+                        let mut definition = definition;
+                        definition.source = self.sources.get(index).copied().flatten();
                         found.push(definition);
                     }
                 }
@@ -538,6 +587,7 @@ pub fn parse_skill(manifest: &Path, document: &str) -> Result<SkillDefinition> {
         shell: frontmatter_str(&entries, "shell")
             .as_deref()
             .and_then(crate::skills::parse_shell_frontmatter),
+        source: None,
         model: frontmatter_str(&entries, "model"),
         when_to_use: frontmatter_str(&entries, "when_to_use"),
         disable_model_invocation: frontmatter_bool(&entries, "disable-model-invocation")
@@ -779,12 +829,14 @@ pub fn execute_with_fork(
         Some(crate::hooks::HookShell::PowerShell) => crate::prompt_shell::PromptShell::PowerShell,
         _ => crate::prompt_shell::PromptShell::Bash,
     };
-    let prompt = crate::prompt_shell::expand_shell_blocks_with(
+    let prompt = crate::prompt_shell::expand_skill_shell_blocks_with(
         &prompt,
         &skill.allowed_tools,
         &fork.cwd,
         shell,
         crate::tools::powershell_tool_enabled_from_process(),
+        skill.source,
+        crate::skills::skill_shell_allowed,
     )
     .map_err(|error| anyhow::anyhow!(error.message))?;
     if skill.context == SkillContext::Fork {

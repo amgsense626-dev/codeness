@@ -466,8 +466,8 @@ impl Workspace {
         Ok(canonical)
     }
 
-    /// Resolve a `file_path` input, allowing paths that do not exist yet as
-    /// long as their parent is inside a workspace root.
+    /// Resolve a `file_path` input, allowing a final target that does not exist
+    /// yet as long as it remains inside a workspace root.
     pub fn resolve_file(&self, input: &Value) -> Result<PathBuf> {
         let requested = input
             .get("file_path")
@@ -486,14 +486,92 @@ impl Workspace {
         }
         let name = path.file_name().context("file_path must name a file")?;
         let path = parent.join(name);
-        if path.exists() {
-            let resolved = path.canonicalize()?;
-            if !self.contains_path(&resolved) {
-                bail!("file path is outside the workspace");
+        let resolved = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Self::resolve_symlink_chain(&path)?
             }
-            return Ok(resolved);
+            Ok(_) => path.canonicalize()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path,
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not inspect {requested}"));
+            }
+        };
+        if !self.contains_path(&resolved) {
+            bail!("file path is outside the workspace");
         }
-        Ok(path)
+        Ok(resolved)
+    }
+
+    /// Follow links even when their target is absent. Missing tails are detached
+    /// and rejoined after the deepest existing ancestor has been canonicalized.
+    fn resolve_symlink_chain(path: &Path) -> Result<PathBuf> {
+        let mut current = path.to_path_buf();
+        let mut tail = Vec::new();
+        let mut links = 0usize;
+        loop {
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    links += 1;
+                    if links > 40 {
+                        bail!("too many levels of symbolic links");
+                    }
+                    let target = fs::read_link(&current)
+                        .with_context(|| format!("could not read {}", current.display()))?;
+                    let mut target = if target.is_absolute() {
+                        target
+                    } else {
+                        current
+                            .parent()
+                            .context("symbolic link must have a parent")?
+                            .join(target)
+                    };
+                    for segment in tail.iter().rev() {
+                        target.push(segment);
+                    }
+                    tail.clear();
+                    current = Self::normalize_symlink_target(target);
+                }
+                Ok(_) => {
+                    let mut resolved = current
+                        .canonicalize()
+                        .with_context(|| format!("could not resolve {}", current.display()))?;
+                    for segment in tail.iter().rev() {
+                        resolved.push(segment);
+                    }
+                    return Ok(resolved);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let name = current
+                        .file_name()
+                        .context("symbolic link target must name a file")?;
+                    tail.push(name.to_os_string());
+                    current = current
+                        .parent()
+                        .context("symbolic link target must have a parent")?
+                        .to_path_buf();
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not inspect {}", current.display()));
+                }
+            }
+        }
+    }
+
+    fn normalize_symlink_target(path: PathBuf) -> PathBuf {
+        use std::path::Component;
+
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
     }
 
     /// Resolve an absolute-or-relative path outside the `file_path` convention
@@ -996,9 +1074,8 @@ impl Workspace {
             .with_context(|| encoding.decode_failure_context(what))
     }
 
-    /// Compare the on-disk content of `path` against the last recorded read
-    /// snapshot. Returns `Ok(())` when there is no snapshot and the caller
-    /// decided a missing snapshot is acceptable.
+    /// Compare the on-disk content and existence of `path` against the last
+    /// recorded read snapshot. A new target is fresh only while both are absent.
     ///
     /// The text is legacy's per-tool constant, not one shared string: legacy
     /// keeps a separate message per writer (`FileEditTool/constants.ts`
@@ -1027,18 +1104,27 @@ impl Workspace {
     ///
     /// A file whose bytes no longer decode as text cannot equal a text snapshot,
     /// so that case reports the staleness sentence rather than a decoding error
-    /// the model has no action for. A file that no longer exists reports
-    /// `Ok(())`: there is no content to compare, the writer's own existence
-    /// check has already run, and a `Write` that creates a file has no snapshot
-    /// to begin with.
+    /// the model has no action for. Existence is part of the snapshot too: a
+    /// deletion after Read and a creation before a new-file Write are both
+    /// stale. Only a missing file with no snapshot remains a valid creation.
     pub fn verify_unchanged(&self, path: &Path, tool: &str) -> Result<()> {
-        let Some(expected) = self.reads.get(&Self::read_key(path)) else {
-            return Ok(());
+        let expected = self.reads.get(&Self::read_key(path));
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return if expected.is_some() {
+                    Err(stale_error(tool))
+                } else {
+                    Ok(())
+                };
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
         };
-        if !path.exists() {
-            return Ok(());
-        }
-        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+        let Some(expected) = expected else {
+            return Err(stale_error(tool));
+        };
         let encoding = TextEncoding::detect(&bytes);
         // Fast path: the bytes are exactly what the snapshot encodes to, so
         // nothing — not even a line ending — can differ. This is the common
@@ -1231,6 +1317,10 @@ impl TextEncoding {
 pub fn decode_text(bytes: &[u8]) -> Result<String> {
     TextEncoding::detect(bytes).decode(bytes)
 }
+
+#[cfg(test)]
+#[path = "../../tests/workspace_boundary_regressions.rs"]
+mod tests;
 
 
 

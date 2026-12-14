@@ -19,10 +19,11 @@
 //! Legacy consumes the JSON emitted by `PARSE_SCRIPT_BODY`. The Rust AST
 //! producer ([`crate::tools::powershell_ast`]) serialises to the identical
 //! shape (`#[serde(rename_all = "camelCase")]` on every node), but its element
-//! types are private to `tools`. This module is declared from
-//! `permissions.rs` (see the `#[path]` `mod` there) so it reads
-//! `serde_json::Value` instead of the typed AST. Every field access below has
-//! the legacy field name, so the port stays a direct translation.
+//! types are private to `tools`. The permission layer passes the serialized
+//! form through this crate-visible tools module, so validation can read
+//! `serde_json::Value` without widening the AST type surface. Every field
+//! access below has the legacy field name, so the port stays a direct
+//! translation.
 //!
 //! ## What is NOT ported, and why it is safe
 //!

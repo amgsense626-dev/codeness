@@ -516,11 +516,11 @@ fn rev_parse_head(cwd: &Path) -> Option<String> {
 
 /// `getOrCreateWorktree`'s git branch: add a worktree at HEAD on a fresh branch,
 /// resume an existing directory, or check out a surviving named branch at its
-/// existing tip. Returns `(path, branch, head, existed)`.
+/// existing tip. Returns `(path, actual symbolic branch, head, existed)`.
 pub fn create_worktree(
     repo_root: &Path,
     slug: &str,
-) -> Result<(PathBuf, String, Option<String>, bool)> {
+) -> Result<(PathBuf, Option<String>, Option<String>, bool)> {
     validate_worktree_slug(slug)?;
     // Both the directory we hand git and the paths we report are de-verbatim-ed:
     // the workspace root arrives canonicalized (`\\?\C:\…` on Windows) and git
@@ -535,7 +535,10 @@ pub fn create_worktree(
         // cannot resolve is a damaged/stale tree, not a resumable worktree; do
         // not hand it back with an unknown baseline.
         match rev_parse_head(&path) {
-            Some(head) => return Ok((path, branch, Some(head), true)),
+            Some(head) => {
+                let branch = worktree_safety::symbolic_head_branch(&path);
+                return Ok((path, branch, Some(head), true));
+            }
             None => bail!(
                 "Worktree path {} exists but is not a usable git worktree (git cannot resolve HEAD); refusing to reuse it",
                 path.display()
@@ -586,7 +589,7 @@ pub fn create_worktree(
     }
     ensure_contained_worktree(&repo_absolute, slug, &path)?;
     let head = rev_parse_head(&path);
-    Ok((path, branch, head, false))
+    Ok((path, Some(branch), head, false))
 }
 
 /// Remove `start` and its ancestors while they are empty and still inside
@@ -606,16 +609,13 @@ fn remove_empty_dirs(start: &Path, stop: &Path) {
     }
 }
 
-/// `countWorktreeChanges`: `(uncommitted files, commits not reachable from the
-/// original launch branch)`. The baseline is used only when that branch is
-/// unavailable in the session record. `None` means state cannot be trusted —
-/// removal without `discard_changes` fails closed.
-pub fn count_worktree_changes(
+/// Inspect the worktree and retain the HEAD that participated in the verdict.
+pub fn inspect_worktree_changes(
     worktree_path: &Path,
     original_head_commit: Option<&str>,
     original_branch: Option<&str>,
-) -> Result<Option<(usize, usize)>> {
-    Ok(worktree_safety::count_worktree_changes(
+) -> Result<Option<worktree_safety::WorktreeChangeSummary>> {
+    Ok(worktree_safety::inspect_worktree_changes(
         worktree_path,
         original_head_commit,
         original_branch,
@@ -666,12 +666,22 @@ fn is_registered_worktree(repository: &Path, path: &Path) -> Result<bool> {
         .any(|candidate| path_identity(candidate) == target))
 }
 
-/// Delete only the branch this tool derives for the recorded slug. A forged
-/// `worktree_branch` ("main", "release", …) is ignored instead of deleting a
-/// user branch.
-fn delete_worktree_branch(record: &WorktreeSession, repository: &Path) {
+enum BranchDeletion {
+    Deleted,
+    Unchanged,
+    Changed(String),
+}
+
+/// Delete only the branch this tool derives for the recorded slug, and only if
+/// it still has the HEAD that participated in the removal verdict. A forged or
+/// mismatched `worktree_branch` is preserved.
+fn delete_worktree_branch(
+    record: &WorktreeSession,
+    repository: &Path,
+    expected_head: Option<&str>,
+) -> BranchDeletion {
     let Some(branch) = record.worktree_branch.as_deref() else {
-        return;
+        return BranchDeletion::Unchanged;
     };
     let expected = match validate_worktree_slug(&record.worktree_name) {
         Ok(()) => worktree_branch_name(&record.worktree_name),
@@ -683,7 +693,7 @@ fn delete_worktree_branch(record: &WorktreeSession, repository: &Path) {
                 ),
                 crate::diagnostics::DebugLogLevel::Error,
             );
-            return;
+            return BranchDeletion::Unchanged;
         }
     };
     if branch != expected || !is_safe_branch_name(branch) {
@@ -694,21 +704,45 @@ fn delete_worktree_branch(record: &WorktreeSession, repository: &Path) {
             ),
             crate::diagnostics::DebugLogLevel::Error,
         );
-        return;
+        return BranchDeletion::Unchanged;
     }
-    match git(&["branch", "-D", "--", branch], repository) {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => crate::diagnostics::log_for_debugging(
-            &format!(
-                "Could not delete worktree branch {branch}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+    let old_head = expected_head
+        .map(str::to_owned)
+        .or_else(|| worktree_safety::resolve_launch_branch_tip(repository, branch));
+    let Some(old_head) = old_head else {
+        crate::diagnostics::log_for_debugging(
+            &format!("Could not resolve worktree branch {branch} for atomic deletion"),
             crate::diagnostics::DebugLogLevel::Error,
-        ),
-        Err(error) => crate::diagnostics::log_for_debugging(
-            &format!("Could not delete worktree branch {branch}: {error}"),
-            crate::diagnostics::DebugLogLevel::Error,
-        ),
+        );
+        return BranchDeletion::Unchanged;
+    };
+    let reference = format!("refs/heads/{branch}");
+    let result = git_with_lock_retry(
+        &["update-ref", "-d", &reference, &old_head],
+        repository,
+    );
+    match result {
+        Ok(output) if output.status.success() => BranchDeletion::Deleted,
+        Ok(output) => {
+            crate::diagnostics::log_for_debugging(
+                &format!(
+                    "Could not delete worktree branch {branch}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                crate::diagnostics::DebugLogLevel::Error,
+            );
+            match worktree_safety::resolve_launch_branch_tip(repository, branch) {
+                Some(current) if current != old_head => BranchDeletion::Changed(branch.to_owned()),
+                _ => BranchDeletion::Unchanged,
+            }
+        }
+        Err(error) => {
+            crate::diagnostics::log_for_debugging(
+                &format!("Could not delete worktree branch {branch}: {error}"),
+                crate::diagnostics::DebugLogLevel::Error,
+            );
+            BranchDeletion::Unchanged
+        }
     }
 }
 
@@ -842,8 +876,9 @@ enum RemovalOutcome {
     /// and leaves the worktree in place (`:830-835`), and the tool still
     /// reports a completed exit.
     HookMissing,
-    /// Git-based record: `git worktree remove` succeeded.
-    GitRemoved,
+    /// Git-based record: `git worktree remove` succeeded. A changed branch is
+    /// retained and reported by the tool result.
+    GitRemoved { changed_branch: Option<String> },
 }
 
 /// `cleanupWorktree`'s job for one record: take the arm the record's
@@ -853,6 +888,7 @@ fn remove_recorded_worktree(
     worktree_path: &Path,
     repository: &Path,
     force: bool,
+    expected_head: Option<&str>,
     hooks: Option<&ProcessHooks>,
     cwd: &Path,
 ) -> Result<RemovalOutcome> {
@@ -884,7 +920,11 @@ fn remove_recorded_worktree(
                 crate::diagnostics::DebugLogLevel::Warn,
             );
             let _ = git(&["worktree", "prune"], repository);
-            delete_worktree_branch(record, repository);
+            let changed_branch = match delete_worktree_branch(record, repository, expected_head) {
+                BranchDeletion::Changed(branch) => Some(branch),
+                _ => None,
+            };
+            return Ok(RemovalOutcome::GitRemoved { changed_branch });
         } else {
             crate::diagnostics::log_for_debugging(
                 &format!(
@@ -896,7 +936,7 @@ fn remove_recorded_worktree(
             );
             let _ = git(&["worktree", "prune"], repository);
         }
-        return Ok(RemovalOutcome::GitRemoved);
+        return Ok(RemovalOutcome::GitRemoved { changed_branch: None });
     }
     if !is_registered_worktree(repository, worktree_path)? {
         // A directory under the managed root that git does not list is not ours:
@@ -908,11 +948,13 @@ fn remove_recorded_worktree(
         );
     }
     remove_worktree(repository, worktree_path, force)?;
-    // `cleanupWorktree` deletes the temporary worktree branch after a
-    // successful `git worktree remove` (`src/utils/worktree.ts:869-884`); a
-    // failure is logged, never raised, so the exit still reports success.
-    delete_worktree_branch(record, repository);
-    Ok(RemovalOutcome::GitRemoved)
+    // Atomic old-head deletion leaves a newly changed branch available after
+    // the directory is removed; its retention becomes part of the tool result.
+    let changed_branch = match delete_worktree_branch(record, repository, expected_head) {
+        BranchDeletion::Changed(branch) => Some(branch),
+        _ => None,
+    };
+    Ok(RemovalOutcome::GitRemoved { changed_branch })
 }
 
 /// `EnterWorktree.call`. `session` must be `None`, or legacy throws
@@ -1041,7 +1083,7 @@ pub fn enter_with_hooks(
         original_cwd: original_cwd.to_string_lossy().into_owned(),
         worktree_path: worktree_path.clone(),
         worktree_name: slug,
-        worktree_branch: Some(branch.clone()),
+        worktree_branch: branch.clone(),
         original_branch,
         original_head_commit: head,
         repository: repository.to_string_lossy().into_owned(),
@@ -1050,8 +1092,12 @@ pub fn enter_with_hooks(
         hook_based: false,
         session_id: None,
     });
+    let branch_note = branch
+        .as_deref()
+        .map(|branch| format!(" on branch {branch}"))
+        .unwrap_or_default();
     Ok(format!(
-        "Created worktree at {worktree_path} on branch {branch}. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted."
+        "Created worktree at {worktree_path}{branch_note}. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted."
     ))
 }
 
@@ -1616,19 +1662,21 @@ pub fn exit_with_hooks(
     if !record.hook_based {
         ensure_contained_worktree(&repository, &record.worktree_name, &worktree_path)?;
     }
-    let counted = count_worktree_changes(
+    let counted = inspect_worktree_changes(
         &worktree_path,
         record.original_head_commit.as_deref(),
         record.original_branch.as_deref(),
     )?;
 
     if action == "remove" && !discard {
-        match counted {
+        match counted.as_ref() {
             None => bail!(
                 "Could not verify worktree state at {}. Refusing to remove without explicit confirmation. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.",
                 record.worktree_path
             ),
-            Some((changed_files, commits)) if changed_files > 0 || commits > 0 => {
+            Some(summary) if summary.changed_files > 0 || summary.commits > 0 => {
+                let changed_files = summary.changed_files;
+                let commits = summary.commits;
                 let mut parts = Vec::new();
                 if changed_files > 0 {
                     parts.push(format!(
@@ -1655,9 +1703,10 @@ pub fn exit_with_hooks(
         }
     }
 
-    // Recount at execution time for the message, like legacy: the safety gate
-    // above already ran, and a git failure here falls back to 0/0.
-    let (changed_files, commits) = counted.unwrap_or((0, 0));
+    // Reuse the same fixed-HEAD verdict for both reporting and branch removal.
+    let (changed_files, commits) = counted
+        .as_ref()
+        .map_or((0, 0), |summary| (summary.changed_files, summary.commits));
 
     if action == "keep" {
         if !record.hook_based {
@@ -1698,20 +1747,34 @@ pub fn exit_with_hooks(
     // worktree that has already been deleted makes `hook_working_dir` use the
     // process directory, which is `original_cwd` because of the chdir above.
     let hooks = hooks.map(|runner| hooks_spawned_in(runner, workspace.root()));
-    let outcome = remove_recorded_worktree(
+    let outcome = match remove_recorded_worktree(
         &record,
         &worktree_path,
         &repository,
         discard,
+        counted.as_ref().map(|summary| summary.head.as_str()),
         hooks.as_ref(),
         // The session cwd at hook time: `switch_root` back to `original_cwd`
         // runs after cleanup, so this is still the worktree — the same value
         // legacy's `getCwd()` reports there (`src/utils/cwd.ts:19-32`).
         workspace.root(),
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The active record and workspace have not changed. Put process state
+            // back on that same root so the caller can inspect or retry the exit.
+            if let Err(rollback_error) = std::env::set_current_dir(workspace.root()) {
+                return Err(error).context(format!(
+                    "Could not restore the process working directory to the active worktree {} after removal failed: {rollback_error}",
+                    workspace.root().display()
+                ));
+            }
+            return Err(error);
+        }
+    };
     workspace.switch_root(Path::new(&record.original_cwd))?;
     *session = None;
-    if matches!(outcome, RemovalOutcome::HookMissing) {
+    if matches!(&outcome, RemovalOutcome::HookMissing) {
         // Legacy's exact path for this arm (`src/utils/worktree.ts:830-835`):
         // warn, do NOT run `git worktree remove`, and leave the directory where
         // the hook put it. The tool result is deliberately unchanged — legacy's
@@ -1748,8 +1811,14 @@ pub fn exit_with_hooks(
     } else {
         format!(" Discarded {}.", discard_parts.join(" and "))
     };
+    let branch_note = match &outcome {
+        RemovalOutcome::GitRemoved {
+            changed_branch: Some(branch),
+        } => format!(" Branch {branch} was preserved because its HEAD changed during removal."),
+        _ => String::new(),
+    };
     Ok(format!(
-        "Exited and removed worktree at {}.{discard_note} Session is now back in {}.",
+        "Exited and removed worktree at {}.{discard_note}{branch_note} Session is now back in {}.",
         record.worktree_path, record.original_cwd
     ))
 }

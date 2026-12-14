@@ -2,8 +2,8 @@
 //!
 //! Legacy keeps plan files outside the conversation, in a plans directory, so a
 //! plan survives `/clear`, compaction, a resume and a fork. `PlanModeState`
-//! (`rust/permissions.rs`) already carries the live mode and a slug; this module
-//! owns the *store* half that was missing: where the directory is, what a plan
+//! (`rust/plan_mode_state.rs`) carries the live mode and a slug; this module
+//! owns the *store* half: where the directory is, what a plan
 //! file is called, how a resumed transcript names its old slug, and how a fork
 //! keeps the two sessions from clobbering one file.
 //!
@@ -29,6 +29,32 @@ use serde_json::Value;
 
 use crate::session_jsonl::{EntryKind, TranscriptBlock, TranscriptEntry};
 use crate::words::{Rng, generate_word_slug};
+use crate::plan_mode_state::PlanModeState;
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+impl PlanModeState {
+    /// `getPlanFilePath`: `<plansDirectory>/<slug>.md`, or `None` when no slug
+    /// has been assigned to this session yet.
+    pub fn plan_file_path(&self) -> Option<PathBuf> {
+        self.plan_slug()
+            .map(|slug| plan_file_path(self.plans_directory(), slug, None))
+    }
+
+    /// `getPlan`: the current plan file contents, if it exists.
+    pub fn read_plan(&self) -> Option<String> {
+        let path = self.plan_file_path()?;
+        fs::read_to_string(path).ok()
+    }
+
+    /// Write the plan to the session's plan file, creating the directory.
+    pub fn write_plan(&self, content: &str) -> anyhow::Result<PathBuf> {
+        let path = self
+            .plan_file_path()
+            .ok_or_else(|| anyhow::anyhow!("no plan file is assigned to this session"))?;
+        write_plan_file(&path, content)?;
+        Ok(path)
+    }
+}
 
 /// `MAX_SLUG_RETRIES` (`plans.ts:25`).
 pub const MAX_SLUG_RETRIES: usize = 10;

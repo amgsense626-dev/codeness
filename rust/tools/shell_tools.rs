@@ -1200,51 +1200,10 @@ fn scrub_subprocess_environment(command: &mut Command) {
     for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
         command.env(key, value);
     }
-    if !subprocess_env_scrub_enabled() {
-        return;
-    }
-    for key in [
-        "CODENESS_API_KEY",
-        "CODENESS_BEDROCK_BEARER_TOKEN",
-        "CODENESS_VERTEX_ACCESS_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
-        "CLAUDE_BRIDGE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_OAUTH_TOKEN_URL",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_FOUNDRY_API_KEY",
-        "ANTHROPIC_CUSTOM_HEADERS",
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_BEARER_TOKEN_BEDROCK",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_CLIENT_CERTIFICATE_PATH",
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
-        "ACTIONS_RUNTIME_TOKEN",
-        "ACTIONS_RUNTIME_URL",
-        "ALL_INPUTS",
-        "OVERRIDE_GITHUB_TOKEN",
-        "DEFAULT_WORKFLOW_TOKEN",
-        "SSH_SIGNING_KEY",
-    ] {
-        command.env_remove(key);
-        let input = format!("INPUT_{key}");
-        command.env_remove(input);
-    }
+    crate::lifecycle::windows_process::subprocess_env::apply_shell_environment(
+        command,
+        subprocess_env_scrub_enabled(),
+    );
 }
 
 /// The session-environment text the provider splices into the command line, or

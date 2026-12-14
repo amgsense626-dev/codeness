@@ -94,6 +94,20 @@ pub fn version_line_for(argv: &[String]) -> String {
     }
 }
 
+/// Report the native package, exact source revision and target for support
+/// reports. Keep this separate from `--version`, whose legacy bytes are a
+/// compatibility contract.
+pub fn build_info() -> String {
+    format!(
+        "CodeNess {}\nSource revision: {}\nWorking tree at build: {}\nTarget: {}\nProtocol compatibility version: {}\n",
+        CLI_VERSION,
+        env!("CODENESS_SOURCE_REVISION"),
+        env!("CODENESS_SOURCE_DIRTY"),
+        env!("CODENESS_BUILD_TARGET"),
+        legacy_version(),
+    )
+}
+
 const PACKAGE_JSON: &str = include_str!("../package.json");
 
 /// Compatibility version for protocol fields, fingerprints and user agents.

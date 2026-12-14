@@ -109,6 +109,7 @@ mod git_operation;
 // `git_state.rs`. `context::git_snapshot` is the production consumer.
 mod git_state;
 mod github_oauth;
+mod headless_policy;
 mod hooks;
 mod i18n;
 mod ide;
@@ -141,7 +142,10 @@ mod model_tiers;
 mod native_installer;
 mod output;
 mod output_styles;
+mod permission_mode;
+mod plan_mode_state;
 mod permission_prompt;
+mod permission_rules;
 mod permission_updates;
 mod permissions;
 // Performance monitoring system: metrics collection, storage, dashboard, alerting, diagnostics
@@ -174,6 +178,7 @@ mod prompt_memory;
 mod prompt_shell;
 mod prompt_suggestion;
 mod provider_types;
+mod proxy_bypass;
 // The reachable half of `src/utils/queryHelpers.ts` — the terminal-turn
 // success predicate shared by the query loop and the output gate.
 mod query_helpers;
@@ -239,8 +244,11 @@ mod session_log;
 mod session_memory;
 mod session_runner;
 mod settings_sync;
+mod skill_source;
 mod skills;
 mod slash;
+mod startup_dispatch;
+mod startup_environment;
 mod startup_settings;
 mod stats_aggregate;
 mod streaming_tool_executor;
@@ -293,6 +301,7 @@ mod tool_loop;
 mod tool_pairing;
 mod tool_use_summary;
 mod tools;
+mod transport_deadline;
 mod trusted_device;
 mod tty;
 // `codeness update` — the real self-update path (`src/cli/update.ts`,
@@ -303,6 +312,7 @@ mod upstream_proxy;
 mod validation;
 mod voice;
 mod web_setup;
+mod worktree_git;
 mod words;
 mod workspaces;
 
@@ -1096,6 +1106,7 @@ fn resolve_chrome_startup(
                 args: wiring.mcp_server.args,
                 env: wiring.mcp_server.env.into_iter().collect(),
             },
+            scope: Some(mcp::McpScope::Dynamic),
         }),
         allowed_tools: wiring.allowed_tools,
         prompt_append: wiring.prompt_append.to_owned(),
@@ -1434,85 +1445,6 @@ fn remote_create_options(
     }
 }
 
-/// True when the help flag is a TOP-LEVEL request: legacy prints its static
-/// 8-command page for `--help`, `-h`, `--bogus --help`, `-V --help`,
-/// `-p hi --help`, `--help mcp` and `--tools Read mcp --help` alike. A
-/// subcommand-first shape (`mcp --help`) carries a non-empty path and keeps the
-/// normal per-verb page.
-fn top_level_help_requested(argv: &[String]) -> bool {
-    // R7's bare-legacy oracle answers these exact two-token shapes with the
-    // static page, even though preload usually reaches commander's required-
-    // value parser and fails. Rust has one production argv shape, so route only
-    // the measured shapes; do not turn every `<required-option> --help` into a
-    // global help request.
-    //
-    // `--setting-sources` and `--system-prompt-file` are deliberately absent:
-    // both are read by legacy before help (settings during module evaluation,
-    // the prompt file in startup validation), so their `--help` remains a value
-    // and produces invalid-source / missing-file respectively. `--sdk-url` is
-    // included because BOTH bare and preload legacy print help for it.
-    const BARE_LEGACY_HELP_VALUES: &[&str] = &[
-        "--allowed-tools",
-        "--disallowed-tools",
-        "--name",
-        "--parent-session-id",
-        "--permission-prompt-tool",
-        "--prefill",
-        "--resume-session-at",
-        "--rewind-files",
-        "--sdk-url",
-        "--team-name",
-        "--workload",
-    ];
-    if argv.len() == 3
-        && matches!(argv[2].as_str(), "--help" | "-h")
-        && BARE_LEGACY_HELP_VALUES.contains(&argv[1].as_str())
-    {
-        return true;
-    }
-    matches!(
-        cli_args::help_request_prefix(argv),
-        Some(cli_args::EarlyExit::Help { ref path, .. }) if path.is_empty()
-    )
-}
-
-/// True when `-p`/`--print` IMMEDIATELY precedes the help spelling. Legacy's
-/// print path renders the reduced page only for the bare `-p --help` shape
-/// (measured 7,516 B); once a prompt or operand sits between them
-/// (`-p hi --help`, the r126 capture) commander prints the full 8-command
-/// top-level page instead (8,484 B after the program-token normalisation).
-fn print_mode_help_requested(argv: &[String]) -> bool {
-    let args = argv.get(1..).unwrap_or(&[]);
-    args.windows(2).any(|window| {
-        matches!(window[0].as_str(), "-p" | "--print")
-            && matches!(window[1].as_str(), "--help" | "-h")
-    })
-}
-
-/// The hidden `--help-all` escape hatch for the expanded clap page (all 33
-/// declared commands). It reuses the same position rules as `--help` by
-/// rewriting the token before the scan, so a subcommand-first `mcp --help-all`
-/// is not mistaken for a top-level request.
-fn expanded_help_requested(argv: &[String]) -> bool {
-    if !argv.iter().skip(1).any(|arg| arg == "--help-all") {
-        return false;
-    }
-    let rewritten: Vec<String> = argv
-        .iter()
-        .map(|arg| {
-            if arg == "--help-all" {
-                "--help".to_owned()
-            } else {
-                arg.clone()
-            }
-        })
-        .collect();
-    matches!(
-        cli_args::help_request_prefix(&rewritten),
-        Some(cli_args::EarlyExit::Help { ref path, .. }) if path.is_empty()
-    )
-}
-
 fn run() -> Result<()> {
     // Legacy print mode never registers remote-control as a subcommand. Its
     // optional name is consumed by the ordinary parser (src/main.tsx:3891-95).
@@ -1525,35 +1457,46 @@ fn run() -> Result<()> {
 
 fn run_with_argv(argv: Vec<String>) -> Result<()> {
     let mut argv = argv;
-    // `assistant` is the legacy alias for remote-control, but clap resolves
-    // aliases to the canonical variant before dispatch and therefore cannot
-    // preserve the alias-specific error stream contract. Handle its help
-    // request before parsing so it reports the connection usage on stderr
-    // instead of emitting the remote-control help block on stdout.
-    if argv.get(1).map(String::as_str) == Some("assistant")
-        && argv
-            .iter()
-            .skip(2)
-            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    {
-        bail!("usage: codeness remote-control connect <URL>");
+    if let Some(error) = cli_args::strict_automation_value_preflight(&argv) {
+        return Err(error.into());
     }
-    // Legacy answers a top-level help request before its parser or any action
-    // runs, and the flag's position relative to a subcommand decides which
-    // page: the static 8-command page here, a verb's own page when the verb
-    // comes first. `--help-all` is this port's hidden way to ask for the
-    // expanded clap page that still lists every declared command.
-    if expanded_help_requested(&argv) {
-        print!("{}", cli_args::render_help_for_path(&argv[0], &[], true));
-        return Ok(());
-    }
-    if top_level_help_requested(&argv) {
-        if print_mode_help_requested(&argv) {
-            print!("{}", commands::top_level_print_help());
-        } else {
-            print!("{}", commands::top_level_help());
+    use startup_dispatch::StartupDispatch;
+    match startup_dispatch::decide(&argv, |candidate| {
+        matches!(
+            cli_args::help_request_prefix(candidate),
+            Some(cli_args::EarlyExit::Help { ref path, .. }) if path.is_empty()
+        )
+    }) {
+        StartupDispatch::BuildInfo => {
+            print!("{}", bootstrap::build_info());
+            return Ok(());
         }
-        return Ok(());
+        // `assistant` is the legacy alias for remote-control, but clap resolves
+        // aliases to the canonical variant before dispatch and therefore cannot
+        // preserve the alias-specific error stream contract. Handle its help
+        // request before parsing so it reports the connection usage on stderr
+        // instead of emitting the remote-control help block on stdout.
+        StartupDispatch::AssistantHelpRefusal => {
+            bail!("usage: codeness remote-control connect <URL>");
+        }
+        // Legacy answers a top-level help request before its parser or any action
+        // runs, and the flag's position relative to a subcommand decides which
+        // page: the static 8-command page here, a verb's own page when the verb
+        // comes first. `--help-all` is this port's hidden way to ask for the
+        // expanded clap page that still lists every declared command.
+        StartupDispatch::ExpandedHelp => {
+            print!("{}", cli_args::render_help_for_path(&argv[0], &[], true));
+            return Ok(());
+        }
+        StartupDispatch::TopLevelHelp { print_mode } => {
+            if print_mode {
+                print!("{}", commands::top_level_print_help());
+            } else {
+                print!("{}", commands::top_level_help());
+            }
+            return Ok(());
+        }
+        StartupDispatch::Continue => {}
     }
     // Legacy applies `--bare` (CLAUDE_CODE_SIMPLE) during module evaluation, so
     // feature gates that read the environment at import time still see it.
@@ -1892,6 +1835,32 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
     }
+    let startup_environment = startup_environment::StartupEnvironment::capture();
+    let session_automation = if options.command.is_none()
+        && options.migrate_session.is_none()
+        && !options.import_legacy_providers
+    {
+        let stream_input_non_interactive = headless_policy::stream_json_input_is_non_interactive(
+            options.input_format == InputFormat::StreamJson,
+            io::stdin().is_terminal(),
+        );
+        let non_interactive = session_is_non_interactive(&options, io::stdout().is_terminal())
+            || stream_input_non_interactive;
+        let mode = headless_policy::automation_mode_for_session(
+            options.strict_automation,
+            startup_environment.strict_automation(),
+            non_interactive,
+        )?;
+        Some((mode, non_interactive, stream_input_non_interactive))
+    } else {
+        None
+    };
+    // Strict untrusted sessions roll this snapshot back after trust resolves, then
+    // replay only caller-enabled trusted sources. Other modes keep legacy ordering.
+    let strict_environment = session_automation
+        .as_ref()
+        .is_some_and(|(mode, _, _)| *mode == headless_policy::AutomationMode::Strict)
+        .then(process_environment_snapshot);
     // STAGE 1 of settings.env — the PRE-TRUST apply. Legacy calls
     // `applySafeConfigEnvironmentVariables()` inside `init()`
     // (src/entrypoints/init.ts:74), and `init()` is memoized and run from
@@ -1920,7 +1889,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // workspace is trusted. The full chain is stage 2 — see
     // `apply_full_settings_env_for_implicit_trust` (headless) and
     // `post_dialog_env_should_apply` (interactive).
-    apply_safe_settings_env(&options);
+    apply_safe_settings_env(&options, &startup_environment);
     // UI locale: `--locale` > `CODENESS_LANG`/`CODENESS_LOCALE` > persisted
     // `uiLanguage` > system locale > English. Install one process-wide manager
     // before subcommand dispatch and TUI startup so human-facing reports can
@@ -1985,6 +1954,65 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     if let Some(source) = &options.migrate_session {
         return migrate_session(&options, source);
     }
+    let (automation_mode, non_interactive, stream_input_non_interactive) = session_automation
+        .expect("the session path resolves its automation mode before settings.env");
+    let trust = if non_interactive && automation_mode == headless_policy::AutomationMode::Strict {
+        match permissions::workspace_trust::persisted_trust_for_cwd() {
+            permissions::workspace_trust::WorkspaceTrust::Trusted => {
+                headless_policy::TrustState::Trusted
+            }
+            permissions::workspace_trust::WorkspaceTrust::Untrusted => {
+                headless_policy::TrustState::Untrusted
+            }
+            permissions::workspace_trust::WorkspaceTrust::Unknown => {
+                headless_policy::TrustState::Unknown
+            }
+        }
+    } else {
+        headless_policy::TrustState::Unknown
+    };
+    let startup_policy =
+        match headless_policy::evaluate_startup(automation_mode, non_interactive, trust) {
+            Ok(policy) => policy,
+            Err(error) => {
+                if let Some(snapshot) = &strict_environment {
+                    restore_process_environment(snapshot);
+                }
+                return Err(error.into());
+            }
+        };
+    skills::set_workspace_skill_shell_allowed(startup_policy.executable_extensions.is_approved());
+    if startup_policy.trusted_settings_only {
+        if let Some(snapshot) = &strict_environment {
+            restore_process_environment(snapshot);
+        }
+        let mut allowed = config::allowed_setting_sources();
+        allowed.retain(|source| {
+            matches!(
+                source,
+                config::SettingSource::User
+                    | config::SettingSource::Flag
+                    | config::SettingSource::Policy
+            )
+        });
+        config::set_allowed_setting_sources(&allowed);
+        apply_safe_settings_env(&options, &startup_environment);
+    }
+    if non_interactive && automation_mode == headless_policy::AutomationMode::Strict {
+        crate::lifecycle::windows_process::subprocess_env::install_strict_automation_from_process()
+            .map_err(|error| headless_policy::PolicyError::configuration(error.to_string()))?;
+    }
+    if automation_mode == headless_policy::AutomationMode::Strict {
+        for (capability, outcome) in startup_policy.decisions() {
+            if !outcome.is_approved() {
+                eprintln!(
+                    "codeness: strict automation: {}: {} (workspace trust required)",
+                    outcome.as_str(),
+                    capability.as_str()
+                );
+            }
+        }
+    }
     // STAGE 2a — the POST-TRUST apply for a session that will never prompt.
     //
     // Legacy calls `applyConfigEnvironmentVariables()` (managedEnv.ts:189-202)
@@ -2029,7 +2057,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     {
         let _ = settings_sync::download_user_settings();
     }
-    apply_full_settings_env_for_implicit_trust(&options);
+    apply_full_settings_env_for_implicit_trust(&options, &startup_environment);
     let plugin_dirs = plugins::active_plugin_dirs(&options)?;
     // Legacy `src/main.tsx:2553-2572` skips plugin sync and orphan cleanup in
     // `--bare` mode (the two `active_plugin_dirs`/sweep callers below already
@@ -2116,7 +2144,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             original_cwd: repository.to_string_lossy().into_owned(),
             worktree_path: worktree.path.to_string_lossy().into_owned(),
             worktree_name: name.to_owned(),
-            worktree_branch: Some(worktree.branch.clone()),
+            worktree_branch: (!worktree.branch.is_empty()).then_some(worktree.branch.clone()),
             original_branch: origin.original_branch,
             original_head_commit: origin.original_head_commit,
             session_id: String::new(),
@@ -2222,8 +2250,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
     }
-    let interactive_flow = !options.print
-        && !(options.input_format == InputFormat::StreamJson && !io::stdin().is_terminal());
+    let interactive_flow = !options.print && !stream_input_non_interactive;
     // `updateGithubRepoPathMapping` (`src/interactiveHelpers.tsx:175`): the
     // interactive host records the current clone as the repo's most-recent
     // path so teleport/deep-link can offer it first. Print mode skips it, as
@@ -2348,18 +2375,20 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         interactive_flow,
         resolve_workspace_trust_at_startup,
         post_dialog_env_should_apply,
-        || apply_full_settings_env(&options),
+        || apply_full_settings_env(&options, &startup_environment),
         || Settings::load_for_session(&options, interactive_flow),
     )?;
     // The `headersHelper` trust verdict, resolved BEFORE the registry opens so
     // project/local helpers see the same answer legacy's
-    // `getMcpHeadersFromHelper` would: headless skips the check, an accepted
-    // dialog (including the home-directory, session-only case) allows it, and
-    // an interactive session without trust refuses to run the command.
+    // `getMcpHeadersFromHelper` would: compatible headless skips the check, an
+    // accepted dialog (including the home-directory, session-only case) allows
+    // it, and strict automation without explicit trust refuses the command.
     // `trust_gate_for_outcome` is reused rather than re-deriving the predicate
     // so the helper gate and the hook gate cannot disagree about `IS_DEMO` /
     // `CLUBBIT`.
-    let headers_helper = if session_is_non_interactive(&options, io::stdout().is_terminal()) {
+    let headers_helper = if !startup_policy.mcp_headers_helper.is_approved() {
+        mcp::HeadersHelperContext::untrusted()
+    } else if session_is_non_interactive(&options, io::stdout().is_terminal()) {
         mcp::HeadersHelperContext::non_interactive()
     } else if trust.is_some_and(|outcome| {
         trust_gate_for_outcome(&outcome, persisted_trust_for_cwd) == TrustGate::Allowed
@@ -2368,12 +2397,15 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     } else {
         mcp::HeadersHelperContext::untrusted()
     };
-    let mut registry = ToolRegistry::open(
+    let mut registry = ToolRegistry::open_with_policy(
         &options,
         &shutdown,
         &plugin_dirs,
         headers_helper,
         chrome_startup.as_ref().map(|startup| startup.entry.clone()),
+        automation_mode,
+        startup_policy.executable_extensions,
+        !startup_policy.trusted_settings_only,
     )?;
     let chrome_allowed_tools = chrome_startup
         .as_ref()
@@ -2400,6 +2432,18 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // still `Deferred`: its acceptance is session-only (`TrustDialog.tsx:174-178`)
     // and this port persists no session trust, so the post-dialog block below
     // flips the gate and re-fires exactly that one hook.
+    // Strict untrusted sessions keep trusted settings and explicit hooks while the
+    // shared executor rejects project and extension definitions on every call path.
+    let hook_execution_policy = startup_policy
+        .load_project_hooks(hooks::HookExecutionPolicy::compatible)
+        .unwrap_or_else(hooks::HookExecutionPolicy::trusted_only);
+    registry.hooks.set_execution_policy(hook_execution_policy);
+    registry
+        .instruction_hooks
+        .set_execution_policy(hook_execution_policy);
+    registry
+        .plugin_hook_base
+        .set_execution_policy(hook_execution_policy);
     registry.trust_gate = trust_gate_before_dialog(
         &options,
         io::stdout().is_terminal(),
@@ -2794,7 +2838,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         registry
             .local
             .skill_sources_mut()
-            .add_dir(dir.join("skills"));
+            .add_plugin_dir(dir.join("skills"));
     }
     // Registering the bundled skills is idempotent and must happen before any
     // `/skills` listing or `Skill` invocation reads the registry.
@@ -3286,13 +3330,15 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 // 2026-11-24). Gating here, before dispatch, keeps the reduced
                 // surface from ever reaching a handler that only exists in the
                 // interactive REPL.
+                let command_context = command_registry::CommandContext::current();
                 if let Some(name) = slash::headless_command_name(prompt.trim()) {
-                    if !slash::headless_allows(name)
-                        // These local diagnostic commands have real headless
-                        // handlers. The general catalog allowlist controls
-                        // advertised skills; it must not preempt their direct
-                        // `-p` execution with `Unknown skill`.
-                        && !matches!(name, "sandbox" | "doctor" | "permissions")
+                    if is_disabled_builtin(name, &command_context)
+                        || (!slash::headless_allows(name)
+                            // These local diagnostic commands have real headless
+                            // handlers. The general catalog allowlist controls
+                            // advertised skills; it must not preempt their direct
+                            // `-p` execution with `Unknown skill`.
+                            && !matches!(name, "sandbox" | "doctor" | "permissions"))
                     {
                         return emit_unknown_skill(
                             &writer,
@@ -3542,14 +3588,21 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
         if !prompt.trim().is_empty() {
-            let action = slash::dispatch_with_plugins(
-                prompt.trim(),
-                session_state
-                    .session
-                    .as_ref()
-                    .map(|session| session.id.as_str()),
-                &plugin_dirs,
-            )?;
+            let command_context = command_registry::CommandContext::current();
+            let action = if let Some(parsed) = slash::parse(prompt.trim())
+                && is_disabled_builtin(parsed.name, &command_context)
+            {
+                slash::Action::Message(format!("Unknown skill: {}", parsed.name))
+            } else {
+                slash::dispatch_with_plugins(
+                    prompt.trim(),
+                    session_state
+                        .session
+                        .as_ref()
+                        .map(|session| session.id.as_str()),
+                    &plugin_dirs,
+                )?
+            };
             let action = if action == slash::Action::NotSlash {
                 slash::Action::Prompt(prompt.trim().to_owned())
             } else {
@@ -5792,6 +5845,10 @@ fn emit_local_slash_answer(
     Ok(())
 }
 
+fn is_disabled_builtin(name: &str, context: &command_registry::CommandContext) -> bool {
+    command_registry::lookup(name).is_some() && !command_registry::is_invocable_in(name, context)
+}
+
 /// Legacy's headless unknown-skill terminal: `result: "Unknown skill: <name>"`,
 /// `is_error: false`, `num_turns: 1`, rc 0 (probed 2026-11-24; the same bytes
 /// for `/status`, `/help` and any other name outside the headless surface).
@@ -7496,7 +7553,7 @@ fn handle_action(
                 println!("No log entries in this session.");
             } else {
                 for entry in entries.iter().rev() {
-                    println!("{}\t{}", entry.timestamp, entry.error);
+                    println!("{}\t{}", entry.timestamp, entry.display_error());
                 }
             }
             Ok(())
@@ -8211,6 +8268,19 @@ fn handle_action(
                 println!("Failed to reconnect to {name}");
                 return Ok(());
             };
+            let gates = mcp::startup_mcp_gates(options.settings.as_deref());
+            let source = mcp::mcp_server_source_kind(&entry);
+            if !mcp::mcp_source_allowed(source, &gates)
+                || !mcp::is_mcp_server_allowed_by_policy(
+                    entry.name(),
+                    Some(&entry),
+                    &gates.policy,
+                )
+            {
+                mcp::report_policy_blocked(&[entry.name().to_owned()]);
+                println!("Failed to reconnect to {name}");
+                return Ok(());
+            }
             let reconnected = {
                 let mut mcp = registry
                     .mcp
@@ -8239,6 +8309,7 @@ fn handle_action(
                 target.as_deref().unwrap_or(""),
             )?;
             let entries = commands::mcp_startup_entries(&project).unwrap_or_default();
+            let mcp_policy = mcp::startup_mcp_gates(options.settings.as_deref()).policy;
             for name in &plan.changed {
                 if enabling {
                     let entry = registry
@@ -8250,6 +8321,14 @@ fn handle_action(
                     let Some(entry) = entry else {
                         continue;
                     };
+                    if !mcp::is_mcp_server_allowed_by_policy(
+                        entry.name(),
+                        Some(&entry),
+                        &mcp_policy,
+                    ) {
+                        mcp::report_policy_blocked(&[entry.name().to_owned()]);
+                        continue;
+                    }
                     let mut mcp = registry
                         .mcp
                         .lock()
@@ -13003,7 +13082,42 @@ fn session_settings_hooks(options: &Options) -> Result<(hooks::ProcessHooks, boo
     } else {
         merged.clone()
     };
-    Ok((hooks::settings_hooks(&selected, &merged)?, !managed_only))
+    let mut parsed = hooks::settings_hooks(&selected, &merged)?;
+    if !managed_only {
+        let project_sources: Vec<_> = enabled
+            .iter()
+            .copied()
+            .filter(|source| {
+                matches!(
+                    source,
+                    config::SettingSource::Project | config::SettingSource::Local
+                )
+            })
+            .collect();
+        if !project_sources.is_empty() {
+            let project =
+                config::load_settings_with_errors(&paths, &project_sources, &policy, None).settings;
+            let project_hooks = hooks::settings_hooks(&project, &merged)?;
+            parsed.mark_commands_from(&project_hooks, hooks::HookTrustScope::Project);
+            let trusted_sources: Vec<_> = enabled
+                .iter()
+                .copied()
+                .filter(|source| {
+                    matches!(
+                        source,
+                        config::SettingSource::User
+                            | config::SettingSource::Flag
+                            | config::SettingSource::Policy
+                    )
+                })
+                .collect();
+            let trusted =
+                config::load_settings_with_errors(&paths, &trusted_sources, &policy, None).settings;
+            let trusted_hooks = hooks::settings_hooks(&trusted, &merged)?;
+            parsed.restore_trusted_commands_from(&trusted_hooks);
+        }
+    }
+    Ok((parsed, !managed_only))
 }
 
 fn refresh_prompt_context(
@@ -15373,8 +15487,9 @@ struct ToolRegistry {
     /// [`tools::lsp_tool::LspServerPool::new`] must be the SAME registry the
     /// attachment producer drains, or diagnostics are written into one map and
     /// read from another. `None` when the run has no LSP servers at all (bare
-    /// mode, no plugin configs), which is also the state in which legacy's
-    /// `lsp_diagnostics` label contributes nothing.
+    /// mode, no plugin configs, or executable extensions not approved), which
+    /// is also the state in which legacy's `lsp_diagnostics` label contributes
+    /// nothing.
     lsp_diagnostics: Option<tools::lsp_tool::DiagnosticSink>,
     /// The IDE `DiagnosticTrackingService` (`src/services/diagnosticTracking.ts`)
     /// for this session, when an IDE MCP client is connected.
@@ -15404,6 +15519,9 @@ struct ToolRegistry {
     /// model at all: legacy's `getSkillToolCommands` → `getCommands(cwd)`
     /// already merges `loadPluginCommands()` (`src/commands.ts:569-589`).
     plugin_dirs: Vec<std::path::PathBuf>,
+    /// Kept for plugin reload, which must not restore hooks or LSP servers that
+    /// startup excluded.
+    plugin_executables_allowed: bool,
     /// Durable pre-edit backups used by conversation rewind.
     file_history: Option<file_history::FileHistory>,
     /// Permission answers the human gave with "don't ask again", held for the
@@ -16608,15 +16726,19 @@ impl ToolRegistry {
     /// a plugin that gained or lost LSP servers stayed at its startup shape for
     /// the life of the session.
     ///
-    /// The advertising gate is the startup one, unchanged: not bare, not
-    /// `CLAUDE_CODE_SIMPLE`, `ENABLE_LSP_TOOL` truthy, and a pool with at least
-    /// one non-error server (`rust/main.rs:6776-6814`).
+    /// The advertising gate is the startup one, unchanged: executable
+    /// extensions approved, not bare, not `CLAUDE_CODE_SIMPLE`,
+    /// `ENABLE_LSP_TOOL` truthy, and a pool with at least one non-error server
+    /// (`rust/main.rs:6776-6814`).
     fn reload_plugin_lsp(
         &mut self,
         plugin_dirs: &[std::path::PathBuf],
         paths: &config::SettingsPaths,
         bare: bool,
     ) -> Result<()> {
+        if !self.plugin_executables_allowed {
+            return Ok(());
+        }
         let plugins_dir = paths.codeness_home.join("plugins");
         let configs = plugins::lsp_server_configs_for_advertising(
             plugin_dirs,
@@ -16692,8 +16814,16 @@ impl ToolRegistry {
         let prompt_runner = self.hooks.prompt_hook_runner();
         let agent_runner = self.hooks.agent_hook_runner();
         let session_id = self.hooks.session_id().map(str::to_owned);
+        let execution_policy = self.hooks.execution_policy();
         let mut rebuilt = self.plugin_hook_base.clone();
-        rebuilt.extend(&commands::plugin_hooks());
+        if self.plugin_executables_allowed {
+            let mut plugin_hooks = commands::plugin_hooks();
+            plugin_hooks.map_commands(|_, command| {
+                command.trust_scope = hooks::HookTrustScope::Extension;
+            });
+            rebuilt.extend(&plugin_hooks);
+        }
+        rebuilt.set_execution_policy(execution_policy);
         if let Some(runner) = prompt_runner {
             rebuilt.set_prompt_hook_runner(runner);
         }
@@ -16759,6 +16889,28 @@ impl ToolRegistry {
         headers_helper: mcp::HeadersHelperContext,
         chrome_entry: Option<mcp::McpServerEntry>,
     ) -> Result<Self> {
+        Self::open_with_policy(
+            options,
+            shutdown,
+            plugin_dirs,
+            headers_helper,
+            chrome_entry,
+            headless_policy::AutomationMode::Compatible,
+            headless_policy::PolicyOutcome::Approved,
+            true,
+        )
+    }
+
+    fn open_with_policy(
+        options: &Options,
+        shutdown: &lifecycle::ShutdownController,
+        plugin_dirs: &[std::path::PathBuf],
+        headers_helper: mcp::HeadersHelperContext,
+        chrome_entry: Option<mcp::McpServerEntry>,
+        automation_mode: headless_policy::AutomationMode,
+        executable_extensions: headless_policy::PolicyOutcome,
+        allow_local_mcp: bool,
+    ) -> Result<Self> {
         // Session globals the advertised tool text depends on. Legacy resolves
         // the question preview format once at startup (`src/main.tsx:841-849`)
         // and interpolates `getMainLoopModel()` into the Bash commit trailer
@@ -16797,6 +16949,9 @@ impl ToolRegistry {
             plugin_dirs,
             headers_helper,
             chrome_entry,
+            automation_mode,
+            executable_extensions,
+            allow_local_mcp,
         );
         watcher_done.store(true, Ordering::Release);
         let _ = watcher.join();
@@ -16834,7 +16989,11 @@ impl ToolRegistry {
         plugin_dirs: &[std::path::PathBuf],
         headers_helper: mcp::HeadersHelperContext,
         chrome_entry: Option<mcp::McpServerEntry>,
+        automation_mode: headless_policy::AutomationMode,
+        executable_extensions: headless_policy::PolicyOutcome,
+        allow_local_mcp: bool,
     ) -> Result<Self> {
+        let plugin_executables_allowed = executable_extensions.is_approved();
         let mut mcp = mcp::McpRegistry::new();
         // `--mcp-tool-prefix` (default `auto`): set before any server registers
         // so the first `rebuild_tools` already uses the chosen collision rule,
@@ -16901,9 +17060,62 @@ impl ToolRegistry {
         // (`main.tsx:994`, `:1430-1457`); before this the inline form reached
         // `load_server_configs` as a filename and the run died with
         // `could not read MCP config {mcpServers:…} (os error 123)`.
-        let manual_configs = mcp::load_mcp_config_items(&options.mcp_config)?;
-        let (allowed_manual, blocked_manual) =
-            mcp::filter_mcp_servers_by_policy(&manual_configs, &gates.policy);
+        let manual_configs = match mcp::load_mcp_config_items(&options.mcp_config) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if automation_mode == headless_policy::AutomationMode::Strict {
+                    let decision = headless_policy::evaluate_mcp_server(
+                        headless_policy::McpServerInput {
+                            source: headless_policy::McpSource::CommandLine,
+                            approval: headless_policy::McpApproval::Approved,
+                            configuration: headless_policy::McpConfiguration::Invalid,
+                            policy: headless_policy::McpPolicy::Allowed,
+                        },
+                    );
+                    eprintln!(
+                        "codeness: strict automation: {}: command-line MCP configuration",
+                        decision.outcome.as_str()
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let mut allowed_manual = Vec::new();
+        let mut blocked_manual = Vec::new();
+        for entry in manual_configs {
+            let policy = if mcp::is_mcp_server_allowed_by_policy(
+                entry.name(),
+                Some(&entry),
+                &gates.policy,
+            ) {
+                headless_policy::McpPolicy::Allowed
+            } else {
+                headless_policy::McpPolicy::Denied
+            };
+            let decision = headless_policy::evaluate_mcp_server(headless_policy::McpServerInput {
+                source: headless_policy::McpSource::CommandLine,
+                approval: headless_policy::McpApproval::Approved,
+                configuration: headless_policy::McpConfiguration::Valid,
+                policy,
+            });
+            match decision.outcome {
+                headless_policy::PolicyOutcome::Approved => allowed_manual.push(entry),
+                headless_policy::PolicyOutcome::PolicyDenied => {
+                    if automation_mode == headless_policy::AutomationMode::Strict {
+                        eprintln!(
+                            "codeness: strict automation: {}: command-line MCP server {}",
+                            decision.outcome.as_str(),
+                            entry.name()
+                        );
+                    }
+                    blocked_manual.push(entry.name().to_owned());
+                }
+                headless_policy::PolicyOutcome::ApprovalRequired
+                | headless_policy::PolicyOutcome::ConfigurationError => {
+                    unreachable!("validated command-line MCP entries are approved")
+                }
+            }
+        }
         mcp::report_policy_blocked(&blocked_manual);
         for entry in allowed_manual {
             if cancelled.load(Ordering::Acquire) {
@@ -17013,9 +17225,65 @@ impl ToolRegistry {
         // (`useIDEIntegration.tsx:37-52`), which no strict flag gates. So
         // the IDE injection runs unconditionally, both inside and outside the
         // `!options.strict_mcp_config` guard below.
+        if automation_mode == headless_policy::AutomationMode::Strict {
+            let cwd = std::env::current_dir()?;
+            let approval = mcp::startup_project_mcp_approval(options.settings.as_deref());
+            for file in mcp::project_mcp_config_files(&cwd) {
+                if !file.is_file() {
+                    continue;
+                }
+                let Ok(entries) = mcp::load_server_configs(&file) else {
+                    let decision = headless_policy::evaluate_mcp_server(
+                        headless_policy::McpServerInput {
+                            source: headless_policy::McpSource::Project,
+                            approval: headless_policy::McpApproval::Pending,
+                            configuration: headless_policy::McpConfiguration::Invalid,
+                            policy: headless_policy::McpPolicy::Allowed,
+                        },
+                    );
+                    eprintln!(
+                        "codeness: strict automation: {}: project MCP config {}",
+                        decision.outcome.as_str(),
+                        file.display()
+                    );
+                    continue;
+                };
+                for entry in entries {
+                    let approved = approval.is_approved(entry.name());
+                    let allowed = mcp::is_mcp_server_allowed_by_policy(
+                        entry.name(),
+                        Some(&entry),
+                        &gates.policy,
+                    );
+                    let decision = headless_policy::evaluate_mcp_server(
+                        headless_policy::McpServerInput {
+                            source: headless_policy::McpSource::Project,
+                            approval: if approved {
+                                headless_policy::McpApproval::Approved
+                            } else {
+                                headless_policy::McpApproval::Pending
+                            },
+                            configuration: headless_policy::McpConfiguration::Valid,
+                            policy: if allowed {
+                                headless_policy::McpPolicy::Allowed
+                            } else {
+                                headless_policy::McpPolicy::Denied
+                            },
+                        },
+                    );
+                    if !decision.outcome.is_approved() {
+                        eprintln!(
+                            "codeness: strict automation: {}: project MCP server {}",
+                            decision.outcome.as_str(),
+                            entry.name()
+                        );
+                    }
+                }
+            }
+        }
         let ide_entry = ide_startup_entry(options.ide);
         if !options.strict_mcp_config {
-            mcp::connect_startup_servers_with_ide(
+            mcp::connect_startup_servers_with_ide_and_local(
                 &mut mcp,
                 &mut mcp_entries,
                 &mut definitions,
@@ -17023,9 +17291,10 @@ impl ToolRegistry {
                 options.settings.as_deref(),
                 ide_entry,
                 headers_helper,
+                allow_local_mcp,
             )?;
         } else if !ide_entry.is_empty() {
-            mcp::connect_startup_servers_with_ide(
+            mcp::connect_startup_servers_with_ide_and_local(
                 &mut mcp,
                 &mut mcp_entries,
                 &mut definitions,
@@ -17033,6 +17302,7 @@ impl ToolRegistry {
                 options.settings.as_deref(),
                 ide_entry,
                 headers_helper,
+                allow_local_mcp,
             )?;
         }
         // The non-plugin half of this session's hook set, kept so a
@@ -17067,8 +17337,15 @@ impl ToolRegistry {
             }
             // Merge every legacy event, not just the six the main loop
             // emits: SubagentStop/SessionEnd/PreCompact/... would otherwise
-            // never run even though the plugin configured them.
-            hooks.extend(&pass.hooks);
+            // Preserve extension provenance for direct hook runners as well as
+            // the startup gate that omits unapproved executable extensions.
+            let mut plugin_hooks = pass.hooks;
+            plugin_hooks.map_commands(|_, command| {
+                command.trust_scope = hooks::HookTrustScope::Extension;
+            });
+            if plugin_executables_allowed {
+                hooks.extend(&plugin_hooks);
+            }
             for plugin in &report.plugins {
                 plugins::validate_prompt_activation(plugin)?;
                 // Enterprise-exclusive config drops plugin servers
@@ -17079,8 +17356,12 @@ impl ToolRegistry {
                 // `mcp_source_allowed` is asked here rather than one merged
                 // `admin_locked` bool: collapsing them would silently erase every
                 // plugin from a plugin-only-locked deployment and nothing else
-                // would complain.
-                if !mcp::mcp_source_allowed(mcp::McpSourceKind::Plugin, &gates) {
+                // would complain. Workspace trust is an independent gate: an
+                // unapproved plugin contributes no MCP entries to connect or
+                // reconnect, regardless of their later `dynamic` scope stamp.
+                if !plugin_executables_allowed
+                    || !mcp::mcp_source_allowed(mcp::McpSourceKind::Plugin, &gates)
+                {
                     continue;
                 }
                 for mut entry in plugins::load_plugin_mcp_servers(plugin)? {
@@ -17091,6 +17372,14 @@ impl ToolRegistry {
                     // (`mcpPluginIntegration.ts:346-356`), which is outside the
                     // project/local helper gate.
                     entry.set_scope(mcp::McpScope::Dynamic);
+                    if !mcp::is_mcp_server_allowed_by_policy(
+                        entry.name(),
+                        Some(&entry),
+                        &gates.policy,
+                    ) {
+                        mcp::report_policy_blocked(&[entry.name().to_owned()]);
+                        continue;
+                    }
                     mcp_entries.push(entry.clone());
                     let server_name = entry.name().to_owned();
                     let discovered = match mcp.register_cancelable(
@@ -17197,7 +17486,11 @@ impl ToolRegistry {
         // LSP never allocates it and the `lsp_diagnostics` label stays empty for
         // the same reason legacy's does.
         let mut lsp_diagnostics: Option<tools::lsp_tool::DiagnosticSink> = None;
-        if !options.bare && !tools::lsp_tool::bare_mode_from_env() && !plugin_dirs.is_empty() {
+        if plugin_executables_allowed
+            && !options.bare
+            && !tools::lsp_tool::bare_mode_from_env()
+            && !plugin_dirs.is_empty()
+        {
             if let Ok(paths) =
                 config::SettingsPaths::resolve_with_settings(options.settings.as_deref())
             {
@@ -17490,6 +17783,7 @@ impl ToolRegistry {
             plugin_hook_base,
             plugin_reload_generation: commands::plugin_reload_generation(),
             plugin_dirs: plugin_dirs.to_vec(),
+            plugin_executables_allowed,
             file_history: None,
             command_history: None,
             private_agent_files: None,
@@ -17983,6 +18277,21 @@ fn settings_env_arguments(
     Ok((paths, enabled, policy))
 }
 
+fn process_environment_snapshot() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().collect()
+}
+
+fn restore_process_environment(snapshot: &[(std::ffi::OsString, std::ffi::OsString)]) {
+    for (name, _) in std::env::vars_os() {
+        if !snapshot.iter().any(|(saved, _)| saved == &name) {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+    for (name, value) in snapshot {
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
 /// Stage 1 — the PRE-TRUST apply. Trust-independent: legacy runs it from
 /// commander's `preAction` for every action, so it takes no session predicate —
 /// only `--settings`, which legacy's `eagerLoadSettings` (src/main.tsx:858 →
@@ -17992,7 +18301,11 @@ fn settings_env_arguments(
 /// re-reads `allowed_setting_sources()` the way `isSettingSourceEnabled` does),
 /// which is why this call site sits strictly after
 /// `config::set_allowed_setting_sources` in `run()`.
-fn apply_safe_settings_env(options: &Options) {
+fn apply_safe_settings_env(
+    options: &Options,
+    startup_environment: &startup_environment::StartupEnvironment,
+) {
+    let _guard = startup_environment.guard();
     let Ok(paths) = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())
     else {
         return;
@@ -18002,7 +18315,11 @@ fn apply_safe_settings_env(options: &Options) {
 }
 
 /// Stage 2 — the POST-TRUST apply, full chain, no allowlist.
-fn apply_full_settings_env(options: &Options) {
+fn apply_full_settings_env(
+    options: &Options,
+    startup_environment: &startup_environment::StartupEnvironment,
+) {
+    let _guard = startup_environment.guard();
     let Ok((paths, enabled, policy)) = settings_env_arguments(options) else {
         return;
     };
@@ -18599,11 +18916,15 @@ fn settings_refusal_report(
 
 
 /// Stage 2a — legacy's non-interactive applies (`src/main.tsx:1958-1971`,
-/// `:2591-2599`): trust is implicit in `-p`/piped mode, so the full chain runs for
-/// it at session start, before provider resolution.
-fn apply_full_settings_env_for_implicit_trust(options: &Options) {
+/// `:2591-2599`): compatible `-p`/piped mode has implicit trust, so the enabled
+/// settings chain runs for it before provider resolution. Strict automation
+/// removes project/local sources from that chain when trust is absent.
+fn apply_full_settings_env_for_implicit_trust(
+    options: &Options,
+    startup_environment: &startup_environment::StartupEnvironment,
+) {
     if session_is_non_interactive(options, io::stdout().is_terminal()) {
-        apply_full_settings_env(options);
+        apply_full_settings_env(options, startup_environment);
     }
 }
 

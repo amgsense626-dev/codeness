@@ -16,6 +16,7 @@
 //! which is the legacy `SkillsMenu`'s consumer of the `loaded_from`/`source`
 //! provenance fields on [`SkillMetadata`].
 use crate::hooks::HookShell;
+pub use crate::skill_source::SkillSource;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -92,45 +93,34 @@ pub fn skills_disabled() -> bool {
         || crate::commands::slash_disable_slash_commands()
 }
 
-/// Legacy `Command.source` for a skill (`src/types/command.ts:32`):
-/// `SettingSource | 'builtin' | 'mcp' | 'plugin' | 'bundled'`, where the
-/// `SettingSource` half is the five-entry list at
-/// `src/utils/settings/constants.ts:7-24`. This is the **configuration scope**
-/// the skill came from — which settings layer owns it — and legacy supplies it
-/// per discovery root: `getSkillDirCommands` passes `'policySettings'` for the
-/// managed directory, `'userSettings'` for `<config home>/skills` and
-/// `'projectSettings'` for each walked project directory
-/// (`src/skills/loadSkillsDir.ts:688`, `:690`, `:695`, `:704`), while the plugin
-/// loader hard-codes `source: 'plugin'` (`src/utils/plugins/loadPluginCommands.ts:315`)
-/// and bundled skills hard-code `source: 'bundled'`
-/// (`src/skills/bundledSkills.ts:88`).
-///
-/// Only the arms Rust's two discovery engines actually produce are listed.
-/// `localSettings`/`flagSettings` are omitted because no legacy skill loader
-/// ever passes them (`loadSkillsDir.ts:688-708` names three arms and no more),
-/// and `'builtin'` is omitted because a built-in *command* is not a skill — it
-/// is the value the skills filter explicitly rejects (`cmd.source !== 'builtin'`,
-/// `src/commands.ts:578`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SkillSource {
-    /// `<config home>/skills` (or an equivalent home-level root). Legacy
-    /// `'userSettings'`.
-    #[serde(rename = "userSettings")]
-    UserSettings,
-    /// A `.claude/skills` (or `.codeness/skills`) directory at or above the
-    /// session cwd. Legacy `'projectSettings'`.
-    #[serde(rename = "projectSettings")]
-    ProjectSettings,
-    /// The admin-owned policy directory. Legacy `'policySettings'`,
-    /// `loadSkillsDir.ts:688`.
-    #[serde(rename = "policySettings")]
-    PolicySettings,
-    /// A skill shipped inside a plugin. Legacy `'plugin'`.
-    #[serde(rename = "plugin")]
-    Plugin,
-    /// A skill compiled into the binary. Legacy `'bundled'`.
-    #[serde(rename = "bundled")]
-    Bundled,
+static WORKSPACE_SKILL_SHELL_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Install the startup verdict before slash dispatch or child workers start.
+/// Compatible and trusted sessions keep the historical behavior.
+pub fn set_workspace_skill_shell_allowed(allowed: bool) {
+    WORKSPACE_SKILL_SHELL_ALLOWED.store(allowed, std::sync::atomic::Ordering::Release);
+}
+
+/// A skill's own grant never substitutes for workspace trust. Untagged input is
+/// workspace-owned for this decision; explicit user, managed, plugin and bundled
+/// skills retain their existing activation behavior.
+pub fn skill_shell_allowed(source: Option<SkillSource>) -> bool {
+    let source = match source {
+        Some(SkillSource::ProjectSettings) | None => {
+            crate::headless_policy::SkillShellSource::Workspace
+        }
+        Some(
+            SkillSource::UserSettings
+            | SkillSource::PolicySettings
+            | SkillSource::Plugin
+            | SkillSource::Bundled,
+        ) => crate::headless_policy::SkillShellSource::Operator,
+    };
+    crate::headless_policy::skill_shell_allowed(
+        source,
+        WORKSPACE_SKILL_SHELL_ALLOWED.load(std::sync::atomic::Ordering::Acquire),
+    )
 }
 
 /// Legacy `Command.loadedFrom` (`src/types/command.ts:191-197`, whose own
@@ -175,27 +165,6 @@ pub enum SkillLoadedFrom {
     /// Rust's MCP module, never by this one.
     #[serde(rename = "mcp")]
     Mcp,
-}
-
-impl SkillSource {
-    /// Legacy `getSourceDisplayName` (`src/utils/settings/constants.ts:46-65`),
-    /// the capitalized label the `/skills` menu and the context table render.
-    /// The legacy function is typed over `SettingSource | 'plugin' | 'built-in'`
-    /// and has no `'bundled'` arm, because the menu's filter
-    /// (`SkillsMenu.tsx:235`) never admits a bundled skill — `bundled` is not a
-    /// `loadedFrom` the menu keeps. The arm below is therefore unreachable in
-    /// the panel; it exists so a `SkillSource` can always be named without a
-    /// `format!("{:?}")` leak of the Rust identifier (`PolicySettings` for
-    /// legacy's `'Managed'`).
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            SkillSource::UserSettings => "User",
-            SkillSource::ProjectSettings => "Project",
-            SkillSource::PolicySettings => "Managed",
-            SkillSource::Plugin => "Plugin",
-            SkillSource::Bundled => "Bundled",
-        }
-    }
 }
 
 impl SkillLoadedFrom {
@@ -921,6 +890,8 @@ pub struct SkillInvocation {
     pub allowed_tools: Vec<String>,
     /// The skill's `shell:` frontmatter: which tool the `!` blocks use.
     pub shell: Option<HookShell>,
+    /// Loader-asserted source used by the prompt-shell workspace-trust gate.
+    pub source: Option<SkillSource>,
     /// The skill's `hooks:` frontmatter document, ready for
     /// [`crate::hooks::load_hooks_settings`] at the activation site — the
     /// legacy `registerSkillHooks` contract, where activation registers the
@@ -1005,6 +976,7 @@ impl SkillDocument {
             prompt,
             allowed_tools: self.metadata.allowed_tools.clone(),
             shell: self.metadata.shell,
+            source: self.metadata.source,
             hooks: self.metadata.hooks.clone(),
             skill_root: self.path.parent().map(Path::to_path_buf),
         })
@@ -1830,6 +1802,15 @@ pub fn discover_tagged(roots: &[SkillRoot]) -> Vec<SkillDocument> {
 /// `discover` handles duplicate names.
 pub fn invoke(directories: &[PathBuf], name: &str, arguments: &str) -> Result<SkillInvocation> {
     discover(directories)
+        .into_iter()
+        .find(|document| document.metadata.name == name)
+        .with_context(|| format!("skill not found: {name}"))?
+        .invoke(arguments)
+}
+
+/// Tagged counterpart used by execution surfaces that must preserve provenance.
+pub fn invoke_tagged(roots: &[SkillRoot], name: &str, arguments: &str) -> Result<SkillInvocation> {
+    discover_tagged(roots)
         .into_iter()
         .find(|document| document.metadata.name == name)
         .with_context(|| format!("skill not found: {name}"))?
@@ -3216,6 +3197,7 @@ impl BundledSkill {
                 .map(|tool| (*tool).to_owned())
                 .collect(),
             shell: None,
+            source: Some(SkillSource::Bundled),
             hooks: None,
             skill_root: Some(bundled_skill_extract_dir(self.name)),
         })

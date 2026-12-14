@@ -111,7 +111,8 @@ pub struct MemoryDirectories {
     pub legacy_override: bool,
 }
 
-/// The directory math of `getAutoMemPath()`, without the enabled-gate.
+/// The directory math of `getAutoMemPath()`, without the auto-memory enabled-gate.
+/// Source overrides honor the process's enabled-source selection.
 ///
 /// Deliberately does NOT consult [`is_auto_memory_enabled`]: legacy's
 /// `getTeamMemPath()` (`src/memdir/teamMemPaths.ts:84-86`) resolves the path
@@ -124,6 +125,22 @@ pub fn resolve_memory_directories(
     environment: &MemoryEnvironment,
     home: Option<&Path>,
     policy: &PolicySources,
+) -> MemoryDirectories {
+    resolve_memory_directories_with_sources(
+        paths,
+        environment,
+        home,
+        policy,
+        &config::enabled_setting_sources(),
+    )
+}
+
+fn resolve_memory_directories_with_sources(
+    paths: &SettingsPaths,
+    environment: &MemoryEnvironment,
+    home: Option<&Path>,
+    policy: &PolicySources,
+    enabled: &[SettingSource],
 ) -> MemoryDirectories {
     let root = canonical_git_root(&paths.cwd);
     let slug = sanitize_path(&root.to_string_lossy());
@@ -139,6 +156,7 @@ pub fn resolve_memory_directories(
         SettingSource::User,
     ]
     .into_iter()
+    .filter(|source| enabled.contains(source))
     .find_map(|source| {
         config::settings_for_source(paths, source, policy)
             .and_then(|settings| settings.get("autoMemoryDirectory").cloned())
@@ -311,18 +329,19 @@ pub fn team_mem_root_for_session(project_root: &Path, raw: Option<&str>) -> Opti
 
 pub fn load(
     paths: &SettingsPaths,
-    _enabled: &[SettingSource],
+    enabled: &[SettingSource],
     merged: &Value,
 ) -> Result<Option<PromptMemory>> {
     let environment = MemoryEnvironment::capture();
     if !is_auto_memory_enabled(&environment, merged) {
         return Ok(None);
     }
-    // Source getAutoMemPathSetting calls getSettingsForSource directly, even
-    // when a source is excluded from the effective-settings merge.
+    // Preserve direct per-source reads, but only for enabled sources. Strict
+    // workspace filtering therefore precedes both directory creation and reads.
     let policy = config::local_policy_sources(paths);
     load_with(
         paths,
+        enabled,
         merged,
         &environment,
         crate::config::home_dir().as_deref(),
@@ -332,6 +351,7 @@ pub fn load(
 
 fn load_with(
     paths: &SettingsPaths,
+    enabled: &[SettingSource],
     merged: &Value,
     environment: &MemoryEnvironment,
     home: Option<&Path>,
@@ -340,7 +360,8 @@ fn load_with(
     if !is_auto_memory_enabled(environment, merged) {
         return Ok(None);
     }
-    let directories = resolve_memory_directories(paths, environment, home, policy);
+    let directories =
+        resolve_memory_directories_with_sources(paths, environment, home, policy, enabled);
     let source_directory = directories.source;
     let write_directory = directories.write;
     let legacy_override = directories.legacy_override;

@@ -163,6 +163,10 @@ fn value_next_for(arg: &clap::Arg) -> Option<PendingValue> {
     })
 }
 
+fn is_strict_automation_option(token: &str) -> bool {
+    token == "--strict-automation" || token.starts_with("--strict-automation=")
+}
+
 /// Fold commander's separated required-value spelling into clap's attached
 /// spelling so clap consumes exactly the tokens commander does.
 ///
@@ -182,6 +186,12 @@ fn value_next_for(arg: &clap::Arg) -> Option<PendingValue> {
 /// only takes a following token when it is not option-shaped, which is already
 /// clap's behaviour. A `--` in value position is a value (`--agent --`); a
 /// standalone `--` ends the rewrite and is passed through.
+///
+/// The Rust-only `--strict-automation` safety switch is the one exception to
+/// commander's unconditional required-value consumption. Leaving it separate
+/// makes the preceding option report its missing value instead of disabling the
+/// safety policy. An explicitly attached value such as
+/// `--model=--strict-automation` remains a value.
 fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> Vec<String> {
     let Some(argv0) = argv.first() else {
         return Vec::new();
@@ -234,6 +244,9 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
             {
                 variadic_active = pending.variadic;
                 let value = argv[index].clone();
+                if is_strict_automation_option(&value) {
+                    continue;
+                }
                 if option_shaped(&value) {
                     let last = out.last_mut().expect("the option was just pushed");
                     last.push('=');
@@ -267,6 +280,9 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
             {
                 variadic_active = pending.variadic;
                 let value = argv[index].clone();
+                if is_strict_automation_option(&value) {
+                    continue;
+                }
                 if option_shaped(&value) {
                     // clap reads everything after the short as its value.
                     let last = out.last_mut().expect("the option was just pushed");
@@ -358,7 +374,10 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
     // deferred help check. `--help --input-format bogus` therefore exits 1 in
     // legacy; answering the help request first (as clap would) is wrong. The
     // caller reaches the parser, which re-validates and returns the same error.
-    if let Some(LegacyScan::Invalid(_)) = commander_scan(&command, argv) {
+    if matches!(
+        commander_scan(&command, argv),
+        Some(LegacyScan::Invalid(_) | LegacyScan::MissingValueBeforeStrictAutomation(_))
+    ) {
         return None;
     }
     let mut current = command.clone();
@@ -574,6 +593,16 @@ pub fn version_requested(argv: &[String]) -> bool {
     )
 }
 
+/// Reject a separated strict-automation switch in a required value position
+/// before startup dispatch or session initialization.
+pub fn strict_automation_value_preflight(argv: &[String]) -> Option<clap::Error> {
+    use clap::CommandFactory;
+    match commander_scan(&Options::command(), argv) {
+        Some(LegacyScan::MissingValueBeforeStrictAutomation(error)) => Some(error),
+        _ => None,
+    }
+}
+
 /// Parse argv exactly like [`Options::try_parse_from`], plus the flag-presence
 /// facts [`ExplicitFlags`] carries.
 ///
@@ -591,14 +620,18 @@ pub fn parse_with_explicit(argv: &[String]) -> Result<(Options, ExplicitFlags), 
     // one-pass scan first reproduces that order for `--help --input-format
     // bogus` and `--bogus --input-format bogus` (both rc 1 with the choice
     // error in legacy), and keeps `--version --input-format bogus` at rc 0.
-    if let Some(LegacyScan::Invalid(error)) = commander_scan(&command, argv) {
+    if let Some(
+        LegacyScan::Invalid(error) | LegacyScan::MissingValueBeforeStrictAutomation(error),
+    ) = commander_scan(&command, argv)
+    {
         return Err(error);
     }
     // Commander and clap disagree about an option-shaped token that follows a
     // required-value option: commander takes it as the value, clap starts a new
     // option. Fold those values into the attached spelling before clap sees
-    // them; `commander_scan` above still reads the ORIGINAL argv, so the
-    // pre-scan diagnostics keep legacy's bytes.
+    // them, except for the strict-automation safety switch; `commander_scan`
+    // above still reads the ORIGINAL argv, so pre-scan diagnostics keep their
+    // established bytes.
     let rewritten = rewrite_required_option_values(&command, argv);
     let matches = command
         .clone()
@@ -938,6 +971,7 @@ fn scanned_choice_error(command: &clap::Command, long: &str, value: &str) -> Opt
 /// Reproducing the order therefore needs its own one-pass scan.
 enum LegacyScan {
     Invalid(clap::Error),
+    MissingValueBeforeStrictAutomation(clap::Error),
     Version,
 }
 
@@ -961,6 +995,18 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
         }
         let option_shaped = token.len() > 1 && token.starts_with('-');
         if let Some((value_next, flag)) = pending.take() {
+            if value_next.kind == ValueNext::Required && is_strict_automation_option(token) {
+                let error = flag.as_deref().map_or_else(
+                    || {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::InvalidValue,
+                            "option argument missing before '--strict-automation'\n",
+                        )
+                    },
+                    |long| commander_missing_value(command, long),
+                );
+                return Some(LegacyScan::MissingValueBeforeStrictAutomation(error));
+            }
             if value_next.kind == ValueNext::Required || !option_shaped {
                 if let Some(flag) = flag.as_deref()
                     && let Some(error) = scanned_choice_error(command, flag, token)
@@ -1247,6 +1293,10 @@ pub struct Options {
         help = "Print one response and exit; accepts piped input"
     )]
     pub print: bool,
+    /// Require explicit workspace trust before loading project-controlled code
+    /// in non-interactive sessions. Rust-only extension, hidden from legacy help.
+    #[arg(long = "strict-automation", hide = true)]
+    pub strict_automation: bool,
     /// Debug mode with an optional category filter (`src/main.tsx:977`).
     ///
     /// Legacy declares `-d, --debug [filter]`, so the value is OPTIONAL and
@@ -2623,8 +2673,8 @@ impl Options {
     /// the same rewrite keeps a swallowed value — `--agent --version` — parsed
     /// identically no matter which entry point sees the argv.
     ///
-    /// Only the SPELLING of a swallowed token changes; accept/reject decisions,
-    /// diagnostics, and every other token stay clap's own.
+    /// Apart from the strict-automation missing-value refusal, only the
+    /// SPELLING of a swallowed token changes; every other token stays clap's own.
     pub fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,

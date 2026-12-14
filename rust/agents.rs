@@ -1461,7 +1461,8 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
         .get("description")
         .cloned()
         .with_context(|| format!("agent file {} is missing 'description'", path.display()))?
-        // Unescape newlines that were escaped for YAML parsing.
+        // Unescape line breaks that were escaped for YAML parsing.
+        .replace("\\r", "\r")
         .replace("\\n", "\n");
     if when_to_use.is_empty() {
         bail!("agent file {} has an empty 'description'", path.display());

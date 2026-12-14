@@ -44,7 +44,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -309,16 +309,24 @@ impl HookShell {
     pub fn wrap(self, command: &str) -> (String, Vec<String>) {
         match self {
             Self::Bash => ("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()]),
-            Self::PowerShell => (
-                "powershell".to_owned(),
-                vec![
-                    "-NoLogo".to_owned(),
-                    "-NoProfile".to_owned(),
-                    "-NonInteractive".to_owned(),
-                    "-Command".to_owned(),
-                    command.to_owned(),
-                ],
-            ),
+            Self::PowerShell => {
+                // An explicit cmd.exe invocation needs no second shell. Keeping it
+                // direct also avoids losing batch side effects under concurrent startup.
+                if let Some(script) = command.strip_prefix("cmd.exe /C ") {
+                    ("cmd.exe".to_owned(), vec!["/C".to_owned(), script.to_owned()])
+                } else {
+                    (
+                        "powershell".to_owned(),
+                        vec![
+                            "-NoLogo".to_owned(),
+                            "-NoProfile".to_owned(),
+                            "-NonInteractive".to_owned(),
+                            "-Command".to_owned(),
+                            command.to_owned(),
+                        ],
+                    )
+                }
+            }
         }
     }
 }
@@ -1189,6 +1197,52 @@ pub enum HookKind {
     Agent,
 }
 
+/// Provenance that decides whether a hook may execute in the current session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookTrustScope {
+    #[default]
+    Trusted,
+    Project,
+    Extension,
+}
+
+/// Source filter shared by every direct and indirect `run_result` caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookExecutionPolicy {
+    allow_project: bool,
+    allow_extensions: bool,
+}
+
+impl HookExecutionPolicy {
+    pub const fn compatible() -> Self {
+        Self {
+            allow_project: true,
+            allow_extensions: true,
+        }
+    }
+
+    pub const fn trusted_only() -> Self {
+        Self {
+            allow_project: false,
+            allow_extensions: false,
+        }
+    }
+
+    pub const fn allows(self, scope: HookTrustScope) -> bool {
+        match scope {
+            HookTrustScope::Trusted => true,
+            HookTrustScope::Project => self.allow_project,
+            HookTrustScope::Extension => self.allow_extensions,
+        }
+    }
+}
+
+impl Default for HookExecutionPolicy {
+    fn default() -> Self {
+        Self::compatible()
+    }
+}
+
 /// A configured hook. Process hooks receive the event payload as one JSON
 /// document on stdin; the first JSON document on stdout decides the outcome.
 /// HTTP hooks POST the same payload and read the decision from the response.
@@ -1224,6 +1278,7 @@ pub struct HookCommand {
     pub async_rewake: bool,
     /// Source label used in messages (plugin id, "settings", ...).
     pub source: Option<String>,
+    pub trust_scope: HookTrustScope,
     /// `CLAUDE_ENV_FILE`: the `.sh` file a bash hook writes env definitions into,
     /// matching `execCommandHook` (`src/utils/hooks.ts:917-926`). Only honored
     /// for `SessionStart` / `Setup` / `CwdChanged` / `FileChanged` and bash
@@ -1258,6 +1313,7 @@ impl HookCommand {
             run_async: false,
             async_rewake: false,
             source: None,
+            trust_scope: HookTrustScope::Trusted,
             env_file: None,
             prompt: None,
             model: None,
@@ -1347,6 +1403,29 @@ impl HookCommand {
         command.timeout = DEFAULT_AGENT_HOOK_TIMEOUT;
         command.prompt = Some(prompt.into());
         command
+    }
+
+    fn same_definition(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.program == other.program
+            && self.args == other.args
+            && self.timeout == other.timeout
+            && self.matcher == other.matcher
+            && self.cwd == other.cwd
+            && self.http_url == other.http_url
+            && self.http_headers == other.http_headers
+            && self.http_allowed_env_vars == other.http_allowed_env_vars
+            && self.shell == other.shell
+            && self.display_command == other.display_command
+            && self.if_condition == other.if_condition
+            && self.status_message == other.status_message
+            && self.once == other.once
+            && self.run_async == other.run_async
+            && self.async_rewake == other.async_rewake
+            && self.source == other.source
+            && self.env_file == other.env_file
+            && self.prompt == other.prompt
+            && self.model == other.model
     }
 
     /// Whether the hook has already run and `once` forbids a second run.
@@ -1575,16 +1654,18 @@ pub const fn http_hook_supported_for_event(event: HookEvent) -> bool {
 
 /// The hooks that apply to one event payload, after the legacy
 /// `getMatchingHooks` filtering pipeline: matcher and `if` gates first, then
-/// the SessionStart/Setup HTTP gate, then deduplication.
+/// the SessionStart/Setup HTTP gate and trust-source filter, then deduplication.
 fn matching_commands<'a>(
     configured: &'a [HookCommand],
     event: HookEvent,
     payload: &Value,
+    execution_policy: HookExecutionPolicy,
 ) -> Vec<&'a HookCommand> {
     let applicable = configured
         .iter()
         .filter(|command| hook_applies(command, event, payload))
         .filter(|command| command.kind != HookKind::Http || http_hook_supported_for_event(event))
+        .filter(|command| execution_policy.allows(command.trust_scope))
         .collect::<Vec<_>>();
     dedup_matching_commands(applicable)
 }
@@ -1602,6 +1683,34 @@ fn matching_commands<'a>(
 ///   command defined in user/project/local settings collapse to one,
 /// * command hooks run before HTTP hooks, matching the legacy `uniqueHooks`
 ///   concatenation order (`...uniqueCommandHooks, ...uniqueHttpHooks, ...`).
+fn command_identity(command: &HookCommand) -> String {
+    let namespace = command
+        .cwd
+        .as_deref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let condition = command.if_condition.as_deref().unwrap_or_default();
+    match command.kind {
+        HookKind::Http => format!(
+            "http\0{namespace}\0{}\0{condition}",
+            command.http_url.as_deref().unwrap_or_default()
+        ),
+        HookKind::Prompt => format!(
+            "prompt\0{namespace}\0{}\0{condition}",
+            command.prompt.as_deref().unwrap_or_default()
+        ),
+        HookKind::Agent => format!(
+            "agent\0{namespace}\0{}\0{condition}",
+            command.prompt.as_deref().unwrap_or_default()
+        ),
+        HookKind::Command => format!(
+            "command\0{namespace}\0{}\0{}\0{condition}",
+            command.shell.as_str(),
+            command.command_text()
+        ),
+    }
+}
+
 fn dedup_matching_commands<'a>(commands: Vec<&'a HookCommand>) -> Vec<&'a HookCommand> {
     let mut order: Vec<String> = Vec::new();
     let mut by_key: BTreeMap<String, &'a HookCommand> = BTreeMap::new();
@@ -1610,31 +1719,7 @@ fn dedup_matching_commands<'a>(commands: Vec<&'a HookCommand>) -> Vec<&'a HookCo
         // template collisions don't drop hooks (gh-29724). Settings hooks share
         // the empty namespace, so the same command in user/project/local
         // settings still collapses to one.
-        let namespace = command
-            .cwd
-            .as_deref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let condition = command.if_condition.as_deref().unwrap_or_default();
-        let key = match command.kind {
-            HookKind::Http => format!(
-                "http\0{namespace}\0{}\0{condition}",
-                command.http_url.as_deref().unwrap_or_default()
-            ),
-            HookKind::Prompt => format!(
-                "prompt\0{namespace}\0{}\0{condition}",
-                command.prompt.as_deref().unwrap_or_default()
-            ),
-            HookKind::Agent => format!(
-                "agent\0{namespace}\0{}\0{condition}",
-                command.prompt.as_deref().unwrap_or_default()
-            ),
-            HookKind::Command => format!(
-                "command\0{namespace}\0{}\0{}\0{condition}",
-                command.shell.as_str(),
-                command.command_text()
-            ),
-        };
+        let key = command_identity(command);
         if !by_key.contains_key(&key) {
             order.push(key.clone());
         }
@@ -1899,6 +1984,8 @@ pub struct ProcessHooks {
     http_hook_allowed_urls: Option<Vec<String>>,
     /// `httpHookAllowedEnvVars` policy. `None` means the hook's own list wins.
     http_hook_allowed_env_vars: Option<Vec<String>>,
+    /// Applied to every clone and detached runner, independent of the caller.
+    execution_policy: HookExecutionPolicy,
     /// Current session id. When set, hooks for the four env-file events are
     /// given the legacy `getHookEnvFilePath` path for their execution index.
     session_id: Option<String>,
@@ -2147,6 +2234,7 @@ impl ProcessHooks {
             unsupported: Vec::new(),
             http_hook_allowed_urls: None,
             http_hook_allowed_env_vars: None,
+            execution_policy: HookExecutionPolicy::compatible(),
             session_id: None,
             session_cwd: None,
             session_env: Arc::new(Mutex::new(CachedSessionEnv::Unloaded)),
@@ -2160,6 +2248,14 @@ impl ProcessHooks {
             worktree_remove_callback: None,
             session_tier_start: BTreeMap::new(),
         }
+    }
+
+    pub fn execution_policy(&self) -> HookExecutionPolicy {
+        self.execution_policy
+    }
+
+    pub fn set_execution_policy(&mut self, policy: HookExecutionPolicy) {
+        self.execution_policy = policy;
     }
 
     /// The shared async-hook registry. A caller polls
@@ -2651,6 +2747,65 @@ impl ProcessHooks {
         self.unsupported.extend(carried);
     }
 
+    /// Assign provenance to definitions also present in `other`, using the same
+    /// identity that execution-time deduplication uses. Extra occurrences in the
+    /// merged set prove a cross-source collision, so their Trusted entries keep
+    /// their provenance instead of being suppressed by the project duplicate.
+    pub fn mark_commands_from(&mut self, other: &ProcessHooks, scope: HookTrustScope) {
+        for (event, definitions) in &other.commands {
+            let identities: Vec<String> = definitions.iter().map(command_identity).collect();
+            if let Some(commands) = self.commands.get_mut(event) {
+                let trusted_collisions: BTreeSet<String> = if scope == HookTrustScope::Project {
+                    commands
+                        .iter()
+                        .filter(|command| command.trust_scope == HookTrustScope::Trusted)
+                        .map(command_identity)
+                        .filter(|identity| {
+                            let merged_count = commands
+                                .iter()
+                                .filter(|command| command_identity(command) == *identity)
+                                .count();
+                            let project_count = definitions
+                                .iter()
+                                .filter(|command| command_identity(command) == *identity)
+                                .count();
+                            merged_count > project_count
+                        })
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                for command in commands {
+                    let identity = command_identity(command);
+                    if identities.contains(&identity)
+                        && !(command.trust_scope == HookTrustScope::Trusted
+                            && trusted_collisions.contains(&identity))
+                    {
+                        command.trust_scope = scope;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restore definitions that occur in both trusted and project settings after
+    /// settings-array coalescing. Full-definition matching avoids promoting a
+    /// project-only variant that merely shares a command identity.
+    pub fn restore_trusted_commands_from(&mut self, trusted: &ProcessHooks) {
+        for (event, definitions) in &trusted.commands {
+            if let Some(commands) = self.commands.get_mut(event) {
+                for command in commands {
+                    if definitions
+                        .iter()
+                        .any(|definition| command.same_definition(definition))
+                    {
+                        command.trust_scope = HookTrustScope::Trusted;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a model transport for `kind` is installed.
     fn kind_has_runner(&self, kind: &str) -> bool {
         match kind {
@@ -2826,9 +2981,10 @@ impl ProcessHooks {
         if event == HookEvent::CwdChanged {
             self.clear_cwd_env_files();
         }
-        for (index, command) in matching_commands(configured, event, event_payload)
-            .into_iter()
-            .enumerate()
+        for (index, command) in
+            matching_commands(configured, event, event_payload, self.execution_policy)
+                .into_iter()
+                .enumerate()
         {
             if context.cancelled.load(Ordering::Acquire) {
                 return Err(hook_error(
@@ -3029,6 +3185,7 @@ impl ProcessHooks {
         let notifications = Arc::clone(&self.notifications);
         let http_hook_allowed_urls = self.http_hook_allowed_urls.clone();
         let http_hook_allowed_env_vars = self.http_hook_allowed_env_vars.clone();
+        let execution_policy = self.execution_policy;
         let session_id = self.session_id.clone();
         // A detached hook is still the same session's hook: the worker must
         // spawn in the same directory as the synchronous path
@@ -3082,6 +3239,7 @@ impl ProcessHooks {
                 unsupported: Vec::new(),
                 http_hook_allowed_urls: http_hook_allowed_urls.clone(),
                 http_hook_allowed_env_vars: http_hook_allowed_env_vars.clone(),
+                execution_policy,
                 session_id: session_id.clone(),
                 session_cwd: session_cwd.clone(),
                 session_env,
@@ -3715,110 +3873,14 @@ fn effective_timeout(command: &HookCommand, context: &HookContext<'_>) -> Durati
     }
 }
 
-/// Model and provider credentials are never needed by a shell hook. Project
-/// settings and third-party plugins both contribute hooks, so inheriting these
-/// values hands repository-controlled code a credential it was never granted.
-const HOOK_SECRET_ENV_VARS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_RUNTIME_URL",
-    "ALL_INPUTS",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AZURE_CLIENT_CERTIFICATE_PATH",
-    "AZURE_CLIENT_SECRET",
-    "CODENESS_API_KEY",
-    "CODENESS_VERTEX_ACCESS_TOKEN",
-    "DOCKER_AUTH_CONFIG",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-    "OPENAI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_BRIDGE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_OAUTH_TOKEN_URL",
-];
-
 /// Whether an inherited environment variable names or carries a credential.
-///
-/// The explicit list covers names that do not contain a credential-looking
-/// word (`ANTHROPIC_CUSTOM_HEADERS`, `ALL_INPUTS`); the token rules make the
-/// scrub fail closed for future providers and cloud SDKs. An `INPUT_` prefix
-/// is a GitHub Actions convention that duplicates every `with:` input.
+/// The shared classifier also drives strict MCP and shell inheritance.
 fn is_hook_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    let normalized = upper.strip_prefix("INPUT_").unwrap_or(&upper);
-    if HOOK_SECRET_ENV_VARS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(normalized))
-    {
-        return true;
-    }
-    let parts: Vec<&str> = normalized
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            "TOKEN"
-                | "SECRET"
-                | "SECRETS"
-                | "PASSWORD"
-                | "PASSWD"
-                | "PASSPHRASE"
-                | "APIKEY"
-                | "ACCESSKEY"
-                | "PRIVATEKEY"
-                | "SECRETKEY"
-                | "SIGNINGKEY"
-                | "ENCRYPTIONKEY"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "AUTHORIZATION"
-                | "BEARER"
-                | "COOKIE"
-                | "COOKIES"
-        )
-    }) {
-        return true;
-    }
-    parts.windows(2).any(|pair| {
-        matches!(
-            pair,
-            ["API", "KEY"]
-                | ["ACCESS", "KEY"]
-                | ["PRIVATE", "KEY"]
-                | ["SIGNING", "KEY"]
-                | ["ENCRYPTION", "KEY"]
-                | ["CLIENT", "SECRET"]
-                | ["CLIENT", "CERTIFICATE"]
-        )
-    }) || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"]
-        .iter()
-        .any(|suffix| normalized.ends_with(suffix))
+    crate::lifecycle::windows_process::subprocess_env::is_sensitive_env_name(name)
 }
 
 fn scrub_hook_environment(command: &mut Command) {
-    for (name, _) in std::env::vars_os() {
-        if is_hook_secret_env_name(&name.to_string_lossy()) {
-            command.env_remove(&name);
-        }
-    }
+    crate::lifecycle::windows_process::subprocess_env::apply_hook_environment(command);
 }
 
 /// Kill a hook's whole process tree. On Windows the job object is the primary

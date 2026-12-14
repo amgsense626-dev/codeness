@@ -6887,16 +6887,20 @@ pub fn update_settings_for_source(
             .project_settings_file(other)
             .context("settings source has no file path")?,
     };
-    config_transaction::run(&file, || {
-        let mut current = if file.is_file() {
-            let contents = fs::read_to_string(&file)
-                .with_context(|| format!("Failed to read raw settings from {}", file.display()))?;
+    config_transaction::run_resolved_target(&file, |target| {
+        let mut current = if target.is_file() {
+            let contents = fs::read_to_string(target).with_context(|| {
+                format!("Failed to read raw settings from {}", target.display())
+            })?;
             if contents.trim().is_empty() {
                 serde_json::Value::Object(serde_json::Map::new())
             } else {
                 match serde_json::from_str::<serde_json::Value>(&contents) {
                     Ok(value) => value,
-                    Err(_) => bail!("Invalid JSON syntax in settings file at {}", file.display()),
+                    Err(_) => bail!(
+                        "Invalid JSON syntax in settings file at {}",
+                        target.display()
+                    ),
                 }
             }
         } else {
@@ -6907,7 +6911,7 @@ pub fn update_settings_for_source(
         }
         apply_settings_update(&mut current, update);
         mark_internal_write(&file);
-        if let Some(parent) = file.parent() {
+        if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
@@ -6916,7 +6920,11 @@ pub fn update_settings_for_source(
         // Legacy calls the writer without a mode (`settings.ts:500-503`); a
         // brand-new file gets the helper's private temp default, and an existing
         // settings file's read-only flag is preserved. See [`write_text_atomically`].
-        write_text_atomically(&file, contents.as_bytes())?;
+        crate::fs_atomic::write_atomic(
+            target,
+            contents.as_bytes(),
+            &crate::fs_atomic::WriteOptions::default(),
+        )?;
         Ok(())
     })?;
     reset_settings_cache();
@@ -7997,8 +8005,8 @@ pub fn save_global_config_with_backup_dir(
     defaults: &serde_json::Value,
     backup_dir: Option<&Path>,
 ) -> Result<()> {
-    config_transaction::run(file, || {
-        save_global_config_unlocked(file, config, defaults, backup_dir)
+    config_transaction::run_resolved_target(file, |target| {
+        save_global_config_unlocked(target, config, defaults, backup_dir)
     })
 }
 
@@ -8033,6 +8041,7 @@ pub fn update_global_config<T>(
     )
 }
 
+/// `file` is the resolved target whose document lock is held by the caller.
 fn save_global_config_unlocked(
     file: &Path,
     config: &serde_json::Value,
@@ -8066,7 +8075,11 @@ fn save_global_config_unlocked(
     // Legacy's `saveConfig` asks for `0o600` (`config.ts:1171-1178`), which is
     // not expressible on Windows; the writer preserves an existing file's
     // read-only flag instead.
-    write_text_atomically(file, contents.as_bytes())?;
+    crate::fs_atomic::write_atomic(
+        file,
+        contents.as_bytes(),
+        &crate::fs_atomic::WriteOptions::default(),
+    )?;
     Ok(())
 }
 
@@ -8722,8 +8735,8 @@ pub fn run_startup_migrations_with_pending(
             ..MigrationRun::default()
         });
     }
-    config_transaction::run(&file, || {
-        if !file.is_file() {
+    config_transaction::run_resolved_target(&file, |target| {
+        if !target.is_file() {
             return Ok(MigrationRun {
                 pending,
                 ..MigrationRun::default()
@@ -8731,7 +8744,7 @@ pub fn run_startup_migrations_with_pending(
         }
         let now_ms = now_millis();
         let mut config = defaults.clone();
-        if let Some(stored) = config_transaction::read_object(&file)? {
+        if let Some(stored) = config_transaction::read_object(target)? {
             merge_settings(&mut config, &stored);
         }
         // `getGlobalConfig` -> `migrateConfigFields` (`config.ts:1108-1113`). Legacy
@@ -8831,7 +8844,7 @@ pub fn run_startup_migrations_with_pending(
             changed = true;
         }
         if changed {
-            save_global_config_unlocked(&file, &config, &defaults, Some(&backup))?;
+            save_global_config_unlocked(target, &config, &defaults, Some(&backup))?;
         }
         Ok(MigrationRun {
             config_present: true,
@@ -9156,8 +9169,8 @@ fn initialize_startup_global_config_at(
     let file = paths.codeness_home.join(".claude.json");
     let defaults = default_global_config();
     let backup_dir = paths.backup_dir();
-    config_transaction::run(&file, || {
-        let loaded = load_global_config(&file, &defaults, &backup_dir, now_ms);
+    config_transaction::run_resolved_target(&file, |target| {
+        let loaded = load_global_config(target, &defaults, &backup_dir, now_ms);
         for message in &loaded.messages {
             eprintln!("codeness: {message}");
         }
@@ -9166,21 +9179,21 @@ fn initialize_startup_global_config_at(
         // never use its defaults as the source for overwriting an existing
         // document. The strict reader distinguishes missing from malformed,
         // non-object and unreadable files while this same document lock is held.
-        let was_present = config_transaction::read_object(&file)?.is_some();
+        let was_present = config_transaction::read_object(target)?.is_some();
         if was_present && config.get("firstStartTime").is_some() {
             return Ok(false);
         }
         record_first_start_time(&mut config, now_iso);
         if was_present {
             backup_config_file(
-                &file,
+                target,
                 &backup_dir,
                 now_ms,
                 MIN_BACKUP_INTERVAL_MS,
                 MAX_BACKUPS,
             )?;
         }
-        save_global_config_unlocked(&file, &config, &defaults, None)?;
+        save_global_config_unlocked(target, &config, &defaults, None)?;
         Ok(true)
     })
 }

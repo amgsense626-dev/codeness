@@ -34,12 +34,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::api::{ContentBlock, Message, RichMessage};
 use crate::command_queue::{QueueAuditSink, QueueAuditSinkMetrics, QueueOperation};
 use crate::commit_attribution::{AttributionSnapshotMessage, FileAttributionState};
 use crate::fs_atomic::{WriteOptions, write_atomic};
-use crate::session::{Session, validate_session_id};
+use crate::session::{Session, SessionFileLock, validate_session_id};
 use crate::tools::{ToolCall, ToolResult};
 
 /// Legacy `type` discriminator of a transcript line.
@@ -2949,6 +2950,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "../tests/session-import/regressions.rs"]
+mod import_regressions;
+
 fn quarantine_prefix(line: &str) -> String {
     let mut end = line.len().min(MAX_QUARANTINE_RAW_BYTES);
     while end > 0 && !line.is_char_boundary(end) {
@@ -5043,6 +5048,7 @@ pub fn resolve_session_file_path(
 /// session semantically stale: a same-digest re-import then refuses instead of
 /// no-oping.
 pub const MIGRATION_VERSION: u32 = 1;
+const MAX_IMPORT_READ_ATTEMPTS: usize = 3;
 
 /// Stable digest of the source bytes an import consumed. FNV-1a keeps this
 /// dependency-free and stable across runs; it is an identity token, not a
@@ -5058,9 +5064,8 @@ fn migration_source_digest(bytes: &[u8]) -> String {
 }
 
 /// The same digest as [`migration_source_digest`], computed in fixed-size
-/// chunks from the source file. Keeps `import` from buffering the whole
-/// transcript a second time after [`read_transcript_for_resume`] has already
-/// streamed it.
+/// chunks from the source file. Gives `import` a raw-byte identity without a
+/// whole-file buffer alongside the parsed entries.
 fn migration_source_digest_from_path(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
@@ -5103,13 +5108,37 @@ fn migration_source_digest_from_path(path: &Path) -> Result<String> {
 /// Read-only with respect to the source. The conversation chain, tool and
 /// thinking blocks, and session metadata are preserved; entries Rust cannot
 /// represent are recorded in `metadata.migration_warnings` rather than
-/// silently dropped.
+/// silently dropped. If the source changes during a read, import retries the
+/// parse and digest together instead of committing different source versions.
 pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
-    let transcript = read_transcript_for_resume(path)?;
-    // Hash the source bytes incrementally as well: the resume reader did not
-    // retain the pre-boundary bytes, and a second whole-file buffer just for
-    // the identity token would defeat the streaming path on a large transcript.
-    let source_digest = migration_source_digest_from_path(path)?;
+    import_with_reader(path, requested_id, read_transcript_for_resume)
+}
+
+fn import_with_reader<F>(path: &Path, requested_id: Option<&str>, read: F) -> Result<Session>
+where
+    F: Fn(&Path) -> Result<LegacyTranscript>,
+{
+    let (transcript, source_digest) = {
+        let mut attempts = 0;
+        loop {
+            // Bracket the parse with full byte digests. A matching pair binds
+            // the returned session to one source version; a changed source is
+            // parsed again before any native session can be saved.
+            let before = migration_source_digest_from_path(path)?;
+            let transcript = read(path)?;
+            let after = migration_source_digest_from_path(path)?;
+            if before == after {
+                break (transcript, after);
+            }
+            attempts += 1;
+            if attempts == MAX_IMPORT_READ_ATTEMPTS {
+                bail!(
+                    "legacy JSONL transcript {} kept changing during import after {MAX_IMPORT_READ_ATTEMPTS} attempts; no session was imported",
+                    path.display()
+                );
+            }
+        }
+    };
     if transcript.is_empty() {
         bail!(
             "legacy JSONL transcript {} contains no readable entries",
@@ -6379,7 +6408,18 @@ fn append_queue_operations_bounded(
     // below-limit file and then rotate/rename different generations.
     let _lock = QueueAuditLock::acquire(path)?;
     let current_bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-    if current_bytes > 0 && current_bytes.saturating_add(body_bytes) > max_bytes {
+    let newline_repair_bytes =
+        if current_bytes > 0 && path.is_file() && !tail_ends_with_newline(path)? {
+            1
+        } else {
+            0
+        };
+    if current_bytes > 0
+        && current_bytes
+            .saturating_add(newline_repair_bytes)
+            .saturating_add(body_bytes)
+            > max_bytes
+    {
         rotate_queue_audit(path, max_bytes, max_rotated)?;
     }
 
@@ -6899,8 +6939,16 @@ pub struct LegacyMirrorWrite {
     pub last_uuid: Option<String>,
     /// Number of source turns represented by the mirror.
     pub source_messages: usize,
-    /// True when this write appended to an existing matching tail.
+    /// SHA-256 of the complete mirror contents after this write.
+    pub content_sha256: String,
+    /// True when this write appended to an existing matching mirror.
     pub appended: bool,
+}
+
+fn legacy_mirror_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
 /// Write the user-visible legacy transcript for `session`.
@@ -6911,12 +6959,16 @@ pub struct LegacyMirrorWrite {
 /// compaction, external edit, failed append) falls back to an atomic full
 /// replacement (temp file in the destination directory, then `persist`), whose
 /// committed bytes are exactly the lines [`legacy_transcript_lines`] produces.
+/// The complete check/write/read-back sequence holds the sibling
+/// `<session>.jsonl.lock`, which follows `proper-lockfile`'s target-plus-`.lock`
+/// naming. This serializes cooperating writers; writers that never acquire that
+/// lock remain outside its protocol.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<PathBuf> {
     Ok(write_legacy_transcript_with_outcome(config_home, session)?.path)
 }
 
-/// Write the mirror, appending only when the existing tail matches the
+/// Write the mirror, appending only when the complete existing file matches the
 /// bookkeeping in `session.metadata`. Rewinds, compactions, external edits and
 /// missing bookkeeping fall back to a full atomic rewrite.
 pub fn write_legacy_transcript_with_outcome(
@@ -6944,26 +6996,31 @@ pub fn write_legacy_transcript_with_outcome(
             parent.display()
         )
     })?;
+    let _lock = SessionFileLock::acquire_lock_file(legacy_mirror_lock_path(&path), &path)?;
     let turns = transcript_turns(session);
     let context = legacy_transcript_context(session);
     let previous_source = session.metadata.legacy_mirror_source_messages;
     let previous_lines = session.metadata.legacy_mirror_lines;
     let previous_uuid = session.metadata.legacy_mirror_last_uuid.clone();
+    let previous_sha256 = session.metadata.legacy_mirror_sha256.clone();
     // The mirror always ends with legacy's `last-prompt` metadata line. A
     // correct incremental append therefore has to remove that line first
     // (`reAppendSessionMetadata`), then append the new records and a fresh
-    // prompt line. The append is only attempted when the persisted bookkeeping
-    // still matches the file; any failure falls back to a full atomic rewrite.
+    // prompt line. The append is only attempted when every existing byte still
+    // matches the last mirror committed with the native session; any failure
+    // falls back to a full atomic rewrite.
     let appendable = previous_source.is_some()
         && previous_lines.is_some_and(|count| count > 0)
         && previous_uuid.is_some()
+        && previous_sha256.is_some()
         && previous_source.is_some_and(|count| count < turns.len())
         && !session_has_compact_marker(session, &turns)
         && path.is_file()
-        && mirror_tail_matches(
+        && mirror_contents_match(
             &path,
             previous_uuid.as_deref().unwrap_or_default(),
             previous_lines.unwrap_or(0),
+            previous_sha256.as_deref().unwrap_or_default(),
         )
         .unwrap_or(false);
     if appendable {
@@ -6993,6 +7050,7 @@ pub fn write_legacy_transcript_with_outcome(
         body.push_str(line);
         body.push('\n');
     }
+    let content_sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
     let destination = crate::fs_atomic::persist_destination(&path).with_context(|| {
         format!(
             "could not resolve legacy transcript parent for {}",
@@ -7029,6 +7087,7 @@ pub fn write_legacy_transcript_with_outcome(
         line_count,
         last_uuid,
         source_messages: turns.len(),
+        content_sha256,
         appended,
     })
 }
@@ -7036,8 +7095,8 @@ pub fn write_legacy_transcript_with_outcome(
 /// Append the turns after `previous_source` to an existing mirror.
 ///
 /// The file still ends with the previous `last-prompt` line, so the first step
-/// truncates that line. The caller has already verified the tail against the
-/// persisted bookkeeping; any error here makes
+/// truncates that line. The caller has already verified the complete file
+/// against the persisted bookkeeping; any error here makes
 /// [`write_legacy_transcript_with_outcome`] fall back to a full rewrite.
 ///
 /// The first new record's timestamp is forced above the surviving tail's
@@ -7081,6 +7140,7 @@ fn append_legacy_transcript(
     // conversation line instead of leaving metadata in the middle of the file.
     truncate_trailing_last_prompt(path)?;
     append_mirror_line(path, body.as_bytes())?;
+    let content_sha256 = mirror_file_sha256(path)?;
     // `previous_lines` counted the prompt line just removed.
     let line_count = previous_lines.saturating_sub(1) + new_lines.len();
     Ok(LegacyMirrorWrite {
@@ -7088,6 +7148,7 @@ fn append_legacy_transcript(
         line_count,
         last_uuid,
         source_messages: turns.len(),
+        content_sha256,
         appended: true,
     })
 }
@@ -7189,12 +7250,39 @@ fn session_has_compact_marker(session: &Session, turns: &[RichMessage]) -> bool 
         || turns.iter().any(is_compact_continuation)
 }
 
-/// Check that `path` still ends with the prompt line and with the chain uuid
-/// recorded in session metadata. A mismatch means an external edit, a torn
-/// append, or a save whose JSON commit failed: the caller must rewrite fully.
-fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) -> Result<bool> {
+/// SHA-256 of every byte in a mirror, streamed so large transcripts do not
+/// need a second whole-file allocation.
+fn mirror_file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("could not read legacy transcript {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("could not read legacy transcript {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Check the complete saved mirror before retaining its bytes as an append
+/// prefix. The digest covers every record regardless of file size; the line and
+/// tail checks retain the existing chain and torn-append validation.
+fn mirror_contents_match(
+    path: &Path,
+    expected_uuid: &str,
+    expected_lines: usize,
+    expected_sha256: &str,
+) -> Result<bool> {
     let metadata = fs::metadata(path)?;
     if metadata.len() == 0 {
+        return Ok(false);
+    }
+    if mirror_file_sha256(path)? != expected_sha256 {
         return Ok(false);
     }
     if metadata.len() <= 1024 * 1024 {
@@ -7226,7 +7314,7 @@ fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) 
 }
 
 /// Timestamp (ms since the epoch) of the last chain line currently in the
-/// mirror, read from the same bounded tail window [`mirror_tail_matches`] uses.
+/// mirror, read from the same bounded tail window [`mirror_contents_match`] uses.
 ///
 /// `None` covers "no readable chain line" (empty/missing file, or a tail with no
 /// `{"parentUuid":` record) and "unparseable timestamp"; both leave
@@ -7235,7 +7323,7 @@ fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) 
 ///
 /// The line format is fixed by [`TranscriptWrite::to_line`]: `parentUuid` first,
 /// then `uuid`, then `timestamp` — so the scan is the same byte prefix
-/// `mirror_tail_matches` and legacy's `walkChainBeforeParse` already key on.
+/// `mirror_contents_match` and legacy's `walkChainBeforeParse` already key on.
 fn mirror_tail_timestamp_ms(path: &Path) -> Option<i64> {
     let metadata = fs::metadata(path).ok()?;
     if metadata.len() == 0 {

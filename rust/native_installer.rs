@@ -1164,9 +1164,18 @@ pub fn is_possible_claude_binary(file_path: &Path) -> bool {
 }
 
 /// Compare two files byte-for-byte without trusting their sizes or loading the
-/// entire executable into memory. A metadata or read failure is returned to the
-/// caller so an unreadable candidate is never mistaken for an identical image.
+/// entire executable into memory. Symbolic links are rejected before opening
+/// either file. A metadata or read failure is returned to the caller so an
+/// unreadable candidate is never mistaken for an identical image.
 pub fn files_have_same_contents(left_path: &Path, right_path: &Path) -> io::Result<bool> {
+    for path in [left_path, right_path] {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("symbolic link is not a regular file: {}", path.display()),
+            ));
+        }
+    }
     let mut left = fs::File::open(left_path)?;
     let mut right = fs::File::open(right_path)?;
     if left.metadata()?.len() != right.metadata()?.len() {
@@ -1258,7 +1267,11 @@ pub fn update_executable(
             return false;
         }
     }
-    match fs::metadata(executable_path) {
+    match fs::symlink_metadata(executable_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            failure("destination is a symbolic link");
+            return false;
+        }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return finish_executable_copy(

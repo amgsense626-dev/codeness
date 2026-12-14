@@ -9424,18 +9424,35 @@ fn install_binary_from(
     if !source.is_file() {
         bail!("source binary is not a file: {}", source.display());
     }
-    if destination.exists() {
-        let existing = destination
-            .canonicalize()
-            .unwrap_or_else(|_| destination.to_path_buf());
-        if existing == source {
-            return Ok(());
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!(
+                    "destination is a symbolic link: {} (refusing to install through it)",
+                    destination.display()
+                );
+            }
+            let existing = destination
+                .canonicalize()
+                .unwrap_or_else(|_| destination.to_path_buf());
+            if existing == source {
+                return Ok(());
+            }
+            if !force {
+                bail!(
+                    "destination already exists: {} (use --force to replace it)",
+                    destination.display()
+                );
+            }
         }
-        if !force {
-            bail!(
-                "destination already exists: {} (use --force to replace it)",
-                destination.display()
-            );
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "could not inspect install destination {}",
+                    destination.display()
+                )
+            });
         }
     }
     let parent = destination
@@ -15519,7 +15536,8 @@ pub fn mcp_slash_text(argument: &str) -> Result<String> {
 /// (the default-disabled builtin) list. Unlike legacy's blind toggle, a named
 /// target is set to the requested state and re-running it is a no-op.
 /// The startup server entries `/mcp enable|disable` and `/mcp reconnect`
-/// resolve against, using the same gates as the connect loop.
+/// resolve against. The live enable path rechecks connection policy before
+/// reconnecting the selected entry.
 pub(crate) fn mcp_startup_entries(
     project: &std::path::Path,
 ) -> Result<Vec<crate::mcp::McpServerEntry>> {

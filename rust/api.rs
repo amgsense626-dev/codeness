@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
-    Certificate, Identity, Proxy, StatusCode, Url,
+    Certificate, Proxy, StatusCode, Url,
     blocking::{Client, RequestBuilder, Response},
     header::{HeaderMap, RETRY_AFTER},
 };
@@ -94,6 +94,8 @@ const TOKEN_COUNT_THINKING_BUDGET: u64 = 1024;
 /// the beta list is empty.
 const TOKEN_COUNTING_BETA: &str = "token-counting-2024-11-01";
 
+#[path = "mtls.rs"]
+mod mtls;
 #[path = "token_count.rs"]
 mod token_count;
 const FAST_MODE_BETA_HEADER: &str = "fast-mode-2026-02-01";
@@ -4300,8 +4302,10 @@ pub struct ApiClient {
     chat_effort: chat_effort::GatewaySupport,
     signer: Option<Arc<dyn RequestSigner>>,
     retry: RetryPolicy,
-    /// Effective per-request ceiling, from [`request_timeout`]. Held here so the
-    /// transport and the "Request timed out after Ns" message can never disagree.
+    /// Effective total deadline for aggregate responses, from [`request_timeout`].
+    /// Streaming requests retain the blocking client's per-read wait and the
+    /// optional stream idle watchdog instead of a whole-stream deadline.
+    /// Held here so aggregate transport and timeout messages cannot disagree.
     timeout: Duration,
     /// Legacy `CLAUDE_ENABLE_STREAM_WATCHDOG` idle timer, resolved at
     /// construction from the environment (see [`StreamIdleWatchdog::from_env`]).
@@ -5188,7 +5192,8 @@ impl ApiClient {
         url.set_path(&path);
         // This optional metadata request may carry custom auth headers. Keep
         // them on the configured origin even when a gateway sends a redirect.
-        let http = http_client_builder(self.timeout.min(Duration::from_secs(2)), &self.base)
+        let timeout = self.timeout.min(Duration::from_secs(2));
+        let http = http_client_builder(timeout, &self.base)
             .ok()?
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -5213,7 +5218,13 @@ impl ApiClient {
             self.authorize(request, &url, &Value::Null, &credential)
                 .ok()?
         };
-        let response = send_request_cancelable(request, cancel).ok()?.ok()?;
+        let response = send_request_cancelable(
+            request,
+            cancel,
+            crate::transport_deadline::BlockingResponseDeadline::Aggregate(timeout),
+        )
+        .ok()?
+        .ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -5289,8 +5300,8 @@ impl ApiClient {
         self.signer.clone()
     }
 
-    /// The per-request ceiling this client enforces, i.e. `API_TIMEOUT_MS` or
-    /// the legacy 600 s default.
+    /// The request-level ceiling for aggregate responses, i.e. `API_TIMEOUT_MS`
+    /// or the legacy 600 s default. Streaming requests use idle semantics instead.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -5526,13 +5537,13 @@ impl ApiClient {
         self.signer = Some(signer);
     }
 
-    /// Rebuild the transport with a different per-request ceiling.
+    /// Rebuild the transport with a different aggregate-response deadline.
     ///
     /// Legacy configures exactly one timeout, from `API_TIMEOUT_MS`, at client
     /// construction; this exists so a caller (and the tests) can exercise a
     /// shorter ceiling without mutating process-global environment. The stored
-    /// [`Self::timeout`] is what the timeout error text reports, so the two
-    /// cannot drift.
+    /// [`Self::timeout`] is what aggregate requests enforce and timeout errors
+    /// report; streaming requests retain their separate idle handling.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
         self.http = http_client_with_timeout(timeout, &self.base)?;
         self.timeout = timeout;
@@ -6761,7 +6772,12 @@ impl ApiClient {
             // aborted request too, `src/services/api/claude.ts:2858-2864`).
             timing.dispatched = true;
             timing.attempt_started = Instant::now();
-            let response = match send_request_cancelable(request, cancel)? {
+            let response_deadline = if stream {
+                crate::transport_deadline::BlockingResponseDeadline::StreamingIdle
+            } else {
+                crate::transport_deadline::BlockingResponseDeadline::Aggregate(self.timeout)
+            };
+            let response = match send_request_cancelable(request, cancel, response_deadline)? {
                 Ok(response) => response,
                 Err(error)
                     if attempt < self.retry.max_retries
@@ -9093,10 +9109,9 @@ fn model_betas(
     betas
 }
 
-/// Build the blocking transport for one client with `timeout` as its
-/// per-request ceiling. Taking the value as a parameter (rather than reading
-/// the environment inside) is what lets [`ApiClient::timeout`] and the
-/// "Request timed out after Ns" message report the number actually enforced.
+/// Build the blocking transport with `timeout` as the client's per-wait budget.
+/// Aggregate callers also apply it as a request-level total deadline through
+/// [`send_request_cancelable`]; streaming callers retain these idle semantics.
 fn http_client_with_timeout(timeout: Duration, base: &Url) -> Result<Client> {
     http_client_builder(timeout, base)?
         .build()
@@ -9133,53 +9148,13 @@ fn http_client_builder(timeout: Duration, base: &Url) -> Result<reqwest::blockin
     } else if let Some(proxy) = explicit_proxy()? {
         builder = builder.proxy(proxy);
     }
-    if let Some(identity) = mtls_identity()? {
+    if let Some(identity) = mtls::mtls_identity()? {
         builder = builder.identity(identity);
     }
     for ca in extra_ca_certificates()?.into_iter().flatten() {
         builder = builder.add_root_certificate(ca);
     }
     Ok(builder)
-}
-
-/// Legacy `getMTLSConfig` (`src/utils/mtls.ts:17-64`): read the client cert
-/// and key named by `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` and
-/// hand them to the TLS stack. Returns `None` when neither is set.
-///
-/// rustls takes cert and key as one PEM blob; legacy's separate passphrase
-/// field has no rustls equivalent in this build, so an encrypted key fails the
-/// identity parse and the client falls back to the platform default (recorded,
-/// not hidden). A missing/unreadable file is also `None`.
-fn mtls_identity() -> Result<Option<Identity>> {
-    let cert = std::env::var("CLAUDE_CODE_CLIENT_CERT").ok();
-    let key = std::env::var("CLAUDE_CODE_CLIENT_KEY").ok();
-    mtls_identity_from_paths(cert.as_deref(), key.as_deref())
-}
-
-/// Pure file-reading half of [`mtls_identity`], testable without env mutation.
-fn mtls_identity_from_paths(
-    cert_path: Option<&str>,
-    key_path: Option<&str>,
-) -> Result<Option<Identity>> {
-    if cert_path.is_none() && key_path.is_none() {
-        return Ok(None);
-    }
-    let mut pem = Vec::new();
-    if let Some(path) = cert_path {
-        pem.extend(
-            std::fs::read(path)
-                .with_context(|| format!("could not read CLAUDE_CODE_CLIENT_CERT at {path}"))?,
-        );
-        pem.push(b'\n');
-    }
-    if let Some(path) = key_path {
-        pem.extend(
-            std::fs::read(path)
-                .with_context(|| format!("could not read CLAUDE_CODE_CLIENT_KEY at {path}"))?,
-        );
-        pem.push(b'\n');
-    }
-    Ok(Identity::from_pem(&pem).ok())
 }
 
 /// Legacy `getCACertificates` (`src/utils/caCerts.ts:30-95`) for the one
@@ -9625,50 +9600,6 @@ fn no_proxy_env_var(env: impl Fn(&str) -> Option<String>) -> Option<String> {
         .find_map(|name| env(name).filter(|value| !value.is_empty()))
 }
 
-/// `shouldBypassProxy` (`src/utils/proxy.ts:101-144`).
-///
-/// Entries are comma/whitespace separated. `*` bypasses everything; an entry
-/// containing `:` matches `host:port` exactly; a leading `.` matches the bare
-/// domain and its subdomains; anything else is an exact host match. A URL that
-/// cannot be parsed does not bypass (except for the whole-string `*`, which
-/// legacy checks before parsing).
-fn should_bypass_proxy(url_string: &str, no_proxy: Option<&str>) -> bool {
-    let Some(no_proxy) = no_proxy else {
-        return false;
-    };
-    if no_proxy == "*" {
-        return true;
-    }
-    let Ok(url) = Url::parse(url_string) else {
-        return false;
-    };
-    let hostname = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let port = url.port().map_or_else(
-        || {
-            if url.scheme() == "https" {
-                "443".to_owned()
-            } else {
-                "80".to_owned()
-            }
-        },
-        |port| port.to_string(),
-    );
-    let host_with_port = format!("{hostname}:{port}");
-    no_proxy
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .filter(|pattern| !pattern.is_empty())
-        .any(|pattern| {
-            let pattern = pattern.trim().to_ascii_lowercase();
-            if pattern.contains(':') {
-                return host_with_port == pattern;
-            }
-            if let Some(suffix) = pattern.strip_prefix('.') {
-                return hostname == suffix || hostname.ends_with(&pattern);
-            }
-            hostname == pattern
-        })
-}
-
 /// Explicit proxy override. Without one, reqwest's own system-proxy detection
 /// honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. With one, the custom
 /// interceptor applies legacy's `NO_PROXY` matcher per request, which reqwest's
@@ -9680,11 +9611,7 @@ fn explicit_proxy() -> Result<Option<Proxy>> {
     let proxy_url = Url::parse(&value).with_context(|| format!("invalid proxy URL in {name}"))?;
     let no_proxy = no_proxy_env_var(|name| std::env::var(name).ok());
     Ok(Some(Proxy::custom(move |url| {
-        if should_bypass_proxy(url.as_str(), no_proxy.as_deref()) {
-            None
-        } else {
-            Some(proxy_url.clone())
-        }
+        crate::proxy_bypass::proxy_url_for_target(&proxy_url, url, no_proxy.as_deref())
     })))
 }
 
@@ -9861,13 +9788,16 @@ impl Drop for TransportWorkerPermit {
 fn send_request_cancelable(
     request: reqwest::blocking::RequestBuilder,
     cancel: &CancellationToken,
+    deadline: crate::transport_deadline::BlockingResponseDeadline,
 ) -> Result<std::result::Result<reqwest::blocking::Response, reqwest::Error>> {
     cancel.check()?;
     let permit = TransportWorkerPermit::acquire()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _permit = permit;
-        let _ = sender.send(request.send());
+        let _ = sender.send(crate::transport_deadline::send_with_response_deadline(
+            request, deadline,
+        ));
     });
     loop {
         cancel.check()?;

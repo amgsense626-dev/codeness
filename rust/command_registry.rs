@@ -837,11 +837,11 @@ pub fn mcp_prompt_commands(source: Option<&dyn McpPromptSource>) -> Vec<Discover
 pub fn lookup(name: &str) -> Option<(&'static CommandSpec, Availability)> {
     let command =
         find_command(name, BUILTIN_COMMANDS).or_else(|| find_command(name, LOCAL_COMMANDS))?;
-    // `/context-search` is a regular command in the headless compatibility
-    // catalog, but this port does not have its handler yet. Keep its
-    // classification and explicit unavailable result instead of letting it
-    // fall through to skill dispatch.
-    let availability = if command.name == CONTEXT_SEARCH_COMMAND {
+    // `/context-search` and `/workspace` are regular compatibility commands,
+    // but this port does not have their handlers yet. Keep their classification
+    // and explicit unavailable result instead of letting them reach the generic
+    // missing-handler fallback.
+    let availability = if matches!(command.name, CONTEXT_SEARCH_COMMAND | "workspace") {
         Availability::Unavailable("command handler is not implemented")
     } else {
         Availability::Ready

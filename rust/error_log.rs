@@ -23,9 +23,9 @@ use time::OffsetDateTime;
 /// `MAX_IN_MEMORY_ERRORS` (`log.ts:63`).
 pub const MAX_IN_MEMORY_ERRORS: usize = 100;
 
-/// Cap on events buffered while no sink is attached. Legacy's queue is
-/// unbounded, which lets an early failure storm grow without limit; a bounded
-/// ring keeps the events a late-attached sink can still replay while
+/// Cap on events buffered before sink attachment and during its replay. Legacy's
+/// queue is unbounded, which lets an early failure storm grow without limit; a
+/// bounded ring keeps the events a late-attached sink can still replay while
 /// [`dropped_event_count`] reports the evictions.
 pub const MAX_QUEUED_ERROR_EVENTS: usize = 1024;
 
@@ -36,6 +36,9 @@ pub const MAX_ERROR_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// The single older generation kept by [`FileErrorLogSink`].
 const ERROR_LOG_BACKUP_SUFFIX: &str = ".1";
+/// Kept in a truncated `message` so the record remains valid JSONL and the
+/// omitted text is visible to a reader.
+const ERROR_LOG_TRUNCATION_MARKER: &str = "[truncated]";
 
 /// Advisory lock held across rotation + append so two processes writing the
 /// same `error.log` cannot each rotate (or append into a file the other is
@@ -54,7 +57,7 @@ const ROTATION_RENAME_ATTEMPTS: usize = 4;
 const ROTATION_RENAME_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 // ---------------------------------------------------------------------------
-// credential redaction for on-disk error/MCP logs
+// credential, user-path and terminal redaction for log sinks and display
 // ---------------------------------------------------------------------------
 
 /// Identifier fragment matching a credential-bearing key, optionally prefixed
@@ -66,6 +69,12 @@ const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?key(?:[_-
 /// below would redact only the scheme word and leave the credential after it.
 static AUTH_SCHEME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+").expect("auth scheme regex")
+});
+
+/// Raw Cookie/Set-Cookie headers can carry multiple pairs; redact through the
+/// end of the header line so later pairs are not left behind.
+static COOKIE_HEADER_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(cookie|set-cookie)(\s*:\s*)[^\r\n]*").expect("cookie header regex")
 });
 
 /// Provider/VCS token shapes that are self-identifying even without a key.
@@ -88,12 +97,13 @@ static PRIVATE_KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("private key regex")
 });
 
-/// A whole home-directory path (`C:\Users\alice\secret`, `/home/alice/.ssh`,
-/// `/mnt/c/Users/alice/...`). The account name alone is not enough: project and
-/// file names below the home directory are still user paths.
+/// A whole home-directory path (`C:\Users\alice\secret`,
+/// `\\?\C:\Users\alice\secret`, `/home/alice/.ssh`, `/mnt/c/Users/alice/...`).
+/// The account name alone is not enough: project and file names below the home
+/// directory are still user paths.
 static HOME_USER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(^|[\s"'=(:])(?:[a-z]:[\\/]Users[\\/]|/Users/|/home/|/mnt/[a-z]/Users/)[^\s"'<>|,;]*"#,
+        r#"(?i)(^|[\s"'=(:])(?:\\\\\?\\)?(?:[a-z]:[\\/]Users[\\/]|/Users/|/home/|/mnt/[a-z]/Users/)[^\s"'<>|,;]*"#,
     )
     .expect("home path regex")
 });
@@ -143,7 +153,7 @@ pub(crate) fn sanitize_terminal_text(text: &str) -> String {
         .collect()
 }
 
-/// Replace credentials with `[REDACTED]` before a line reaches disk.
+/// Replace credentials with `[REDACTED]` before log text is stored or shown.
 ///
 /// The sink receives free-form strings (`error` text, MCP server stderr, debug
 /// dumps) that may accidentally carry a bearer header, an OAuth token or a
@@ -161,7 +171,14 @@ pub(crate) fn redact_for_log(text: &str) -> String {
             let scheme = matched.split_whitespace().next().unwrap_or("Bearer");
             format!("{scheme} [REDACTED]")
         });
-    let shaped = TOKEN_SHAPE.replace_all(bearer.as_ref(), "[REDACTED]");
+    let cookies = COOKIE_HEADER_VALUE.replace_all(bearer.as_ref(), |captures: &regex::Captures| {
+        format!(
+            "{}{}[REDACTED]",
+            captures.get(1).expect("header name").as_str(),
+            captures.get(2).expect("separator").as_str()
+        )
+    });
+    let shaped = TOKEN_SHAPE.replace_all(cookies.as_ref(), "[REDACTED]");
     let jwt = JWT_SHAPE.replace_all(shaped.as_ref(), "[REDACTED]");
     let quoted = SENSITIVE_QUOTED_VALUE.replace_all(jwt.as_ref(), |captures: &regex::Captures| {
         format!(
@@ -371,17 +388,11 @@ pub struct ErrorLogEntry {
 }
 
 impl ErrorLogEntry {
-    
-
-
-
-
-
-
-
-
-
-     
+    /// Safe presentation text for `/logs`; the internal ring retains its
+    /// original error for watermark and execution-error semantics.
+    pub(crate) fn display_error(&self) -> String {
+        redact_for_log(&self.error)
+    }
 }
 
 /// `ErrorLogSink` (`log.ts:88-96`).
@@ -407,6 +418,7 @@ struct ErrorLogState {
     entries: VecDeque<ErrorLogEntry>,
     next_seq: u64,
     sink: Option<Arc<dyn ErrorLogSink>>,
+    replaying: bool,
     queue: VecDeque<QueuedErrorEvent>,
     /// Events evicted from the bounded queue, oldest first. Reported by
     /// [`dropped_event_count`] so an operator can tell "no sink was attached"
@@ -427,7 +439,7 @@ fn now_iso() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-/// Append to the pre-sink queue, dropping the oldest event once the cap is
+/// Append to the pending queue, dropping the oldest event once the cap is
 /// reached and counting the eviction.
 fn enqueue_event(state: &mut ErrorLogState, event: QueuedErrorEvent) {
     if state.queue.len() >= MAX_QUEUED_ERROR_EVENTS {
@@ -443,8 +455,8 @@ fn push_entry(state: &mut ErrorLogState, error: &str) {
     }
     state.next_seq += 1;
     state.entries.push_back(ErrorLogEntry {
-        // The `/logs` panel reads this ring and must keep the provider's exact
-        // message. Redaction happens only at the queue/sink boundary below.
+        // Internal consumers retain the provider's exact message. Queue/sink
+        // output is redacted below, and `/logs` uses `display_error`.
         error: error.to_owned(),
         timestamp: now_iso(),
         seq: state.next_seq,
@@ -452,7 +464,7 @@ fn push_entry(state: &mut ErrorLogState, error: &str) {
 }
 
 /// `logError` (`log.ts:175-207`): append to the ring and forward to the sink,
-/// or queue while no sink is attached.
+/// or queue while no sink is attached or its initial replay is incomplete.
 pub fn log_error(error: &str) {
     let redacted = redact_for_log(error);
     let mut state = state()
@@ -461,7 +473,11 @@ pub fn log_error(error: &str) {
     push_entry(&mut state, error);
     // Clone under the lock, invoke after it is dropped: a sink that logs, reads
     // the ring, or attaches a sink must not deadlock against this mutex.
-    let sink = state.sink.clone();
+    let sink = if state.replaying {
+        None
+    } else {
+        state.sink.clone()
+    };
     if sink.is_none() {
         enqueue_event(&mut state, QueuedErrorEvent::Error(redacted.clone()));
     }
@@ -478,7 +494,11 @@ pub fn log_mcp_error(server_name: &str, error: &str) {
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sink = state.sink.clone();
+    let sink = if state.replaying {
+        None
+    } else {
+        state.sink.clone()
+    };
     if sink.is_none() {
         enqueue_event(
             &mut state,
@@ -498,7 +518,11 @@ pub fn log_mcp_debug(server_name: &str, message: &str) {
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sink = state.sink.clone();
+    let sink = if state.replaying {
+        None
+    } else {
+        state.sink.clone()
+    };
     if sink.is_none() {
         enqueue_event(
             &mut state,
@@ -514,18 +538,31 @@ pub fn log_mcp_debug(server_name: &str, message: &str) {
 /// `attachErrorLogSink` (`log.ts:105-135`): idempotent; the first sink wins and
 /// every queued event is drained into it immediately.
 pub fn attach_error_log_sink(sink: Arc<dyn ErrorLogSink>) {
-    let mut state = state()
+    let mut initial_state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.sink.is_some() {
+    if initial_state.sink.is_some() {
         return;
     }
-    state.sink = Some(Arc::clone(&sink));
-    // Take the queue and release the lock before replaying: a sink that logs
-    // during the drain (or calls back into this module) must not deadlock.
-    let queued = std::mem::take(&mut state.queue);
-    drop(state);
-    for event in queued {
+    initial_state.sink = Some(Arc::clone(&sink));
+    initial_state.replaying = true;
+    drop(initial_state);
+
+    // A panic must not leave later events queued behind a replay that no longer
+    // has a thread to drain it. Keep the pending queue and allow a new attach.
+    let mut replay = ErrorLogReplayGuard { active: true };
+    loop {
+        let event = {
+            let mut state = state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(event) = state.queue.pop_front() else {
+                state.replaying = false;
+                replay.active = false;
+                return;
+            };
+            event
+        };
         match event {
             QueuedErrorEvent::Error(error) => sink.log_error(&error),
             QueuedErrorEvent::McpError(server, error) => sink.log_mcp_error(&server, &error),
@@ -534,7 +571,27 @@ pub fn attach_error_log_sink(sink: Arc<dyn ErrorLogSink>) {
     }
 }
 
-/// Number of events dropped from the pre-sink queue because it was full. Stays
+struct ErrorLogReplayGuard {
+    active: bool,
+}
+
+impl Drop for ErrorLogReplayGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let sink = {
+            let mut state = state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.replaying = false;
+            state.sink.take()
+        };
+        drop(sink);
+    }
+}
+
+/// Number of events dropped from the pending queue because it was full. Stays
 /// monotonic for the process lifetime (the queue is only drained, never reset
 /// in production).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -549,7 +606,8 @@ pub fn dropped_event_count() -> u64 {
 /// directory's `error.log`).
 struct FileErrorLogSink {
     path: PathBuf,
-    /// Rotate before an append would push the live file past this size.
+    /// Rotate before an append would push the live file past this size. Each
+    /// serialized JSONL record, including its newline, has the same hard cap.
     max_bytes: u64,
     /// Serializes appends so concurrent callbacks cannot interleave one JSONL
     /// line with another. This is the sink's own lock, distinct from the module
@@ -588,14 +646,66 @@ impl FileErrorLogSink {
 
      
 
+    fn serialize_entry(entry: &Value, max_bytes: u64) -> Option<String> {
+        let mut line = serde_json::to_string(entry).ok()?;
+        line.push('\n');
+        if line.len() as u64 <= max_bytes {
+            return Some(line);
+        }
+        drop(line);
+
+        let original = entry.get("message")?.as_str()?;
+        let mut bounded = entry.clone();
+        let mut render = |prefix_len: usize| {
+            let mut message = String::with_capacity(
+                prefix_len.saturating_add(ERROR_LOG_TRUNCATION_MARKER.len()),
+            );
+            message.push_str(&original[..prefix_len]);
+            message.push_str(ERROR_LOG_TRUNCATION_MARKER);
+            *bounded.get_mut("message")? = Value::String(message);
+            let mut candidate = serde_json::to_string(&bounded).ok()?;
+            candidate.push('\n');
+            Some(candidate)
+        };
+
+        let marker_only = render(0)?;
+        if marker_only.len() as u64 > max_bytes {
+            return None;
+        }
+        let mut best = marker_only;
+        let mut low = 0;
+        let mut high = original.len();
+        // The full message plus the marker is known not to fit. Search only
+        // UTF-8 boundaries, and measure the encoded JSON rather than the input.
+        while low < high {
+            let mut middle = (low + high) / 2;
+            if middle == low {
+                break;
+            }
+            while middle < high && !original.is_char_boundary(middle) {
+                middle += 1;
+            }
+            if middle == high {
+                break;
+            }
+            let candidate = render(middle)?;
+            if candidate.len() as u64 <= max_bytes {
+                low = middle;
+                best = candidate;
+            } else {
+                high = middle;
+            }
+        }
+        Some(best)
+    }
+
     fn append(&self, entry: Value) {
         // Serialize and create the parent before taking the write lock: neither
         // touches shared state, and doing it here keeps the locked region to the
         // size check, a possible rename, and the append itself.
-        let Ok(mut line) = serde_json::to_string(&entry) else {
+        let Some(line) = Self::serialize_entry(&entry, self.max_bytes) else {
             return;
         };
-        line.push('\n');
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -609,7 +719,9 @@ impl FileErrorLogSink {
         // on the filesystem. Acquisition failure degrades to the old
         // best-effort behaviour rather than dropping the log line.
         let _cross_process = Self::acquire_rotation_lock(&self.path, ROTATION_LOCK_WAIT);
-        self.rotate_if_needed(line.len() as u64);
+        if !self.rotate_if_needed(line.len() as u64) {
+            return;
+        }
         if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -655,19 +767,22 @@ impl FileErrorLogSink {
     /// Move the live file to `<path>.1` when appending `incoming` bytes would
     /// exceed [`Self::max_bytes`]. Only one older generation is kept: a
     /// previous `.1` is replaced. Rename is O(1), so this does not turn the
-    /// write lock into a blocking copy of the log.
+    /// write lock into a blocking copy of the log. Returns whether appending
+    /// can proceed without knowingly exceeding the live-file budget.
     ///
     /// If the rename still fails after a short retry (for example an external
     /// handle keeps the file open on Windows), truncating preserves the size
     /// bound instead of letting the log grow without limit. A crash between
     /// the two steps leaves at most one generation missing, which is the same
     /// loss the size cap implies.
-    fn rotate_if_needed(&self, incoming: u64) {
-        let Ok(metadata) = fs::metadata(&self.path) else {
-            return;
+    fn rotate_if_needed(&self, incoming: u64) -> bool {
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
         };
         if metadata.len() == 0 || metadata.len().saturating_add(incoming) <= self.max_bytes {
-            return;
+            return true;
         }
         let mut backup = self.path.clone().into_os_string();
         backup.push(ERROR_LOG_BACKUP_SUFFIX);
@@ -686,16 +801,19 @@ impl FileErrorLogSink {
                 break;
             }
         }
-        if !renamed {
-            // Still bounded even when the rename cannot happen: truncating
-            // trades the older generation for the size cap. The caller holds
-            // the cross-process lock (when available), so no peer appends in
-            // the middle of this fallback.
-            let _ = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&self.path);
+        if renamed {
+            return true;
         }
+        // Still bounded even when the rename cannot happen: truncating
+        // trades the older generation for the size cap. The caller holds
+        // the cross-process lock (when available), so no peer appends in
+        // the middle of this fallback. If truncation fails too, the caller
+        // drops this record instead of appending past the cap.
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .is_ok()
     }
 
     fn now_seconds() -> u64 {
@@ -704,6 +822,18 @@ impl FileErrorLogSink {
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or(0)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn file_error_log_sink_for_test(
+    path: PathBuf,
+    max_bytes: u64,
+) -> Arc<dyn ErrorLogSink> {
+    Arc::new(FileErrorLogSink {
+        path,
+        max_bytes,
+        write_lock: Mutex::new(()),
+    })
 }
 
 impl ErrorLogSink for FileErrorLogSink {

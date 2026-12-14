@@ -277,7 +277,7 @@ fn dispatch_in_with_plugins(
     project: &std::path::Path,
     plugin_dirs: &[std::path::PathBuf],
 ) -> Result<Action> {
-    let roots = crate::skills::skill_roots(project);
+    let roots = crate::skills::skill_roots_tagged(project);
     dispatch_with_roots(input, session_id, project, plugin_dirs, &roots)
 }
 
@@ -289,7 +289,7 @@ fn dispatch_with_roots(
     session_id: Option<&str>,
     project: &std::path::Path,
     plugin_dirs: &[std::path::PathBuf],
-    roots: &[std::path::PathBuf],
+    roots: &[crate::skills::SkillRoot],
 ) -> Result<Action> {
     if !input.trim().starts_with('/') {
         return Ok(Action::NotSlash);
@@ -343,7 +343,11 @@ fn dispatch_with_roots(
     let command = if crate::commands::slash_disable_slash_commands() {
         None
     } else {
-        command_registry::lookup_in_with_plugins_from(project, &requested, plugin_dirs, roots)
+        let roots: Vec<std::path::PathBuf> = roots
+            .iter()
+            .map(|root| root.path.clone())
+            .collect();
+        command_registry::lookup_in_with_plugins_from(project, &requested, plugin_dirs, &roots)
     };
     let Some(command) = command else {
         if parsed.is_mcp {
@@ -875,7 +879,7 @@ fn dispatch_dynamic(
     session_id: Option<&str>,
     project: &std::path::Path,
     plugin_dirs: &[std::path::PathBuf],
-    roots: &[std::path::PathBuf],
+    roots: &[crate::skills::SkillRoot],
 ) -> Result<Action> {
     // An existing absolute file path is valid model input, even with spaces.
     // This is the one fall-through legacy keeps under `--disable-slash-commands`
@@ -902,7 +906,7 @@ fn dispatch_dynamic(
         return Ok(prompt_command(parsed.name, parsed.arguments, &expanded));
     }
     // Bundled skills (`update-config`, `simplify`, ...) ship in the binary
-    // rather than on disk, so `discover(roots)` never sees them. They are
+    // rather than on disk, so `discover_tagged(roots)` never sees them. They are
     // prompt commands with the same breadcrumb and hook registration as the
     // disk-skill arm below.
     if let Some(_skill) =
@@ -920,12 +924,14 @@ fn dispatch_dynamic(
             }
             _ => crate::prompt_shell::PromptShell::Bash,
         };
-        invocation.prompt = crate::prompt_shell::expand_shell_blocks_with(
+        invocation.prompt = crate::prompt_shell::expand_skill_shell_blocks_with(
             &invocation.prompt,
             &invocation.allowed_tools,
             project,
             shell,
             crate::tools::powershell_tool_enabled_from_process(),
+            invocation.source,
+            crate::skills::skill_shell_allowed,
         )
         .map_err(|error| anyhow::anyhow!(error.message))?;
         if let Some(session_id) = session_id {
@@ -933,11 +939,12 @@ fn dispatch_dynamic(
         }
         return Ok(Action::Skill(invocation));
     }
-    if crate::skills::discover(roots)
+    if crate::skills::discover_tagged(roots)
         .iter()
         .any(|skill| skill.metadata.name == parsed.name && skill.metadata.user_invocable)
     {
-        let mut invocation = crate::skills::invoke(roots, parsed.name, parsed.arguments)?;
+        let mut invocation =
+            crate::skills::invoke_tagged(roots, parsed.name, parsed.arguments)?;
         if let Some(session_id) = session_id {
             invocation.prompt = invocation
                 .prompt
@@ -949,12 +956,14 @@ fn dispatch_dynamic(
             }
             _ => crate::prompt_shell::PromptShell::Bash,
         };
-        invocation.prompt = crate::prompt_shell::expand_shell_blocks_with(
+        invocation.prompt = crate::prompt_shell::expand_skill_shell_blocks_with(
             &invocation.prompt,
             &invocation.allowed_tools,
             project,
             shell,
             crate::tools::powershell_tool_enabled_from_process(),
+            invocation.source,
+            crate::skills::skill_shell_allowed,
         )
         .map_err(|error| anyhow::anyhow!(error.message))?;
         // `processSlashCommand.tsx:871-878`, the disk-skill arm of the same
@@ -994,12 +1003,14 @@ fn dispatch_dynamic(
                 }
                 _ => crate::prompt_shell::PromptShell::Bash,
             };
-            invocation.prompt = crate::prompt_shell::expand_shell_blocks_with(
+            invocation.prompt = crate::prompt_shell::expand_skill_shell_blocks_with(
                 &invocation.prompt,
                 &invocation.allowed_tools,
                 project,
                 shell,
                 crate::tools::powershell_tool_enabled_from_process(),
+                invocation.source,
+                crate::skills::skill_shell_allowed,
             )
             .map_err(|error| anyhow::anyhow!(error.message))?;
             // `processSlashCommand.tsx:871-878`: the invocation registers its own

@@ -13,6 +13,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::attachments::format_bash_stdout;
+use crate::skill_source::SkillSource;
 use crate::tools::LocalTools;
 
 pub(crate) const BLOCK_PATTERN: &str = "```!";
@@ -368,9 +369,44 @@ pub(crate) fn expand_shell_blocks_with(
     shell: PromptShell,
     powershell_enabled: bool,
 ) -> Result<String, MalformedCommandError> {
+    expand_shell_blocks_with_policy(text, allowed_tools, cwd, shell, powershell_enabled, true)
+}
+
+pub(crate) fn expand_skill_shell_blocks_with(
+    text: &str,
+    allowed_tools: &[String],
+    cwd: &Path,
+    shell: PromptShell,
+    powershell_enabled: bool,
+    source: Option<SkillSource>,
+    skill_shell_allowed: fn(Option<SkillSource>) -> bool,
+) -> Result<String, MalformedCommandError> {
+    expand_shell_blocks_with_policy(
+        text,
+        allowed_tools,
+        cwd,
+        shell,
+        powershell_enabled,
+        skill_shell_allowed(source),
+    )
+}
+
+fn expand_shell_blocks_with_policy(
+    text: &str,
+    allowed_tools: &[String],
+    cwd: &Path,
+    shell: PromptShell,
+    powershell_enabled: bool,
+    workspace_skill_shell_allowed: bool,
+) -> Result<String, MalformedCommandError> {
     let mut runner = BashToolRunner::new_with_shell(cwd, shell, powershell_enabled);
     let mut gate = |command: &str| {
-        if bash_command_allowed(allowed_tools, command) {
+        if !workspace_skill_shell_allowed {
+            PermissionDecision::Deny(
+                "project/local skill shell commands require workspace trust in strict automation"
+                    .to_owned(),
+            )
+        } else if bash_command_allowed(allowed_tools, command) {
             PermissionDecision::Allow
         } else {
             PermissionDecision::Deny(format!(

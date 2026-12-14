@@ -794,9 +794,9 @@ impl Drop for LspClient {
 /// one of the listed children (`:97` spawns with `subprocessEnv()`), while an
 /// explicit `config.env` entry is spread AFTER the scrub and therefore wins.
 ///
-/// The list is duplicated from `tools/shell_tools.rs` rather than shared
-/// because that helper is private to its module; the credential key follows
-/// the current brand while the scrub and INPUT_ duplicate policy stay intact.
+/// The compatibility list remains local to preserve the legacy opt-in behavior.
+/// Strict automation uses the process-wide classifier and exact allowlist while
+/// retaining the same ordering before explicit `config.env`.
 const SUBPROCESS_ENV_SCRUB_KEYS: [&str; 23] = [
     "CODENESS_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -843,15 +843,11 @@ fn scrub_subprocess_environment(command: &mut Command, enabled: bool) {
     for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
         command.env(key, value);
     }
-    if !enabled {
-        return;
-    }
-    for key in SUBPROCESS_ENV_SCRUB_KEYS {
-        command.env_remove(key);
-        // GitHub Actions auto-creates `INPUT_<NAME>` for `with:` inputs,
-        // duplicating secrets like `INPUT_CODENESS_API_KEY` (`subprocessEnv.ts:79`).
-        command.env_remove(format!("INPUT_{key}"));
-    }
+    crate::lifecycle::windows_process::subprocess_env::apply_lsp_environment(
+        command,
+        enabled,
+        &SUBPROCESS_ENV_SCRUB_KEYS,
+    );
 }
 
 /// `config.workspaceFolder || getCwd()` (`LSPServerInstance.ts:164`), with the

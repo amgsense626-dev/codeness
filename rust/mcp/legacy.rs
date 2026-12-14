@@ -7756,6 +7756,9 @@ pub struct McpServerConfig {
     pub name: String,
     #[serde(flatten)]
     pub transport: StdioConfig,
+    /// Provenance attached after parsing; file-provided scope keys are ignored.
+    #[serde(skip)]
+    pub scope: Option<McpScope>,
 }
 
 /// Per-server `oauth:` block, `McpOAuthConfigSchema`
@@ -8090,14 +8093,14 @@ impl McpServerEntry {
         }
     }
 
-    /// The declared scope, when this transport accepts one.
+    /// The declared scope, when this entry carries one.
     ///
-    /// Legacy attaches `scope` to every `ScopedMcpServerConfig`; only
-    /// sse/http/ws consult it (`headersHelper`), and only those structs carry
-    /// the field here.
+    /// Remote transports use it for `headersHelper`; startup discovery also
+    /// attaches it to stdio so reconnect can apply source-exclusivity policy.
     #[must_use]
     pub fn scope(&self) -> Option<McpScope> {
         match self {
+            Self::Stdio(config) => config.scope,
             Self::Http(config) => config.transport.scope,
             Self::Sse(config) => config.transport.scope,
             Self::Ws(config) => config.transport.scope,
@@ -8106,9 +8109,10 @@ impl McpServerEntry {
     }
 
     /// Attach provenance the way `addScopeToServers` does
-    /// (`config.ts:69-82`). A no-op for transports that never consult it.
+    /// (`config.ts:69-82`). IDE/proxy variants have no scope field here.
     pub fn set_scope(&mut self, scope: McpScope) {
         match self {
+            Self::Stdio(config) => config.scope = Some(scope),
             Self::Http(config) => config.transport.scope = Some(scope),
             Self::Sse(config) => config.transport.scope = Some(scope),
             Self::Ws(config) => config.transport.scope = Some(scope),
@@ -8291,6 +8295,7 @@ fn run_headers_helper_with_timeout(
     timeout: Duration,
 ) -> Option<Vec<u8>> {
     let mut command = Command::new(headers_helper_shell());
+    crate::lifecycle::windows_process::subprocess_env::apply_mcp_environment(&mut command);
     command
         .env("CLAUDE_CODE_MCP_SERVER_NAME", server_name)
         .env("CLAUDE_CODE_MCP_SERVER_URL", url)
@@ -9204,6 +9209,7 @@ impl StdioMcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        crate::lifecycle::windows_process::subprocess_env::apply_mcp_environment(&mut command);
         // The upstreamproxy map goes in BEFORE the explicit `env`, so a
         // server's own entry still wins (`subprocessEnv()` spreads the map into
         // the inherited environment, and a per-server `env` overrides it).
@@ -16724,6 +16730,22 @@ pub enum McpSourceKind {
     Dynamic,
 }
 
+/// Map an installed entry back to the source category used by admin locks.
+/// Dynamic entries retain their existing exemption from plugin-only lockdown.
+#[must_use]
+pub fn mcp_server_source_kind(entry: &McpServerEntry) -> McpSourceKind {
+    if matches!(entry, McpServerEntry::ClaudeAiProxy(_)) {
+        return McpSourceKind::User;
+    }
+    match entry.scope() {
+        Some(McpScope::Local) => McpSourceKind::Local,
+        Some(McpScope::Project) => McpSourceKind::Project,
+        Some(McpScope::Enterprise | McpScope::Managed) => McpSourceKind::Enterprise,
+        Some(McpScope::User | McpScope::ClaudeAi) => McpSourceKind::User,
+        Some(McpScope::Dynamic) | None => McpSourceKind::Dynamic,
+    }
+}
+
 /// `McpSourceKind::Enterprise` when `managed-mcp.json` exists.
 #[must_use]
 pub fn mcp_source_allowed(kind: McpSourceKind, gates: &McpGates) -> bool {
@@ -17514,6 +17536,16 @@ pub fn discover_startup_servers_with_reports(
     manual_names: &[String],
     gates: &McpGates,
 ) -> (Vec<McpServerEntry>, Vec<MissingServerEnvVars>) {
+    discover_startup_servers_with_reports_and_local(cwd, approval, manual_names, gates, true)
+}
+
+fn discover_startup_servers_with_reports_and_local(
+    cwd: &Path,
+    approval: &ProjectMcpApproval,
+    manual_names: &[String],
+    gates: &McpGates,
+    allow_local: bool,
+) -> (Vec<McpServerEntry>, Vec<MissingServerEnvVars>) {
     // Enterprise-exclusive control, loaded rather than merely enforced.
     // `gates.enterprise_locked` already drops user, local, project, env-var and
     // plugin sources (see the bullets above), so if this returned nothing the
@@ -17565,7 +17597,7 @@ pub fn discover_startup_servers_with_reports(
 
     // Local scope: `projects[<key>].mcpServers` in the global document. It
     // outranks both project and user (`config.ts:1231-1238`).
-    if mcp_source_allowed(McpSourceKind::Local, gates) {
+    if allow_local && mcp_source_allowed(McpSourceKind::Local, gates) {
         let (local, missing) = global_document_scope_servers(McpScope::Local, cwd);
         reports.extend(missing);
         for entry in local {
@@ -17732,6 +17764,30 @@ pub fn connect_startup_servers_with_ide(
     ide_entries: Vec<McpServerEntry>,
     headers_helper: HeadersHelperContext,
 ) -> Result<()> {
+    connect_startup_servers_with_ide_and_local(
+        mcp,
+        entries,
+        definitions,
+        cancelled,
+        explicit_settings,
+        ide_entries,
+        headers_helper,
+        true,
+    )
+}
+
+/// [`connect_startup_servers_with_ide`] with control over local-scope discovery.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_startup_servers_with_ide_and_local(
+    mcp: &mut McpRegistry,
+    entries: &mut Vec<McpServerEntry>,
+    definitions: &mut Vec<crate::tools::ToolDefinition>,
+    cancelled: &AtomicBool,
+    explicit_settings: Option<&str>,
+    ide_entries: Vec<McpServerEntry>,
+    headers_helper: HeadersHelperContext,
+    allow_local: bool,
+) -> Result<()> {
     let cwd = std::env::current_dir().context("cannot locate the current directory")?;
     let approval = startup_project_mcp_approval(explicit_settings);
     let gates = startup_mcp_gates(explicit_settings);
@@ -17740,8 +17796,13 @@ pub fn connect_startup_servers_with_ide(
         .map(|entry| entry.name().to_owned())
         .collect();
     manual.extend(mcp.server_names());
-    let candidates_and_reports =
-        discover_startup_servers_with_reports(&cwd, &approval, &manual, &gates);
+    let candidates_and_reports = discover_startup_servers_with_reports_and_local(
+        &cwd,
+        &approval,
+        &manual,
+        &gates,
+        allow_local,
+    );
     // Surface `Missing environment variables: …` for the auto-discovered sources.
     // Legacy's channel for these is its MCP error panel
     // (`useManageMCPConnections.ts:103-131`); this CLI has no panel, so stderr
@@ -17761,16 +17822,12 @@ pub fn connect_startup_servers_with_ide(
     for (name, transport) in disabled_registry_records(&candidates, &outcome.disabled) {
         mcp.note_disabled(name, transport);
     }
-    // Legacy's dynamic IDE server is a plugin/config-level entity, not a
-    // gated startup entry: it is written into `dynamicMcpConfig` OUTSIDE
-    // `getClaudeCodeMcpConfigs` (useIDEIntegration.tsx), so it is never subject
-    // to `isMcpServerDisabled(...)` or the enterprise policy filter. It
-    // therefore rides `outcome.allowed` untouched rather than the gated set —
-    // the gated loop below walks `outcome.allowed`, and the filter would drop
-    // (or policy-block) the IDE entry even though legacy never gates it.
+    // Only the dynamically injected IDE entries bypass the connection gates.
+    // Config-file IDE transports must come from the allowed partition so a
+    // policy-blocked or disabled declaration cannot re-enter through this loop.
     let ide_candidates: Vec<McpServerEntry> = ide_entries
         .into_iter()
-        .chain(candidates.iter().filter_map(|entry| match entry {
+        .chain(outcome.allowed.iter().filter_map(|entry| match entry {
             McpServerEntry::SseIde(_) | McpServerEntry::WsIde(_) => Some(entry.clone()),
             _ => None,
         }))
@@ -17784,16 +17841,16 @@ pub fn connect_startup_servers_with_ide(
         .into_iter()
         .filter(|entry| !matches!(entry, McpServerEntry::SseIde(_) | McpServerEntry::WsIde(_)))
         .collect();
-    // The IDE entry is already reserved by name, so it cannot be disabled.
+    // The dynamically injected IDE uses a reserved name and bypasses the
+    // disabled list; config-file IDE entries arrived through the allowed set.
     for entry in ide_candidates {
         if cancelled.load(Ordering::Acquire) {
             bail!("MCP discovery cancelled");
         }
         entries.push(entry.clone());
-        // The IDE is not itself gated, but its tools still advertise through
-        // the same tool-table machinery: register the client on the registry
-        // (name `ide`), which both surfaces the tools and makes the server
-        // reachable through `McpRegistry::call(..)`-style resolution.
+        // IDE tools advertise through the same tool-table machinery: register
+        // the client on the registry (name `ide`), which both surfaces the
+        // tools and makes the server reachable through `McpRegistry::call`.
         if let Some(discovered) = register_startup_entry(mcp, &entry, cancelled, headers_helper)? {
             for tool in discovered {
                 if definitions.iter().any(|item| item.name == tool.name) {

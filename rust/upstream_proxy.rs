@@ -650,8 +650,17 @@ fn read_token(path: &Path) -> Option<String> {
 /// to the system bundle, write the result. `false` on any failure, which
 /// disables the proxy (fail open).
 fn download_ca_bundle(base_url: &str, system_ca_path: &Path, out_path: &Path) -> bool {
+    download_ca_bundle_with_timeout(base_url, system_ca_path, out_path, CA_FETCH_TIMEOUT)
+}
+
+fn download_ca_bundle_with_timeout(
+    base_url: &str,
+    system_ca_path: &Path,
+    out_path: &Path,
+    timeout: Duration,
+) -> bool {
     let client = match reqwest::blocking::Client::builder()
-        .timeout(CA_FETCH_TIMEOUT)
+        .timeout(timeout)
         .build()
     {
         Ok(client) => client,
@@ -662,7 +671,10 @@ fn download_ca_bundle(base_url: &str, system_ca_path: &Path, out_path: &Path) ->
             return false;
         }
     };
-    let response = match client.get(ca_cert_url(base_url)).send() {
+    let response = match crate::transport_deadline::send_with_response_deadline(
+        client.get(ca_cert_url(base_url)),
+        crate::transport_deadline::BlockingResponseDeadline::Aggregate(timeout),
+    ) {
         Ok(response) => response,
         Err(error) => {
             warn(&format!(
@@ -1050,6 +1062,10 @@ fn is_poll_timeout(error: &io::Error) -> bool {
 fn is_ws_poll_timeout(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(error) if is_poll_timeout(error))
 }
+
+#[cfg(test)]
+#[path = "../tests/upstream_proxy_deadline_regressions.rs"]
+mod tests;
 
 
 

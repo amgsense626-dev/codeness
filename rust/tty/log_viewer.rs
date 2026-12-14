@@ -370,7 +370,7 @@ fn build_rows(entries: &[crate::error_log::ErrorLogEntry]) -> (Vec<Line<'static>
     let mut texts = Vec::new();
     let start = entries.len().saturating_sub(MAX_ROWS);
     for entry in &entries[start..] {
-        let text = format!("{}\t{}", entry.timestamp, entry.error);
+        let text = format!("{}\t{}", entry.timestamp, entry.display_error());
         rows.push(Line::from(text.clone()));
         texts.push(text);
     }

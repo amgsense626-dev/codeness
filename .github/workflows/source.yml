@@ -8,6 +8,46 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Route generated CI files and caches to managed E storage
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existingDrive = Get-PSDrive -Name E -ErrorAction SilentlyContinue
+          if ($null -eq $existingDrive) {
+              $managedDisk = Join-Path $env:RUNNER_TEMP 'codeness-managed-disk'
+              New-Item -ItemType Directory -Path $managedDisk -ErrorAction Stop | Out-Null
+              & subst.exe E: $managedDisk
+              if ($LASTEXITCODE -ne 0) { throw 'Could not map the CI scratch drive.' }
+              $existingDrive = Get-PSDrive -Name E -ErrorAction SilentlyContinue
+          }
+          if ($null -eq $existingDrive -or $existingDrive.Provider.Name -ne 'FileSystem') {
+              throw 'The CI scratch drive E: is unavailable.'
+          }
+          $storageRoot = 'E:\claudex\test'
+          New-Item -ItemType Directory -Path $storageRoot -Force -ErrorAction Stop | Out-Null
+          $drive = Get-PSDrive -Name E
+          if ($null -eq $drive -or $drive.Free -lt 20GB) {
+              throw 'The CI scratch drive has less than 20 GiB free.'
+          }
+          $environment = @(
+              "CODENESS_STORAGE_ROOT=$storageRoot",
+              "CARGO_HOME=$storageRoot\cargo-home",
+              "RUSTUP_HOME=$storageRoot\rustup-home",
+              "CARGO_TARGET_DIR=$storageRoot\cargo-target-source",
+              "CARGO_BUILD_BUILD_DIR=$storageRoot\cargo-target-source",
+              "SCCACHE_DIR=$storageRoot\sccache",
+              "TEMP=$storageRoot\tmp\opencode",
+              "TMP=$storageRoot\tmp\opencode",
+              "TMPDIR=$storageRoot\tmp\opencode",
+              "PYTHONPYCACHEPREFIX=$storageRoot\tmp\pycache",
+              "PIP_CACHE_DIR=$storageRoot\python-cache"
+          )
+          foreach ($relative in @('cargo-home', 'rustup-home', 'cargo-target-source', 'sccache', 'tmp/opencode', 'tmp/pycache', 'python-cache')) {
+              New-Item -ItemType Directory -Path (Join-Path $storageRoot $relative) -Force -ErrorAction Stop | Out-Null
+          }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, (($environment -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          "Scratch root: $storageRoot"
+          "Available bytes: $($drive.Free)"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -45,7 +85,16 @@ jobs:
               ".github/workflows/development.yml",
               "scripts/ab_prompt_experiment.py",
               "scripts/check_iteration_state.py",
+              "scripts/check-quality.ps1",
               "scripts/check_storage_receipt.py",
+              "docs/agent-facing-text-audit-2026-12-13.md",
+              "docs/improvement-batch-1-2026-12-12.md",
+              "docs/improvement-batch-2-2026-12-12.md",
+              "docs/improvement-batch-3-2026-12-12.md",
+              "docs/improvement-upgrade-plan-2026-12-13.md",
+              "docs/quality-gates-2026-12-13.md",
+              "docs/project-weaknesses-audit-2026-12-12.md",
+              "docs/rust-project-weaknesses-audit-2026-12-09.md",
               "rust/attachments_corpus.rs",
               "rust/bridge_api/tests.rs",
               "rust/command_history/tests.rs",
@@ -53,6 +102,9 @@ jobs:
               "rust/files_metadata_response.rs",
               "rust/i18n/tests.rs",
               "rust/perf/README.md",
+              "rust/perf/cli-baseline/Cargo.lock",
+              "rust/perf/cli-baseline/Cargo.toml",
+              "rust/perf/cli_startup_baseline.py",
               "rust/perf/hot_paths.rs",
               "rust/session_runner/tests.rs",
               "rust/team_secret_scanner_corpus.rs",
@@ -85,6 +137,9 @@ jobs:
               "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
               "rust-toolchain.toml", "LICENSE", "README.md",
           }
+          publication_docs = {
+              "docs/licensing-options.md", "docs/product-capabilities.md",
+          }
           embedded_assets = {
               "rust/prompts/" + name for name in (
                   "memory_sections.json", "output_styles.json", "security_review.md",
@@ -108,7 +163,7 @@ jobs:
                   development_name = True
               if name == "rust/tty/theme_corpus.rs":
                   development_name = None  # Runtime theme palette data.
-              if name not in root_inputs | embedded_assets | maintenance_scripts and not (runtime_rs and not development_part and not development_name):
+              if name not in root_inputs | publication_docs | embedded_assets | maintenance_scripts and not (runtime_rs and not development_part and not development_name):
                   raise SystemExit(f"non-production source input: {name}")
           cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
           if any(cargo["package"].get(flag) is not False for flag in ("autotests", "autobenches", "autoexamples")):
@@ -155,6 +210,10 @@ jobs:
           archive.validate_file_set(set(files), set(payload), "source exporter and reviewed manifest contain different inputs")
           if "rust/tty/effort_picker.rs" not in payload:
               raise SystemExit("production effort picker is missing from the source payload")
+          if "rust/token_count_response.rs" in payload:
+              raise SystemExit("unwired async token-count response candidate entered the source payload")
+          if "rust/files_metadata_response.rs" in payload:
+              raise SystemExit("unwired candidate Files metadata response leaf entered the source payload")
           if any(name.startswith("rust/prompts/team_memory_prompt_") for name in payload):
               raise SystemExit("unreferenced team-memory prompt fixtures entered the source payload")
           for name, data in payload.items():
@@ -164,7 +223,7 @@ jobs:
           # Reject managed cache/runtime paths before reading or writing payloads.
           import os
           from unittest.mock import patch
-          storage = Path(os.environ["RUNNER_TEMP"]) / "export-boundary"
+          storage = Path(os.environ["CODENESS_STORAGE_ROOT"]) / "export-boundary"
           with patch.object(exporter, "prepare_payload", side_effect=AssertionError("unsafe export reached payload preparation")):
               for name in ("target", ".git", "cargo-target-codeness", "cargo-home", "sccache", "tmp", "workspace-control", "node_modules"):
                   for spelling in (name, name.upper(), name + ".", name + " ", name + "..", name + ". . "):
@@ -196,6 +255,7 @@ jobs:
         shell: python
         run: |
           import hashlib
+          import importlib.util
           import json
           import os
           import subprocess
@@ -204,11 +264,21 @@ jobs:
           from pathlib import Path
 
           sys.stdout.reconfigure(encoding="utf-8")
-          output = Path(os.environ["RUNNER_TEMP"]) / "tracked-doc-inventory.json"
+          output = Path(os.environ["CODENESS_STORAGE_ROOT"]) / "tracked-doc-inventory.json"
+          archive_spec = importlib.util.spec_from_file_location("source_archive", "scripts/archive-source.py")
+          archive = importlib.util.module_from_spec(archive_spec)
+          archive_spec.loader.exec_module(archive)
+          files, _ = archive.read_manifest(Path.cwd())
+          expected = set(files) | {"SOURCE-MANIFEST.json"}
+          tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0"))
+          tracked_list = Path(os.environ["CODENESS_STORAGE_ROOT"]) / "tracked-publication.txt"
+          publication_tracked = tracked & expected
+          tracked_list.write_text("\n".join(sorted(publication_tracked)) + "\n", encoding="utf-8")
           subprocess.run([
               sys.executable,
               "scripts/tracked_doc_inventory.py",
               "--root", ".",
+              "--tracked-list", str(tracked_list),
               "--output", str(output),
           ], check=True)
           print(output.read_text(encoding="utf-8"), end="")
@@ -282,8 +352,8 @@ jobs:
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
           files, _ = archive.read_manifest(root)
-          destination = Path(os.environ["RUNNER_TEMP"]) / "codeness-source"
-          destination.mkdir(exist_ok=False)
+          destination = Path(os.environ["CODENESS_STORAGE_ROOT"]) / "source" / "codeness-source"
+          destination.mkdir(parents=True, exist_ok=False)
           for name, digest in files.items():
               data = (root / name).read_bytes()
               if hashlib.sha256(data).hexdigest() != digest:
@@ -301,19 +371,45 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Check isolated source tree
-        working-directory: ${{ runner.temp }}/codeness-source
+        working-directory: E:\claudex\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.100.1
         run: cargo check --locked --all-features --lib --bins
       - name: Build isolated source tree
-        working-directory: ${{ runner.temp }}/codeness-source
+        working-directory: E:\claudex\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CODENESS_SOURCE_REVISION: ${{ github.sha }}
+          CODENESS_SOURCE_DIRTY: 'false'
         run: cargo build --locked --all-features --bins
-      - name: Smoke-test the built source binary
-        working-directory: ${{ runner.temp }}/codeness-source
+      - name: Install declared minimum Rust toolchain
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 1.98.0 installation failed.' }
+          rustup run 1.98.0 rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 1.98.0 verification failed.' }
+      - name: Check declared MSRV
+        working-directory: E:\claudex\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.98.0
+          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.98.0
+        run: cargo +1.98.0 check --locked --all-features --lib --bins
+      - name: Resolve build-info target expectation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rustTarget = (& rustc -vV | Select-String '^host: ' | Select-Object -First 1).Line.Substring(6)
+          if ([string]::IsNullOrWhiteSpace($rustTarget)) { throw 'Could not resolve the Rust compiler host target.' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CODENESS_EXPECTED_TARGET=$rustTarget`n", [Text.UTF8Encoding]::new($false))
+      - name: Smoke-test the built source binary
+        working-directory: E:\claudex\test\source\codeness-source
+        env:
+          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
         shell: python
         run: |
           import importlib.util
@@ -351,6 +447,23 @@ jobs:
           if result.returncode != 0 or result.stdout.rstrip("\r\n") != expected:
               raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
           print(f"Verified source binary help and exact display version: {expected}")
+          mixed_version = subprocess.run([str(binary), "--version", "-p", "ignored"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          mixed_expected = f"{cargo_version} (Claude Code)"
+          if mixed_version.returncode != 0 or mixed_version.stdout.rstrip("\r\n") != mixed_expected:
+              raise SystemExit(f"source binary mixed version mismatch: {mixed_version.returncode}, {mixed_version.stdout!r}")
+          print(f"Verified mixed-argument display version: {mixed_expected}")
+          build_info = subprocess.run([str(binary), "--build-info"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          expected_revision = os.environ["EXPECTED_SOURCE_SHA"]
+          expected_target = os.environ["CODENESS_EXPECTED_TARGET"]
+          if (build_info.returncode != 0 or f"Source revision: {expected_revision}" not in build_info.stdout
+                  or f"Target: {expected_target}" not in build_info.stdout):
+              raise SystemExit(f"source binary --build-info did not match the checked-out revision/target: {build_info.returncode}, {build_info.stdout!r}, {build_info.stderr!r}")
+          print(f"Verified source binary build information for {expected_revision} on {expected_target}")
+          build_fields = dict(line.split(": ", 1) for line in build_info.stdout.splitlines()[1:])
+          if (build_fields.get("Working tree at build") != "false"
+                  or build_fields.get("Protocol compatibility version") != package["legacyVersion"]):
+              raise SystemExit(f"source binary dirty/protocol metadata mismatch: {build_info.stdout!r}")
+          print("Verified clean build state and protocol compatibility version")
           import os
           import stat
           import tempfile

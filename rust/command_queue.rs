@@ -1,5 +1,8 @@
 //! Pure state machine for the unified command queue.
 //!
+//! Registered development regressions load this file directly from
+//! `tests/command-queue`; the root package's disabled test targets are not used.
+//!
 //! Ports `src/utils/messageQueueManager.ts` (481 lines). The legacy queue is a
 //! single module-level array (`commandQueue`, line 53) that every producer —
 //! user input, task notifications, orphaned permissions, bridge messages —

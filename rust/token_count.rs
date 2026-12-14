@@ -4,7 +4,10 @@
 //! constructs a client or reads environment variables: the inference client
 //! supplies each request, its captured timeout and existing retry classification.
 
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use reqwest::blocking::{RequestBuilder, Response};
@@ -15,6 +18,10 @@ use serde_json::Value;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 // Counting has its own one-retry budget, independent of an inference turn.
 pub(super) const MAX_RETRIES: usize = 1;
+// A server-directed wait must not turn this metadata request into a six-hour
+// sleep. The caller's smaller captured timeout takes precedence.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(32);
+const RETRY_WAIT_SLICE: Duration = Duration::from_millis(50);
 
 pub(super) enum RetryEvent<'a> {
     Transport(&'a reqwest::Error),
@@ -22,19 +29,23 @@ pub(super) enum RetryEvent<'a> {
 }
 
 /// Give each attempt one connect-through-body budget, including any blocked read.
+/// One additional deadline bounds the whole retry wait; expiring it returns `None`.
 pub(super) fn send(
     timeout: Duration,
     request: impl FnMut() -> Result<RequestBuilder>,
     retry_delay: impl FnMut(RetryEvent<'_>, usize) -> Option<Duration>,
 ) -> Option<usize> {
-    send_with_wait(timeout, request, retry_delay, std::thread::sleep)
+    let retry_deadline = retry_wait_deadline(timeout);
+    send_with_wait(timeout, request, retry_delay, move |delay| {
+        wait_for_retry(delay, retry_deadline)
+    })
 }
 
 fn send_with_wait(
     timeout: Duration,
     mut request: impl FnMut() -> Result<RequestBuilder>,
     mut retry_delay: impl FnMut(RetryEvent<'_>, usize) -> Option<Duration>,
-    mut wait: impl FnMut(Duration),
+    mut wait: impl FnMut(Duration) -> bool,
 ) -> Option<usize> {
     for attempt in 0..=MAX_RETRIES {
         // In reqwest 0.12.28 the blocking client's timeout restarts per read.
@@ -48,7 +59,9 @@ fn send_with_wait(
                     return None;
                 }
                 let delay = retry_delay(RetryEvent::Transport(&error), attempt)?;
-                wait(delay);
+                if !wait(delay) {
+                    return None;
+                }
                 continue;
             }
         };
@@ -59,7 +72,9 @@ fn send_with_wait(
             let delay = retry_delay(RetryEvent::Response(&response), attempt)?;
             // Release this socket before backoff and the next attempt.
             drop(response);
-            wait(delay);
+            if !wait(delay) {
+                return None;
+            }
             continue;
         }
         // Body/protocol errors are not replayed, matching the counting API's
@@ -68,6 +83,31 @@ fn send_with_wait(
         return read_count(response);
     }
     None
+}
+
+fn retry_wait_budget(timeout: Duration) -> Duration {
+    timeout.min(MAX_RETRY_WAIT)
+}
+
+fn retry_wait_deadline(timeout: Duration) -> Instant {
+    Instant::now() + retry_wait_budget(timeout)
+}
+
+fn wait_for_retry(delay: Duration, deadline: Instant) -> bool {
+    let started = Instant::now();
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= delay {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining_delay = delay.saturating_sub(elapsed);
+        let remaining_budget = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining_delay.min(remaining_budget).min(RETRY_WAIT_SLICE));
+    }
 }
 
 fn read_count(response: Response) -> Option<usize> {

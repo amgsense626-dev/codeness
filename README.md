@@ -24,6 +24,10 @@ CodeNess 把模型对话和本地开发工具放在同一个工作流中。你�
 | MCP 扩展 | 接入 MCP 服务，在已配置的权限范围内使用外部工具。 |
 | 自动化输出 | 使用 `-p` 单次执行，选择文本、JSON 或流式 JSON 输出。 |
 
+上表是功能入口概览，不表示这些能力都已达到稳定成熟度。本次只将实际构建与 CLI smoke 覆盖的窄范围行为标为 `stable`；模型、TUI、工具、MCP 等端到端能力仍需按目标环境验证。详见[产品能力与成熟度](docs/product-capabilities.md)。
+
+陌生仓库的自动化运行可显式使用 `-p --strict-automation`，或设置 `CODENESS_STRICT_AUTOMATION=1`。严格 headless 对未受信任工作区限制项目 hooks、项目/local headers helper 和未批准 MCP，并过滤 MCP、hooks、shell 与 LSP 子进程继承的敏感环境变量。`CODENESS_SUBPROCESS_ENV_ALLOWLIST` 可用逗号、分号或空白分隔需要精确放行的变量名；默认兼容模式保留既有加载和继承行为。这些策略不等同于操作系统沙箱。
+
 文件检索需要 [ripgrep](https://github.com/BurntSushi/ripgrep)，可加入 `PATH` 或用 `CODENESS_RIPGREP_PATH` 指定 `rg.exe`；Bash 命令需要可用的 Bash 环境。工具能否使用还取决于会话设置、权限和模型端的工具调用能力。
 
 ## 快速开始
@@ -46,6 +50,7 @@ cargo build --locked --release --bin codeness
 $targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 $cliPath = Join-Path $targetDir 'release\codeness.exe'
 & $cliPath --version
+& $cliPath --build-info
 & $cliPath --help
 $env:Path = "$(Join-Path $targetDir 'release');$env:Path"
 ```
@@ -232,9 +237,19 @@ cargo build --locked --bin codeness
 
 ### 版本与帮助
 
-- 当前 `Cargo.toml` 的包版本和 `package.json` 的 `version` 均为 `0.2.0`。单独执行 `codeness --version` 输出 `0.2.0 (CodeNess Legacy)`；协议字段、指纹和 User-Agent 继续使用 `package.json` 中独立的 `legacyVersion`（当前为 `0.1.0-legacy`）。
-- 脚本应单独调用 `--version`，与其他参数混用时后缀可能变为 `(Claude Code)`。不同构建可能显示同一标签；要定位源码，请在构建时记录 `git rev-parse HEAD` 的提交号和 `Get-FileHash -LiteralPath $cliPath` 的 SHA-256。
-- `codeness --help` 是兼容旧版的顶层帮助，列出 `-c`、`--resume` 等常用选项。用 `codeness -p --help` 查看非交互模式的输出选项，用 `codeness --help-all` 查看 `--provider`、`--api-format`、`--base-url` 等 Rust 扩展参数。
+- 当前 `Cargo.toml` 的包版本和 `package.json` 的 `version` 均为 `0.2.0`。单独执行 `codeness --version` 输出 `0.2.0 (CodeNess Legacy)`；与其他参数混合的兼容路径可输出 `0.2.0 (Claude Code)`，产品版本号保持一致。协议字段、指纹和 User-Agent 继续使用 `package.json` 中独立的 `legacyVersion`（当前为 `0.1.0-legacy`），它不是产品包版本。
+- 脚本应单独调用 `--version` 获取稳定的产品标签。要定位实际构建，运行 `codeness --build-info`，同时记录包版本、完整源码提交、构建时工作树状态、Rust target 和协议兼容版本；相同版本号不能区分不同提交。支持报告还应附上二进制的 SHA-256。
+- 构建元数据在**编译时**固定。Git checkout 自动读取 `HEAD` 和工作树状态；`Working tree at build: false` 只表示构建时 Git 状态检查无输出（忽略规则之外的未跟踪文件也计入）。CI 可用 `CODENESS_SOURCE_REVISION` 指定审查提交，未提供时依次尝试 `GITHUB_SHA` 和 Git。target 来自 Cargo 的构建 target，不是运行时猜测。
+- 从不含 `.git` 的 source archive 构建时，发布者应从审查记录显式设置 `CODENESS_SOURCE_REVISION`，并按实际输入设置 `CODENESS_SOURCE_DIRTY=true|false`；只有确认输入与审查记录的 source payload 完全一致时才使用 `false`。缺少这些信息的构建显示 `unknown`，不能把 `unknown` 当成干净树或提交证明。例如：
+
+  ```powershell
+  $env:CODENESS_SOURCE_REVISION = '<审查记录中的完整提交 SHA>'
+  $env:CODENESS_SOURCE_DIRTY = 'false'
+  cargo build --locked --release --bin codeness
+  Remove-Item Env:CODENESS_SOURCE_REVISION, Env:CODENESS_SOURCE_DIRTY -ErrorAction SilentlyContinue
+  ```
+
+- `codeness --help` 是兼容旧版的顶层帮助，列出 `-c`、`--resume` 等常用选项。用 `codeness -p --help` 查看非交互模式的输出选项，用 `codeness --help-all` 查看 `--provider`、`--api-format`、`--base-url` 等 Rust 扩展参数。功能入口与成熟度的区别见[产品能力与成熟度](docs/product-capabilities.md)。
 
 ### 源码升级与回滚
 
@@ -258,8 +273,8 @@ cargo build --locked --bin codeness
    Get-FileHash -LiteralPath $cliPath, $oldExe | Select-Object Path, Hash
    ```
 
-   确认两个文件的 SHA-256 一致。
-4. **失败时恢复。** 如果旧程序已被替换或丢失，关闭新程序，在同一终端运行 `Copy-Item -LiteralPath $backup -Destination $oldExe -Force -ErrorAction Stop`，再用 `& $oldExe --help` 检查。此操作只恢复可执行文件，不回退源码、配置或会话。
+   确认两个文件的 SHA-256 一致，再运行 `& $oldExe --version` 和 `& $oldExe --build-info`。升级应使用干净、已审查的源码：`Source revision` 应等于刚才记录的提交，`Working tree at build` 应为 `false`，`Target` 应符合预期平台；若为 `unknown`，先回到构建记录确认来源，不要把安装成功当作出处验证。
+4. **失败时恢复。** 如果旧程序已被替换或丢失，关闭新程序，在同一终端运行 `Copy-Item -LiteralPath $backup -Destination $oldExe -Force -ErrorAction Stop`，再用 `& $oldExe --help` 检查。此操作只恢复可执行文件，不回退源码、配置或会话；这些数据的备份和跨版本兼容性需要单独审查。
 
 ### 源码发布与测试范围
 
@@ -275,4 +290,4 @@ GitHub CI 验证文件清单和哈希，在隔离目录中检查、编译源码�
 
 遇到问题可在 [Issues](https://github.com/amgsense626-dev/codeness/issues) 提供脱敏后的复现步骤、模型协议、系统环境和错误信息；不要提交 API Key 或未经处理的私有会话记录。
 
-许可条款见 [LICENSE](LICENSE)。
+许可条款见 [LICENSE](LICENSE)。标准许可证尚未由项目所有者选定；候选方案、影响、当前元数据一致性和待决事项见[许可证选项](docs/licensing-options.md)。在这些事项决定前，不把现有单句文本声明为 WTFPL、MIT、Apache-2.0 或其他标准许可证。

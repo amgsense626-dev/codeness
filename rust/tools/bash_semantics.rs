@@ -23,7 +23,7 @@
 //! collision-checked [`PLACEHOLDER_SALT`] instead — the one documented
 //! deviation, since random bytes cannot be byte-compared.
 
-use crate::permissions::PermissionMode;
+use crate::permission_mode::PermissionMode;
 use serde::{Deserialize, Serialize};
 
 /// Fixed stand-in for the legacy random placeholder salts. The value is

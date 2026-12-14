@@ -659,6 +659,10 @@ pub struct SessionMetadata {
     /// turn count means a rewind happened and the mirror must be rewritten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_mirror_source_messages: Option<usize>,
+    /// SHA-256 of every mirror byte at the last successful write. Incremental
+    /// saves require this digest; older sessions rebuild the mirror once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_mirror_version: Option<u32>,
 }
@@ -5254,12 +5258,13 @@ impl SessionStore {
         // the first save, so it does not yet carry the mirror bookkeeping that
         // the previous save persisted. The on-disk file is authoritative for
         // what the mirror currently contains.
-        if let Some((lines, last_uuid, source_messages)) =
+        if let Some((lines, last_uuid, source_messages, sha256)) =
             existing.as_deref().and_then(Self::persisted_mirror_state)
         {
             consistent.metadata.legacy_mirror_lines = lines;
             consistent.metadata.legacy_mirror_last_uuid = last_uuid;
             consistent.metadata.legacy_mirror_source_messages = source_messages;
+            consistent.metadata.legacy_mirror_sha256 = sha256;
         }
         // The mirror is written before the session JSON is committed so the
         // bookkeeping recorded in the JSON describes bytes that actually exist.
@@ -5275,6 +5280,7 @@ impl SessionStore {
                     consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
                     consistent.metadata.legacy_mirror_source_messages =
                         Some(outcome.source_messages);
+                    consistent.metadata.legacy_mirror_sha256 = Some(outcome.content_sha256.clone());
                 }
                 Err(error) => {
                     eprintln!(
@@ -5772,7 +5778,7 @@ impl SessionStore {
     /// have reloaded since the previous save, so the file is authoritative.
     fn persisted_mirror_state(
         bytes: &[u8],
-    ) -> Option<(Option<usize>, Option<String>, Option<usize>)> {
+    ) -> Option<(Option<usize>, Option<String>, Option<usize>, Option<String>)> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
         let metadata = value.get("metadata")?;
         // A previous writer flattened tool results and unsigned reasoning.
@@ -5782,7 +5788,7 @@ impl SessionStore {
             .and_then(Value::as_u64)
             != Some(u64::from(SESSION_MIRROR_VERSION))
         {
-            return Some((None, None, None));
+            return Some((None, None, None, None));
         }
         Some((
             metadata
@@ -5797,6 +5803,10 @@ impl SessionStore {
                 .get("legacy_mirror_source_messages")
                 .and_then(Value::as_u64)
                 .map(|value| value as usize),
+            metadata
+                .get("legacy_mirror_sha256")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
         ))
     }
 
@@ -6608,7 +6618,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.
-struct SessionFileLock {
+pub(crate) struct SessionFileLock {
     #[cfg(windows)]
     _file: fs::File,
     #[cfg(not(windows))]
@@ -6622,9 +6632,9 @@ impl SessionFileLock {
         Self::acquire_lock_file(path.with_extension("json.lock"), path)
     }
 
-    /// Acquire `lock`, using `target` only for the error text. The index uses
-    /// this form: its lock is a sibling file of the index, not a session JSON.
-    fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
+    /// Acquire `lock`, using `target` only for the error text. The index and
+    /// legacy mirror use this form for locks sibling to their target files.
+    pub(crate) fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
         Self::acquire_lock_file_within(lock, target, SESSION_LOCK_BUDGET)
     }
 

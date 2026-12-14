@@ -2600,6 +2600,7 @@ pub fn invoke_plugin_skill(
         .with_context(|| format!("plugin {} skill not found: {name}", descriptor.name))?;
     let mut invocation = document.invoke(arguments)?;
     invocation.name = format!("{}:{}", descriptor.name, invocation.name);
+    invocation.source = Some(crate::skills::SkillSource::Plugin);
     Ok(invocation)
 }
 

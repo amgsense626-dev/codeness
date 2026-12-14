@@ -2,8 +2,9 @@
 //! `src/utils/gracefulShutdown.ts:301-309`.
 //!
 //! One JSON object per line, appended to `CLAUDE_CODE_DIAGNOSTICS_FILE`.
-//! `data` must remain PII-free (no paths, prompts, project names); the panic
-//! message is logged because Node's `uncaughtException` handler logs
+//! `data` is scrubbed for credentials, user paths and terminal controls at the
+//! append boundary; callers should still avoid prompts and project content.
+//! The panic message is logged because Node's `uncaughtException` handler logs
 //! `error.message` too, truncated to 2000 UTF-16 code units there and 2000
 //! `char`s here.
 //!
@@ -101,10 +102,9 @@ pub fn disarm_terminal_restore() {
 /// events, bracketed paste, and show the cursor. Each sequence is a no-op on a
 /// terminal that does not support it, and the sequence set is exactly the
 /// DEC private-mode resets this process can enable:
-/// - mouse: `ESC[?1006l ESC[?1003l ESC[?1002l ESC[?1000l` (crossterm
-///   `DisableMouseCapture`, the same five `CSI ? N l` sequences the orderly
-///   `MouseCaptureGuard::release` writes; legacy DISABLE_MOUSE_TRACKING at
-///   `src/ink/termio/dec.ts:56` is the same four modes)
+/// - mouse: `ESC[?1006l ESC[?1015l ESC[?1003l ESC[?1002l ESC[?1000l` (crossterm
+///   `DisableMouseCapture`, the exact inverse of `EnableMouseCapture`; legacy
+///   DISABLE_MOUSE_TRACKING at `src/ink/termio/dec.ts:56` omits RXVT mode 1015)
 /// - bracketed paste: `ESC[?2004l` (crossterm `DisableBracketedPaste`; legacy
 ///   DBP, `dec.ts:40`)
 /// - SGR reset, autowrap restore, cursor, alt-screen exit: `ESC[0m ESC[?7h
@@ -120,7 +120,7 @@ pub fn disarm_terminal_restore() {
 /// or kitty-keyboard enable exists anywhere in `rust/`), so emitting their
 /// disables would be dead resets with no mode to release.
 pub fn terminal_restore_sequence() -> &'static [u8] {
-    b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+    b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 }
 
 /// Write the restore sequence to stdout if — and only if — the TUI armed it
@@ -234,7 +234,7 @@ pub fn log_for_diagnostics_no_pii(level: &str, event: &str, data: Value) {
         "timestamp": utc_now_rfc3339(),
         "level": level,
         "event": event,
-        "data": data,
+        "data": crate::error_log::redact_json_for_log(&data),
     });
     let Ok(line) = serde_json::to_string(&entry) else {
         return;
@@ -604,11 +604,14 @@ impl DebugLogConfig {
     }
 
     /// The `output` line `logForDebugging` builds (`debug.ts:216-221`).
+    /// Free-form text is scrubbed here so file and stderr destinations share
+    /// the same credential, path and terminal-control boundary.
     pub fn format_line(&self, message: &str, level: DebugLogLevel, timestamp: &str) -> String {
+        let message = crate::error_log::redact_for_log(message);
         let message = if self.has_formatted_output && message.contains('\n') {
-            serde_json::to_string(message).unwrap_or_else(|_| message.to_owned())
+            serde_json::to_string(&message).unwrap_or_else(|_| message.clone())
         } else {
-            message.to_owned()
+            message
         };
         format!("{timestamp} [{}] {}\n", level.upper(), message.trim())
     }

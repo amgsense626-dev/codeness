@@ -8,9 +8,8 @@
 //! (`InteractiveState::submit`'s `self.busy` branch, porting
 //! `handlePromptSubmit.ts:314-351`) was therefore runtime-dead: a real user
 //! typing "while Claude is thinking" hit a terminal that answered nothing,
-//! and no keystroke ever reached the shared [`TurnQueue`]. The drain side was
-//! fully wired and test-pinned (`tests/command_queue_e2e.rs`); only this
-//! producer was unreachable.
+//! and no keystroke ever reached the shared [`TurnQueue`]. The queue state
+//! machine is pinned by `tests/command-queue`; only this producer was unreachable.
 //!
 //! ## The legacy contract this restores
 //!

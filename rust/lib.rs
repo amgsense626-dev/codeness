@@ -44,6 +44,9 @@ pub mod format;
 /// Atomic file-write helpers (`WriteOptions`, `write_atomic`).
 pub mod fs_atomic;
 
+/// Headless startup and workspace-trust policy.
+pub mod headless_policy;
+
 /// Security utilities (constant-time comparison, credential hygiene).
 pub mod security;
 

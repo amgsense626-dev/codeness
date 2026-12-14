@@ -107,6 +107,8 @@ mod powershell_ast;
 mod powershell_clm_types;
 mod powershell_common_parameters;
 mod powershell_destructive_warning;
+pub(crate) mod powershell_mode_validation;
+pub(crate) mod powershell_path_validation;
 pub(crate) mod powershell_readonly_validation;
 mod powershell_security;
 mod powershell_shared_commands;
@@ -135,7 +137,7 @@ pub(crate) mod tool_search;
 mod web_fetch;
 mod web_search;
 mod workspace;
-mod worktree_safety;
+pub(crate) mod worktree_safety;
 mod worktree_session;
 
 // These re-exports are the cross-domain handoff surface for the integration
@@ -245,7 +247,8 @@ pub use readonly_validation::{ReadOnlyDeps, check_read_only_constraints};
 #[allow(unused_imports)]
 pub(crate) use shell_tools::{BoundedOutput, run_bounded};
 
-use crate::permissions::{PermissionMode, PlanModeState};
+use crate::permission_mode::PermissionMode;
+use crate::plan_mode_state::PlanModeState;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

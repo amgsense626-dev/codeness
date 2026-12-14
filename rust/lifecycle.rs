@@ -2521,12 +2521,21 @@ pub fn create_git_worktree_with_origin(
                 path.display()
             );
         }
+        if !crate::worktree_git::is_registered_worktree(&root, &path)
+            .map_err(anyhow::Error::msg)?
+        {
+            bail!(
+                "existing worktree path is not registered as a usable worktree in this repository: {}",
+                path.display()
+            );
+        }
         // Resume: legacy reports the head the worktree already has, not the
         // launch repository's (`:242-253`).
         let origin = WorktreeOrigin {
             original_branch,
             original_head_commit: git_head_commit(&path),
         };
+        let branch = crate::worktree_git::symbolic_head_branch(&path).unwrap_or_default();
         return Ok((
             GitWorktree {
                 path,
@@ -2537,28 +2546,19 @@ pub fn create_git_worktree_with_origin(
         ));
     }
     fs::create_dir_all(path.parent().context("missing worktree parent")?)?;
-    let output = Command::new("git")
-        .args(["worktree", "add", "-B", &branch])
-        .arg(&path)
-        .arg("HEAD")
-        .current_dir(&root)
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    crate::worktree_git::create_worktree_preserving_branch(&root, &path, &branch)
+        .map_err(anyhow::Error::msg)?;
     // `performPostCreationSetup` runs only for a newly created worktree
     // (`src/utils/worktree.ts:746-754`). Both steps are best-effort, so a
     // failure here never turns a successful `git worktree add` into an error.
     apply_worktree_post_creation_setup(&root, &path);
-    // `git worktree add -B <branch> <path> HEAD` checked out the launch
-    // repository's `HEAD`, which is legacy's `baseSha` (`:371`).
+    // Read the checkout so a surviving branch records its current tip; a new
+    // branch still records the launch HEAD it was based on.
     let origin = WorktreeOrigin {
         original_branch,
-        original_head_commit: git_head_commit(&root),
+        original_head_commit: git_head_commit(&path),
     };
+    let branch = crate::worktree_git::symbolic_head_branch(&path).unwrap_or_default();
     Ok((
         GitWorktree {
             path,
@@ -3610,22 +3610,11 @@ pub fn find_worktree(repository: &Path, name: &str) -> Result<GitWorktree> {
 /// changes is refused so user work cannot be discarded by accident.
 pub fn remove_worktree(repository: &Path, name: &str, force: bool) -> Result<GitWorktree> {
     let worktree = find_worktree(repository, name)?;
-    if !force {
-        let output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&worktree.path)
-            .output()
-            .with_context(|| format!("could not inspect worktree {}", worktree.path.display()))?;
-        if !output.status.success() {
-            bail!(
-                "could not inspect worktree {}: {}",
-                worktree.path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        if !output.stdout.is_empty() {
-            bail!("worktree {name} has uncommitted changes; pass --force to remove it");
-        }
+    if !force
+        && crate::worktree_git::worktree_has_uncommitted_changes(&worktree.path)
+            .map_err(anyhow::Error::msg)?
+    {
+        bail!("worktree {name} has uncommitted changes; pass --force to remove it");
     }
     remove_git_worktree_forced(repository, &worktree, force)?;
     Ok(worktree)
