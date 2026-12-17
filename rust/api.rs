@@ -4383,6 +4383,10 @@ fn max_thinking_tokens_from_env() -> Option<i64> {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[cfg(test)]
+#[path = "effort_custom_model_regressions.rs"]
+mod effort_custom_model_regressions;
+
 impl ApiClient {
     fn request_budget_intent(&self, options: &RichOptions) -> bool {
         chat_effort::requested_budget(options, max_thinking_tokens_from_env()).is_some()
