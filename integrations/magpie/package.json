@@ -1,0 +1,17 @@
+{
+  "name": "@codeness/magpie-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Magpie agent adapter for the CodeNess Rust CLI.",
+  "magpie": {
+    "agent": "./codeness.agent.js"
+  },
+  "scripts": {
+    "test": "node --test codeness.agent.test.js"
+  },
+  "files": [
+    "codeness.agent.js",
+    "README.md"
+  ]
+}

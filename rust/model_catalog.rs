@@ -671,9 +671,9 @@ fn unknown_descriptor() -> ModelDescriptor {
     ModelDescriptor {
         capabilities: ModelCapabilities::default(),
         context_window: CONTEXT_200K,
-        max_output_default: 32_000,
-        max_output_upper: 64_000,
-        thinking_budget_upper: 64_000,
+        max_output_default: 128_000,
+        max_output_upper: 128_000,
+        thinking_budget_upper: 128_000,
         pricing: None,
         display_name: None,
     }

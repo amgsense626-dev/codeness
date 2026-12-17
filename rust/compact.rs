@@ -3022,8 +3022,7 @@ fn auto_compact_declared_window() -> Option<i64> {
 /// `(default, upperLimit)` for `max_tokens`.
 ///
 /// Phase 2: the descriptor table is authoritative. An id it does not know gets
-/// the provider's conservative default (`32_000`, `64_000`), which is the same
-/// fall-through the pre-catalog table used. The old canonical-name table is
+/// the custom-deployment default (`128_000`, `128_000`). The old canonical-name table is
 /// retained under `cfg(test)` as the differential oracle; production no longer
 /// re-derives a family from the id's spelling.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
@@ -3034,7 +3033,7 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
     let descriptor = crate::model_catalog::catalog().lookup_any(model);
     // A deployment's published ceiling bounds the family default: requesting
     // more than the gateway accepts is a hard 400 on every turn, so the smaller
-    // of the two wins. The default stays the family value (`32_000`) unless the
+    // of the two wins. The default stays the family value unless the
     // deployment publishes an even smaller one.
     let published = crate::deployment_limits::max_output_for(None, model)
         .and_then(|tokens| i64::try_from(tokens).ok())
@@ -3051,8 +3050,7 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
 /// `src/utils/thinking.ts`).
 ///
 /// The catalog descriptor is authoritative; an unknown id gets the provider's
-/// conservative default (`64_000`), the same value legacy's `upper_limit`
-/// fall-through produced. `providers.rs` reads the same descriptor field
+/// custom-deployment ceiling (`128_000`). `providers.rs` reads the same descriptor field
 /// directly on the request path; this helper is the compact-side seam for
 /// callers that need the ceiling without a request body.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

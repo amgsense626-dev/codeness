@@ -157,10 +157,11 @@ impl EffortRejection {
 
 /// The standard/gateway split for one (kind, host) pair.
 ///
-/// `standard` selects the OpenAI field layout. `toggle_only` selects the
-/// gateway's switch-only mode. The request encoder and model picker use
-/// this split before looking up the model's effort levels.
-pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result<(bool, bool)> {
+/// `standard` selects the OpenAI field layout. `toggle_only` is an explicit
+/// compatibility override for gateways that do not accept the standard field.
+/// Custom deployments start with the provider-neutral OpenAI contract and
+/// negotiate down only after an explicit rejection.
+pub(super) fn chat_effort_wire(kind: ProviderKind, _host: Option<&str>) -> Result<(bool, bool)> {
     if kind == ProviderKind::OpenAiResponses {
         // `/v1/responses` encodes the level in `reasoning.effort`.
         return Ok((true, false));
@@ -173,7 +174,7 @@ pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result
             .unwrap_or_default()
             .trim()
         {
-            "" | "auto" => (host == Some("api.openai.com"), false),
+            "" | "auto" => (true, false),
             "standard" => (true, false),
             "toggle-only" => (false, true),
             _ => bail!("CODENESS_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
@@ -193,7 +194,7 @@ impl GatewaySupport {
     }
 
     pub(super) fn is_standard(&self) -> bool {
-        self.standard
+        self.standard && !self.force_switch
     }
 
     /// One rejection is scoped to the (gateway origin, model, field) tuple. The
@@ -204,7 +205,7 @@ impl GatewaySupport {
     }
 
     pub(super) fn rejection(&self, model: &str) -> Option<EffortRejection> {
-        if self.force_switch {
+        if self.force_switch && !self.standard {
             return Some(EffortRejection::Field);
         }
         self.rejected
@@ -219,6 +220,9 @@ impl GatewaySupport {
     }
 
     pub(super) fn record_rejection(&self, model: &str, rejection: EffortRejection) {
+        if self.force_switch {
+            return;
+        }
         self.rejected
             .lock()
             .unwrap_or_else(|e| e.into_inner())

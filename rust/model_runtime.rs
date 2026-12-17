@@ -1160,9 +1160,12 @@ fn option(
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
 ) -> ModelPickerOption {
+    // Provider rows already name concrete deployments. Resolving their text
+    // through a global alias table makes the effort metadata describe a
+    // different model from the literal ID the adapter will send.
     let resolved = model
         .as_deref()
-        .map(|model| defaults.resolve(model))
+        .map(str::to_owned)
         .unwrap_or_else(|| defaults.default_model());
     ModelPickerOption {
         model,
