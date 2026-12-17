@@ -1,6 +1,6 @@
 //! Default external auto-memory from `src/memdir/{paths,memdir,memoryTypes}.ts`,
 //! plus the private+team combined prompt from `src/memdir/teamMemPrompts.ts`.
-//! Native defaults are writable; legacy home remains a read-only compatibility
+//! Native defaults are writable; a distinct legacy home remains a read-only compatibility
 //! source. NFC conversion, Bun's long-path hash, and lone UTF-16 surrogates are
 //! not silently approximated as full source parity.
 
@@ -169,7 +169,9 @@ pub fn resolve_memory_directories(
             .unwrap_or_else(|| paths.legacy_home.clone());
         base.join("projects").join(&slug).join("memory")
     });
-    let legacy_override = explicit.is_some() && directory_within(&source, &paths.legacy_home);
+    let read_only_legacy_home = read_only_legacy_home(paths);
+    let legacy_override = explicit.is_some()
+        && read_only_legacy_home.is_some_and(|legacy_home| directory_within(&source, legacy_home));
     let write = if explicit.is_some() && !legacy_override {
         source.clone()
     } else {
@@ -352,7 +354,7 @@ fn load_with(
     // prompt/index read attempt keeps legacy's never-block-prompt contract:
     // ensure_memory_directory already refuses unsafe paths (bails before
     // mkdir), so only genuine fs failures reach the catch.
-    if let Err(error) = ensure_memory_directory(&write_directory, &paths.legacy_home) {
+    if let Err(error) = ensure_memory_directory(&write_directory, read_only_legacy_home(paths)) {
         if error.to_string().contains("unsafe auto-memory directory")
             || error
                 .to_string()
@@ -658,7 +660,20 @@ fn directory_within(directory: &Path, root: &Path) -> bool {
             .is_some_and(|tail| tail.starts_with(std::path::MAIN_SEPARATOR))
 }
 
-fn ensure_memory_directory(directory: &Path, legacy_home: &Path) -> Result<()> {
+/// Return the legacy root only when it is a distinct read-only store. The
+/// default settings roots point to the same native writable directory.
+fn read_only_legacy_home(paths: &SettingsPaths) -> Option<&Path> {
+    let native = &paths.codeness_home;
+    let legacy = &paths.legacy_home;
+    let same_lexical_path = path_key(native) == path_key(legacy);
+    let same_resolved_path = fs::canonicalize(native)
+        .ok()
+        .zip(fs::canonicalize(legacy).ok())
+        .is_some_and(|(native, legacy)| path_key(&native) == path_key(&legacy));
+    (!same_lexical_path && !same_resolved_path).then_some(legacy.as_path())
+}
+
+fn ensure_memory_directory(directory: &Path, legacy_home: Option<&Path>) -> Result<()> {
     let directory = absolute_path(directory);
     if validate_memory_path(
         Some(&directory.to_string_lossy()),
@@ -670,11 +685,11 @@ fn ensure_memory_directory(directory: &Path, legacy_home: &Path) -> Result<()> {
     {
         bail!("unsafe auto-memory directory");
     }
-    let legacy_real = fs::canonicalize(legacy_home).ok().map(display_path);
+    let legacy_real = legacy_home.and_then(|home| fs::canonicalize(home).ok().map(display_path));
     // Check each existing ancestor before mkdir, so a symlink into the
     // read-only legacy store cannot redirect a directory-creation operation.
     for ancestor in directory.ancestors() {
-        if directory_within(ancestor, legacy_home)
+        if legacy_home.is_some_and(|home| directory_within(ancestor, home))
             || legacy_real.as_ref().is_some_and(|legacy| {
                 fs::canonicalize(ancestor)
                     .ok()
@@ -791,6 +806,81 @@ fn env_truthy(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_settings_paths(native: &Path, legacy: &Path, project: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(
+            native.to_path_buf(),
+            legacy.to_path_buf(),
+            project.to_path_buf(),
+            project.join("managed"),
+        )
+    }
+
+    #[test]
+    fn default_shared_codeness_home_is_writable_for_auto_memory() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let shared_home = temporary.path().join(".codeness");
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).expect("project root");
+        fs::create_dir_all(&shared_home).expect("shared config home");
+        let paths = test_settings_paths(&shared_home, &shared_home, &project);
+        let directories = resolve_memory_directories(
+            &paths,
+            &MemoryEnvironment::default(),
+            None,
+            &PolicySources::default(),
+        );
+
+        assert!(!directories.legacy_override);
+        assert_eq!(directories.write, directories.source);
+        assert!(read_only_legacy_home(&paths).is_none());
+        ensure_memory_directory(&directories.write, read_only_legacy_home(&paths))
+            .expect("default shared native home must be writable");
+        assert!(directories.write.is_dir());
+    }
+
+    #[test]
+    fn distinct_legacy_home_stays_protected_and_override_redirects() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let native_home = temporary.path().join("native");
+        let legacy_home = temporary.path().join("legacy");
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&native_home).expect("native home");
+        fs::create_dir_all(&legacy_home).expect("legacy home");
+        fs::create_dir_all(&project).expect("project root");
+        let paths = test_settings_paths(&native_home, &legacy_home, &project);
+        let read_only_legacy = read_only_legacy_home(&paths);
+        assert_eq!(read_only_legacy, Some(legacy_home.as_path()));
+
+        let directories = resolve_memory_directories(
+            &paths,
+            &MemoryEnvironment::default(),
+            None,
+            &PolicySources::default(),
+        );
+        assert!(!directories.legacy_override);
+        assert!(directory_within(&directories.source, &legacy_home));
+        assert!(directory_within(&directories.write, &native_home));
+        ensure_memory_directory(&directories.write, read_only_legacy)
+            .expect("native memory path is writable");
+        assert!(ensure_memory_directory(&directories.source, read_only_legacy).is_err());
+
+        let explicit_legacy_override = legacy_home.join("custom-memory");
+        let directories = resolve_memory_directories(
+            &paths,
+            &MemoryEnvironment {
+                path_override: Some(explicit_legacy_override.to_string_lossy().into_owned()),
+                ..MemoryEnvironment::default()
+            },
+            None,
+            &PolicySources::default(),
+        );
+        assert!(directories.legacy_override);
+        assert_eq!(directories.source, explicit_legacy_override);
+        assert!(directory_within(&directories.write, &native_home));
+        ensure_memory_directory(&directories.write, read_only_legacy)
+            .expect("legacy memory override writes to native home");
+    }
 
     const AUTO_DIR: &str = r#"E:\agent\tmp\r153-laneE\probe-auto\"#;
     const TEAM_DIR: &str = r#"E:\agent\tmp\r153-laneE\probe-auto\team\"#;
