@@ -157,7 +157,7 @@
     "rust/policy_limits.rs": "8922b0e7151bfe25b9542589662d9768885c682e0d621964a5834acac8b95233",
     "rust/print_io.rs": "4e79f302679561fb222e078ea83bc9fd6f29164a86357b6e00c7e6426f741b3a",
     "rust/prompt_environment.rs": "bbd6c92a76d70b3db96a297a2a7b0206995101de1395f930a3d1286cae2debce",
-    "rust/prompt_memory.rs": "895630382c12187e99a1a8b922791a7d9147cef0d76e48b1f5f1ae50d0e6df75",
+    "rust/prompt_memory.rs": "f3a77cd6e63fbb206d49ac94a76b3a9e327d3c6236a3232643f6386364a9fa67",
     "rust/prompt_shell.rs": "a79cafe360186a31c2d21afb7757e439d679fe89431691ac499ed23a7e184751",
     "rust/prompt_suggestion.rs": "0d20e9176c1f4e9ba1552cf87993edacd8efddc3a8611c79225dd4191b6c18f8",
     "rust/prompts/memory_sections.json": "94154549743a3c22c2193c449a1a55b19600e2ddf2d22cd894f611cbfb078b37",
