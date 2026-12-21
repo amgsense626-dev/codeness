@@ -410,7 +410,7 @@
     "scripts/check_security_review.py": "0159bb4c3ddafd5729977cad13ea4a689955a412bf304ae2d02687f35afc4524",
     "scripts/disk.ps1": "c64a044527743562767b3bd9e045b93a61dea504ae66fdb2819158f1396a7529",
     "scripts/export-source.py": "997ef0a6b896fa1e5cc6cc463fd62f885af9083f0ee0b9d753ef4978db5829ad",
-    "scripts/tracked_doc_inventory.py": "b383343805e7ee36ac4c105d444c3d280877061001498df4e9be501f662589c8"
+    "scripts/tracked_doc_inventory.py": "c2b69eb1484f37bfa8a440b67bcea39c98b3864d11bee76c939a8c072236f830"
   },
   "schema_version": 1,
   "transformations": [
