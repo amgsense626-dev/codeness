@@ -1,4 +1,4 @@
-﻿//! Shared visual rules for the inline TUI.
+//! Shared visual rules for the inline TUI.
 //!
 //! The renderer keeps its low-level wrapping and paint machinery separate from
 //! these decisions. This module owns the breakpoints, horizontal rhythm and
@@ -10,7 +10,7 @@ use std::time::Instant;
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -24,6 +24,22 @@ use crate::tty::{
 pub(super) const COMPACT_MAX_WIDTH: u16 = 47;
 /// Wide terminals get roomier metadata and full status labels.
 pub(super) const WIDE_MIN_WIDTH: u16 = 100;
+
+/// Conversation text has a reading measure, unlike the full-width composer.
+/// Keep logical journal rows unwrapped; the retained viewport applies this
+/// same measure when it knows the current terminal width.
+pub(in crate::tty) const CONVERSATION_COLUMNS: usize = 112;
+
+pub(in crate::tty) fn conversation_width(room: usize) -> usize {
+    if room == usize::MAX {
+        room
+    } else {
+        room.min(CONVERSATION_COLUMNS).max(1)
+    }
+}
+
+pub(in crate::tty) const USER_MARKER: &str = "❯ ";
+pub(in crate::tty) const ASSISTANT_MARKER: &str = "✦ ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ViewportClass {
@@ -58,20 +74,6 @@ pub(super) enum MessageRole {
     System,
 }
 
-impl MessageRole {
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::User => "You",
-            Self::Assistant => "Claude",
-            Self::Tool => "Tool",
-            Self::Thinking => "Thinking",
-            Self::Error => "Error",
-            Self::System => "Session",
-        }
-    }
-}
-
 /// Primary text keeps the terminal's default foreground and emphasis.
 pub(super) fn primary_text(theme: &Theme) -> Style {
     theme.style("text").unwrap_or_default()
@@ -87,12 +89,22 @@ pub(super) fn interactive_text(theme: &Theme) -> Style {
     theme.style("suggestion").unwrap_or_default()
 }
 
+pub(in crate::tty) fn max_effort_style(theme: &Theme) -> Style {
+    theme
+        .style("suggestion")
+        .unwrap_or_default()
+        .add_modifier(Modifier::BOLD)
+}
+
 /// Message markers carry identity while their bodies stay readable.
 pub(super) fn message_marker(theme: &Theme, role: MessageRole) -> Style {
     match role {
-        MessageRole::User => interactive_text(theme).add_modifier(Modifier::BOLD),
-        MessageRole::Assistant => theme.style("claude").unwrap_or_default(),
-        MessageRole::Tool => theme.style("professionalBlue").unwrap_or_default(),
+        MessageRole::User => interactive_text(theme),
+        MessageRole::Assistant => theme
+            .style("text")
+            .unwrap_or_default()
+            .add_modifier(Modifier::BOLD),
+        MessageRole::Tool => theme.style("inactive").unwrap_or_default(),
         MessageRole::Thinking => theme
             .style("permission")
             .unwrap_or_default()
@@ -141,15 +153,30 @@ pub(in crate::tty) fn is_compact_width(width: u16) -> bool {
     ViewportClass::from_width(width).is_compact()
 }
 
-/// A single horizontal inset used by the composer and transient status area.
+/// The session's left border is also the conversation and permission rail.
+/// Wide composers reserve two cells outside each border, so their input
+/// prefix begins one cell inside the left border without adding a second,
+/// visually competing rail.
 pub(in crate::tty) fn content_inset(width: u16) -> usize {
     if width < 18 {
         0
-    } else if ViewportClass::from_width(width).is_compact() {
+    } else if width < 40 {
         1
     } else {
         2
     }
+}
+
+pub(in crate::tty) fn composer_outer_inset(width: u16) -> usize {
+    content_inset(width).saturating_sub(2)
+}
+
+pub(in crate::tty) fn composer_right_edge(width: u16) -> usize {
+    usize::from(width).saturating_sub(composer_outer_inset(width) + 1)
+}
+
+pub(in crate::tty) fn composer_frame_offset(width: u16) -> usize {
+    composer_outer_inset(width) + usize::from(width >= 40)
 }
 
 /// Rows the prompt surface may give to the latest transcript rows.
@@ -161,13 +188,13 @@ pub(in crate::tty) fn content_inset(width: u16) -> usize {
 pub(super) fn transcript_preview_budget(width: u16, limit: usize) -> usize {
     let cap = match ViewportClass::from_width(width) {
         ViewportClass::Compact => 3,
-        ViewportClass::Standard => 6,
-        ViewportClass::Wide => 8,
+        ViewportClass::Standard => 12,
+        ViewportClass::Wide => 20,
     };
     if limit < 7 {
         return 0;
     }
-    cap.min(limit / 3)
+    cap.min(limit / 2)
 }
 
 /// Compact terminals trade editor decoration for conversation rows.
@@ -178,10 +205,7 @@ pub(super) fn show_editor_frame(width: u16) -> bool {
 /// Stable one-row placeholder painted while the first token is still in flight.
 pub(in crate::tty) fn streaming_placeholder(theme: &Theme) -> Line<'static> {
     Line::from(vec![
-        Span::styled(
-            TranscriptKind::Assistant.marker(),
-            message_marker(theme, MessageRole::Assistant),
-        ),
+        Span::styled(ASSISTANT_MARKER, secondary_text(theme)),
         Span::styled(
             "waiting for first token \u{258c}",
             secondary_text(theme).add_modifier(Modifier::ITALIC),
@@ -193,17 +217,61 @@ pub(in crate::tty) fn streaming_placeholder(theme: &Theme) -> Line<'static> {
 /// at least one cell is free, so a streamed row that exactly fills the viewport
 /// is never reflowed by its own indicator.
 pub(in crate::tty) fn append_stream_cursor(line: &mut Line<'static>, room: usize, theme: &Theme) {
-    if line.width() + 1 >= room {
+    if line.width() >= room {
         return;
     }
-    if line.width() < room {
-        line.spans.push(Span::styled(
-            "\u{258c}",
-            theme
-                .style("suggestion")
-                .unwrap_or_default()
-                .add_modifier(Modifier::BOLD),
-        ));
+    line.spans.push(Span::styled(
+        "\u{258c}",
+        theme
+            .style("suggestion")
+            .unwrap_or_default()
+            .add_modifier(Modifier::BOLD),
+    ));
+}
+
+#[cfg(test)]
+mod stream_cursor_tests {
+    use super::{Theme, ViewportClass, append_stream_cursor, transcript_preview_budget};
+    use ratatui::text::Line;
+
+    fn line_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn cursor_uses_the_last_free_cell_and_never_exceeds_room() {
+        let theme = Theme::default();
+
+        let mut one_cell_free = Line::from("abcd");
+        append_stream_cursor(&mut one_cell_free, 5, &theme);
+        assert_eq!(line_text(&one_cell_free), "abcd\u{258c}");
+        assert_eq!(one_cell_free.width(), 5);
+
+        let mut exactly_filled = Line::from("abcde");
+        append_stream_cursor(&mut exactly_filled, 5, &theme);
+        assert_eq!(line_text(&exactly_filled), "abcde");
+        assert_eq!(exactly_filled.width(), 5);
+
+        let mut wider_than_room = Line::from("abcdef");
+        append_stream_cursor(&mut wider_than_room, 5, &theme);
+        assert_eq!(line_text(&wider_than_room), "abcdef");
+        assert_eq!(wider_than_room.width(), 6);
+
+        let mut no_room = Line::default();
+        append_stream_cursor(&mut no_room, 0, &theme);
+        assert!(no_room.spans.is_empty());
+    }
+
+    #[test]
+    fn transcript_preview_scales_up_with_reading_room() {
+        assert_eq!(transcript_preview_budget(40, 30), 3);
+        assert_eq!(transcript_preview_budget(80, 24), 12);
+        assert_eq!(transcript_preview_budget(140, 40), 20);
+        assert_eq!(transcript_preview_budget(140, 5), 0);
+        assert_eq!(ViewportClass::from_width(140), ViewportClass::Wide);
     }
 }
 
@@ -228,7 +296,7 @@ pub(super) fn progress_lines(
     width: u16,
 ) -> Vec<Line<'static>> {
     let room = usize::from(width.max(1));
-    let indent = content_inset(width);
+    let indent = composer_outer_inset(width);
     let budget = progress_row_budget(width).min(TOOL_PROGRESS_LINE_BUDGET);
     let mut active: Vec<_> = state.progress.active().iter().rev().take(budget).collect();
     active.reverse();
@@ -306,6 +374,81 @@ pub(in crate::tty) fn modal_shell(
     }
 }
 
+pub(in crate::tty) fn model_surface_width(terminal_width: u16) -> u16 {
+    if terminal_width <= 40 {
+        terminal_width.max(1)
+    } else {
+        terminal_width.saturating_sub(4).min(92).max(1)
+    }
+}
+
+pub(in crate::tty) fn model_surface_shell(
+    terminal_width: u16,
+    body: impl FnOnce(u16) -> Rendered,
+) -> Rendered {
+    let terminal_width = terminal_width.max(1);
+    let surface_width = model_surface_width(terminal_width).min(terminal_width);
+    if surface_width < 8 {
+        return indent_rendered(
+            body(surface_width),
+            terminal_width,
+            terminal_width.saturating_sub(surface_width) / 2,
+        );
+    }
+
+    let body_width = surface_width.saturating_sub(5).max(1);
+    let rendered = body(body_width);
+    let body_height = rendered.buffer.area.height.max(1);
+    let area = Rect::new(0, 0, terminal_width, body_height.saturating_add(2));
+    let mut buffer = Buffer::empty(area);
+    let left = terminal_width.saturating_sub(surface_width) / 2;
+    let right = left.saturating_add(surface_width.saturating_sub(1));
+    let bottom = body_height.saturating_add(1);
+    let border_style = crate::tty::theme::current()
+        .style("inactive")
+        .unwrap_or_else(|| Style::default().fg(Color::DarkGray));
+
+    set_surface_border_cell(&mut buffer, left, 0, "┌", border_style);
+    set_surface_border_cell(&mut buffer, right, 0, "┐", border_style);
+    set_surface_border_cell(&mut buffer, left, bottom, "└", border_style);
+    set_surface_border_cell(&mut buffer, right, bottom, "┘", border_style);
+    for x in left.saturating_add(1)..right {
+        set_surface_border_cell(&mut buffer, x, 0, "─", border_style);
+        set_surface_border_cell(&mut buffer, x, bottom, "─", border_style);
+    }
+    for y in 1..bottom {
+        set_surface_border_cell(&mut buffer, left, y, "│", border_style);
+        set_surface_border_cell(&mut buffer, right, y, "│", border_style);
+    }
+
+    let content_left = left.saturating_add(2);
+    for y in 0..rendered.buffer.area.height {
+        for x in 0..rendered.buffer.area.width {
+            if let Some(cell) = rendered.buffer.cell(Position::new(x, y))
+                && let Some(target) = buffer.cell_mut(Position::new(content_left + x, y + 1))
+            {
+                *target = cell.clone();
+            }
+        }
+    }
+
+    let caret = rendered
+        .caret
+        .map(|(x, y)| (content_left.saturating_add(x), y.saturating_add(1)));
+    rendered_shell(buffer, caret, rendered.focus().map(|row| row + 1))
+}
+
+fn set_surface_border_cell(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
+    if let Some(cell) = buffer.cell_mut(Position::new(x, y)) {
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
+}
+
+fn rendered_shell(buffer: Buffer, caret: Option<(u16, u16)>, focus: Option<usize>) -> Rendered {
+    Rendered::new(buffer, caret).with_focus(focus)
+}
+
 /// Prefix a dialog with the two rows codeness's modal pane adds above it:
 /// one blank and a full-width rule.
 fn prepend_rule(mut rendered: Rendered, width: u16, style: Style) -> Rendered {
@@ -366,15 +509,7 @@ pub(super) fn show_full_status_labels(width: u16) -> bool {
 pub(super) fn needs_block_gap(previous: TranscriptKind, next: TranscriptKind) -> bool {
     match next {
         TranscriptKind::User => previous != TranscriptKind::System,
-        TranscriptKind::Assistant => {
-            matches!(
-                previous,
-                TranscriptKind::User
-                    | TranscriptKind::ToolResult
-                    | TranscriptKind::Thinking
-                    | TranscriptKind::System
-            )
-        }
+        TranscriptKind::Assistant => previous != TranscriptKind::Assistant,
         TranscriptKind::Thinking | TranscriptKind::System => {
             matches!(
                 previous,
@@ -387,101 +522,6 @@ pub(super) fn needs_block_gap(previous: TranscriptKind, next: TranscriptKind) ->
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 /// The complete vertical contract of the prompt surface, in paint order.
 ///
 /// Keeping this as one table is what makes Compact/Standard/Wide a single set
@@ -524,5 +564,53 @@ impl PromptSections {
             }
         }
         sections
+    }
+}
+
+#[cfg(test)]
+mod model_surface_tests {
+    use super::{model_surface_shell, model_surface_width};
+    use crate::tty::ui::Rendered;
+    use ratatui::{
+        buffer::Buffer,
+        layout::{Position, Rect},
+    };
+
+    #[test]
+    fn model_surface_has_responsive_widths_and_preserves_coordinates() {
+        assert_eq!(model_surface_width(30), 30);
+        assert_eq!(model_surface_width(40), 40);
+        assert_eq!(model_surface_width(80), 76);
+        assert_eq!(model_surface_width(120), 92);
+
+        for terminal_width in [30, 40, 80, 120] {
+            let mut body_width = 0;
+            let rendered = model_surface_shell(terminal_width, |width| {
+                body_width = width;
+                Rendered::new(Buffer::empty(Rect::new(0, 0, width, 2)), Some((1, 1))).with_focus(1)
+            });
+            let surface_width = model_surface_width(terminal_width);
+            let left = (terminal_width - surface_width) / 2;
+            assert_eq!(body_width, surface_width - 5);
+            assert_eq!(rendered.buffer.area.width, terminal_width);
+            assert_eq!(rendered.caret, Some((left + 3, 2)));
+            assert_eq!(rendered.focus(), Some(2));
+            assert_eq!(
+                rendered
+                    .buffer
+                    .cell(Position::new(left, 0))
+                    .unwrap()
+                    .symbol(),
+                "┌"
+            );
+            assert_eq!(
+                rendered
+                    .buffer
+                    .cell(Position::new(left + surface_width - 1, 0))
+                    .unwrap()
+                    .symbol(),
+                "┐"
+            );
+        }
     }
 }

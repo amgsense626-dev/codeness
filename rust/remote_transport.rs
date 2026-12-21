@@ -1,4 +1,4 @@
-﻿//! Concrete CLI transports - port of `src/cli/transports/`.
+//! Concrete CLI transports - port of `src/cli/transports/`.
 //!
 //! # What is ported here
 //!
@@ -60,6 +60,10 @@
 //! * `axios` is replaced by `reqwest` blocking. Legacy axios `validateStatus`
 //!   is modelled by explicit status matching, and `response.ok` (200-299) by
 //!   the same range check.
+//! * Intentional security compatibility change: plaintext `ws://` and `http://`
+//!   remote endpoints are accepted only for loopback development hosts. Other
+//!   hosts require `wss://` or `https://`; rejection happens before credentials
+//!   or session content can be sent.
 //! * `JSON.stringify` insertion order is not reproduced for multi-key objects
 //!   because `serde_json`'s default map is ordered; every consumer parses the
 //!   frame, so the wire meaning is identical. Byte-level POST tests use
@@ -191,6 +195,76 @@ pub const WS_INBOUND_QUEUE_CAPACITY: usize = 1024;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn claude_code_user_agent() -> String {
     crate::policy_limits::claude_code_user_agent()
+}
+
+#[cfg(test)]
+mod retry_contract_tests {
+    use super::{
+        SerialBatchEventUploader, UploadError, UploaderConfig, uploader_retry_delay_ms,
+        worker_retry_delay_ms,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn uploader_retry_delay_applies_exponential_and_retry_after_bounds() {
+        let backoff = |failures| uploader_retry_delay_ms(failures, None, 10, 100, 0);
+        assert_eq!(backoff(0), 10);
+        assert_eq!(backoff(1), 10);
+        assert_eq!(backoff(2), 20);
+        assert_eq!(backoff(4), 80);
+        assert_eq!(backoff(20), 100);
+
+        assert_eq!(uploader_retry_delay_ms(1, Some(0), 10, 100, 0), 10);
+        assert_eq!(uploader_retry_delay_ms(1, Some(50), 10, 100, 0), 50);
+        assert_eq!(uploader_retry_delay_ms(1, Some(500), 10, 100, 0), 100);
+        assert_eq!(uploader_retry_delay_ms(1, Some(50), 100, 10, 0), 10);
+    }
+
+    #[test]
+    fn worker_retry_delay_is_capped_and_jitter_stays_within_its_configured_range() {
+        assert_eq!(worker_retry_delay_ms(1, 10, 100, 0), 10);
+        assert_eq!(worker_retry_delay_ms(20, 10, 100, 0), 100);
+
+        for _ in 0..32 {
+            let delay = worker_retry_delay_ms(20, 10, 100, 7);
+            assert!((100..=107).contains(&delay), "delay was {delay}");
+        }
+    }
+
+    #[test]
+    fn failed_batch_is_requeued_before_later_items_without_reordering() {
+        let attempts = Rc::new(RefCell::new(Vec::<Vec<i32>>::new()));
+        let recorded_attempts = Rc::clone(&attempts);
+        let mut first_attempt = true;
+        let config = UploaderConfig {
+            max_batch_size: 2,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            jitter_ms: 0,
+            max_total_wait_ms: Some(100),
+            ..UploaderConfig::default()
+        };
+        let mut uploader = SerialBatchEventUploader::new(
+            config,
+            Box::new(move |batch: &[i32]| {
+                recorded_attempts.borrow_mut().push(batch.to_vec());
+                if first_attempt {
+                    first_attempt = false;
+                    Err(UploadError::retryable())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+
+        uploader
+            .enqueue(vec![1, 2, 3])
+            .expect("queue accepts events");
+
+        assert_eq!(*attempts.borrow(), vec![vec![1, 2], vec![1, 2], vec![3]]);
+        assert_eq!(uploader.pending_count(), 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +707,37 @@ fn redact_url_for_error(url: &str) -> String {
     format!("{}://{}{}", parts.scheme, parts.authority, parts.path)
 }
 
+fn is_loopback_remote_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn ensure_remote_url_secure(raw: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|error| format!("Invalid remote transport URL: {error}"))?;
+    let secure_scheme = match url.scheme() {
+        "ws" => "wss",
+        "http" => "https",
+        _ => return Ok(()),
+    };
+    if url.host_str().is_some_and(is_loopback_remote_host) {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing plaintext remote transport to a non-loopback host: use {secure_scheme}://; {}:// is allowed only for loopback development",
+        url.scheme()
+    ))
+}
+
+fn insecure_remote_url_error(raw: &str) -> Option<io::Error> {
+    ensure_remote_url_secure(raw)
+        .err()
+        .map(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+}
+
 /// `convertSSEUrlToPostUrl` (`SSETransport.ts:704-711`): strip a `/stream`
 /// suffix; the POST endpoint is the origin plus the remaining pathname.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -746,6 +851,7 @@ pub fn select_transport_for_url(
     let Some(parts) = UrlParts::parse(url) else {
         return Err(format!("Invalid URL: {}", redact_url_for_error(url)));
     };
+    ensure_remote_url_secure(url)?;
 
     if flags.use_ccr_v2 {
         let scheme = match parts.scheme.as_str() {
@@ -899,6 +1005,38 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
+fn authorization_credential(headers: &[(String, String)]) -> Option<&str> {
+    let value = header_value(headers, "Authorization")?;
+    let credential = value.strip_prefix("Bearer ").unwrap_or(value);
+    (!credential.trim().is_empty()).then_some(credential)
+}
+
+fn install_refreshed_authorization(
+    headers: &mut Vec<(String, String)>,
+    fresh: Vec<(String, String)>,
+) -> bool {
+    let old_credential = authorization_credential(headers);
+    let Some(new_value) = header_value(&fresh, "Authorization").map(str::to_owned) else {
+        return false;
+    };
+    let Some(new_credential) = authorization_credential(&fresh).map(str::to_owned) else {
+        return false;
+    };
+    if old_credential == Some(new_credential.as_str()) {
+        return false;
+    }
+
+    let mut candidate = headers.clone();
+    merge_headers(&mut candidate, fresh);
+    if header_value(&candidate, "Authorization") != Some(new_value.as_str())
+        || authorization_credential(&candidate) != Some(new_credential.as_str())
+    {
+        return false;
+    }
+    *headers = candidate;
+    true
+}
+
 /// Process-wide session-ingress token written by the bridge driver.
 ///
 /// `updateSessionIngressAuthToken` (`utils/sessionIngressAuth.ts:133-137`)
@@ -922,7 +1060,7 @@ fn session_ingress_token_store() -> &'static Mutex<Option<String>> {
 pub fn update_session_ingress_auth_token(token: &str) {
     *session_ingress_token_store()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token.to_owned());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.to_owned());
 }
 
 /// `getSessionIngressAuthToken`'s in-process legs
@@ -935,7 +1073,7 @@ pub fn update_session_ingress_auth_token(token: &str) {
 pub fn current_session_ingress_token() -> Option<String> {
     let stored = session_ingress_token_store()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     stored.filter(|token| !token.is_empty()).or_else(|| {
         std::env::var("CLAUDE_CODE_SESSION_ACCESS_TOKEN")
@@ -943,15 +1081,6 @@ pub fn current_session_ingress_token() -> Option<String> {
             .filter(|token| !token.is_empty())
     })
 }
-
-
-
-
-
-
-
-
- 
 
 /// `getSessionIngressAuthHeaders` (`utils/sessionIngressAuth.ts:117-131`): a
 /// `sk-ant-sid…` token becomes a `Cookie: sessionKey=…` header (plus
@@ -1120,6 +1249,8 @@ pub enum PostOutcome {
     Delivered,
     /// No auth headers - the POST is skipped (`:573-578`).
     NoToken,
+    /// Plaintext non-loopback remote URL rejected before sending the body.
+    InsecureRemoteUrl,
     /// 4xx other than 429 - not retried (`:606-619`).
     Permanent(u16),
     /// Every retry failed or was retryable to the end (`:639-645`), or the
@@ -1140,7 +1271,7 @@ pub enum PostOutcome {
 fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1245,7 +1376,7 @@ pub struct SseTransport {
     post_base_delay_ms: u64,
     post_max_delay_ms: u64,
     user_agent: String,
-    post_client: reqwest::blocking::Client,
+    post_client: Result<reqwest::blocking::Client, String>,
     shared: Arc<SseShared>,
     receiver: Receiver<SseInbound>,
     sender: Option<SyncSender<SseInbound>>,
@@ -1275,12 +1406,13 @@ impl SseTransport {
             .clone()
             .unwrap_or_else(claude_code_user_agent);
         let post_client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(config.timings.connect_timeout_ms))
             // Bound `request.send()` so one stalled POST cannot pin the retry
             // loop past its stop/deadline checks.
             .timeout(Duration::from_millis(POST_REQUEST_TIMEOUT_MS))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .map_err(|error| error.to_string());
         Self {
             url: config.url,
             post_url,
@@ -1355,6 +1487,9 @@ impl SseTransport {
     /// `connect` (`SSETransport.ts:231-333`). Starts the reader/reconnect
     /// thread; it never writes application frames.
     pub fn connect(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.url) {
+            return Err(error);
+        }
         if !matches!(self.shared.state(), SseState::Idle | SseState::Reconnecting) {
             return Ok(());
         }
@@ -1363,6 +1498,7 @@ impl SseTransport {
         self.receiver = receiver;
         self.sender = Some(sender.clone());
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(self.timings.connect_timeout_ms))
             // reqwest's blocking `timeout` is applied per `Response::read`
             // operation, which is exactly the idle timeout needed here: an
@@ -1393,6 +1529,9 @@ impl SseTransport {
     /// `write` (`SSETransport.ts:572-653`): one POST per message, retrying 429
     /// and 5xx up to `post_max_retries`, never retrying other 4xx.
     pub fn write_message(&self, message: &Value) -> PostOutcome {
+        if ensure_remote_url_secure(&self.post_url).is_err() {
+            return PostOutcome::InsecureRemoteUrl;
+        }
         if self.shared.stopping() {
             return PostOutcome::Cancelled;
         }
@@ -1400,6 +1539,9 @@ impl SseTransport {
         if auth.is_empty() {
             return PostOutcome::NoToken;
         }
+        let Ok(post_client) = &self.post_client else {
+            return PostOutcome::RetriesExhausted;
+        };
         let mut headers = auth;
         upsert_header(&mut headers, "Content-Type", "application/json");
         upsert_header(&mut headers, "anthropic-version", "2023-06-01");
@@ -1414,7 +1556,7 @@ impl SseTransport {
             if Instant::now() >= deadline {
                 return PostOutcome::RetriesExhausted;
             }
-            let mut request = self.post_client.post(&self.post_url).body(body.clone());
+            let mut request = post_client.post(&self.post_url).body(body.clone());
             for (key, value) in &headers {
                 request = request.header(key.as_str(), value.as_str());
             }
@@ -1424,7 +1566,9 @@ impl SseTransport {
                     if status == 200 || status == 201 {
                         return PostOutcome::Delivered;
                     }
-                    if (400..500).contains(&status) && status != 429 {
+                    if (300..400).contains(&status)
+                        || ((400..500).contains(&status) && status != 429)
+                    {
                         return PostOutcome::Permanent(status);
                     }
                 }
@@ -1573,9 +1717,13 @@ impl IoTransport for SseTransport {
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let message: Value = serde_json::from_str(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        // Legacy `write` never throws; the outcome is logged.
+        // Other POST outcomes remain logged as in legacy; URL policy errors
+        // return above so callers can diagnose the intentional refusal.
         let _ = self.write_message(&message);
         Ok(())
     }
@@ -1715,7 +1863,7 @@ impl SseRunner {
 
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            if PERMANENT_HTTP_CODES.contains(&status) {
+            if (300..400).contains(&status) || PERMANENT_HTTP_CODES.contains(&status) {
                 return SseAttemptResult {
                     connected: false,
                     permanent: Some(status),
@@ -2497,6 +2645,9 @@ impl WsConnection {
     }
 
     pub fn connect(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.url) {
+            return Err(error);
+        }
         if !matches!(self.shared.state(), WsState::Idle | WsState::Reconnecting) {
             return Ok(());
         }
@@ -2581,7 +2732,22 @@ impl Drop for WsConnection {
     }
 }
 
+/// Maximum WebSocket message payload size (16 MiB) across remote, bridge, and proxy sockets.
+pub(crate) const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum single WebSocket frame payload size (4 MiB).
+pub(crate) const WS_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
+/// Disable HTTP redirects during WebSocket handshakes so auth headers never leak off-origin.
+pub(crate) const WS_MAX_REDIRECTS: u8 = 0;
+
+/// Bounded `WebSocketConfig` enforcing explicit message and frame size limits.
+pub(crate) fn bounded_ws_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(WS_MAX_MESSAGE_SIZE))
+        .max_frame_size(Some(WS_MAX_FRAME_SIZE))
+}
+
 fn ws_connect(url: &str, headers: &[(String, String)]) -> Result<WsSocket, String> {
+    ensure_remote_url_secure(url)?;
     let uri: tungstenite::http::Uri = url.parse().map_err(|error| {
         format!(
             "invalid WebSocket URL {}: {error}",
@@ -2595,7 +2761,12 @@ fn ws_connect(url: &str, headers: &[(String, String)]) -> Result<WsSocket, Strin
         }
         builder = builder.with_header(key.as_str(), value.as_str());
     }
-    let (socket, _) = tungstenite::connect(builder).map_err(|error| error.to_string())?;
+    let (socket, _) = tungstenite::client::connect_with_config(
+        builder,
+        Some(bounded_ws_config()),
+        WS_MAX_REDIRECTS,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(socket)
 }
 
@@ -2617,6 +2788,7 @@ fn ws_reader_loop(
             return;
         }
 
+        let mut refreshed = false;
         match ws_connect(&url, &headers) {
             Ok(mut socket) => {
                 set_ws_read_timeout(&mut socket, timings.poll_ms);
@@ -2642,18 +2814,11 @@ fn ws_reader_loop(
                 let code = close_code.unwrap_or(1006);
                 *lock_recover(&shared.close_code) = Some(code);
 
-                // 4003 may be retried when refreshHeaders returns a new token
-                // (`WebSocketTransport.ts:427-455`).
-                let mut refreshed = false;
+                // 4003 may be retried only after a non-empty, different token
+                // is installed into the headers used by the next handshake.
                 if code == 4003 {
                     if let Some(refresh) = &refresh {
-                        let fresh = (refresh)();
-                        if header_value(&fresh, "Authorization")
-                            != header_value(&headers, "Authorization")
-                        {
-                            merge_headers(&mut headers, fresh);
-                            refreshed = true;
-                        }
+                        refreshed = install_refreshed_authorization(&mut headers, (refresh)());
                     }
                 }
                 if PERMANENT_CLOSE_CODES.contains(&code) && !refreshed {
@@ -2691,9 +2856,11 @@ fn ws_reader_loop(
         }
 
         attempts += 1;
-        if let Some(refresh) = &refresh {
-            let fresh = (refresh)();
-            merge_headers(&mut headers, fresh);
+        if !refreshed {
+            if let Some(refresh) = &refresh {
+                let fresh = (refresh)();
+                merge_headers(&mut headers, fresh);
+            }
         }
         shared.set_state(WsState::Reconnecting);
         let delay = reconnect_delay_ms(attempts, timings.base_ms, timings.max_ms, timings.jitter);
@@ -2745,9 +2912,11 @@ fn ws_read_messages(shared: &WsShared, sender: &SyncSender<String>) -> Option<u1
                 *guard = None;
                 return Some(code);
             }
-            Ok(tungstenite::Message::Ping(_))
-            | Ok(tungstenite::Message::Pong(_))
-            | Ok(tungstenite::Message::Frame(_)) => {
+            Ok(
+                tungstenite::Message::Ping(_)
+                | tungstenite::Message::Pong(_)
+                | tungstenite::Message::Frame(_),
+            ) => {
                 // tungstenite queues a pong during read; flush it.
                 let _ = socket.flush();
             }
@@ -2759,7 +2928,7 @@ fn ws_read_messages(shared: &WsShared, sender: &SyncSender<String>) -> Option<u1
             {
                 continue;
             }
-            Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => {
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 *guard = None;
                 return Some(1006);
             }
@@ -3015,15 +3184,20 @@ impl HybridTransport {
     ) -> Self {
         let post_url = convert_ws_url_to_post_url(&ws_url);
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(options.post_timeout_ms))
+            .timeout(Duration::from_millis(options.post_timeout_ms))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .map_err(|error| error.to_string());
         let send_url = post_url.clone();
         let send_token = Arc::clone(&token);
         let timeout_ms = options.post_timeout_ms;
         let send: Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> = Box::new(move |batch| {
+            let Ok(client) = &client else {
+                return Err(UploadError::retryable());
+            };
             let session_token = (send_token)();
-            hybrid_post_once(&client, &send_url, session_token, batch, timeout_ms)
+            hybrid_post_once(client, &send_url, session_token, batch, timeout_ms)
         });
         let uploader_config = UploaderConfig {
             max_batch_size: options.max_batch_size,
@@ -3101,6 +3275,9 @@ impl HybridTransport {
 
     /// `write` (`HybridTransport.ts:117-133`).
     pub fn write_message(&mut self, message: Value) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let is_stream_event = message.get("type").and_then(Value::as_str) == Some("stream_event");
         if is_stream_event {
             self.stream_event_buffer.push(message);
@@ -3121,6 +3298,9 @@ impl HybridTransport {
 
     /// `writeBatch` (`HybridTransport.ts:135-138`).
     pub fn write_batch(&mut self, messages: Vec<Value>) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let mut items = self.take_stream_events();
         items.extend(messages);
         self.uploader
@@ -3132,6 +3312,9 @@ impl HybridTransport {
 
     /// `flush` (`HybridTransport.ts:149-152`): buffer, enqueue, drain.
     pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(error) = insecure_remote_url_error(&self.post_url) {
+            return Err(error);
+        }
         let items = self.take_stream_events();
         self.uploader
             .enqueue(items)
@@ -3189,8 +3372,8 @@ fn hybrid_post_once(
     if (200..300).contains(&status) {
         return Ok(());
     }
-    if (400..500).contains(&status) && status != 429 {
-        // Permanent 4xx non-429: drop (`:238-251`).
+    if (300..400).contains(&status) || ((400..500).contains(&status) && status != 429) {
+        // Refused redirect or permanent 4xx non-429: drop (`:238-251`).
         return Ok(());
     }
     Err(UploadError::retryable())
@@ -3235,1804 +3418,145 @@ impl RemoteTransport for HybridTransport {
 // Tests
 // ---------------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+#[path = "../tests/remote_transport_regressions.rs"]
+mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn bounded_ws_config_sets_frame_message_caps_and_zero_redirects() {
+        let cfg = bounded_ws_config();
+        assert_eq!(cfg.max_message_size, Some(WS_MAX_MESSAGE_SIZE));
+        assert_eq!(cfg.max_frame_size, Some(WS_MAX_FRAME_SIZE));
+        assert_eq!(WS_MAX_MESSAGE_SIZE, 16 * 1024 * 1024);
+        assert_eq!(WS_MAX_FRAME_SIZE, 4 * 1024 * 1024);
+        assert_eq!(WS_MAX_REDIRECTS, 0);
+    }
+
+    #[test]
+    fn ws_connect_refuses_http_302_redirect_without_forwarding_credentials() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let stop_bg = Arc::clone(&stop);
+        let target_server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: ws://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer synthetic-ws-secret".to_owned(),
+        )];
+        let result = ws_connect(&format!("ws://{origin_addr}/v1/ws"), &headers);
+
+        stop.store(true, Ordering::SeqCst);
+        origin_server.join().unwrap();
+        target_server.join().unwrap();
+
+        assert!(
+            result.is_err(),
+            "WebSocket handshake must fail when origin responds with 302 redirect"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive WebSocket handshake or credentials"
+        );
+    }
+
+    #[test]
+    fn sse_post_client_refuses_http_302_redirect_without_forwarding_credentials() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let stop_bg = Arc::clone(&stop);
+        let target_server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let config = SseConfig {
+            url: format!("http://{origin_addr}/v1/sessions/test/events/stream"),
+            headers: Vec::new(),
+            session_id: Some("test-session".to_owned()),
+            initial_sequence_num: 0,
+            timings: SseTimings::default(),
+            post_max_retries: 2,
+            post_base_delay_ms: 10,
+            post_max_delay_ms: 20,
+            read_timeout_ms: 50,
+            user_agent: Some("codeness-test".to_owned()),
+        };
+        let auth: HeaderSource = Arc::new(|| {
+            vec![(
+                "Authorization".to_owned(),
+                "Bearer synthetic-sse-secret".to_owned(),
+            )]
+        });
+        let transport = SseTransport::new(config, auth, None);
+        let outcome = transport.write_message(&json!({"type": "ping"}));
+
+        stop.store(true, Ordering::SeqCst);
+        origin_server.join().unwrap();
+        target_server.join().unwrap();
+
+        assert_eq!(outcome, PostOutcome::Permanent(302));
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive SSE POST or credentials"
+        );
+    }
+}

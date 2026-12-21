@@ -1,4 +1,4 @@
-﻿//! On-disk file checkpoints used by conversation rewind.
+//! On-disk file checkpoints used by conversation rewind.
 //!
 //! The TypeScript client keeps file checkpoints under
 //! `<config>/file-history/<session-id>/`.  Conversation checkpoints in
@@ -283,10 +283,12 @@ impl FileHistory {
                 timestamp: snapshot.timestamp,
             });
         }
+        let snapshot_sequence = restored.len() as u64;
+        self.save_manifest_state(&restored, &tracked_files, snapshot_sequence)?;
         self.snapshots = restored;
         self.tracked_files = tracked_files;
-        self.snapshot_sequence = self.snapshots.len() as u64;
-        self.save_manifest()
+        self.snapshot_sequence = snapshot_sequence;
+        Ok(())
     }
 
     /// Legacy `copyFileHistoryForResume` (`src/utils/fileHistory.ts:922-1046`)
@@ -304,8 +306,8 @@ impl FileHistory {
     ///
     /// Hard links are preferred; `ENOENT` drops the whole snapshot (legacy
     /// counts a failed snapshot and does not record it), while any other link
-    /// error falls back to a regular copy. A destination that already exists
-    /// is left alone, matching legacy's `EEXIST` skip. No files are touched
+    /// error falls back to a regular copy. Existing identical backups are
+    /// reused, and conflicting names are remapped before adopting the log. No files are touched
     /// when the previous session id is missing, or when the source directory
     /// is already this history's backup directory (the legacy same-session
     /// check).
@@ -332,38 +334,31 @@ impl FileHistory {
 
         fs::create_dir_all(self.backup_dir())?;
         let mut migrated = Vec::new();
-        for snapshot in &log.snapshots {
-            validate_snapshot_backup_names(std::slice::from_ref(snapshot))?;
+        for original_snapshot in &log.snapshots {
+            let mut snapshot = original_snapshot.clone();
+            validate_snapshot_backup_names(std::slice::from_ref(&snapshot))?;
             let mut failed = false;
-            for backup in snapshot.tracked_file_backups.values() {
+            for backup in snapshot.tracked_file_backups.values_mut() {
                 let Some(name) = backup.backup_file_name.as_deref() else {
                     continue;
                 };
                 let source = source_dir.join(name);
-                let destination = self.backup_dir().join(name);
-                if backup_matches(&source, &destination) {
-                    continue;
-                }
-                if destination.exists() {
-                    match copy_backup_file(&source, &destination) {
-                        Ok(()) => report.backups_copied += 1,
-                        Err(_) => failed = true,
+                match install_backup(&source, &self.backup_dir(), name, true) {
+                    Ok((name, transfer)) => {
+                        backup.backup_file_name = Some(name);
+                        match transfer {
+                            BackupTransfer::Reused => {}
+                            BackupTransfer::Linked => report.backups_linked += 1,
+                            BackupTransfer::Copied => report.backups_copied += 1,
+                        }
                     }
-                    continue;
-                }
-                match fs::hard_link(&source, &destination) {
-                    Ok(()) => report.backups_linked += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => failed = true,
-                    Err(_) => match copy_backup_file(&source, &destination) {
-                        Ok(()) => report.backups_copied += 1,
-                        Err(_) => failed = true,
-                    },
+                    Err(_) => failed = true,
                 }
             }
             if failed {
                 report.snapshots_skipped += 1;
             } else {
-                migrated.push(snapshot.clone());
+                migrated.push(snapshot);
             }
         }
         report.snapshots_restored = migrated.len();
@@ -389,7 +384,7 @@ impl FileHistory {
                 Ok(_)
                     if previous_backup
                         .and_then(|backup| backup.backup_file_name.as_deref())
-                        .is_some_and(|name| !self.origin_changed(&path, name).unwrap_or(true)) =>
+                        .is_some_and(|name| !self.origin_changed(&path, name)) =>
                 {
                     previous_backup.cloned().expect("checked above")
                 }
@@ -407,15 +402,16 @@ impl FileHistory {
             };
             backups.insert(tracking_path, backup);
         }
-        self.snapshots.push(FileHistorySnapshot {
+        let mut snapshots = self.snapshots.clone();
+        snapshots.push(FileHistorySnapshot {
             message_id,
             tracked_file_backups: backups,
             timestamp: now_millis(),
         });
         let mut evicted_backups = Vec::new();
-        if self.snapshots.len() > MAX_SNAPSHOTS {
-            let drop_count = self.snapshots.len() - MAX_SNAPSHOTS;
-            for snapshot in self.snapshots.drain(..drop_count) {
+        if snapshots.len() > MAX_SNAPSHOTS {
+            let drop_count = snapshots.len() - MAX_SNAPSHOTS;
+            for snapshot in snapshots.drain(..drop_count) {
                 evicted_backups.extend(
                     snapshot
                         .tracked_file_backups
@@ -424,8 +420,10 @@ impl FileHistory {
                 );
             }
         }
-        self.snapshot_sequence = self.snapshot_sequence.saturating_add(1);
-        self.save_manifest()?;
+        let snapshot_sequence = self.snapshot_sequence.saturating_add(1);
+        self.save_manifest_state(&snapshots, &self.tracked_files, snapshot_sequence)?;
+        self.snapshots = snapshots;
+        self.snapshot_sequence = snapshot_sequence;
         // Persist first, then delete: a concurrent reader of the manifest never
         // sees a snapshot whose backup file was removed ahead of it.
         self.prune_unreferenced_backups(&evicted_backups);
@@ -447,13 +445,18 @@ impl FileHistory {
             return Ok(());
         }
         let backup = self.create_backup(file_path, 1)?;
-        self.snapshots
+        let mut snapshots = self.snapshots.clone();
+        snapshots
             .last_mut()
             .expect("snapshot still exists")
             .tracked_file_backups
             .insert(tracking_path.clone(), backup);
-        self.tracked_files.insert(tracking_path);
-        self.save_manifest()
+        let mut tracked_files = self.tracked_files.clone();
+        tracked_files.insert(tracking_path);
+        self.save_manifest_state(&snapshots, &tracked_files, self.snapshot_sequence)?;
+        self.snapshots = snapshots;
+        self.tracked_files = tracked_files;
+        Ok(())
     }
 
     /// Back up files a Bash/PowerShell command may write, before it runs.
@@ -503,10 +506,7 @@ impl FileHistory {
             if !seen.insert(self.shorten_path(&path)) {
                 continue;
             }
-            if fs::metadata(&path)
-                .map(|metadata| metadata.is_dir())
-                .unwrap_or(false)
-            {
+            if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
                 continue;
             }
             match self.track_edit(&path) {
@@ -550,7 +550,7 @@ impl FileHistory {
                     let backup_metadata = fs::metadata(&backup_path).with_context(|| {
                         format!("file-history backup not found: {}", backup_path.display())
                     })?;
-                    if self.origin_changed(&path, &name)? {
+                    if self.origin_changed(&path, &name) {
                         restore_file_atomically(&backup_path, &path, &backup_metadata)?;
                         report.files_changed.push(path);
                     }
@@ -581,7 +581,7 @@ impl FileHistory {
                         return Ok(true);
                     }
                 }
-                Some(Some(name)) if self.origin_changed(&path, &name)? => return Ok(true),
+                Some(Some(name)) if self.origin_changed(&path, &name) => return Ok(true),
                 None | Some(Some(_)) => {}
             }
         }
@@ -608,7 +608,7 @@ impl FileHistory {
             let previous = match backup_name {
                 Some(Some(name)) => Some(
                     fs::read_to_string(self.backup_path(&name))
-                        .with_context(|| format!("could not read backup {}", name))?,
+                        .with_context(|| format!("could not read backup {name}"))?,
                 ),
                 Some(None) | None => None,
             };
@@ -631,48 +631,25 @@ impl FileHistory {
     /// not support them.
     pub fn copy_to_session(&self, target: &mut FileHistory) -> Result<()> {
         fs::create_dir_all(target.backup_dir())?;
-        for snapshot in &self.snapshots {
-            for backup in snapshot
-                .tracked_file_backups
-                .values()
-                .filter_map(|backup| backup.backup_file_name.as_deref())
-            {
-                let source = self.backup_path(backup);
-                let destination = target.backup_path(backup);
-                if backup_matches(&source, &destination) {
+        let mut snapshots = self.snapshots.clone();
+        for snapshot in &mut snapshots {
+            for backup in snapshot.tracked_file_backups.values_mut() {
+                let Some(name) = backup.backup_file_name.as_deref() else {
                     continue;
-                }
-                if destination.exists() {
-                    copy_backup_file(&source, &destination).with_context(|| {
-                        format!(
-                            "could not replace file-history backup {}",
-                            destination.display()
-                        )
-                    })?;
-                    continue;
-                }
-                match fs::hard_link(&source, &destination) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        copy_backup_file(&source, &destination).with_context(|| {
-                            format!("could not copy file-history backup {}", source.display())
-                        })?;
-                    }
-                }
+                };
+                let source = self.backup_path(name);
+                let (name, _) = install_backup(&source, &target.backup_dir(), name, true)?;
+                backup.backup_file_name = Some(name);
             }
         }
-        target.snapshots = self.snapshots.clone();
-        target.tracked_files = self.tracked_files.clone();
+        target.save_manifest_state(&snapshots, &self.tracked_files, self.snapshot_sequence)?;
+        target.snapshots = snapshots;
+        target.tracked_files.clone_from(&self.tracked_files);
         target.snapshot_sequence = self.snapshot_sequence;
-        target.save_manifest()
+        Ok(())
     }
 
     fn create_backup(&self, path: &Path, version: u32) -> Result<FileHistoryBackup> {
-        let backup_file_name = backup_file_name(path, version);
-        let destination = self.backup_path(&backup_file_name);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
         match fs::metadata(path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -685,9 +662,14 @@ impl FileHistory {
             Err(error) => {
                 return Err(error).with_context(|| format!("could not stat {}", path.display()));
             }
-        };
-        copy_backup_file(path, &destination)
-            .with_context(|| format!("could not back up {}", path.display()))?;
+        }
+        let (backup_file_name, _) = install_backup(
+            path,
+            &self.backup_dir(),
+            &backup_file_name(path, version),
+            false,
+        )
+        .with_context(|| format!("could not back up {}", path.display()))?;
         Ok(FileHistoryBackup {
             backup_file_name: Some(backup_file_name),
             version,
@@ -695,7 +677,7 @@ impl FileHistory {
         })
     }
 
-    fn origin_changed(&self, path: &Path, backup_name: &str) -> Result<bool> {
+    fn origin_changed(&self, path: &Path, backup_name: &str) -> bool {
         // Legacy `checkOriginFileChanged` (`src/utils/fileHistory.ts:600-634`):
         // a stat error other than ENOENT is "changed"; one side missing is
         // "changed", both missing is "not changed"; mode or size differences
@@ -704,29 +686,27 @@ impl FileHistory {
         let original = match fs::metadata(path) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Ok(true),
+            Err(_) => return true,
         };
         let backup_path = self.backup_path(backup_name);
         let backup = match fs::metadata(&backup_path) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Ok(true),
+            Err(_) => return true,
         };
-        if original.is_none() != backup.is_none() {
-            return Ok(true);
-        }
-        let (Some(original), Some(backup)) = (original, backup) else {
-            return Ok(false);
+        let (original, backup) = match (original.as_ref(), backup.as_ref()) {
+            (Some(original), Some(backup)) => (original, backup),
+            (None, None) => return false,
+            _ => return true,
         };
-        if original.len() != backup.len()
-            || permissions_bits(&original) != permissions_bits(&backup)
+        if original.len() != backup.len() || permissions_bits(original) != permissions_bits(backup)
         {
-            return Ok(true);
+            return true;
         }
         if original.modified().ok() < backup.modified().ok() {
-            return Ok(false);
+            return false;
         }
-        Ok(fs::read(path).ok() != fs::read(&backup_path).ok())
+        fs::read(path).ok() != fs::read(&backup_path).ok()
     }
 
     fn first_version(&self, tracking_path: &str) -> Option<Option<String>> {
@@ -767,13 +747,18 @@ impl FileHistory {
         self.backup_dir().join(MANIFEST_FILE)
     }
 
-    fn save_manifest(&self) -> Result<()> {
+    fn save_manifest_state(
+        &self,
+        snapshots: &[FileHistorySnapshot],
+        tracked_files: &BTreeSet<String>,
+        snapshot_sequence: u64,
+    ) -> Result<()> {
         fs::create_dir_all(self.backup_dir())?;
         let manifest = FileHistoryManifest {
             version: MANIFEST_VERSION,
-            snapshots: self.snapshots.clone(),
-            tracked_files: self.tracked_files.clone(),
-            snapshot_sequence: self.snapshot_sequence,
+            snapshots: snapshots.to_vec(),
+            tracked_files: tracked_files.clone(),
+            snapshot_sequence,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
         let manifest_path = self.manifest_path();
@@ -812,7 +797,7 @@ impl FileHistory {
     /// file names owned by the drain, and a name is removed only when no
     /// retained snapshot still references it. The referenced set is computed
     /// from [`Self::snapshots`] *after* the drain and after
-    /// [`Self::save_manifest`] has committed, so:
+    /// [`Self::save_manifest_state`] has committed, so:
     ///
     /// * a file still named by any retained snapshot — including the snapshot
     ///   a rewind is about to restore — is never removed;
@@ -852,20 +837,65 @@ impl FileHistory {
     }
 }
 
-/// Whether an already-present backup is the complete copy of `source`.
-///
-/// A crash can leave a previously copied destination truncated. Size is enough
-/// to recognize that failure: `fs::copy` truncates the destination before it
-/// writes, so an interrupted copy is shorter, never a same-length different
-/// blob. A same-size destination is treated as the immutable backup it names.
+/// Whether a backup preserves the source bytes and permissions.
 fn backup_matches(source: &Path, destination: &Path) -> bool {
-    let Ok(source) = fs::metadata(source) else {
+    let Ok(source_metadata) = fs::metadata(source) else {
         return false;
     };
-    let Ok(destination) = fs::metadata(destination) else {
+    let Ok(destination_metadata) = fs::metadata(destination) else {
         return false;
     };
-    source.is_file() && destination.is_file() && source.len() == destination.len()
+    if !source_metadata.is_file()
+        || !destination_metadata.is_file()
+        || source_metadata.len() != destination_metadata.len()
+        || permissions_bits(&source_metadata) != permissions_bits(&destination_metadata)
+    {
+        return false;
+    }
+    match (fs::read(source), fs::read(destination)) {
+        (Ok(source), Ok(destination)) => source == destination,
+        _ => false,
+    }
+}
+
+enum BackupTransfer {
+    Reused,
+    Linked,
+    Copied,
+}
+
+/// Preserve existing checkpoint files until a new manifest commits.
+fn install_backup(
+    source: &Path,
+    directory: &Path,
+    preferred_name: &str,
+    prefer_hard_link: bool,
+) -> Result<(String, BackupTransfer)> {
+    fs::create_dir_all(directory)?;
+    let mut name = preferred_name.to_owned();
+    let mut destination = directory.join(&name);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) if !backup_matches(source, &destination) => {
+            let metadata = fs::metadata(source)?;
+            let mut hasher = Sha256::new();
+            hasher.update(preferred_name.as_bytes());
+            hasher.update(permissions_bits(&metadata).to_le_bytes());
+            hasher.update(fs::read(source)?);
+            name = format!("import-{:x}", hasher.finalize());
+            destination = directory.join(&name);
+        }
+        Ok(_) => return Ok((name, BackupTransfer::Reused)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if backup_matches(source, &destination) {
+        return Ok((name, BackupTransfer::Reused));
+    }
+    if prefer_hard_link && fs::hard_link(source, &destination).is_ok() {
+        return Ok((name, BackupTransfer::Linked));
+    }
+    copy_backup_file(source, &destination)?;
+    Ok((name, BackupTransfer::Copied))
 }
 
 /// Copy one immutable checkpoint backup and commit it atomically.
@@ -915,15 +945,16 @@ fn copy_backup_file(source: &Path, destination: &Path) -> Result<()> {
             destination.display()
         )
     })?;
-    temporary
-        .persist(destination)
-        .map_err(|error| error.error)
-        .with_context(|| {
-            format!(
-                "could not commit file-history backup {}",
-                destination.display()
-            )
-        })?;
+    if let Err(error) = temporary.persist_noclobber(destination) {
+        if !backup_matches(error.file.path(), destination) {
+            return Err(error.error).with_context(|| {
+                format!(
+                    "could not commit file-history backup {}",
+                    destination.display()
+                )
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1240,1054 +1271,343 @@ fn line_delta(current: &str, previous: &str) -> (usize, usize) {
     )
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{
+        FileHistory, FileHistoryBackup, FileHistorySnapshot, LegacyFileHistoryLog, copy_backup_file,
+    };
+
+    fn block_manifest_commit(history: &FileHistory) -> Vec<u8> {
+        let manifest_path = history.manifest_path();
+        let manifest = fs::read(&manifest_path).expect("read baseline manifest");
+        fs::remove_file(&manifest_path).expect("remove baseline manifest");
+        fs::create_dir(&manifest_path).expect("block manifest replacement");
+        manifest
+    }
+
+    fn allow_manifest_commit(history: &FileHistory, manifest: &[u8]) {
+        let manifest_path = history.manifest_path();
+        fs::remove_dir(&manifest_path).expect("unblock manifest replacement");
+        fs::write(&manifest_path, manifest).expect("restore baseline manifest");
+    }
+
+    #[test]
+    fn failed_snapshot_manifest_commit_leaves_memory_unchanged() {
+        let directory = tempfile::tempdir().expect("create temporary file-history directory");
+        let mut history = FileHistory::open(directory.path(), "snapshot-failure", directory.path())
+            .expect("open file history");
+        history
+            .snapshot("baseline")
+            .expect("save baseline snapshot");
+
+        let snapshots_before_failure = history.snapshots().to_vec();
+        let sequence_before_failure = history.snapshot_sequence();
+        block_manifest_commit(&history);
+
+        assert!(history.snapshot("failed").is_err());
+        assert_eq!(history.snapshots(), snapshots_before_failure.as_slice());
+        assert_eq!(history.snapshot_sequence(), sequence_before_failure);
+    }
+
+    #[test]
+    fn failed_log_restore_manifest_commit_preserves_state_and_retries() {
+        let directory = tempfile::tempdir().expect("create temporary file-history directory");
+        let mut history =
+            FileHistory::open(directory.path(), "log-restore-failure", directory.path())
+                .expect("open file history");
+        history
+            .snapshot("baseline")
+            .expect("save baseline snapshot");
+        history
+            .track_edit(directory.path().join("baseline.txt"))
+            .expect("track missing baseline file");
+        history
+            .snapshot("baseline-second")
+            .expect("save second baseline snapshot");
+        let snapshots_before_failure = history.snapshots.clone();
+        let tracked_files_before_failure = history.tracked_files.clone();
+        let sequence_before_failure = history.snapshot_sequence();
+        let imported = vec![FileHistorySnapshot {
+            message_id: "imported".to_owned(),
+            tracked_file_backups: [(
+                directory
+                    .path()
+                    .join("imported.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                FileHistoryBackup {
+                    backup_file_name: None,
+                    version: 1,
+                    backup_time: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            timestamp: 0,
+        }];
+        let manifest = block_manifest_commit(&history);
+
+        assert!(history.restore_from_log(&imported).is_err());
+        assert_eq!(history.snapshots, snapshots_before_failure);
+        assert_eq!(history.tracked_files, tracked_files_before_failure);
+        assert_eq!(history.snapshot_sequence(), sequence_before_failure);
+
+        allow_manifest_commit(&history, &manifest);
+        history
+            .restore_from_log(&imported)
+            .expect("retry legacy restore");
+        let reopened = FileHistory::open(directory.path(), "log-restore-failure", directory.path())
+            .expect("reopen imported history");
+        assert_eq!(reopened.snapshots, history.snapshots);
+        assert_eq!(reopened.tracked_files, history.tracked_files);
+        assert_eq!(
+            reopened.tracked_files().collect::<Vec<_>>(),
+            ["imported.txt"]
+        );
+        assert_eq!(reopened.snapshot_sequence(), imported.len() as u64);
+    }
+
+    #[test]
+    fn failed_track_edit_manifest_commit_preserves_state_and_retries() {
+        let directory = tempfile::tempdir().expect("create temporary file-history directory");
+        let mut history =
+            FileHistory::open(directory.path(), "track-edit-failure", directory.path())
+                .expect("open file history");
+        history
+            .snapshot("baseline")
+            .expect("save baseline snapshot");
+        let path = directory.path().join("tracked.txt");
+        fs::write(&path, "before edit").expect("create tracked file");
+        let snapshots_before_failure = history.snapshots.clone();
+        let sequence_before_failure = history.snapshot_sequence();
+        let manifest = block_manifest_commit(&history);
+
+        assert!(history.track_edit(&path).is_err());
+        assert_eq!(history.snapshots, snapshots_before_failure);
+        assert!(history.tracked_files.is_empty());
+        assert_eq!(history.snapshot_sequence(), sequence_before_failure);
+
+        allow_manifest_commit(&history, &manifest);
+        history.track_edit(&path).expect("retry tracking edit");
+        fs::write(&path, "after edit").expect("edit tracked file");
+        let mut reopened =
+            FileHistory::open(directory.path(), "track-edit-failure", directory.path())
+                .expect("reopen tracked history");
+        assert_eq!(reopened.snapshots, history.snapshots);
+        assert_eq!(reopened.tracked_files, history.tracked_files);
+        reopened
+            .rewind("baseline")
+            .expect("restore committed backup");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read restored file"),
+            "before edit"
+        );
+    }
+
+    #[test]
+    fn failed_session_copy_manifest_commit_preserves_target_and_retries() {
+        let directory = tempfile::tempdir().expect("create temporary file-history directory");
+        let mut source = FileHistory::open(directory.path(), "copy-source", directory.path())
+            .expect("open source history");
+        source.snapshot("source").expect("save source snapshot");
+        let source_path = directory.path().join("source.txt");
+        fs::write(&source_path, "source contents").expect("write source file");
+        source
+            .track_edit(&source_path)
+            .expect("back up source file");
+        source
+            .snapshot("source-second")
+            .expect("save second source snapshot");
+        let mut target = FileHistory::open(directory.path(), "copy-target", directory.path())
+            .expect("open target history");
+        target.snapshot("target").expect("save target snapshot");
+        target
+            .track_edit(directory.path().join("target.txt"))
+            .expect("track missing target file");
+        let snapshots_before_failure = target.snapshots.clone();
+        let tracked_files_before_failure = target.tracked_files.clone();
+        let sequence_before_failure = target.snapshot_sequence();
+        let manifest = block_manifest_commit(&target);
+
+        assert!(source.copy_to_session(&mut target).is_err());
+        assert_eq!(target.snapshots, snapshots_before_failure);
+        assert_eq!(target.tracked_files, tracked_files_before_failure);
+        assert_eq!(target.snapshot_sequence(), sequence_before_failure);
+
+        allow_manifest_commit(&target, &manifest);
+        source
+            .copy_to_session(&mut target)
+            .expect("retry session copy");
+        let reopened = FileHistory::open(directory.path(), "copy-target", directory.path())
+            .expect("reopen copied history");
+        assert_eq!(reopened.snapshots, source.snapshots);
+        assert_eq!(reopened.tracked_files, source.tracked_files);
+        assert_eq!(reopened.snapshot_sequence(), source.snapshot_sequence());
+    }
+
+    #[test]
+    fn failed_legacy_resume_manifest_commit_preserves_state_and_retries() {
+        let directory = tempfile::tempdir().expect("create temporary file-history directory");
+        let mut source = FileHistory::open(directory.path(), "legacy-source", directory.path())
+            .expect("open source history");
+        source.snapshot("source").expect("save source snapshot");
+        let source_path = directory.path().join("source.txt");
+        fs::write(&source_path, "source contents").expect("write source file");
+        source
+            .track_edit(&source_path)
+            .expect("back up source file");
+        source
+            .snapshot("source-second")
+            .expect("save second source snapshot");
+        let log = LegacyFileHistoryLog {
+            previous_session_id: Some(source.session_id().to_owned()),
+            snapshots: source.snapshots.clone(),
+        };
+        let mut target = FileHistory::open(directory.path(), "legacy-target", directory.path())
+            .expect("open target history");
+        target.snapshot("target").expect("save target snapshot");
+        let snapshots_before_failure = target.snapshots.clone();
+        let tracked_files_before_failure = target.tracked_files.clone();
+        let sequence_before_failure = target.snapshot_sequence();
+        let manifest = block_manifest_commit(&target);
+
+        assert!(
+            target
+                .resume_legacy_log_from(directory.path(), &log)
+                .is_err()
+        );
+        assert_eq!(target.snapshots, snapshots_before_failure);
+        assert_eq!(target.tracked_files, tracked_files_before_failure);
+        assert_eq!(target.snapshot_sequence(), sequence_before_failure);
+
+        allow_manifest_commit(&target, &manifest);
+        let report = target
+            .resume_legacy_log_from(directory.path(), &log)
+            .expect("retry legacy resume");
+        assert_eq!(report.snapshots_restored, source.snapshots.len());
+        assert_eq!(report.snapshots_skipped, 0);
+        let reopened = FileHistory::open(directory.path(), "legacy-target", directory.path())
+            .expect("reopen migrated history");
+        assert_eq!(reopened.snapshots, source.snapshots);
+        assert_eq!(reopened.tracked_files, source.tracked_files);
+        assert_eq!(reopened.snapshot_sequence(), source.snapshot_sequence());
+    }
+
+    fn assert_conflicting_backup_migration_preserves_committed_bytes(legacy_resume: bool) {
+        for target_contents in ["target", "longer target contents"] {
+            let directory = tempfile::tempdir().expect("create migration directory");
+            let path = directory.path().join("shared.txt");
+            let mut source = FileHistory::open(directory.path(), "source", directory.path())
+                .expect("open source history");
+            source.snapshot("source-turn").expect("snapshot source");
+            fs::write(&path, "source").expect("write source bytes");
+            source.track_edit(&path).expect("track source bytes");
+            let log = LegacyFileHistoryLog {
+                previous_session_id: Some(source.session_id().to_owned()),
+                snapshots: source.snapshots.clone(),
+            };
+            let mut target = FileHistory::open(directory.path(), "target", directory.path())
+                .expect("open target history");
+            target.snapshot("target-turn").expect("snapshot target");
+            fs::write(&path, target_contents).expect("write target bytes");
+            target.track_edit(&path).expect("track target bytes");
+            let target_name = target.snapshots[0].tracked_file_backups["shared.txt"]
+                .backup_file_name
+                .clone()
+                .expect("target backup name");
+            assert_eq!(
+                source.snapshots[0].tracked_file_backups["shared.txt"].backup_file_name,
+                Some(target_name.clone())
+            );
+            let target_snapshots = target.snapshots.clone();
+            let manifest = block_manifest_commit(&target);
+            let migrate = |target: &mut FileHistory| {
+                if legacy_resume {
+                    target
+                        .resume_legacy_log_from(directory.path(), &log)
+                        .map(|_| ())
+                } else {
+                    source.copy_to_session(target)
+                }
+            };
+
+            assert!(migrate(&mut target).is_err());
+            assert_eq!(target.snapshots, target_snapshots);
+            assert_eq!(
+                fs::read_to_string(target.backup_path(&target_name)).expect("read target backup"),
+                target_contents
+            );
+
+            allow_manifest_commit(&target, &manifest);
+            let mut reopened = FileHistory::open(directory.path(), "target", directory.path())
+                .expect("reopen original target");
+            reopened
+                .rewind("target-turn")
+                .expect("restore original target");
+            assert_eq!(
+                fs::read_to_string(&path).expect("read original target"),
+                target_contents
+            );
+
+            migrate(&mut target).expect("retry migration");
+            let imported_name = target.snapshots[0].tracked_file_backups["shared.txt"]
+                .backup_file_name
+                .clone()
+                .expect("imported backup name");
+            assert_ne!(imported_name, target_name);
+            assert_eq!(
+                fs::read_to_string(target.backup_path(&imported_name))
+                    .expect("read imported backup"),
+                "source"
+            );
+            assert_eq!(
+                fs::read_to_string(target.backup_path(&target_name))
+                    .expect("read old target backup"),
+                target_contents
+            );
+            migrate(&mut target).expect("repeat migration");
+            assert_eq!(
+                target.snapshots[0].tracked_file_backups["shared.txt"].backup_file_name,
+                Some(imported_name)
+            );
+            let mut reopened = FileHistory::open(directory.path(), "target", directory.path())
+                .expect("reopen migrated history");
+            reopened
+                .rewind("source-turn")
+                .expect("restore imported bytes");
+            assert_eq!(
+                fs::read_to_string(&path).expect("read restored source"),
+                "source"
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_session_copy_preserves_backups_across_manifest_failure_and_retry() {
+        assert_conflicting_backup_migration_preserves_committed_bytes(false);
+    }
+
+    #[test]
+    fn conflicting_legacy_resume_preserves_backups_across_manifest_failure_and_retry() {
+        assert_conflicting_backup_migration_preserves_committed_bytes(true);
+    }
+
+    #[test]
+    fn backup_copy_preserves_a_conflicting_existing_destination() {
+        let directory = tempfile::tempdir().expect("create backup-copy directory");
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        fs::write(&source, "source").expect("write source");
+        fs::write(&destination, "target").expect("write destination");
+
+        assert!(copy_backup_file(&source, &destination).is_err());
+        assert_eq!(
+            fs::read_to_string(&destination).expect("read destination"),
+            "target"
+        );
+        fs::write(&source, "target").expect("match source bytes");
+        copy_backup_file(&source, &destination).expect("reuse identical destination");
+    }
+}

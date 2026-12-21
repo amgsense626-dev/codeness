@@ -14,7 +14,10 @@ use std::{
     },
 };
 
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?1004h";
 const LEAVE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1049l";
@@ -33,6 +36,32 @@ fn lock_slot() -> MutexGuard<'static, Option<Viewport>> {
 
 pub(crate) fn active() -> bool {
     lock_slot().as_ref().is_some_and(Viewport::active)
+}
+
+/// Replace the session chrome without adding it to the transcript journal.
+/// Painting is deferred until the next normal viewport repaint.
+pub(crate) fn set_session_header(rows: Vec<Line<'static>>, level: i8) -> io::Result<()> {
+    let mut guard = lock_slot();
+    let Some(view) = guard.as_mut() else {
+        return Ok(());
+    };
+    view.ensure_open()?;
+    view.session_header = rows;
+    view.session_header_level = level;
+    view.header_wrapped = WrapCache::default();
+    view.painted = None;
+    Ok(())
+}
+
+/// Physical rows available to one transcript page, after the fixed header
+/// and current composer dock are reserved.
+pub(crate) fn page_step() -> usize {
+    let mut guard = lock_slot();
+    let Some(view) = guard.as_mut() else {
+        return 0;
+    };
+    view.ensure_wrapped();
+    view.page_step()
 }
 
 /// Read-only diagnostics; inspecting these does not paint or take other locks.
@@ -63,18 +92,26 @@ pub(crate) fn diagnostics() -> Diagnostics {
             finishing: view.finishing,
             permanent_rows: view.permanent.len(),
             cached_physical_rows: view.wrapped.rows.len(),
-            overlay_rows: view.overlay.rows.len(),
+            overlay_rows: view
+                .panel
+                .as_ref()
+                .map_or(view.overlay.rows.len(), |panel| panel.rows.len()),
             reviewing: view.review.is_some(),
             width: view.width,
             height: view.height,
             overlay_origin: view.overlay_origin(),
-            overlay_start_row: view.overlay_window().0,
+            overlay_start_row: view.panel.as_ref().map_or_else(
+                || view.overlay_window().0,
+                |panel| Viewport::panel_window(panel, usize::from(view.height)).0,
+            ),
         })
 }
 
-/// Screen row occupied by the first visible overlay row (zero based).
-pub(crate) fn overlay_origin() -> Option<u16> {
-    lock_slot().as_ref().and_then(Viewport::overlay_origin)
+#[cfg(test)]
+pub(crate) fn render_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Force the next paint to restore every physical row after a native redraw or
@@ -292,12 +329,12 @@ pub(crate) fn paint_with_links(
     Ok(true)
 }
 
-/// Paint a growing document followed by a bottom dock. `body_rows` counts
-/// logical rows, before terminal wrapping; input and status never enter history.
-pub(crate) fn paint_document(
+/// Paint an independent full-screen panel over the retained session canvas.
+/// This does not add panel rows to the conversation or permanent journal; the
+/// next regular paint restores the transcript.
+pub(crate) fn paint_panel(
     out: &mut dyn Write,
     rows: Vec<Line<'static>>,
-    body_rows: usize,
     caret: Option<(u16, usize)>,
     width: u16,
     height: u16,
@@ -308,7 +345,75 @@ pub(crate) fn paint_document(
         return Ok(false);
     };
     view.ensure_open()?;
-    view.set_document(rows, body_rows, caret, width, height, level);
+    view.set_panel(rows, caret, width, height, level);
+    view.repaint(out)?;
+    Ok(true)
+}
+
+/// Paint a growing document followed by a bottom dock. `body_rows` counts
+/// logical rows, before terminal wrapping; input and status never enter history.
+pub(crate) fn paint_document(
+    out: &mut dyn Write,
+    rows: Vec<Line<'static>>,
+    body_rows: usize,
+    status_rows: usize,
+    caret: Option<(u16, usize)>,
+    width: u16,
+    height: u16,
+    level: i8,
+) -> io::Result<bool> {
+    let mut guard = lock_slot();
+    let Some(view) = guard.as_mut() else {
+        return Ok(false);
+    };
+    view.ensure_open()?;
+    view.set_document(rows, body_rows, status_rows, caret, width, height, level);
+    view.repaint(out)?;
+    Ok(true)
+}
+
+pub(crate) fn paint_prompt_with_links(
+    out: &mut dyn Write,
+    mut rows: Vec<Line<'static>>,
+    caret: Option<(u16, usize)>,
+    width: u16,
+    height: u16,
+    level: i8,
+    links: &[super::ui::Hyperlink],
+    status_rows: usize,
+) -> io::Result<bool> {
+    let mut guard = lock_slot();
+    let Some(view) = guard.as_mut() else {
+        return Ok(false);
+    };
+    view.ensure_open()?;
+    if view.document_flow {
+        let status = rows.drain(..status_rows).collect::<Vec<_>>();
+        let status_count = status_rows.min(status.len());
+        let body_rows = view.overlay.body_rows;
+        let body = view
+            .overlay
+            .rows
+            .get(..body_rows)
+            .unwrap_or_default()
+            .to_vec();
+        let mut overlay = Vec::with_capacity(body_rows + status_count + rows.len());
+        overlay.extend(body);
+        overlay.extend(status);
+        overlay.extend(rows);
+        view.set_document(
+            overlay,
+            body_rows,
+            status_count,
+            caret,
+            width,
+            height,
+            level,
+        );
+        view.overlay.caret = caret;
+    } else {
+        view.set_overlay_with_links(rows, caret, width, height, level, links);
+    }
     view.repaint(out)?;
     Ok(true)
 }
@@ -455,8 +560,8 @@ struct SourcePosition {
     grapheme: usize,
 }
 
-struct PhysicalRow {
-    line: Line<'static>,
+pub(super) struct PhysicalRow {
+    pub(super) line: Line<'static>,
     level: i8,
     source: SourcePosition,
     source_column: usize,
@@ -474,6 +579,7 @@ struct LinkRun {
 struct WrapCache {
     width: u16,
     source_rows: usize,
+    document_rows: usize,
     rows: Vec<PhysicalRow>,
 }
 
@@ -481,6 +587,7 @@ struct WrapCache {
 struct Overlay {
     rows: Vec<Line<'static>>,
     body_rows: usize,
+    status_rows: usize,
     links: Vec<super::ui::Hyperlink>,
     caret: Option<(u16, usize)>,
     level: i8,
@@ -509,7 +616,11 @@ struct Viewport {
     height: u16,
     permanent: Vec<PermanentRow>,
     wrapped: WrapCache,
+    session_header: Vec<Line<'static>>,
+    session_header_level: i8,
+    header_wrapped: WrapCache,
     overlay: Overlay,
+    panel: Option<Overlay>,
     painted: Option<PaintCache>,
     hyperlink_restore_pending: bool,
     review: Option<SourcePosition>,
@@ -534,7 +645,11 @@ impl Viewport {
             height: height.max(1),
             permanent: Vec::new(),
             wrapped: WrapCache::default(),
+            session_header: Vec::new(),
+            session_header_level: 0,
+            header_wrapped: WrapCache::default(),
             overlay: Overlay::default(),
+            panel: None,
             painted: None,
             hyperlink_restore_pending: false,
             review: None,
@@ -605,17 +720,20 @@ impl Viewport {
     fn clear_overlay(&mut self) {
         self.clear_live_review();
         self.overlay = Overlay::default();
+        self.panel = None;
     }
 
     fn set_document(
         &mut self,
         rows: Vec<Line<'static>>,
         body_rows: usize,
+        status_rows: usize,
         caret: Option<(u16, usize)>,
         width: u16,
         height: u16,
         level: i8,
     ) {
+        self.panel = None;
         if !self.document_flow {
             self.wrapped = WrapCache::default();
         }
@@ -625,22 +743,16 @@ impl Viewport {
         self.set_overlay_with_links(rows, caret, width, height, level, &[]);
         self.document_flow = true;
         self.overlay.body_rows = body_rows.min(self.overlay.rows.len());
+        self.overlay.status_rows = status_rows.min(
+            self.overlay
+                .rows
+                .len()
+                .saturating_sub(self.overlay.body_rows),
+        );
         if self.overlay.body_rows == 0 {
             self.clear_live_review();
         }
     }
-
-    
-
-
-
-
-
-
-
-
-
-     
 
     fn set_overlay_with_links(
         &mut self,
@@ -651,6 +763,7 @@ impl Viewport {
         level: i8,
         links: &[super::ui::Hyperlink],
     ) {
+        self.panel = None;
         self.finished_review = None;
         if self.overlay.body_rows > 0 {
             self.clear_live_review();
@@ -692,7 +805,50 @@ impl Viewport {
         self.overlay.level = level;
     }
 
+    fn set_panel(
+        &mut self,
+        rows: Vec<Line<'static>>,
+        caret: Option<(u16, usize)>,
+        width: u16,
+        height: u16,
+        level: i8,
+    ) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        self.panel = Some(Overlay {
+            rows,
+            body_rows: 0,
+            status_rows: 0,
+            links: Vec::new(),
+            caret,
+            level,
+            wrapped: WrapCache::default(),
+        });
+    }
+
     fn ensure_wrapped(&mut self) {
+        if self.header_wrapped.width != self.width {
+            self.header_wrapped = WrapCache {
+                width: self.width,
+                ..WrapCache::default()
+            };
+        }
+        for (index, row) in self
+            .session_header
+            .iter()
+            .enumerate()
+            .skip(self.header_wrapped.source_rows)
+        {
+            wrap_line(
+                row,
+                index,
+                self.width,
+                self.session_header_level,
+                &mut self.header_wrapped.rows,
+            );
+        }
+        self.header_wrapped.source_rows = self.session_header.len();
+
         if self.wrapped.width != self.width {
             self.wrapped = WrapCache {
                 width: self.width,
@@ -715,7 +871,7 @@ impl Viewport {
                     row.level,
                     &mut self.wrapped.rows,
                 );
-            } else {
+            } else if index >= self.overlay.body_rows + self.overlay.status_rows {
                 wrap_line(
                     &row.line,
                     index,
@@ -732,6 +888,21 @@ impl Viewport {
                 width: self.width,
                 ..WrapCache::default()
             };
+        }
+        if self.overlay.wrapped.document_rows != self.overlay.body_rows {
+            let boundary = self
+                .overlay
+                .wrapped
+                .document_rows
+                .min(self.overlay.body_rows);
+            let retained = self
+                .overlay
+                .wrapped
+                .rows
+                .partition_point(|row| row.source.line < boundary);
+            self.overlay.wrapped.rows.truncate(retained);
+            self.overlay.wrapped.source_rows = boundary.min(self.overlay.rows.len());
+            self.overlay.wrapped.document_rows = self.overlay.body_rows;
         }
         for (index, row) in self
             .overlay
@@ -779,13 +950,35 @@ impl Viewport {
             }
         }
         self.overlay.wrapped.source_rows = self.overlay.rows.len();
+
+        if let Some(panel) = self.panel.as_mut() {
+            if panel.wrapped.width != self.width {
+                panel.wrapped = WrapCache {
+                    width: self.width,
+                    ..WrapCache::default()
+                };
+            }
+            for (index, row) in panel
+                .rows
+                .iter()
+                .enumerate()
+                .skip(panel.wrapped.source_rows)
+            {
+                wrap_line(row, index, self.width, panel.level, &mut panel.wrapped.rows);
+            }
+            panel.wrapped.source_rows = panel.rows.len();
+        }
     }
 
     fn review_top(&self) -> usize {
+        let latest = self.document_len().saturating_sub(self.document_room());
+        if self.review.is_none() || (self.document_flow && latest == 0) {
+            return latest;
+        }
         let Some(anchor) = self.review else {
-            return self.document_len().saturating_sub(self.document_room());
+            return latest;
         };
-        if self.review_overlay {
+        let top = if self.review_overlay {
             self.wrapped.rows.len()
                 + self
                     .overlay
@@ -798,6 +991,11 @@ impl Viewport {
                 .rows
                 .partition_point(|row| row.source <= anchor)
                 .saturating_sub(1)
+        };
+        if self.document_flow {
+            top.min(latest)
+        } else {
+            top
         }
     }
 
@@ -848,16 +1046,21 @@ impl Viewport {
     }
 
     fn overlay_caret(&self) -> Option<(u16, usize)> {
-        let (column, source_line) = self.overlay.caret?;
-        let source_line = source_line.min(self.overlay.rows.len().checked_sub(1)?);
+        Self::locate_caret(&self.overlay, self.width)
+    }
+
+    fn locate_caret(overlay: &Overlay, width: u16) -> Option<(u16, usize)> {
+        let (column, source_line) = overlay.caret?;
+        let source_line = source_line.min(overlay.rows.len().checked_sub(1)?);
         let mut target = None;
-        for (index, row) in self.overlay.wrapped.rows.iter().enumerate() {
+        for (index, row) in overlay.wrapped.rows.iter().enumerate() {
             if row.source.line == source_line {
                 if target.is_none() || row.source_column <= usize::from(column) {
                     target = Some((
                         usize::from(column)
                             .saturating_sub(row.source_column)
-                            .min(usize::from(self.width - 1)) as u16,
+                            .min(usize::from(width.saturating_sub(1)))
+                            as u16,
                         index,
                     ));
                 } else {
@@ -869,7 +1072,7 @@ impl Viewport {
     }
 
     fn overlay_window(&self) -> (usize, usize) {
-        let height = usize::from(self.height);
+        let height = usize::from(self.height).saturating_sub(self.header_height());
         let overlay = &self.overlay.wrapped.rows;
         let caret = self.overlay_caret();
         let mut overlay_start = overlay.len().saturating_sub(height);
@@ -879,17 +1082,24 @@ impl Viewport {
             overlay_start = row;
         }
         if self.document_flow {
-            overlay_start = overlay_start.max(self.body_physical_rows());
+            let body = self.body_physical_rows();
+            overlay_start = overlay_start.max(body);
         }
         let overlay_end = overlay_start.saturating_add(height).min(overlay.len());
         (overlay_start, overlay_end)
     }
 
     fn overlay_origin(&self) -> Option<u16> {
-        if !self.active()
-            || (!self.document_flow && self.review.is_some())
-            || self.overlay.wrapped.rows.is_empty()
-        {
+        if !self.active() {
+            return None;
+        }
+        if self.panel.is_some() {
+            return Some(0);
+        }
+        if !self.document_flow && self.review.is_some() {
+            return None;
+        }
+        if self.overlay.wrapped.rows.is_empty() {
             return None;
         }
         let (start, end) = self.overlay_window();
@@ -912,8 +1122,12 @@ impl Viewport {
             }
     }
 
+    fn header_height(&self) -> usize {
+        self.header_wrapped.rows.len().min(usize::from(self.height))
+    }
+
     fn document_room(&self) -> usize {
-        let height = usize::from(self.height);
+        let height = usize::from(self.height).saturating_sub(self.header_height());
         if self.document_flow {
             let (start, end) = self.overlay_window();
             height.saturating_sub(end - start)
@@ -922,37 +1136,80 @@ impl Viewport {
         }
     }
 
+    fn page_step(&self) -> usize {
+        self.document_room()
+    }
+
     fn document_visible_rows(&self) -> (Vec<Option<&PhysicalRow>>, Option<(u16, usize)>) {
         let height = usize::from(self.height);
-        let (dock_start, dock_end) = self.overlay_window();
-        let room = height.saturating_sub(dock_end - dock_start);
+        let header_height = self.header_height();
+        let content_height = height.saturating_sub(header_height);
         let body = self.body_physical_rows();
-        let start = self.review_top();
-        let mut rows: Vec<_> = self
+        let status_end = (body + self.overlay.status_rows).min(self.overlay.wrapped.rows.len());
+        let (_, dock_end) = self.overlay_window();
+        let dock_start = status_end.min(dock_end);
+        let dock_rows = dock_end - dock_start;
+        let status_rows = status_end - body;
+        let body_capacity = content_height.saturating_sub(status_rows + dock_rows);
+        let document = self.document_len();
+        let latest = document.saturating_sub(body_capacity);
+        let start = if self.document_flow && self.review.is_none() {
+            latest
+        } else {
+            self.review_top()
+        };
+        let has_readable_history = self.review.is_some() && document > body_capacity;
+        let mut rows: Vec<_> = self.header_wrapped.rows[..header_height]
+            .iter()
+            .map(Some)
+            .collect();
+        let body_rows = self
             .wrapped
             .rows
             .iter()
             .chain(self.overlay.wrapped.rows[..body].iter())
             .skip(start)
-            .take(room)
+            .take(body_capacity)
             .map(Some)
-            .collect();
-        // Short conversations begin at the top; unused space sits before the
-        // bottom dock instead of pushing the whole conversation downward.
-        rows.resize(room, None);
+            .collect::<Vec<_>>();
+        rows.extend(body_rows);
+        rows.resize(height.saturating_sub(status_rows + dock_rows), None);
+        let dock_origin = rows.len();
+        rows.extend(self.overlay.wrapped.rows[body..status_end].iter().map(Some));
         rows.extend(
             self.overlay.wrapped.rows[dock_start..dock_end]
                 .iter()
                 .map(Some),
         );
         let caret = self.overlay_caret().and_then(|(column, row)| {
-            (self.review.is_none() && (dock_start..dock_end).contains(&row))
-                .then_some((column, room + row.saturating_sub(dock_start)))
+            (!has_readable_history && (dock_start..dock_end).contains(&row)).then_some((
+                column,
+                dock_origin + status_rows + row.saturating_sub(dock_start),
+            ))
         });
         (rows, caret)
     }
 
     fn visible_rows(&self) -> (Vec<Option<&PhysicalRow>>, Option<(u16, usize)>) {
+        if let Some(panel) = self.panel.as_ref() {
+            let height = usize::from(self.height);
+            let caret = Self::locate_caret(panel, self.width);
+            let start = Self::panel_window(panel, height).0;
+            let mut rows: Vec<_> = panel
+                .wrapped
+                .rows
+                .iter()
+                .skip(start)
+                .take(height)
+                .map(Some)
+                .collect();
+            let visible_caret = caret.and_then(|(column, row)| {
+                (row >= start && row < start.saturating_add(height))
+                    .then_some((column, row - start))
+            });
+            rows.resize(height, None);
+            return (rows, visible_caret);
+        }
         if self.document_flow {
             return self.document_visible_rows();
         }
@@ -989,6 +1246,17 @@ impl Viewport {
                 .then_some((column, leading_blanks + history_count + row - overlay_start))
         });
         (rows, caret)
+    }
+
+    fn panel_window(panel: &Overlay, height: usize) -> (usize, usize) {
+        let rows = &panel.wrapped.rows;
+        let mut start = rows.len().saturating_sub(height);
+        if let Some((_, caret_row)) = Self::locate_caret(panel, panel.wrapped.width)
+            && caret_row < start
+        {
+            start = caret_row;
+        }
+        (start, start.saturating_add(height).min(rows.len()))
     }
 
     fn repaint(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -1061,26 +1329,6 @@ impl Viewport {
             })
             .collect();
         if changed.is_empty() && previous.is_some_and(|painted| painted.caret == caret) {
-            // Nothing to repaint, but the caret is re-asserted EVERY frame:
-            // other painters (LiveBand, modals, the inline renderer) and
-            // terminal focus changes can move or hide it behind this
-            // painter's back, and the previous early return assumed the
-            // terminal still showed exactly what this cache last wrote —
-            // the root of the duplicate/stale-caret reports. The sequence
-            // is a handful of bytes, so the tick cost is negligible.
-            let mut frame = Vec::new();
-            frame.write_all(b"\x1b[?2026h")?;
-            match caret {
-                Some((column, row)) => {
-                    write!(frame, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)?;
-                }
-                None => frame.write_all(b"\x1b[?25l")?,
-            }
-            frame.write_all(b"\x1b[?2026l")?;
-            if let Err(error) = out.write_all(&frame).and_then(|()| out.flush()) {
-                self.painted = None;
-                return Err(error);
-            }
             return Ok(());
         }
         // Phase 3: the frame will be written, so the previous cache can be
@@ -1201,33 +1449,63 @@ fn write_linked_line(row: &PhysicalRow, out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Give the conversation a reading column while keeping its source rows intact.
-/// The dock and dialogs continue to use the terminal's complete width. Soft
-/// continuations retain the message gutter, and prose breaks between words.
-fn wrap_document_line(
+#[cfg(test)]
+#[path = "../../tests/tui-layout/viewport.rs"]
+mod layout_tests;
+
+/// Give the left-aligned conversation a reading column while keeping its source
+/// rows intact. The dock and dialogs continue to use the terminal's full width.
+/// Soft continuations retain the message gutter, and prose breaks between words.
+pub(super) fn wrap_document_line(
     line: &Line<'static>,
     source_line: usize,
     width: u16,
     level: i8,
     rows: &mut Vec<PhysicalRow>,
 ) {
-    if width < 72 {
+    if width < 8 {
         wrap_line(line, source_line, width, level, rows);
         return;
     }
-    let inset = 2;
-    let reading_width = usize::from(width).saturating_sub(inset * 2).min(104);
+    let inset = 0;
+    let reading_width = super::ui::design::conversation_width(usize::from(width));
     let prefix = line.spans.first().filter(|span| {
         let text = span.content.as_ref();
-        text.len() <= 12
-            && (matches!(text.trim(), "❯" | "●" | "·" | "┆")
+        Span::raw(text).width() <= 12
+            && (text.trim_start().starts_with("Tool:")
+                || matches!(
+                    text.trim(),
+                    "❯" | "●"
+                        | "·"
+                        | "┆"
+                        | "▎"
+                        | "✦"
+                        | "∴"
+                        | "◇"
+                        | "│"
+                        | "✓"
+                        | "✗"
+                        | "◌"
+                        | "!"
+                )
                 || (!text.is_empty() && text.chars().all(|c| c == ' ')))
     });
-    let prefix_width = prefix.map_or(0, Span::width);
-    let prefix_glyphs = prefix.map_or(0, |span| span.styled_graphemes(line.style).count());
+    let user_card_background = prefix
+        .filter(|span| span.content.trim() == super::ui::design::USER_MARKER.trim())
+        .and_then(|span| span.style.bg);
+    // Canonical code rows carry a separate, non-copying rail after the role
+    // gutter. Retain both on soft continuations, not only in Ctrl+O's renderer.
+    let code_rail = prefix
+        .and_then(|_| line.spans.get(1))
+        .filter(|span| span.content == "│ " && line.style.bg.is_some());
+    let role_width = prefix.map_or(0, Span::width);
+    let prefix_width = role_width + code_rail.map_or(0, Span::width);
+    let prefix_glyphs = prefix.map_or(0, |span| span.styled_graphemes(line.style).count())
+        + code_rail.map_or(0, |span| span.styled_graphemes(line.style).count());
     let room = reading_width.saturating_sub(prefix_width).max(1);
-    let repeat_rail = prefix.is_some_and(|span| span.content.contains('┆'));
-    let literal = line.style.bg.is_some() || line.spans.iter().any(|span| span.style.bg.is_some());
+    let repeat_rail = prefix.is_some_and(|span| span.content.contains(['┆', '▎', '│']));
+    let literal = user_card_background.is_none()
+        && (line.style.bg.is_some() || line.spans.iter().any(|span| span.style.bg.is_some()));
     let mut source_column = 0;
     let glyphs: Vec<_> = line
         .spans
@@ -1269,8 +1547,11 @@ fn wrap_document_line(
             spans.push(if at == 0 || repeat_rail {
                 prefix.clone()
             } else {
-                Span::raw(" ".repeat(prefix_width))
+                Span::raw(" ".repeat(role_width))
             });
+        }
+        if let Some(rail) = code_rail {
+            spans.push(rail.clone());
         }
         for (glyph, _, _, glyph_width) in &glyphs[at..end] {
             let text = if *glyph_width > room {
@@ -1290,6 +1571,18 @@ fn wrap_document_line(
             (glyphs[at].1, glyphs[at].2)
         };
         let mut wrapped = Line::from(spans);
+        if let Some(background) = user_card_background {
+            for span in &mut wrapped.spans {
+                span.style = span.style.bg(background);
+            }
+            let padding = usize::from(width).saturating_sub(wrapped.width());
+            if padding > 0 {
+                wrapped.spans.push(Span::styled(
+                    " ".repeat(padding),
+                    Style::default().bg(background),
+                ));
+            }
+        }
         wrapped.style = line.style;
         // Code backgrounds belong to the displayed code cells. Setting a
         // native row background before erase-to-EOL paints a full-screen slab
@@ -1470,11 +1763,6 @@ struct Export {
 }
 
 impl Export {
-    
-
-
-     
-
     fn with_leave(rows: &[PermanentRow], leave: bool) -> Self {
         let mut bytes = if leave { LEAVE.to_vec() } else { Vec::new() };
         for row in rows {
@@ -1504,2029 +1792,3 @@ impl Export {
         out.flush()
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

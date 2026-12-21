@@ -1,4 +1,4 @@
-﻿//! Extended theme system with colors, fonts, and spacing.
+//! Extended theme system with colors, fonts, and spacing.
 //!
 //! This module extends the existing `tty::theme` color system with:
 //! - Additional built-in themes (Solarized, Nord, eye-care)
@@ -19,12 +19,8 @@ pub mod switcher;
 #[cfg(test)]
 mod tests;
 
-
-          
-
 pub use config::ThemeConfig;
 
-                                            
 pub use switcher::ThemeSwitcher;
 
 use parking_lot::RwLock;

@@ -44,7 +44,7 @@
 //! Legacy's split uses `Math.round` (halves toward +Infinity), i.e.
 //! `floor(x + 0.5)` — Rust's `f64::round` sends halves away from zero. The
 //! estimates measure `String.prototype.length`, which counts UTF-16 code units,
-//! not code points. `JSON.stringify` key order differs from serde_json (no
+//! not code points. `JSON.stringify` key order differs from `serde_json` (no
 //! `preserve_order` here), which permutes characters without adding or removing
 //! any; every path in this module only measures *length*, so the estimate is
 //! unaffected. Both facts are pinned by the tests.
@@ -74,10 +74,6 @@ pub const RESERVED_CATEGORY_NAME: &str = "Autocompact buffer";
 
 /// `MANUAL_COMPACT_BUFFER_NAME` (`:66`).
 pub const MANUAL_COMPACT_BUFFER_NAME: &str = "Compact buffer";
-
-
-
-                                                  
 
 /// `MANUAL_COMPACT_BUFFER_TOKENS` (`autoCompact.ts:65`), used verbatim as the
 /// buffer category when autocompact is off (`:1141`).
@@ -331,8 +327,7 @@ pub fn skill_breakdown_inputs(
                 skill
                     .metadata
                     .source
-                    .map(|source| source.display_name().to_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|source| source.display_name().to_owned()),
                 skill.metadata.description.clone(),
                 skill.metadata.when_to_use.clone().unwrap_or_default(),
             )
@@ -392,43 +387,11 @@ pub enum BreakdownBlock {
 }
 
 impl BreakdownBlock {
-    /// `jsonStringify(block)` (`:788`, `:820`) — the whole block, not just its
-    /// text; `msg.attachment` for an attachment (`:843`).
-    pub fn serialized(&self) -> String {
-        match self {
-            Self::ToolUse { id, name, input } => {
-                let mut m = serde_json::Map::new();
-                m.insert("type".into(), Value::String("tool_use".into()));
-                m.insert("id".into(), Value::String(id.clone()));
-                m.insert("name".into(), Value::String(name.clone()));
-                m.insert("input".into(), input.clone());
-                json_string(&Value::Object(m))
-            }
-            Self::ToolResult {
-                tool_use_id,
-                content,
-            } => {
-                let mut m = serde_json::Map::new();
-                m.insert("type".into(), Value::String("tool_result".into()));
-                if let Some(id) = tool_use_id {
-                    m.insert("tool_use_id".into(), Value::String(id.clone()));
-                }
-                if let Some(c) = content {
-                    m.insert("content".into(), c.clone());
-                }
-                json_string(&Value::Object(m))
-            }
-            Self::Other(value) => json_string(value),
-        }
-    }
-
     fn tokens(&self) -> i64 {
-        // `serialized()` above is the public, byte-shaped helper used by tests
-        // and callers that need the JSON. The hot path only needs its length,
-        // so serialize borrowed fields straight into a UTF-16 counter: this
-        // avoids cloning every tool input/result and avoids materializing a
-        // second copy of a potentially multi-megabyte result just to divide
-        // its length by four.
+        // The hot path only needs the serialized wire length, so serialize
+        // borrowed fields straight into a UTF-16 counter: this avoids cloning
+        // every tool input/result and avoids materializing a second copy of a
+        // potentially multi-megabyte result just to divide its length by four.
         let units = match self {
             Self::ToolUse { id, name, input } => json_utf16_units(&ToolUseWire {
                 kind: "tool_use",
@@ -738,7 +701,7 @@ pub struct BreakdownInputs<'a> {
     /// `isToolSearchEnabled(..., 'analyzeMcp')` (`:672`).
     pub tool_search_defers_mcp: bool,
     /// `isDeferredTool(t)` per tool name (`:397`), answered by the caller
-    /// because that predicate reads a feature flag and the ToolSearch name.
+    /// because that predicate reads a feature flag and the `ToolSearch` name.
     pub deferred_builtin_tool_names: Vec<String>,
     /// Names seen in `tool_use` blocks (`:444`, `:681`) — the caller extracts
     /// them from the raw (pre-microcompact) message list.
@@ -783,41 +746,6 @@ pub struct BreakdownInputs<'a> {
     /// exactly legacy's behaviour when both count paths return null.
     pub api_count: Option<&'a dyn Fn(&ApiCountRequest) -> Option<i64>>,
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// The `apiUsage` shape (`:226`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2099,1667 +2027,506 @@ fn build_grid(
 }
 
 // ===========================================================================
+// Markdown rendering (`context-noninteractive.ts`)
+// ===========================================================================
+
+/// `formatTokens(count)` (`src/utils/format.ts:133-135`).
+///
+/// `{notation:'compact', maximumFractionDigits:1}` under `en-US` renders
+/// `196`→`196`, `1000`→`1.0K`, `33000`→`33.0K`, `166804`→`166.8K`,
+/// `200000`→`200.0K`, `1000000`→`1.0M`. `formatNumber` lowercases and
+/// `formatTokens` then removes the first `.0`, giving `1k`, `33k`, `166.8k`,
+/// `200k`, `1m` — exactly the cells the legacy probe prints. The
+/// `minimumFractionDigits` flip at 1000 (`formatNumber`'s
+/// `shouldUseConsistentDecimals`) is invisible after the `.0` strip, so one
+/// one-decimal pass is enough.
+///
+/// `Intl` rounds halves away from zero; `f64::format` rounds to the nearest
+/// representable and can tie-to-even. Integer token counts almost never land on
+/// an exact half of a compact unit; none of the measured cells do.
+pub fn format_token_count(count: i64) -> String {
+    let absolute = count.unsigned_abs();
+    let (divisor, suffix) = if absolute >= 1_000_000_000_000 {
+        (1_000_000_000_000_f64, "t")
+    } else if absolute >= 1_000_000_000 {
+        (1_000_000_000_f64, "b")
+    } else if absolute >= 1_000_000 {
+        (1_000_000_f64, "m")
+    } else if absolute >= 1_000 {
+        (1_000_f64, "k")
+    } else {
+        return count.to_string();
+    };
+    format!("{:.1}{suffix}", count as f64 / divisor).replace(".0", "")
+}
+
+/// The `> 0`-gated markdown table of [`ContextData`].
+///
+/// Mirrors legacy's non-interactive renderer, `formatContextAsMarkdownTable`
+/// (`src/commands/context/context-noninteractive.ts:106-325`): header, then
+/// every category with `tokens > 0` except Free space and the Autocompact
+/// buffer (both appended after the loop, `:168-186`), each as
+/// `tokens / rawMaxTokens * 100` at one decimal (`:164`). The detail blocks
+/// follow in legacy's order — MCP Tools (`:192`), [ANT-ONLY] System Tools
+/// (`:203`), [ANT-ONLY] System Prompt Sections (`:218`), Custom Agents
+/// (`:233`), Memory Files (`:270`), Skills (`:281`) and the [ANT-ONLY] Message
+/// Breakdown (`:292`).
+///
+/// The ant-only blocks are gated twice: `data.system_tools` /
+/// `data.system_prompt_sections` are `Some` only when the producer's
+/// `user_type_ant` was true (`analyzeContext.ts:1353-1358`), and the breakdown
+/// reads the echoed flag. An external build therefore cannot print one.
+///
+/// Every token cell goes through [`format_token_count`], legacy's `formatTokens`
+/// (`src/utils/format.ts:133-135` → `formatNumber`): `Intl.NumberFormat('en-US',
+/// {notation:'compact', maximumFractionDigits:1, minimumFractionDigits: ...})`
+/// lowercased, with the first `.0` removed. That is what turns the measured
+/// `**Tokens:** 196 / 200k` and `| Free space | 166.8k |` into bytes, so the
+/// plain-integer cells this function used to print were a visible divergence
+/// (`SL-CTX-TABLES`).
+pub fn context_breakdown_render(data: &ContextData) -> String {
+    let mut out = String::from("## Context Usage\n\n");
+    out += &format!("**Model:** {}  \n", data.model);
+    out += &format!(
+        "**Tokens:** {} / {} ({}%)\n\n",
+        format_token_count(data.total_tokens),
+        format_token_count(data.raw_max_tokens),
+        data.percentage
+    );
+    let visible: Vec<&ContextCategory> = data
+        .categories
+        .iter()
+        .filter(|cat| {
+            cat.tokens > 0
+                && cat.name != FREE_SPACE_CATEGORY_NAME
+                && cat.name != RESERVED_CATEGORY_NAME
+        })
+        .collect();
+    if !visible.is_empty() {
+        out += "### Estimated usage by category\n\n";
+        out += "| Category | Tokens | Percentage |\n|----------|--------|------------|\n";
+        for cat in &visible {
+            // legacy: `((cat.tokens / rawMaxTokens) * 100).toFixed(1)`
+            // (`context-noninteractive.ts:164`) — unclamped, no NaN guard.
+            let percent = cat.tokens as f64 / data.raw_max_tokens as f64 * 100.0;
+            out += &format!(
+                "| {} | {} | {:.1}% |\n",
+                cat.name,
+                format_token_count(cat.tokens),
+                percent
+            );
+        }
+        for name in [FREE_SPACE_CATEGORY_NAME, RESERVED_CATEGORY_NAME] {
+            if let Some(cat) = data
+                .categories
+                .iter()
+                .find(|cat| cat.name == name && cat.tokens > 0)
+            {
+                let percent = cat.tokens as f64 / data.raw_max_tokens as f64 * 100.0;
+                out += &format!(
+                    "| {} | {} | {:.1}% |\n",
+                    cat.name,
+                    format_token_count(cat.tokens),
+                    percent
+                );
+            }
+        }
+        out += "\n";
+    }
+    if !data.mcp_tools.is_empty() {
+        out += "### MCP Tools\n\n| Tool | Server | Tokens |\n|------|--------|--------|\n";
+        for tool in &data.mcp_tools {
+            out += &format!(
+                "| {} | {} | {} |\n",
+                tool.name,
+                tool.server_name,
+                format_token_count(tool.tokens)
+            );
+        }
+        out += "\n";
+    }
+    if let Some(tools) = &data.system_tools {
+        if !tools.is_empty() {
+            out += "### [ANT-ONLY] System Tools\n\n| Tool | Tokens |\n|------|--------|\n";
+            for tool in tools {
+                out += &format!("| {} | {} |\n", tool.name, format_token_count(tool.tokens));
+            }
+            out += "\n";
+        }
+    }
+    if let Some(sections) = &data.system_prompt_sections {
+        if !sections.is_empty() {
+            out += "### [ANT-ONLY] System Prompt Sections\n\n| Section | Tokens |\n|---------|--------|\n";
+            for section in sections {
+                out += &format!(
+                    "| {} | {} |\n",
+                    section.name,
+                    format_token_count(section.tokens)
+                );
+            }
+            out += "\n";
+        }
+    }
+    if !data.agents.is_empty() {
+        out += "### Custom Agents\n\n| Agent Type | Source | Tokens |\n|------------|--------|--------|\n";
+        for agent in &data.agents {
+            out += &format!(
+                "| {} | {} | {} |\n",
+                agent.agent_type,
+                agent_source_display(&agent.source),
+                format_token_count(agent.tokens)
+            );
+        }
+        out += "\n";
+    }
+    if !data.memory_files.is_empty() {
+        out += "### Memory Files\n\n| Type | Path | Tokens |\n|------|------|--------|\n";
+        for file in &data.memory_files {
+            out += &format!(
+                "| {} | {} | {} |\n",
+                file.file_type,
+                file.path,
+                format_token_count(file.tokens)
+            );
+        }
+        out += "\n";
+    }
+    if let Some(skills) = &data.skills {
+        if skills.tokens > 0 && !skills.skill_frontmatter.is_empty() {
+            out += "### Skills\n\n| Skill | Source | Tokens |\n|-------|--------|--------|\n";
+            for skill in &skills.skill_frontmatter {
+                out += &format!(
+                    "| {} | {} | {} |\n",
+                    skill.name,
+                    skill.source,
+                    format_token_count(skill.tokens)
+                );
+            }
+            out += "\n";
+        }
+    }
+    if data.user_type_ant {
+        out += "### [ANT-ONLY] Message Breakdown\n\n| Category | Tokens |\n|----------|--------|\n";
+        out += &format!(
+            "| Tool calls | {} |\n| Tool results | {} |\n| Attachments | {} |\n\
+             | Assistant messages (non-tool) | {} |\n| User messages (non-tool-result) | {} |\n\n",
+            format_token_count(data.message_breakdown.tool_call_tokens),
+            format_token_count(data.message_breakdown.tool_result_tokens),
+            format_token_count(data.message_breakdown.attachment_tokens),
+            format_token_count(data.message_breakdown.assistant_message_tokens),
+            format_token_count(data.message_breakdown.user_message_tokens),
+        );
+        if !data.message_breakdown.tool_calls_by_type.is_empty() {
+            out += "#### Top Tools\n\n| Tool | Call Tokens | Result Tokens |\n|------|-------------|---------------|\n";
+            for tool in &data.message_breakdown.tool_calls_by_type {
+                out += &format!(
+                    "| {} | {} | {} |\n",
+                    tool.name,
+                    format_token_count(tool.call_tokens),
+                    format_token_count(tool.result_tokens)
+                );
+            }
+            out += "\n";
+        }
+        if !data.message_breakdown.attachments_by_type.is_empty() {
+            out += "#### Top Attachments\n\n| Attachment | Tokens |\n|------------|--------|\n";
+            for attachment in &data.message_breakdown.attachments_by_type {
+                out += &format!(
+                    "| {} | {} |\n",
+                    attachment.name,
+                    format_token_count(attachment.tokens)
+                );
+            }
+            out += "\n";
+        }
+    }
+    out
+}
+
+/// Legacy's Custom Agents source column (`context-noninteractive.ts:249-271`).
+///
+/// Unknown values pass through verbatim, matching that switch's `default` arm.
+/// Note this table spells `policySettings` as `Policy`, while the Skills table
+/// reuses `getSourceDisplayName`, which calls it `Managed`; the two legacy
+/// tables genuinely differ.
+pub fn agent_source_display(source: &str) -> &str {
+    match source {
+        "projectSettings" => "Project",
+        "userSettings" => "User",
+        "localSettings" => "Local",
+        "flagSettings" => "Flag",
+        "policySettings" => "Policy",
+        "plugin" => "Plugin",
+        "built-in" => "Built-in",
+        other => other,
+    }
+}
+
+// ===========================================================================
 // Tests
 // ===========================================================================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_context_data() -> ContextData {
+        ContextData {
+            categories: Vec::new(),
+            total_tokens: 196,
+            max_tokens: 200_000,
+            raw_max_tokens: 200_000,
+            percentage: 0,
+            grid_rows: Vec::new(),
+            model: "claude-sonnet-4-5".to_owned(),
+            memory_files: Vec::new(),
+            mcp_tools: Vec::new(),
+            deferred_builtin_tools: None,
+            system_tools: None,
+            system_prompt_sections: None,
+            agents: Vec::new(),
+            slash_commands: None,
+            skills: None,
+            auto_compact_threshold: None,
+            is_auto_compact_enabled: false,
+            message_breakdown: MessageBreakdown::default(),
+            api_usage: None,
+            user_type_ant: false,
+        }
+    }
+
+    #[test]
+    fn format_token_count_handles_units_and_boundaries() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(196), "196");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(-42), "-42");
+        assert_eq!(format_token_count(1_000), "1k");
+        assert_eq!(format_token_count(-1_500), "-1.5k");
+        assert_eq!(format_token_count(33_000), "33k");
+        assert_eq!(format_token_count(166_804), "166.8k");
+        assert_eq!(format_token_count(200_000), "200k");
+        assert_eq!(format_token_count(1_000_000), "1m");
+        assert_eq!(format_token_count(1_540_000), "1.5m");
+        assert_eq!(format_token_count(1_000_000_000), "1b");
+        assert_eq!(format_token_count(2_340_000_000), "2.3b");
+        assert_eq!(format_token_count(1_000_000_000_000), "1t");
+        assert_eq!(format_token_count(1_500_000_000_000), "1.5t");
+    }
+
+    #[test]
+    fn agent_source_display_maps_known_sources_and_passes_unknown_verbatim() {
+        assert_eq!(agent_source_display("projectSettings"), "Project");
+        assert_eq!(agent_source_display("userSettings"), "User");
+        assert_eq!(agent_source_display("localSettings"), "Local");
+        assert_eq!(agent_source_display("flagSettings"), "Flag");
+        assert_eq!(agent_source_display("policySettings"), "Policy");
+        assert_eq!(agent_source_display("plugin"), "Plugin");
+        assert_eq!(agent_source_display("built-in"), "Built-in");
+        assert_eq!(agent_source_display("customSource"), "customSource");
+        assert_eq!(agent_source_display(""), "");
+    }
+
+    #[test]
+    fn context_breakdown_render_minimal_omits_empty_sections() {
+        let mut data = minimal_context_data();
+        // Zero-token categories and standalone Free space / Reserved rows must
+        // not trigger the category table when no regular >0 category exists.
+        data.categories = vec![
+            ContextCategory {
+                name: "System prompt".to_owned(),
+                tokens: 0,
+                color: "prompt".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: FREE_SPACE_CATEGORY_NAME.to_owned(),
+                tokens: 166_804,
+                color: "promptBorder".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: RESERVED_CATEGORY_NAME.to_owned(),
+                tokens: 33_000,
+                color: "warning".to_owned(),
+                is_deferred: false,
+            },
+        ];
+        data.skills = Some(SkillInfo {
+            total_skills: 1,
+            included_skills: 1,
+            tokens: 0,
+            skill_frontmatter: vec![SkillFrontmatterRow {
+                name: "zero-skill".to_owned(),
+                source: "User".to_owned(),
+                tokens: 0,
+            }],
+        });
+        data.system_tools = Some(Vec::new());
+        data.system_prompt_sections = Some(Vec::new());
+
+        let rendered = context_breakdown_render(&data);
+        assert_eq!(
+            rendered,
+            "## Context Usage\n\n**Model:** claude-sonnet-4-5  \n**Tokens:** 196 / 200k (0%)\n\n"
+        );
+    }
+
+    #[test]
+    fn context_breakdown_render_orders_categories_and_non_ant_sections() {
+        let mut data = minimal_context_data();
+        data.total_tokens = 12_500;
+        data.percentage = 6;
+        // Put Free space and Autocompact buffer before regular categories to
+        // confirm they are appended after visible regular rows.
+        data.categories = vec![
+            ContextCategory {
+                name: RESERVED_CATEGORY_NAME.to_owned(),
+                tokens: 33_000,
+                color: "warning".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: FREE_SPACE_CATEGORY_NAME.to_owned(),
+                tokens: 154_500,
+                color: "promptBorder".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: "System prompt".to_owned(),
+                tokens: 2_500,
+                color: "prompt".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: "Empty bucket".to_owned(),
+                tokens: 0,
+                color: "muted".to_owned(),
+                is_deferred: false,
+            },
+            ContextCategory {
+                name: "Messages".to_owned(),
+                tokens: 10_000,
+                color: "messages".to_owned(),
+                is_deferred: false,
+            },
+        ];
+        data.mcp_tools = vec![McpToolDetail {
+            name: "mcp__srv__query".to_owned(),
+            server_name: "srv".to_owned(),
+            tokens: 1_200,
+            is_loaded: true,
+        }];
+        data.agents = vec![
+            AgentDetail {
+                agent_type: "reviewer".to_owned(),
+                source: "policySettings".to_owned(),
+                tokens: 450,
+            },
+            AgentDetail {
+                agent_type: "custom".to_owned(),
+                source: "vendor".to_owned(),
+                tokens: 1_000,
+            },
+        ];
+        data.memory_files = vec![MemoryFileDetail {
+            path: "CLAUDE.md".to_owned(),
+            file_type: "Project".to_owned(),
+            tokens: 800,
+        }];
+        data.skills = Some(SkillInfo {
+            total_skills: 1,
+            included_skills: 1,
+            tokens: 320,
+            skill_frontmatter: vec![SkillFrontmatterRow {
+                name: "lint".to_owned(),
+                source: "Managed".to_owned(),
+                tokens: 320,
+            }],
+        });
+
+        let rendered = context_breakdown_render(&data);
+        assert!(rendered.contains("**Tokens:** 12.5k / 200k (6%)\n\n"));
+        let expected_categories = concat!(
+            "### Estimated usage by category\n\n",
+            "| Category | Tokens | Percentage |\n",
+            "|----------|--------|------------|\n",
+            "| System prompt | 2.5k | 1.2% |\n",
+            "| Messages | 10k | 5.0% |\n",
+            "| Free space | 154.5k | 77.2% |\n",
+            "| Autocompact buffer | 33k | 16.5% |\n\n",
+        );
+        assert!(rendered.contains(expected_categories), "{rendered}");
+        assert!(!rendered.contains("Empty bucket"));
+        assert!(rendered.contains(
+            "### MCP Tools\n\n| Tool | Server | Tokens |\n|------|--------|--------|\n| mcp__srv__query | srv | 1.2k |\n\n"
+        ));
+        assert!(rendered.contains(
+            "### Custom Agents\n\n| Agent Type | Source | Tokens |\n|------------|--------|--------|\n| reviewer | Policy | 450 |\n| custom | vendor | 1k |\n\n"
+        ));
+        assert!(rendered.contains(
+            "### Memory Files\n\n| Type | Path | Tokens |\n|------|------|--------|\n| Project | CLAUDE.md | 800 |\n\n"
+        ));
+        assert!(rendered.contains(
+            "### Skills\n\n| Skill | Source | Tokens |\n|-------|--------|--------|\n| lint | Managed | 320 |\n\n"
+        ));
+        assert!(!rendered.contains("[ANT-ONLY]"));
+    }
+
+    #[test]
+    fn context_breakdown_render_includes_ant_only_sections_when_enabled() {
+        let mut data = minimal_context_data();
+        data.user_type_ant = true;
+        data.system_tools = Some(vec![NamedTokens {
+            name: "Bash".to_owned(),
+            tokens: 2_000,
+        }]);
+        data.system_prompt_sections = Some(vec![NamedTokens {
+            name: "Intro".to_owned(),
+            tokens: 1_500,
+        }]);
+        data.message_breakdown = MessageBreakdown {
+            tool_call_tokens: 1_100,
+            tool_result_tokens: 4_500,
+            attachment_tokens: 300,
+            assistant_message_tokens: 2_000,
+            user_message_tokens: 900,
+            tool_calls_by_type: vec![ToolTypeTokens {
+                name: "Read".to_owned(),
+                call_tokens: 200,
+                result_tokens: 3_000,
+            }],
+            attachments_by_type: vec![NamedTokens {
+                name: "file".to_owned(),
+                tokens: 300,
+            }],
+            total_tokens_api: 8_800,
+        };
+
+        let rendered = context_breakdown_render(&data);
+        assert!(rendered.contains(
+            "### [ANT-ONLY] System Tools\n\n| Tool | Tokens |\n|------|--------|\n| Bash | 2k |\n\n"
+        ));
+        assert!(rendered.contains(
+            "### [ANT-ONLY] System Prompt Sections\n\n| Section | Tokens |\n|---------|--------|\n| Intro | 1.5k |\n\n"
+        ));
+        assert!(rendered.contains(concat!(
+            "### [ANT-ONLY] Message Breakdown\n\n",
+            "| Category | Tokens |\n",
+            "|----------|--------|\n",
+            "| Tool calls | 1.1k |\n",
+            "| Tool results | 4.5k |\n",
+            "| Attachments | 300 |\n",
+            "| Assistant messages (non-tool) | 2k |\n",
+            "| User messages (non-tool-result) | 900 |\n\n",
+            "#### Top Tools\n\n",
+            "| Tool | Call Tokens | Result Tokens |\n",
+            "|------|-------------|---------------|\n",
+            "| Read | 200 | 3k |\n\n",
+            "#### Top Attachments\n\n",
+            "| Attachment | Tokens |\n",
+            "|------------|--------|\n",
+            "| file | 300 |\n\n",
+        )));
+    }
+}

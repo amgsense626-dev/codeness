@@ -1,0 +1,31 @@
+[package]
+name = "codeness-token-count-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# Deliberately separate from the source-only package, whose test targets are
+# disabled. Compile the production leaf directly, not a copy or a mock of it.
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+# Match the root package: retain first-party line tables, not dependency
+# debuginfo (including the native TLS backend's C objects).
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = false

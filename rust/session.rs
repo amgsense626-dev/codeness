@@ -1,9 +1,9 @@
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,24 +20,6 @@ use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
 const SESSION_MIRROR_VERSION: u32 = 1;
-
-
-
-
-
-
-
- 
-
-
-
-
- 
-
-
-
-
- 
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
 /// and falls back to `~/.codeness` in this build.
@@ -659,6 +641,10 @@ pub struct SessionMetadata {
     /// turn count means a rewind happened and the mirror must be rewritten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_mirror_source_messages: Option<usize>,
+    /// SHA-256 of every mirror byte at the last successful write. Incremental
+    /// saves require this digest; older sessions rebuild the mirror once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_mirror_version: Option<u32>,
 }
@@ -842,9 +828,11 @@ pub fn compact_user_summary_message(
         "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{formatted}"
     );
     if let Some(path) = transcript_path {
-        base.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            base,
             "\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: {path}"
-        ));
+        );
     }
     if recent_messages_preserved {
         base.push_str("\n\nRecent messages are preserved verbatim.");
@@ -1074,6 +1062,51 @@ pub struct Session {
     /// Entries appended by the current process remain distinct provider turns.
     #[serde(skip)]
     pub(crate) resumed_history_len: usize,
+    /// Raw bytes observed when this value was last loaded or saved by a
+    /// `SessionStore`. Keeping the revision on the value prevents a later
+    /// `load` of the same id from making an older held value appear current.
+    #[serde(skip)]
+    store_revision: SessionStoreRevision,
+}
+
+/// Each cloned value keeps an independent revision slot while sharing the
+/// immutable observed bytes. Saving one clone advances only that value's slot.
+#[derive(Default)]
+struct SessionStoreRevision(std::sync::Mutex<Option<(String, Arc<[u8]>)>>);
+
+impl std::fmt::Debug for SessionStoreRevision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionStoreRevision")
+    }
+}
+
+impl Clone for SessionStoreRevision {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        ))
+    }
+}
+
+impl SessionStoreRevision {
+    fn get(&self, id: &str) -> Option<Arc<[u8]>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(stored_id, _)| stored_id == id)
+            .map(|(_, bytes)| Arc::clone(bytes))
+    }
+
+    fn set(&self, id: &str, bytes: Vec<u8>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((id.to_owned(), bytes.into()));
+    }
 }
 
 impl Default for Session {
@@ -1094,6 +1127,7 @@ impl Default for Session {
             transcript: Vec::new(),
             session_file: None,
             resumed_history_len: 0,
+            store_revision: SessionStoreRevision::default(),
         }
     }
 }
@@ -1160,6 +1194,7 @@ impl Session {
             transcript: Vec::new(),
             session_file: None,
             resumed_history_len: 0,
+            store_revision: SessionStoreRevision::default(),
         }
     }
 
@@ -1213,7 +1248,12 @@ impl Session {
         mut request: Vec<RichMessage>,
         prior_len: usize,
     ) -> Vec<RichMessage> {
-        if request.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+        if request.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+        }) {
             return request;
         }
         let prefix = self.resumed_history_len.min(prior_len).min(request.len());
@@ -1663,10 +1703,12 @@ impl Session {
 
         let mut rich_history = aligned[..boundaries[system_count]].to_vec();
         let mut summary_message = RichMessage::user(marker);
-        summary_message.content.extend(crate::instruction_context::compaction_attachments(
-            &aligned[boundaries[system_count]..boundaries[prefix_count]],
-            &aligned[boundaries[prefix_count]..],
-        ));
+        summary_message
+            .content
+            .extend(crate::instruction_context::compaction_attachments(
+                &aligned[boundaries[system_count]..boundaries[prefix_count]],
+                &aligned[boundaries[prefix_count]..],
+            ));
         rich_history.push(summary_message);
         rich_history.extend_from_slice(&aligned[boundaries[prefix_count]..]);
 
@@ -2163,10 +2205,12 @@ impl Session {
                 messages.extend_from_slice(&self.messages[pivot..]);
                 let mut rich_history = aligned[..boundaries[system_count]].to_vec();
                 let mut summary_message = RichMessage::user(summary_text.clone());
-                summary_message.content.extend(crate::instruction_context::compaction_attachments(
-                    &aligned[boundaries[system_count]..boundaries[pivot]],
-                    &aligned[boundaries[pivot]..],
-                ));
+                summary_message
+                    .content
+                    .extend(crate::instruction_context::compaction_attachments(
+                        &aligned[boundaries[system_count]..boundaries[pivot]],
+                        &aligned[boundaries[pivot]..],
+                    ));
                 rich_history.push(summary_message);
                 rich_history.extend_from_slice(&aligned[boundaries[pivot]..]);
                 (messages, rich_history)
@@ -2178,10 +2222,12 @@ impl Session {
                 let mut summary_message = RichMessage::user(summary_text.clone());
                 // The kept prefix is older than this summarized suffix. Its
                 // snapshots must not override newer instructions in the suffix.
-                summary_message.content.extend(crate::instruction_context::compaction_attachments(
-                    &aligned[boundaries[pivot]..],
-                    &[],
-                ));
+                summary_message
+                    .content
+                    .extend(crate::instruction_context::compaction_attachments(
+                        &aligned[boundaries[pivot]..],
+                        &[],
+                    ));
                 rich_history.push(summary_message);
                 (messages, rich_history)
             }
@@ -3034,7 +3080,12 @@ pub fn summary_entry_after(boundary_uuid: Option<&str>, text: &str) -> Transcrip
 /// are retained only when every visible turn can be mapped unambiguously.
 /// Call this before sending a rich request and before persisting a text-only turn.
 pub fn reconcile_rich_history(messages: &[Message], rich: &[RichMessage]) -> Vec<RichMessage> {
-    if rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+    if rich.iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+    }) {
         return rich.to_vec();
     }
     if history_alignment_allow_trailing_internal(messages, rich).is_some() {
@@ -3059,8 +3110,16 @@ pub fn replay_history_for_provider(
     saved_provider: Option<ApiFormat>,
     requested_provider: ApiFormat,
 ) -> Result<Vec<RichMessage>> {
-    let native = rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))));
-    if native && (requested_provider != ApiFormat::OpenaiResponses || saved_provider != Some(ApiFormat::OpenaiResponses)) {
+    let native = rich.iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+    });
+    if native
+        && (requested_provider != ApiFormat::OpenaiResponses
+            || saved_provider != Some(ApiFormat::OpenaiResponses))
+    {
         bail!("native Responses reasoning requires the original Responses provider provenance");
     }
     if native && history_alignment_allow_trailing_internal(messages, rich).is_none() {
@@ -3115,159 +3174,6 @@ pub fn replay_history_for_provider(
     }
     Ok(aligned)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// How a resumed conversation ended, after the legacy deserialization filters.
 ///
@@ -3392,7 +3298,11 @@ fn filter_unresolved_tool_uses(history: Vec<RichMessage>) -> Vec<RichMessage> {
             if message.role != "assistant" {
                 return true;
             }
-            if message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+            {
                 return true;
             }
             let ids: Vec<&String> = message
@@ -4141,8 +4051,14 @@ fn history_alignment_inner(
                 && pending_tool_ids.is_empty()
                 && entry.role == "assistant"
                 && !entry.content.is_empty()
-                && (entry.content.iter().all(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
-                    || crate::query_helpers::is_anthropic_recovery_pair(entry, rich.get(cursor + 1)))
+                && (entry
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+                    || crate::query_helpers::is_anthropic_recovery_pair(
+                        entry,
+                        rich.get(cursor + 1),
+                    ))
             {
                 cursor += 1;
                 continue;
@@ -4236,14 +4152,17 @@ fn history_alignment_inner(
         return Some(offsets);
     }
     if allow_trailing_internal
-        && rich
-            .get(cursor..)
-            .is_some_and(|rest| !rest.is_empty() && rest.iter().enumerate().all(|(index, entry)| {
-                is_internal_trailing_entry(entry)
-                    || (index > 0 && crate::query_helpers::is_anthropic_recovery_pair(
-                        &rest[index - 1], Some(entry),
-                    ))
-            }))
+        && rich.get(cursor..).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.iter().enumerate().all(|(index, entry)| {
+                    is_internal_trailing_entry(entry)
+                        || (index > 0
+                            && crate::query_helpers::is_anthropic_recovery_pair(
+                                &rest[index - 1],
+                                Some(entry),
+                            ))
+                })
+        })
     {
         return Some(offsets);
     }
@@ -4698,8 +4617,7 @@ struct IndexWriteGuard {
 /// One session's cached, list-relevant projection.
 ///
 /// The index is only ever a cache: each lookup validates the entry against the
-/// session file's size and mtime (and its content hash when those moved) and
-/// rebuilds the entry from a full read when they disagree.
+/// session file's content hash and rebuilds the entry when its bytes change.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SessionIndexEntry {
@@ -4751,24 +4669,24 @@ pub struct SessionStore {
     /// user-visible transcript on every save. `None` disables the mirror (unit
     /// tests, unless they opt in through [`SessionStore::new_with_legacy_home`]).
     legacy_home: Option<PathBuf>,
-    /// Fingerprints for sessions read/written by this store instance. A second
-    /// process changing the same file is detected before an update is committed.
-    known: RefCell<std::collections::HashMap<String, Vec<u8>>>,
     /// Read failures observed by the most recent discovery operation
     /// (`latest_matching`, `list`, `search`). Kept so callers can surface
     /// corruption without changing those methods' long-standing return types.
-    read_errors: RefCell<Vec<SessionReadError>>,
+    read_errors: std::sync::Mutex<Vec<SessionReadError>>,
+    #[cfg(test)]
+    before_latest_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+#[derive(Clone)]
 pub struct SessionLocator {
-    current: SessionStore,
+    current: std::sync::Arc<SessionStore>,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionLocator {
     pub fn new(config_dir: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
-            current: SessionStore::new(config_dir)?,
+            current: std::sync::Arc::new(SessionStore::new(config_dir)?),
         })
     }
 
@@ -5009,10 +4927,6 @@ impl SessionLocator {
 /// mirror is off unless `CODENESS_MIRROR_LEGACY_SESSION=1`: a unit test that
 /// saves a session must not write into the developer's real `~/.codeness`.
 fn default_legacy_mirror_home() -> Option<PathBuf> {
-    
-
-
-     
     legacy_config_home().ok()
 }
 
@@ -5037,8 +4951,9 @@ impl SessionStore {
         Ok(Self {
             root,
             legacy_home,
-            known: RefCell::new(std::collections::HashMap::new()),
-            read_errors: RefCell::new(Vec::new()),
+            read_errors: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            before_latest_read: std::sync::Mutex::new(None),
         })
     }
 
@@ -5054,21 +4969,18 @@ impl SessionStore {
     pub fn load(&self, id: &str) -> Result<Session> {
         let (mut session, contents) = self.read_session(id)?;
         Self::reconcile_loaded_history(&mut session);
-        self.known.borrow_mut().insert(id.to_owned(), contents);
+        session.store_revision.set(id, contents);
         Ok(session)
     }
 
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
-        
-                                                                    
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
         let contents = fs::read_to_string(&path)
             .with_context(|| format!("could not read Rust session {}", path.display()))?;
         // A UTF-8 BOM (PowerShell-edited session file) is stripped before
         // parsing, as config reads do; the raw bytes (BOM included) are
-        // still what the `known` fingerprint stores, so the stale-write
-        // check in `save` is unchanged.
+        // still what the per-value revision stores for the stale-write check.
         let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
         let session: Session = serde_json::from_str(stripped).with_context(|| {
             format!(
@@ -5108,9 +5020,7 @@ impl SessionStore {
         }
         // Mirror `load`: the returned session is usable for a later save.
         Self::reconcile_loaded_history(&mut existing);
-        self.known
-            .borrow_mut()
-            .insert(existing.id.clone(), contents);
+        existing.store_revision.set(&existing.id, contents);
         Ok(Some(existing))
     }
 
@@ -5165,6 +5075,7 @@ impl SessionStore {
                 .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
                 .then_with(|| right.id.cmp(&left.id))
         });
+        let mut latest: Option<Session> = None;
         for candidate in candidates {
             // `refresh_index` already validated every file, but a concurrent
             // writer can replace this one between the scan and the selection.
@@ -5182,12 +5093,40 @@ impl SessionStore {
                     continue;
                 }
             };
+            #[cfg(test)]
+            if let Some(before_read) = self
+                .before_latest_read
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                before_read();
+            }
             match self.read_session(&candidate.id) {
                 Ok((mut session, contents)) => {
+                    if cwd.is_some_and(|directory| {
+                        !session.metadata.cwd.as_deref().is_some_and(|stored| {
+                            same_working_directory(Path::new(stored), directory)
+                        })
+                    }) {
+                        continue;
+                    }
                     Self::reconcile_loaded_history(&mut session);
-                    self.known.borrow_mut().insert(session.id.clone(), contents);
-                    self.record_read_errors(errors.clone());
-                    return Ok(Some(session));
+                    session.store_revision.set(&session.id, contents);
+                    let is_newer = latest.as_ref().is_none_or(|previous| {
+                        session
+                            .updated_at
+                            .cmp(&previous.updated_at)
+                            .then_with(|| {
+                                normalized_session_cwd(&session)
+                                    .cmp(&normalized_session_cwd(previous))
+                            })
+                            .then_with(|| session.id.cmp(&previous.id))
+                            .is_gt()
+                    });
+                    if is_newer {
+                        latest = Some(session);
+                    }
                 }
                 Err(error) => errors.push(SessionReadError::new(
                     &candidate.id,
@@ -5197,6 +5136,9 @@ impl SessionStore {
             }
         }
         self.record_read_errors(errors.clone());
+        if latest.is_some() {
+            return Ok(latest);
+        }
         if cwd.is_none()
             && let Some(error) = errors.last()
         {
@@ -5229,8 +5171,8 @@ impl SessionStore {
                 return Err(error).with_context(|| format!("could not read {}", path.display()));
             }
         };
-        if let Some(previous) = self.known.borrow().get(&session.id) {
-            if existing.as_deref() != Some(previous.as_slice()) {
+        if let Some(previous) = session.store_revision.get(&session.id) {
+            if existing.as_deref() != Some(previous.as_ref()) {
                 bail!(
                     "session {} changed on disk since last load/save; reload before updating",
                     session.id
@@ -5254,12 +5196,13 @@ impl SessionStore {
         // the first save, so it does not yet carry the mirror bookkeeping that
         // the previous save persisted. The on-disk file is authoritative for
         // what the mirror currently contains.
-        if let Some((lines, last_uuid, source_messages)) =
+        if let Some((lines, last_uuid, source_messages, sha256)) =
             existing.as_deref().and_then(Self::persisted_mirror_state)
         {
             consistent.metadata.legacy_mirror_lines = lines;
             consistent.metadata.legacy_mirror_last_uuid = last_uuid;
             consistent.metadata.legacy_mirror_source_messages = source_messages;
+            consistent.metadata.legacy_mirror_sha256 = sha256;
         }
         // The mirror is written before the session JSON is committed so the
         // bookkeeping recorded in the JSON describes bytes that actually exist.
@@ -5275,6 +5218,7 @@ impl SessionStore {
                     consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
                     consistent.metadata.legacy_mirror_source_messages =
                         Some(outcome.source_messages);
+                    consistent.metadata.legacy_mirror_sha256 = Some(outcome.content_sha256.clone());
                 }
                 Err(error) => {
                     eprintln!(
@@ -5347,7 +5291,7 @@ impl SessionStore {
                 consistent.id
             );
         }
-        self.known.borrow_mut().insert(session.id.clone(), bytes);
+        session.store_revision.set(&session.id, bytes);
         Ok(())
     }
 
@@ -5410,7 +5354,7 @@ impl SessionStore {
                         continue;
                     }
                     Self::reconcile_loaded_history(&mut session);
-                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    session.store_revision.set(&session.id, contents);
                     sessions.push(session);
                 }
                 Err(error) => errors.push(SessionReadError::new(
@@ -5433,11 +5377,17 @@ impl SessionStore {
 
     /// Read failures from the most recent `latest`/`list`/`search` call.
     pub fn last_read_errors(&self) -> Vec<SessionReadError> {
-        self.read_errors.borrow().clone()
+        self.read_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn record_read_errors(&self, errors: Vec<SessionReadError>) {
-        *self.read_errors.borrow_mut() = errors;
+        *self
+            .read_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = errors;
     }
 
     pub(crate) fn index_path(&self) -> PathBuf {
@@ -5477,9 +5427,9 @@ impl SessionStore {
 
     /// Load the index, then validate every session file it claims to describe.
     ///
-    /// An entry whose size+mtime differs from the file is rebuilt from that
-    /// *one* session's bytes; its content hash decides whether the projection
-    /// can be kept with a new stamp or must be re-derived. A corrupt or
+    /// Every file's content hash decides whether the projection can be kept
+    /// with a new stamp or must be re-derived. Size and mtime alone cannot
+    /// detect an editor that preserves both. A corrupt or
     /// version-mismatched index starts empty and is rebuilt in the same pass.
     /// Deleted files are pruned. The repaired map is written back when
     /// anything changed.
@@ -5509,7 +5459,7 @@ impl SessionStore {
         let mut seen = HashSet::new();
         for (id, path) in self.session_files()? {
             seen.insert(id.clone());
-            let (size, mtime_ms, mtime_ns) = match file_stamp(&path) {
+            let (size, modified_millis, modified_nanos) = match file_stamp(&path) {
                 Ok(stamp) => stamp,
                 Err(error) => {
                     map.remove(&id);
@@ -5522,22 +5472,22 @@ impl SessionStore {
                     continue;
                 }
             };
-            match map.remove(&id) {
-                Some(entry) if entry.stamp_matches(size, mtime_ms, mtime_ns) => {
-                    // Warm hit: no body read at all.
+            let previous = map.remove(&id);
+            match self.rebuild_index_entry(
+                &id,
+                size,
+                modified_millis,
+                modified_nanos,
+                previous.clone(),
+            ) {
+                Ok(entry) => {
+                    changed |= previous.as_ref() != Some(&entry);
                     map.insert(id, entry);
                 }
-                previous => match self.rebuild_index_entry(&id, size, mtime_ms, mtime_ns, previous)
-                {
-                    Ok(entry) => {
-                        map.insert(id, entry);
-                        changed = true;
-                    }
-                    Err(error) => {
-                        changed = true;
-                        errors.push(SessionReadError::new(&id, &path, &error));
-                    }
-                },
+                Err(error) => {
+                    changed = true;
+                    errors.push(SessionReadError::new(&id, &path, &error));
+                }
             }
         }
         let before = map.len();
@@ -5555,7 +5505,7 @@ impl SessionStore {
         Ok((map, errors))
     }
 
-    /// Rebuild one entry from a single full read.
+    /// Refresh one entry, hashing unchanged bodies without deserializing them.
     ///
     /// A prior entry with the same content hash only needs its stamp refreshed;
     /// that path is what keeps an atomic rewrite that preserved the bytes from
@@ -5564,50 +5514,58 @@ impl SessionStore {
         &self,
         id: &str,
         file_size: u64,
-        file_mtime_ms: u64,
-        file_mtime_ns: u64,
+        modified_millis: u64,
+        modified_nanos: u64,
         previous: Option<SessionIndexEntry>,
     ) -> Result<SessionIndexEntry> {
-        let (mut session, contents) = self.read_session(id)?;
-        Self::reconcile_loaded_history(&mut session);
+        let path = self.resolve_path(id)?;
+        self.ensure_regular_session_file(&path)?;
+        let contents = fs::read(&path)
+            .with_context(|| format!("could not read Rust session {}", path.display()))?;
         let hash = content_fingerprint(&contents);
         if let Some(mut entry) = previous {
             if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
                 entry.file_size = file_size;
-                entry.file_mtime_ms = file_mtime_ms;
-                entry.file_mtime_ns = file_mtime_ns;
+                entry.file_mtime_ms = modified_millis;
+                entry.file_mtime_ns = modified_nanos;
                 return Ok(entry);
             }
         }
+        let (mut session, contents) = self.read_session(id)?;
+        Self::reconcile_loaded_history(&mut session);
         Ok(SessionIndexEntry::from_session(
             id,
             &session,
             file_size,
-            file_mtime_ms,
-            file_mtime_ns,
-            hash,
+            modified_millis,
+            modified_nanos,
+            content_fingerprint(&contents),
         ))
     }
 
     /// Re-validate one already-selected candidate immediately before use.
     ///
-    /// `refresh_index` normally makes this a cheap stat, but a concurrent
-    /// process can commit the file between the scan and the selection. On that
-    /// mismatch only this session is read and its index entry repaired; a
+    /// A concurrent process can replace the file between the scan and the
+    /// selection, including a rewrite with an unchanged stamp. Only this
+    /// session is checked and its index entry repaired; a
     /// repair failure is returned so the caller can skip it and record the
     /// error rather than returning a stale projection.
     fn refresh_candidate(&self, entry: &SessionIndexEntry) -> Result<SessionIndexEntry> {
         // Resolve through the id validator: a hand-edited index must not get a
         // stat of a path outside the session root.
         let path = self.resolve_path(&entry.id)?;
-        let (size, mtime_ms, mtime_ns) = file_stamp(&path)
+        let (size, modified_millis, modified_nanos) = file_stamp(&path)
             .with_context(|| format!("could not stat Rust session {}", path.display()))?;
-        if entry.stamp_matches(size, mtime_ms, mtime_ns) {
-            return Ok(entry.clone());
-        }
-        let repaired =
-            self.rebuild_index_entry(&entry.id, size, mtime_ms, mtime_ns, Some(entry.clone()))?;
-        if let Err(error) = self.store_index_entry(&repaired) {
+        let repaired = self.rebuild_index_entry(
+            &entry.id,
+            size,
+            modified_millis,
+            modified_nanos,
+            Some(entry.clone()),
+        )?;
+        if repaired != *entry
+            && let Err(error) = self.store_index_entry(&repaired)
+        {
             eprintln!(
                 "codeness: could not repair the session index entry for {}: {error:#}",
                 entry.id
@@ -5722,13 +5680,13 @@ impl SessionStore {
     /// written. A size mismatch means the commit did not fully land; the index
     /// is left untouched and the next `list` rebuilds from disk.
     fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
-        let (size, mtime_ms, mtime_ns) = self.committed_session_stamp(path, bytes)?;
+        let (size, modified_millis, modified_nanos) = self.committed_session_stamp(path, bytes)?;
         let entry = SessionIndexEntry::from_session(
             &session.id,
             session,
             size,
-            mtime_ms,
-            mtime_ns,
+            modified_millis,
+            modified_nanos,
             content_fingerprint(bytes),
         );
         self.store_index_entry(&entry)
@@ -5736,7 +5694,7 @@ impl SessionStore {
 
     fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64, u64)> {
         self.ensure_regular_session_file(path)?;
-        let (size, mtime_ms, mtime_ns) =
+        let (size, modified_millis, modified_nanos) =
             file_stamp(path).with_context(|| format!("could not stat {}", path.display()))?;
         if size != bytes.len() as u64 {
             bail!(
@@ -5746,7 +5704,7 @@ impl SessionStore {
                 bytes.len()
             );
         }
-        Ok((size, mtime_ms, mtime_ns))
+        Ok((size, modified_millis, modified_nanos))
     }
 
     fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
@@ -5772,7 +5730,7 @@ impl SessionStore {
     /// have reloaded since the previous save, so the file is authoritative.
     fn persisted_mirror_state(
         bytes: &[u8],
-    ) -> Option<(Option<usize>, Option<String>, Option<usize>)> {
+    ) -> Option<(Option<usize>, Option<String>, Option<usize>, Option<String>)> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
         let metadata = value.get("metadata")?;
         // A previous writer flattened tool results and unsigned reasoning.
@@ -5782,7 +5740,7 @@ impl SessionStore {
             .and_then(Value::as_u64)
             != Some(u64::from(SESSION_MIRROR_VERSION))
         {
-            return Some((None, None, None));
+            return Some((None, None, None, None));
         }
         Some((
             metadata
@@ -5797,6 +5755,10 @@ impl SessionStore {
                 .get("legacy_mirror_source_messages")
                 .and_then(Value::as_u64)
                 .map(|value| value as usize),
+            metadata
+                .get("legacy_mirror_sha256")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
         ))
     }
 
@@ -6262,281 +6224,12 @@ pub(crate) fn owned_lock_contention(error: &std::io::Error) -> bool {
 }
 
 pub(crate) fn write_owned_lock_payload(
-    path: &Path,
+    _path: &Path,
     file: &mut fs::File,
     contents: &str,
 ) -> std::io::Result<()> {
-    
-                                                                                            
-    #[cfg(not(test))]
-    let _ = path;
     file.write_all(contents.as_bytes())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     // A legacy `proper-lockfile` lock is a *directory* named `<target>.lock`
@@ -6567,8 +6260,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     if fs::read_to_string(locked).ok() != contents {
         return Ok(LockContention::Held);
     }
-    
-                                                                                         
+
     match fs::remove_file(locked) {
         Ok(()) => Ok(LockContention::Reclaimed),
         Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
@@ -6608,7 +6300,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.
-struct SessionFileLock {
+pub(crate) struct SessionFileLock {
     #[cfg(windows)]
     _file: fs::File,
     #[cfg(not(windows))]
@@ -6622,9 +6314,9 @@ impl SessionFileLock {
         Self::acquire_lock_file(path.with_extension("json.lock"), path)
     }
 
-    /// Acquire `lock`, using `target` only for the error text. The index uses
-    /// this form: its lock is a sibling file of the index, not a session JSON.
-    fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
+    /// Acquire `lock`, using `target` only for the error text. The index and
+    /// legacy mirror use this form for locks sibling to their target files.
+    pub(crate) fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
         Self::acquire_lock_file_within(lock, target, SESSION_LOCK_BUDGET)
     }
 
@@ -6735,721 +6427,6 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -7504,30 +6481,20 @@ impl From<SessionIndexEntry> for SessionSummary {
 }
 
 impl SessionIndexEntry {
-    /// Whether this cached projection still describes the session file. A
-    /// mismatching entry (or one from another index schema) is rebuilt from a
-    /// single full read of that file.
-    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64, file_mtime_ns: u64) -> bool {
-        self.version == SESSION_INDEX_VERSION
-            && self.file_size == file_size
-            && self.file_mtime_ms == file_mtime_ms
-            && self.file_mtime_ns == file_mtime_ns
-    }
-
     fn from_session(
         id: &str,
         session: &Session,
         file_size: u64,
-        file_mtime_ms: u64,
-        file_mtime_ns: u64,
+        file_modified_millis: u64,
+        file_modified_nanos: u64,
         content_hash: u64,
     ) -> Self {
         Self {
             version: SESSION_INDEX_VERSION,
             id: id.to_owned(),
             file_size,
-            file_mtime_ms,
-            file_mtime_ns,
+            file_mtime_ms: file_modified_millis,
+            file_mtime_ns: file_modified_nanos,
             content_hash,
             name: session.name.clone(),
             created_at: session.created_at,
@@ -7809,6891 +6776,436 @@ fn new_session_id() -> String {
     crate::api::new_uuid()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod session_store_revision_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_size_and_mtime_still_refresh_session_projection() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let mut session = store.create(Some("original-A".to_owned()));
+        session.updated_at = 1000;
+        store.save(&session).expect("save initial session");
+        assert_eq!(store.list().expect("warm projection")[0].updated_at, 1000);
+
+        let path = store.path_for(&session.id);
+        let original_stamp = file_stamp(&path).expect("initial file stamp");
+        let original_modified = fs::metadata(&path)
+            .expect("initial metadata")
+            .modified()
+            .expect("initial modification time");
+        let original = fs::read_to_string(&path).expect("initial session bytes");
+        let replacement = original
+            .replace("original-A", "modified-B")
+            .replace("\"updated_at\": 1000", "\"updated_at\": 9000");
+        assert_ne!(replacement, original);
+        assert_eq!(replacement.len(), original.len());
+        fs::write(&path, replacement).expect("external same-size rewrite");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open rewritten session")
+            .set_times(fs::FileTimes::new().set_modified(original_modified))
+            .expect("restore the exact modification time");
+        assert_eq!(file_stamp(&path).expect("rewritten stamp"), original_stamp);
+
+        let listed = store.list().expect("refresh rewritten projection");
+        assert_eq!(listed[0].name.as_deref(), Some("modified-B"));
+        assert_eq!(listed[0].updated_at, 9000);
+        assert_eq!(
+            store.search("modified-B").expect("search new name").len(),
+            1
+        );
+        assert!(
+            store
+                .search("original-A")
+                .expect("search old name")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rereading_a_new_revision_does_not_authorize_an_older_held_session() {
+        for discovery in ["load", "search", "latest"] {
+            let root = tempfile::tempdir().expect("isolated session store");
+            let store = SessionStore::new_with_legacy_home(root.path(), None).expect("first store");
+            let other =
+                SessionStore::new_with_legacy_home(root.path(), None).expect("second store");
+            let session = store.create(Some("initial".to_owned()));
+            store.save(&session).expect("save initial revision");
+            let mut stale = store.load(&session.id).expect("hold initial revision");
+            let mut remote = other
+                .load(&session.id)
+                .expect("second store loads revision");
+            remote.name = Some("remote".to_owned());
+            other.save(&remote).expect("second store commits revision");
+            let committed = fs::read(store.path_for(&session.id)).expect("new committed bytes");
+
+            match discovery {
+                "load" => assert_eq!(store.load(&session.id).expect("reload").name, remote.name),
+                "search" => assert_eq!(store.search("remote").expect("search").len(), 1),
+                "latest" => assert_eq!(
+                    store.latest().expect("latest").expect("session").name,
+                    remote.name
+                ),
+                _ => unreachable!(),
+            }
+            stale.name = Some("stale overwrite".to_owned());
+            let error = store
+                .save(&stale)
+                .expect_err("held revision must remain stale");
+            assert!(
+                error.to_string().contains("changed on disk"),
+                "{discovery}: {error:#}"
+            );
+            assert_eq!(
+                fs::read(store.path_for(&session.id)).expect("retained revision"),
+                committed
+            );
+
+            let mut current = store
+                .load(&session.id)
+                .expect("explicitly reload before editing");
+            current.name = Some("current".to_owned());
+            store.save(&current).expect("save reloaded revision");
+            current.name = Some("second save".to_owned());
+            store
+                .save(&current)
+                .expect("same value can save repeatedly");
+        }
+    }
+
+    #[test]
+    fn cloned_session_revisions_advance_independently_and_new_ids_start_empty() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let mut session = store.create(Some("initial".to_owned()));
+        store.save(&session).expect("save initial revision");
+        let mut stale = session.clone();
+        let original_revision = session.store_revision.get(&session.id).expect("revision");
+        let cloned_revision = stale.store_revision.get(&stale.id).expect("clone revision");
+        assert!(Arc::ptr_eq(&original_revision, &cloned_revision));
+        session.name = Some("new revision".to_owned());
+        store.save(&session).expect("save original value");
+        assert!(Arc::ptr_eq(
+            &original_revision,
+            &stale
+                .store_revision
+                .get(&stale.id)
+                .expect("unchanged clone revision")
+        ));
+        assert!(!Arc::ptr_eq(
+            &original_revision,
+            &session
+                .store_revision
+                .get(&session.id)
+                .expect("advanced revision")
+        ));
+        stale.name = Some("old clone".to_owned());
+        assert!(
+            store.save(&stale).is_err(),
+            "saving one value must not advance its clone"
+        );
+
+        stale.id = "forked-session-revision".to_owned();
+        store
+            .save(&stale)
+            .expect("a forked id has no prior destination revision");
+        stale.name = Some("fork updated".to_owned());
+        store.save(&stale).expect("save forked revision again");
+        assert_eq!(store.load(&stale.id).expect("load fork").name, stale.name);
+    }
+
+    #[test]
+    fn latest_rechecks_loaded_directory_and_orders_loaded_timestamps() {
+        for changed_field in ["cwd", "updated_at"] {
+            let root = tempfile::tempdir().expect("isolated session store");
+            let cwd = root.path().join("alpha");
+            let other_cwd = root.path().join("beta");
+            fs::create_dir_all(&cwd).expect("create original project");
+            fs::create_dir_all(&other_cwd).expect("create other project");
+            let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+            let writer = SessionStore::new_with_legacy_home(root.path(), None).expect("writer");
+            let mut candidate = store.create(Some("initial newest".to_owned()));
+            candidate.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+            candidate.updated_at = 100;
+            store.save(&candidate).expect("save candidate");
+            let mut fallback = store.create(Some("correct fallback".to_owned()));
+            fallback.metadata.cwd = candidate.metadata.cwd.clone();
+            fallback.updated_at = 80;
+            store.save(&fallback).expect("save fallback");
+            let mut changed = writer
+                .load(&candidate.id)
+                .expect("load candidate for update");
+            if changed_field == "cwd" {
+                changed.metadata.cwd = Some(other_cwd.to_string_lossy().into_owned());
+            } else {
+                changed.updated_at = 70;
+            }
+            *store
+                .before_latest_read
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(move || {
+                writer
+                    .save(&changed)
+                    .expect("commit between selection and read");
+            }));
+
+            let actual = store
+                .latest_for_cwd(&cwd)
+                .expect("find latest for original directory")
+                .expect("fallback remains available");
+            assert_eq!(actual.id, fallback.id, "{changed_field}");
+            assert_eq!(
+                actual.metadata.cwd, fallback.metadata.cwd,
+                "{changed_field}"
+            );
+            assert_eq!(actual.updated_at, fallback.updated_at, "{changed_field}");
+        }
+    }
+
+    #[test]
+    fn failed_save_preserves_the_observed_revision_for_retry() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+        let mut session = store.create(Some("initial".to_owned()));
+        store.save(&session).expect("save initial revision");
+        let previous = session.store_revision.get(&session.id).expect("revision");
+        let path = store.path_for(&session.id);
+        let held = path.with_extension("held");
+        fs::rename(&path, &held).expect("hold original session file");
+        fs::create_dir(&path).expect("block destination with a directory");
+        session.name = Some("retry succeeds".to_owned());
+        assert!(store.save(&session).is_err());
+        assert!(Arc::ptr_eq(
+            &previous,
+            &session
+                .store_revision
+                .get(&session.id)
+                .expect("retained revision")
+        ));
+        fs::remove_dir(&path).expect("remove destination obstruction");
+        fs::rename(&held, &path).expect("restore original destination");
+        store.save(&session).expect("retry with unchanged baseline");
+        assert_eq!(
+            store.load(&session.id).expect("load updated session").name,
+            session.name
+        );
+    }
+}
+
+#[cfg(test)]
+mod responses_reasoning_persistence_tests {
+    use super::*;
+    use crate::api::{
+        ResponsesReasoningItem, ResponsesReasoningSource, responses_reasoning::public_jsonl_line,
+    };
+    use reqwest::Url;
+
+    fn fixture_source() -> ResponsesReasoningSource {
+        ResponsesReasoningSource::new(
+            &Url::parse("https://responses.example.invalid/v1").expect("fixture URL"),
+            "gpt-synthetic-responses",
+        )
+        .expect("synthetic Responses source")
+    }
+
+    fn fixture_item() -> ResponsesReasoningItem {
+        let mut item = ResponsesReasoningItem::received(&json!({
+            "type": "reasoning",
+            "id": "rs_session_fixture",
+            "status": "completed",
+            "encrypted_content": "opaque-session-encrypted-fixture",
+            "summary": [{"type": "summary_text", "text": "session summary"}],
+        }))
+        .expect("synthetic Responses reasoning item");
+        let source = fixture_source();
+        item.bind_received(&source)
+            .expect("bind synthetic Responses source");
+        item
+    }
+
+    #[test]
+    fn native_responses_reasoning_save_load_preserves_encrypted_item_and_source() {
+        let root = tempfile::tempdir().expect("isolated native session root");
+        let legacy_home = root.path().join("legacy");
+        let store = SessionStore::new_with_legacy_home(
+            root.path().join("native"),
+            Some(legacy_home.clone()),
+        )
+        .expect("native session store");
+        let source = fixture_source();
+        let item = fixture_item();
+        let mut session = Session::new(Some("synthetic Responses session".to_owned()));
+        session.id = "responses-save-load".to_owned();
+        session.created_at = 1;
+        session.updated_at = 1;
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::user("synthetic prompt"),
+            Message::assistant("synthetic answer".to_owned()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(item.clone()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        store
+            .save(&session)
+            .expect("save synthetic Responses session");
+        let loaded = store
+            .load("responses-save-load")
+            .expect("load synthetic Responses session");
+        let loaded_item = match &loaded.rich_history[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected native Responses reasoning, got {other:?}"),
+        };
+
+        assert_eq!(loaded_item, &item);
+        assert_eq!(
+            loaded_item
+                .replay_value()
+                .expect("loaded item should retain opaque replay state")["encrypted_content"],
+            "opaque-session-encrypted-fixture"
+        );
+        loaded_item
+            .check_source(&source)
+            .expect("loaded item should retain its verified source");
+
+        let replayed = loaded
+            .replay_history_for_provider(ApiFormat::OpenaiResponses)
+            .expect("matching OpenAI Responses replay");
+        let replayed_item = match &replayed[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected replayable native Responses reasoning, got {other:?}"),
+        };
+        assert_eq!(
+            replayed_item
+                .replay_value()
+                .expect("matching replay should retain opaque state")["id"],
+            "rs_session_fixture"
+        );
+
+        let mirror_path =
+            session_jsonl::legacy_transcript_path(&legacy_home, root.path(), &session.id);
+        let mirror_contents =
+            fs::read_to_string(&mirror_path).expect("saved session should write legacy mirror");
+        assert!(mirror_contents.contains("opaque-session-encrypted-fixture"));
+        for line in mirror_contents.lines() {
+            let public_line =
+                public_jsonl_line(line.as_bytes()).expect("public projection for mirror line");
+            let public_text = String::from_utf8(public_line).expect("projected line UTF-8");
+            assert!(!public_text.contains("opaque-session-encrypted-fixture"));
+            assert!(!public_text.contains("codeness_responses_reasoning"));
+            assert!(!public_text.contains("endpoint_sha256"));
+        }
+    }
+
+    #[test]
+    fn native_responses_reasoning_replay_rejects_incompatible_provider_provenance_or_divergence() {
+        let source = fixture_source();
+        let mut session = Session::new(None);
+        session.id = "responses-provider-guard".to_owned();
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::user("synthetic prompt"),
+            Message::assistant("synthetic answer".to_owned()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(fixture_item()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        source
+            .check_item_for_test(&session.rich_history[1])
+            .expect("fixture source should match fixture item");
+        assert!(
+            session
+                .replay_history_for_provider(ApiFormat::Openai)
+                .is_err()
+        );
+        assert!(
+            session
+                .replay_history_for_provider(ApiFormat::Anthropic)
+                .is_err()
+        );
+
+        let mut missing_provenance = session.clone();
+        missing_provenance.metadata.rich_provider = None;
+        assert!(
+            missing_provenance
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+
+        let mut diverged = session.clone();
+        diverged
+            .messages
+            .push(Message::user("unaligned text-only turn"));
+        assert!(
+            diverged
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_responses_reasoning_resume_wire_history_preserves_opaque_blocks() {
+        let item = fixture_item();
+        let mut session = Session::new(None);
+        session.id = "responses-resume-wire".to_owned();
+        session.resumed_history_len = 2;
+        let request = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(item.clone()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        let wire = session.resume_wire_history(request.clone(), 2);
+        assert_eq!(wire.len(), request.len());
+        assert_eq!(wire[1].role, "assistant");
+        match &wire[1].content[0] {
+            ContentBlock::ResponsesReasoning(wire_item) => assert_eq!(wire_item, &item),
+            other => panic!("expected preserved native Responses reasoning, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&wire).expect("serialize wire history"),
+            serde_json::to_value(&request).expect("serialize request history")
+        );
+    }
+
+    trait ResponsesSourceTestExt {
+        fn check_item_for_test(&self, message: &RichMessage) -> Result<()>;
+    }
+
+    impl ResponsesSourceTestExt for ResponsesReasoningSource {
+        fn check_item_for_test(&self, message: &RichMessage) -> Result<()> {
+            match &message.content[0] {
+                ContentBlock::ResponsesReasoning(item) => item.check_source(self),
+                _ => bail!("fixture message did not contain native Responses reasoning"),
+            }
+        }
+    }
+}

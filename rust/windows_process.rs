@@ -1,6 +1,9 @@
-﻿//! Non-invasive Windows process queries. FILETIME identities remain compatible
+//! Non-invasive Windows process queries. FILETIME identities remain compatible
 //! with earlier Get-Process StartTime.ToFileTimeUtc registry values.
 //! Signatures verified against Microsoft Learn and windows-sys 0.61.2.
+#[path = "subprocess_env.rs"]
+pub(crate) mod subprocess_env;
+
 use std::{ffi::c_void, io};
 
 const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -9,8 +12,14 @@ const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+const ERROR_NO_MORE_FILES: i32 = 18;
+const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+const INVALID_HANDLE_VALUE: isize = -1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -46,6 +55,105 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn ResumeThread(thread: *mut c_void) -> u32;
     fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+    fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+    fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> *mut c_void;
+    fn GetProcessIdOfThread(thread: *mut c_void) -> u32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ThreadEntry32 {
+    _size: u32,
+    _usage_count: u32,
+    thread_id: u32,
+    owner_process_id: u32,
+    _base_priority: i32,
+    _delta_priority: i32,
+    _flags: u32,
+}
+
+struct OwnedHandle(*mut c_void);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns one successful Win32 handle and closes it
+        // exactly once, including every early-return path.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn open_suspended_main_thread(process_id: u32) -> io::Result<OwnedHandle> {
+    // `CREATE_SUSPENDED` prevents the process entry point from running. The
+    // initial thread is therefore the process's only thread until it resumes.
+    // Toolhelp provides that thread ID on stable Rust versions that do not yet
+    // expose `std::process::ChildExt::main_thread_handle`.
+    // SAFETY: scalar arguments; a successful snapshot is one owned handle.
+    let raw_snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw_snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = OwnedHandle(raw_snapshot as *mut c_void);
+    let mut entry = ThreadEntry32 {
+        _size: std::mem::size_of::<ThreadEntry32>() as u32,
+        ..ThreadEntry32::default()
+    };
+    // SAFETY: `snapshot` remains open and `entry` points to a correctly sized
+    // writable THREADENTRY32 for both enumeration calls.
+    if unsafe { Thread32First(snapshot.0, &mut entry) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut thread_id = None;
+    loop {
+        if entry.owner_process_id == process_id && thread_id.replace(entry.thread_id).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "suspended child unexpectedly has multiple threads",
+            ));
+        }
+        // SAFETY: same live snapshot and writable entry as Thread32First.
+        if unsafe { Thread32Next(snapshot.0, &mut entry) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                break;
+            }
+            return Err(error);
+        }
+    }
+    let thread_id = thread_id.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not find the suspended child process's initial thread",
+        )
+    })?;
+    // SAFETY: the thread ID came from a live system snapshot. The requested
+    // right is limited to resuming the suspended initial thread.
+    let raw_thread = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            thread_id,
+        )
+    };
+    if raw_thread.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let thread = OwnedHandle(raw_thread);
+    // Protect against PID reuse or a stale snapshot before resuming anything.
+    // SAFETY: `thread` is live and was opened with THREAD_QUERY_LIMITED_INFORMATION.
+    let actual_process_id = unsafe { GetProcessIdOfThread(thread.0) };
+    if actual_process_id == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if actual_process_id != process_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("thread handle belongs to process {actual_process_id}, expected {process_id}"),
+        ));
+    }
+    Ok(thread)
 }
 
 struct ProcessHandle(*mut c_void);
@@ -161,21 +269,23 @@ impl JobHandle {
         &self,
         command: &mut std::process::Command,
     ) -> io::Result<std::process::Child> {
-        use std::os::windows::{
-            io::AsRawHandle,
-            process::{ChildExt, CommandExt},
-        };
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut child = command
             .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .spawn()?;
         let resumed = self.assign(child.as_raw_handle()).and_then(|()| {
-            // SAFETY: Child owns the handle to the suspended main thread.
-            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+            let thread = open_suspended_main_thread(child.id())?;
+            // SAFETY: `thread` is an owned handle to the child's suspended
+            // initial thread. The process was created with exactly one suspend
+            // count, so any other result means it did not become runnable.
+            match unsafe { ResumeThread(thread.0) } {
+                u32::MAX => Err(io::Error::last_os_error()),
+                1 => Ok(()),
+                count => Err(io::Error::other(format!(
+                    "unexpected initial thread suspend count: {count}"
+                ))),
             }
         });
         if let Err(error) = resumed {
@@ -366,125 +476,6 @@ pub fn get_process_memory() -> Option<u64> {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+#[path = "../tests/windows_process_regressions.rs"]
+mod tests;

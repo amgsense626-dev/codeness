@@ -44,9 +44,9 @@
 //! ## The seam
 //!
 //! Every OS call lives behind [`ClipboardReader`]. Production passes
-//! [`Win32Clipboard`]; tests pass a fake and never open the real clipboard.
-//! The one test that does read the operator's clipboard is `#[ignore]`d and
-//! named `real_clipboard_*`.
+//! [`Win32Clipboard`]; pure tests pass a fake and never open the real clipboard.
+//! Native clipboard runtime coverage is separate and requires a Windows desktop
+//! with an operator-provided clipboard.
 //!
 //! ## Reachable callers
 //!
@@ -67,7 +67,7 @@
 
 use std::borrow::Cow;
 use std::ffi::c_void;
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::thread::sleep;
@@ -75,7 +75,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use image::codecs::bmp::BmpDecoder;
-use image::{DynamicImage, ImageFormat};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, Luma, Rgb, Rgba};
 
 use crate::image_resizer::{self, ImageCodec, ImageDimensions, NativeImageCodec, ResizeFailure};
 
@@ -495,18 +495,108 @@ fn convert_bmp_to_png(buffer: &[u8]) -> Result<Vec<u8>, String> {
 /// is exactly what `BmpDecoder::new_without_file_header` expects; the decoder
 /// ignores the 4th byte of a 32bpp `BI_RGB` pixel.
 pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
+    checked_clipboard_payload_size(dib.len(), MAX_DIB_ALLOCATION_BYTES)
+        .ok_or_else(|| "DIB payload exceeds allocation limit".to_owned())?;
     let decoder =
         BmpDecoder::new_without_file_header(Cursor::new(dib)).map_err(|error| error.to_string())?;
-    let image = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
+    let color_type = decoder.color_type();
+    let decoded_size = checked_dib_decoded_size(decoder.total_bytes())
+        .ok_or_else(|| "decoded DIB exceeds allocation limit".to_owned())?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(decoded_size)
+        .map_err(|error| error.to_string())?;
+    pixels.resize(decoded_size, 0);
+    decoder
+        .read_image(&mut pixels)
+        .map_err(|error| error.to_string())?;
+    let image = match color_type {
+        ColorType::L8 => DynamicImage::ImageLuma8(
+            ImageBuffer::<Luma<u8>, Vec<u8>>::from_raw(width, height, pixels)
+                .ok_or_else(|| "invalid decoded DIB dimensions".to_owned())?,
+        ),
+        ColorType::Rgb8 => DynamicImage::ImageRgb8(
+            ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(width, height, pixels)
+                .ok_or_else(|| "invalid decoded DIB dimensions".to_owned())?,
+        ),
+        ColorType::Rgba8 => DynamicImage::ImageRgba8(
+            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)
+                .ok_or_else(|| "invalid decoded DIB dimensions".to_owned())?,
+        ),
+        _ => return Err("unsupported decoded DIB color type".to_owned()),
+    };
     encode_png(&image)
 }
 
+struct FallibleVecWriter {
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+impl FallibleVecWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            position: 0,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Write for FallibleVecWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let end = self.position.checked_add(buffer.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
+        })?;
+        if end > self.bytes.len() {
+            self.bytes
+                .try_reserve(end - self.bytes.len())
+                .map_err(io::Error::other)?;
+            self.bytes.resize(end, 0);
+        }
+        self.bytes[self.position..end].copy_from_slice(buffer);
+        self.position = end;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for FallibleVecWriter {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => usize::try_from(position).map_err(io::Error::other)?,
+            SeekFrom::Current(offset) => seek_position(self.position, offset)?,
+            SeekFrom::End(offset) => seek_position(self.bytes.len(), offset)?,
+        };
+        self.position = position;
+        u64::try_from(position).map_err(io::Error::other)
+    }
+}
+
+fn seek_position(base: usize, offset: i64) -> io::Result<usize> {
+    (base as i128)
+        .checked_add(i128::from(offset))
+        .filter(|position| *position >= 0)
+        .and_then(|position| usize::try_from(position).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek position"))
+}
+
 fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let mut out = FallibleVecWriter::new();
     image
-        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .write_to(&mut out, ImageFormat::Png)
         .map_err(|error| error.to_string())?;
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +648,90 @@ struct BitmapInfoHeader {
 const DIB_BITS_PER_PIXEL: u16 = 32;
 const MAX_BITMAP_DIMENSION: i32 = 16_384;
 const MAX_DIB_ALLOCATION_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_HDROP_FILES: u32 = 1024;
+const MAX_HDROP_PATH_UNITS: usize = 32_766;
+const MAX_HDROP_TOTAL_PATH_BYTES: usize = 1024 * 1024;
+
+fn checked_clipboard_payload_size(size: usize, maximum: usize) -> Option<usize> {
+    (size != 0 && size <= maximum).then_some(size)
+}
+
+fn checked_utf16_payload_units(size: usize) -> Option<usize> {
+    let size = checked_clipboard_payload_size(size, MAX_CLIPBOARD_TEXT_BYTES)?;
+    let unit_size = std::mem::size_of::<u16>();
+    (size % unit_size == 0).then_some(size / unit_size)
+}
+
+fn checked_utf16_allocation_size(content_units: usize) -> Option<(usize, usize)> {
+    let allocation_units = content_units.checked_add(1)?;
+    let bytes = allocation_units.checked_mul(std::mem::size_of::<u16>())?;
+    (bytes <= MAX_CLIPBOARD_TEXT_BYTES).then_some((allocation_units, bytes))
+}
+
+fn prepare_clipboard_text(text: &str) -> Option<(Vec<u16>, usize)> {
+    let content_units = text.encode_utf16().count();
+    let (allocation_units, bytes) = checked_utf16_allocation_size(content_units)?;
+    let mut units = Vec::new();
+    units.try_reserve_exact(allocation_units).ok()?;
+    units.extend(text.encode_utf16());
+    units.push(0);
+    Some((units, bytes))
+}
+
+fn checked_utf16_string(units: &[u16]) -> Option<String> {
+    let mut bytes: usize = 0;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        bytes = bytes.checked_add(decoded.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8())?;
+    }
+    let mut text = String::new();
+    text.try_reserve_exact(bytes).ok()?;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        text.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    Some(text)
+}
+
+fn try_path_buf(path: String) -> Option<PathBuf> {
+    let mut path_buf = PathBuf::new();
+    path_buf.try_reserve(path.len()).ok()?;
+    path_buf.push(path);
+    Some(path_buf)
+}
+
+fn checked_hdrop_file_count(count: u32) -> Option<usize> {
+    if count > MAX_HDROP_FILES {
+        return None;
+    }
+    usize::try_from(count).ok()
+}
+
+fn checked_hdrop_path_buffer(length: u32, total_path_bytes: usize) -> Option<(usize, usize, u32)> {
+    let path_units = usize::try_from(length).ok()?;
+    if path_units == 0 || path_units > MAX_HDROP_PATH_UNITS {
+        return None;
+    }
+    let buffer_units = path_units.checked_add(1)?;
+    let buffer_bytes = buffer_units.checked_mul(std::mem::size_of::<u16>())?;
+    let total_path_bytes = total_path_bytes.checked_add(buffer_bytes)?;
+    if total_path_bytes > MAX_HDROP_TOTAL_PATH_BYTES {
+        return None;
+    }
+    let buffer_length = length.checked_add(1)?;
+    Some((buffer_units, total_path_bytes, buffer_length))
+}
+
+fn checked_dib_decoded_size(size: u64) -> Option<usize> {
+    let size = usize::try_from(size).ok()?;
+    (size != 0 && size <= MAX_DIB_ALLOCATION_BYTES).then_some(size)
+}
+
+fn try_zeroed_bytes(size: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0);
+    Some(bytes)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct DibLayout {
@@ -568,17 +742,16 @@ struct DibLayout {
 }
 
 fn checked_dib_layout(width: i32, height: i32) -> Option<DibLayout> {
-    if width <= 0
-        || height <= 0
-        || width > MAX_BITMAP_DIMENSION
-        || height > MAX_BITMAP_DIMENSION
-    {
+    if width <= 0 || height <= 0 || width > MAX_BITMAP_DIMENSION || height > MAX_BITMAP_DIMENSION {
         return None;
     }
     checked_dib_layout_usize(usize::try_from(width).ok()?, usize::try_from(height).ok()?)
 }
 
 fn checked_dib_layout_usize(width: usize, height: usize) -> Option<DibLayout> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let stride = width.checked_mul(usize::from(DIB_BITS_PER_PIXEL / 8))?;
     let image_size = stride.checked_mul(height)?;
     let header_size = std::mem::size_of::<BitmapInfoHeader>();
@@ -756,46 +929,60 @@ impl Win32Clipboard {
     /// accepted the handle; a failure leaves the clipboard untouched where
     /// possible. Side-effecting by design — tests must not call it.
     pub fn write_text(&self, text: &str) -> bool {
-        Self::with_open(|| {
+        let Some((units, bytes)) = prepare_clipboard_text(text) else {
+            return false;
+        };
+        // SAFETY: `bytes` is the checked requested allocation size; a null
+        // result is handled before the handle is used.
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: `handle` is a live movable global-memory allocation.
+        let pointer = unsafe { GlobalLock(handle) };
+        if pointer.is_null() {
+            // SAFETY: Locking failed, so this thread still owns `handle` and
+            // must release it.
+            unsafe {
+                GlobalFree(handle);
+            }
+            return false;
+        }
+        // SAFETY: The locked allocation is `units.len()` UTF-16 units long,
+        // the source is valid for that length, and the regions do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
+            GlobalUnlock(handle);
+        }
+        match Self::with_open(|| {
             // SAFETY: `with_open` owns a successful clipboard open here.
             if unsafe { EmptyClipboard() } == 0 {
-                return false;
-            }
-            let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = units.len() * std::mem::size_of::<u16>();
-            // SAFETY: `bytes` is the requested allocation size; a null result is
-            // handled before the handle is used.
-            let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
-            if handle.is_null() {
-                return false;
-            }
-            // SAFETY: `handle` is a live movable global-memory allocation.
-            let pointer = unsafe { GlobalLock(handle) };
-            if pointer.is_null() {
-                // SAFETY: Locking failed, so this thread still owns `handle` and
-                // must release it.
+                // SAFETY: Ownership has not transferred to the clipboard.
                 unsafe {
                     GlobalFree(handle);
                 }
                 return false;
             }
-            // SAFETY: The locked allocation is `units.len()` UTF-16 units long,
-            // the source is valid for that length, and the regions do not
-            // overlap. The handle remains locked until the copy finishes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
-                GlobalUnlock(handle);
-                // Clipboard ownership transfers only on success; on failure the
-                // caller still owns and frees the handle.
-                let stored = SetClipboardData(CF_UNICODETEXT, handle);
-                if stored.is_null() {
+            // SAFETY: Clipboard ownership transfers only on success.
+            let stored = unsafe { SetClipboardData(CF_UNICODETEXT, handle) };
+            if stored.is_null() {
+                // SAFETY: On failure the caller still owns and frees the handle.
+                unsafe {
                     GlobalFree(handle);
-                    return false;
                 }
+                return false;
             }
             true
-        })
-        .unwrap_or(false)
+        }) {
+            Some(stored) => stored,
+            None => {
+                // SAFETY: The clipboard was never opened, so ownership remains here.
+                unsafe {
+                    GlobalFree(handle);
+                }
+                false
+            }
+        }
     }
 }
 
@@ -808,12 +995,10 @@ impl Default for Win32Clipboard {
 impl ClipboardReader for Win32Clipboard {
     fn has_image(&self) -> bool {
         Self::with_open(|| {
-            [CF_DIB, CF_DIBV5, CF_BITMAP]
-                .iter()
-                .any(|format| {
-                    // SAFETY: Format availability has no pointer preconditions.
-                    unsafe { IsClipboardFormatAvailable(*format) != 0 }
-                })
+            [CF_DIB, CF_DIBV5, CF_BITMAP].iter().any(|format| {
+                // SAFETY: Format availability has no pointer preconditions.
+                unsafe { IsClipboardFormatAvailable(*format) != 0 }
+            })
         })
         .unwrap_or(false)
     }
@@ -832,7 +1017,7 @@ impl ClipboardReader for Win32Clipboard {
                 }
                 // SAFETY: `handle` is the live global-memory handle returned by
                 // `GetClipboardData`; it is copied before the clipboard closes.
-                if let Some(bytes) = unsafe { global_bytes(handle) } {
+                if let Some(bytes) = unsafe { global_bytes(handle, MAX_DIB_ALLOCATION_BYTES) } {
                     return Some(bytes);
                 }
             }
@@ -893,20 +1078,22 @@ impl ClipboardReader for Win32Clipboard {
 /// # Safety
 /// `handle` must be a live clipboard global-memory handle. It remains owned by
 /// the clipboard and must stay valid until this function returns.
-unsafe fn global_bytes(handle: *mut c_void) -> Option<Vec<u8>> {
+unsafe fn global_bytes(handle: *mut c_void, maximum: usize) -> Option<Vec<u8>> {
     // SAFETY: `handle` is valid by the caller's contract.
     let size = unsafe { GlobalSize(handle) };
-    if size == 0 {
-        return None;
-    }
+    let size = checked_clipboard_payload_size(size, maximum)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).ok()?;
     // SAFETY: `handle` is a live movable global-memory allocation.
     let pointer = unsafe { GlobalLock(handle) };
     if pointer.is_null() {
         return None;
     }
     // SAFETY: A successful lock exposes exactly `size` readable bytes, and the
-    // handle stays locked while the slice is copied.
-    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
+    // handle stays locked while the slice is copied. `bytes` reserved `size`
+    // bytes before locking, so extending it does not need another allocation.
+    let source = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) };
+    bytes.extend_from_slice(source);
     // SAFETY: This function locked `handle` above and unlocks it exactly once.
     unsafe {
         GlobalUnlock(handle);
@@ -921,28 +1108,26 @@ unsafe fn global_bytes(handle: *mut c_void) -> Option<Vec<u8>> {
 /// valid until this function returns.
 unsafe fn unicode_text(handle: *mut c_void) -> Option<String> {
     // SAFETY: `handle` is valid by the caller's contract.
-    let size = unsafe { GlobalSize(handle) } / 2;
-    if size == 0 {
-        return None;
-    }
+    let size = unsafe { GlobalSize(handle) };
+    let unit_count = checked_utf16_payload_units(size)?;
     // SAFETY: `handle` is a live movable global-memory allocation.
     let pointer = unsafe { GlobalLock(handle) };
     if pointer.is_null() {
         return None;
     }
-    // SAFETY: A successful lock exposes at least `size * 2` readable bytes, and
-    // the handle stays locked until after the UTF-16 units are copied.
-    let units = unsafe { std::slice::from_raw_parts(pointer as *const u16, size) };
+    // SAFETY: A successful lock exposes `size` readable bytes. Dividing by the
+    // size of u16 yields a unit slice wholly within the locked allocation.
+    let units = unsafe { std::slice::from_raw_parts(pointer as *const u16, unit_count) };
     let end = units
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(units.len());
-    let text = String::from_utf16_lossy(&units[..end]);
+    let text = checked_utf16_string(&units[..end]);
     // SAFETY: This function locked `handle` above and unlocks it exactly once.
     unsafe {
         GlobalUnlock(handle);
     }
-    Some(text)
+    text
 }
 
 /// `CF_HDROP` → the dropped paths, in clipboard order.
@@ -954,7 +1139,15 @@ unsafe fn hdrop_paths(drop: *mut c_void) -> Vec<PathBuf> {
     // SAFETY: `drop` is valid by the caller's contract; the count query uses a
     // null output pointer and requires no output buffer.
     let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
-    let mut paths = Vec::with_capacity(count as usize);
+    let Some(path_count) = checked_hdrop_file_count(count) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    if paths.try_reserve_exact(path_count).is_err() {
+        return Vec::new();
+    }
+
+    let mut total_path_bytes = 0;
     for index in 0..count {
         // SAFETY: `index` is in the reported range and this length query uses a
         // null output pointer.
@@ -962,12 +1155,46 @@ unsafe fn hdrop_paths(drop: *mut c_void) -> Vec<PathBuf> {
         if length == 0 {
             continue;
         }
-        let mut buffer = vec![0u16; length as usize + 1];
-        // SAFETY: `buffer` has `length + 1` writable UTF-16 units, matching the
-        // capacity passed to `DragQueryFileW`; `drop` and `index` remain valid.
-        let written = unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), length + 1) };
-        buffer.truncate(written as usize);
-        paths.push(PathBuf::from(String::from_utf16_lossy(&buffer)));
+        let Some((_, total, _)) = checked_hdrop_path_buffer(length, total_path_bytes) else {
+            return Vec::new();
+        };
+        total_path_bytes = total;
+    }
+
+    total_path_bytes = 0;
+    for index in 0..count {
+        // SAFETY: `index` is in the reported range and this length query uses a
+        // null output pointer.
+        let length = unsafe { DragQueryFileW(drop, index, null_mut(), 0) };
+        if length == 0 {
+            continue;
+        }
+        let Some((buffer_units, total, buffer_length)) =
+            checked_hdrop_path_buffer(length, total_path_bytes)
+        else {
+            return Vec::new();
+        };
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(buffer_units).is_err() {
+            return Vec::new();
+        }
+        buffer.resize(buffer_units, 0);
+        // SAFETY: `buffer` has the checked `length + 1` writable UTF-16 units,
+        // matching the capacity passed to `DragQueryFileW`; `drop` and `index`
+        // remain valid.
+        let written = unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), buffer_length) };
+        if written != length {
+            return Vec::new();
+        }
+        let Some(written) = usize::try_from(written).ok() else {
+            return Vec::new();
+        };
+        buffer.truncate(written);
+        let Some(path) = checked_utf16_string(&buffer).and_then(try_path_buf) else {
+            return Vec::new();
+        };
+        paths.push(path);
+        total_path_bytes = total;
     }
     paths
 }
@@ -1001,7 +1228,7 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
             &mut source as *mut Bitmap as *mut c_void,
         )
     };
-    if got == 0 {
+    if got != object_size {
         return None;
     }
     let width = source.bm_width;
@@ -1039,7 +1266,17 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut dib = vec![0u8; layout.allocation_size];
+    let Some(mut dib) = try_zeroed_bytes(layout.allocation_size) else {
+        // SAFETY: `device_context` came from `GetDC(NULL)` above and is released
+        // exactly once when the pixel buffer cannot be allocated.
+        unsafe {
+            ReleaseDC(null_mut(), device_context);
+        }
+        return None;
+    };
+    // The metadata query may populate the header; restore the checked 32bpp
+    // output format before asking `GetDIBits` to write into the pixel buffer.
+    header = rgb32_bitmap_info_header(width, height);
     header.bi_size_image = layout.image_size;
     // SAFETY: The checked layout reserves `header_size` bytes followed by the
     // complete pixel buffer, so this offset is within the allocation.
@@ -1080,6 +1317,141 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_size_helpers_enforce_payload_and_utf16_limits() {
+        assert_eq!(checked_clipboard_payload_size(0, 8), None);
+        assert_eq!(checked_clipboard_payload_size(1, 8), Some(1));
+        assert_eq!(checked_clipboard_payload_size(8, 8), Some(8));
+        assert_eq!(checked_clipboard_payload_size(9, 8), None);
+        assert_eq!(checked_utf16_payload_units(0), None);
+        assert_eq!(checked_utf16_payload_units(1), None);
+        assert_eq!(checked_utf16_payload_units(2), Some(1));
+        assert_eq!(
+            checked_utf16_payload_units(MAX_CLIPBOARD_TEXT_BYTES),
+            Some(MAX_CLIPBOARD_TEXT_BYTES / std::mem::size_of::<u16>())
+        );
+        assert_eq!(
+            checked_utf16_payload_units(MAX_CLIPBOARD_TEXT_BYTES + 1),
+            None
+        );
+        assert_eq!(
+            checked_clipboard_payload_size(MAX_DIB_ALLOCATION_BYTES, MAX_DIB_ALLOCATION_BYTES),
+            Some(MAX_DIB_ALLOCATION_BYTES)
+        );
+        assert_eq!(
+            checked_clipboard_payload_size(MAX_DIB_ALLOCATION_BYTES + 1, MAX_DIB_ALLOCATION_BYTES),
+            None
+        );
+
+        let maximum_content_units = MAX_CLIPBOARD_TEXT_BYTES / std::mem::size_of::<u16>() - 1;
+        assert_eq!(
+            checked_utf16_allocation_size(maximum_content_units),
+            Some((maximum_content_units + 1, MAX_CLIPBOARD_TEXT_BYTES))
+        );
+        assert_eq!(
+            checked_utf16_allocation_size(maximum_content_units + 1),
+            None
+        );
+        assert_eq!(checked_utf16_allocation_size(usize::MAX), None);
+
+        let (empty, empty_bytes) = prepare_clipboard_text("").expect("empty text terminator");
+        assert_eq!(empty, [0]);
+        assert_eq!(empty_bytes, std::mem::size_of::<u16>());
+        let (emoji, emoji_bytes) = prepare_clipboard_text("😀").expect("surrogate pair");
+        assert_eq!(emoji, [0xd83d, 0xde00, 0]);
+        assert_eq!(emoji_bytes, 3 * std::mem::size_of::<u16>());
+        assert_eq!(
+            checked_utf16_string(&[0xd83d, 0xde00]).as_deref(),
+            Some("😀")
+        );
+        assert_eq!(checked_utf16_string(&[0xd800]).as_deref(), Some("\u{fffd}"));
+        assert!(prepare_clipboard_text(&"x".repeat(maximum_content_units)).is_some());
+        assert!(prepare_clipboard_text(&"x".repeat(maximum_content_units + 1)).is_none());
+    }
+
+    #[test]
+    fn dib_decoded_size_is_bounded_before_allocation() {
+        assert_eq!(try_zeroed_bytes(0), Some(Vec::new()));
+        assert_eq!(checked_dib_decoded_size(0), None);
+        assert_eq!(checked_dib_decoded_size(1), Some(1));
+        assert_eq!(
+            checked_dib_decoded_size(MAX_DIB_ALLOCATION_BYTES as u64),
+            Some(MAX_DIB_ALLOCATION_BYTES)
+        );
+        assert_eq!(
+            checked_dib_decoded_size(MAX_DIB_ALLOCATION_BYTES as u64 + 1),
+            None
+        );
+        assert_eq!(checked_dib_decoded_size(u64::MAX), None);
+
+        let header = rgb32_bitmap_info_header(MAX_BITMAP_DIMENSION, MAX_BITMAP_DIMENSION);
+        // SAFETY: `header` is initialized, and the slice reads only its bytes.
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &header as *const BitmapInfoHeader as *const u8,
+                std::mem::size_of::<BitmapInfoHeader>(),
+            )
+        };
+        assert!(dib_to_png(header_bytes).is_err());
+    }
+
+    #[test]
+    fn fallible_writer_handles_seek_without_unchecked_growth() {
+        let mut writer = FallibleVecWriter::new();
+        writer.write_all(&[1, 2]).expect("initial write");
+        writer.seek(SeekFrom::Start(4)).expect("forward seek");
+        writer.write_all(&[3]).expect("sparse write");
+        assert_eq!(writer.into_inner(), [1, 2, 0, 0, 3]);
+        assert!(seek_position(0, -1).is_err());
+    }
+
+    #[test]
+    fn hdrop_size_helpers_bound_count_path_length_and_total_bytes() {
+        assert_eq!(checked_hdrop_file_count(0), Some(0));
+        assert_eq!(
+            checked_hdrop_file_count(MAX_HDROP_FILES),
+            Some(MAX_HDROP_FILES as usize)
+        );
+        assert_eq!(checked_hdrop_file_count(MAX_HDROP_FILES + 1), None);
+        assert_eq!(checked_hdrop_file_count(u32::MAX), None);
+
+        assert_eq!(checked_hdrop_path_buffer(0, 0), None);
+        assert_eq!(checked_hdrop_path_buffer(1, 0), Some((2, 4, 2)));
+        let maximum_path_bytes = (MAX_HDROP_PATH_UNITS + 1) * std::mem::size_of::<u16>();
+        assert_eq!(
+            checked_hdrop_path_buffer(MAX_HDROP_PATH_UNITS as u32, 0),
+            Some((
+                MAX_HDROP_PATH_UNITS + 1,
+                maximum_path_bytes,
+                MAX_HDROP_PATH_UNITS as u32 + 1
+            ))
+        );
+        assert_eq!(
+            checked_hdrop_path_buffer(MAX_HDROP_PATH_UNITS as u32 + 1, 0),
+            None
+        );
+        assert_eq!(checked_hdrop_path_buffer(1, usize::MAX), None);
+        assert_eq!(
+            try_path_buf(r"C:\images\shot.png".to_owned()),
+            Some(PathBuf::from(r"C:\images\shot.png"))
+        );
+        assert_eq!(
+            checked_hdrop_path_buffer(1, MAX_HDROP_TOTAL_PATH_BYTES),
+            None
+        );
+        assert_eq!(
+            checked_hdrop_path_buffer(
+                MAX_HDROP_PATH_UNITS as u32,
+                MAX_HDROP_TOTAL_PATH_BYTES - maximum_path_bytes
+            ),
+            Some((
+                MAX_HDROP_PATH_UNITS + 1,
+                MAX_HDROP_TOTAL_PATH_BYTES,
+                MAX_HDROP_PATH_UNITS as u32 + 1
+            ))
+        );
+    }
 
     #[test]
     fn win32_struct_layout_matches_c_abi() {
@@ -1129,6 +1501,21 @@ mod tests {
         assert_eq!(rgba.dimensions(), (2, 1));
         assert_eq!(rgba.get_pixel(0, 0).0, [0, 0, 255, 255]);
         assert_eq!(rgba.get_pixel(1, 0).0, [0, 255, 0, 255]);
+
+        let mut dib_v5 = try_zeroed_bytes(124 + 8).expect("DIBV5 fixture");
+        dib_v5[..layout.header_size].copy_from_slice(header_bytes);
+        dib_v5[..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_v5[124..].copy_from_slice(&[
+            255, 0, 0, 0, // Blue in BGRX order.
+            0, 255, 0, 255, // Green; nonzero padding must not become alpha.
+        ]);
+        let png_v5 = dib_to_png(&dib_v5).expect("RGB32 DIBV5 decodes to PNG");
+        let rgba_v5 = image::load_from_memory_with_format(&png_v5, ImageFormat::Png)
+            .expect("DIBV5 PNG decodes")
+            .to_rgba8();
+        assert_eq!(rgba_v5.dimensions(), (2, 1));
+        assert_eq!(rgba_v5.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(rgba_v5.get_pixel(1, 0).0, [0, 255, 0, 255]);
     }
 
     #[test]
@@ -1157,6 +1544,8 @@ mod tests {
 
     #[test]
     fn dib_layout_rejects_checked_arithmetic_overflow() {
+        assert_eq!(checked_dib_layout_usize(0, 1), None);
+        assert_eq!(checked_dib_layout_usize(1, 0), None);
         assert_eq!(checked_dib_layout_usize(usize::MAX, 1), None);
         assert_eq!(checked_dib_layout_usize(usize::MAX / 4, 2), None);
         assert_eq!(checked_dib_layout_usize(usize::MAX / 4, 1), None);
@@ -1218,253 +1607,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

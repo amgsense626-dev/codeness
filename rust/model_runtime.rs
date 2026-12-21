@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider},
+    api::{
+        ApiClient, GatewayModel, max_effort_reaches_the_wire, model_supports_effort_for_provider,
+    },
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
@@ -19,6 +21,7 @@ use crate::{
 
 /// A fallback never switches endpoints. Keep its original selector and settings
 /// sources so a counted overload can recheck policy before replaying history.
+#[derive(Clone)]
 pub(crate) struct FallbackModelPolicy {
     requested: String,
     paths: SettingsPaths,
@@ -83,6 +86,20 @@ pub struct ModelRuntime {
     active_model: String,
     active_kind: ProviderKind,
     unknown_oauth_account: bool,
+}
+
+impl Clone for ModelRuntime {
+    fn clone(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            selected_model: self.selected_model.clone(),
+            active_catalog: self.active_catalog.clone(),
+            app_effort: self.app_effort.clone(),
+            active_model: self.active_model.clone(),
+            active_kind: self.active_kind,
+            unknown_oauth_account: self.unknown_oauth_account,
+        }
+    }
 }
 
 impl ModelRuntime {
@@ -289,6 +306,17 @@ impl ModelRuntime {
                 );
             }
         }
+        if client.is_self_hosted() {
+            append_gateway_models(
+                &mut rows,
+                client.list_models().unwrap_or_default(),
+                providers.current_provider_id.clone(),
+                effort_kind,
+                &effort_base_url,
+                &defaults,
+                &environment,
+            );
+        }
         if let Some(model) = environment
             .get("ANTHROPIC_CUSTOM_MODEL_OPTION")
             .filter(|model| !model.is_empty())
@@ -312,35 +340,9 @@ impl ModelRuntime {
         }
         let global =
             read_document(&self.paths.legacy_global_config_file()).unwrap_or_else(|_| json!({}));
-        for cached in global
-            .get("additionalModelOptionsCache")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(model) = cached.get("value").and_then(Value::as_str) else {
-                continue;
-            };
-            if rows.iter().any(|row| row.model.as_deref() == Some(model)) {
-                continue;
-            }
-            rows.push(option(
-                Some(model.to_owned()),
-                cached
-                    .get("providerId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                cached.get("label").and_then(Value::as_str).unwrap_or(model),
-                cached
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Custom model"),
-                effort_kind,
-                &effort_base_url,
-                &defaults,
-                &environment,
-            ));
-        }
+        // The legacy additionalModelOptionsCache is not bound to an endpoint.
+        // Only provider-owned model/saved_models and explicit session settings
+        // may contribute deployment IDs to this menu.
         if let Some(model) = self.selected_model.as_ref() {
             if !rows.iter().any(|row| row.model.as_ref() == Some(model)) {
                 rows.push(option(
@@ -353,6 +355,11 @@ impl ModelRuntime {
                     &defaults,
                     &environment,
                 ));
+            }
+        }
+        if client.is_self_hosted() {
+            for row in &mut rows {
+                row.is_literal_model = row.model.is_some();
             }
         }
         rows.retain(|row| {
@@ -372,17 +379,20 @@ impl ModelRuntime {
         // `handleCancel` (`model.tsx:33-39`) prints `renderActiveModelSetting`,
         // which is `renderDefaultModelSetting(setting ?? default)` plus
         // " (default)" only when the setting is null (`model.ts:371-380`).
-        let cancel_notice = Some(match self.selected_model.as_deref() {
+        let cancel_notice = match self.selected_model.as_deref() {
             Some(model)
                 if providers
                     .current()
                     .is_some_and(|entry| is_compat_deployment(entry, model)) =>
             {
-                model.to_owned()
+                Some(model.to_owned())
             }
-            Some(model) => render_model_display(&defaults, model),
-            None => format!("{} (default)", render_model_display(&defaults, "")),
-        });
+            Some(model) => Some(render_model_display(&defaults, model)),
+            None if !defaults.default_model().trim().is_empty() => {
+                Some(format!("{} (default)", render_model_display(&defaults, "")))
+            }
+            None => None,
+        };
         // `ModelPicker.tsx:343-345`: the ON sentence when fast mode is active
         // for a supporting model, else the turn-on sentence while the feature is
         // available and not cooling down, else nothing.
@@ -465,6 +475,7 @@ impl ModelRuntime {
             ModelPickerSelection {
                 origin: ModelPickerOrigin::SlashCommand,
                 model: (model.trim() != "default").then(|| model.trim().to_owned()),
+                is_literal_model: client.is_self_hosted(),
                 provider_id: None,
                 selected_effort: None,
             },
@@ -477,6 +488,7 @@ impl ModelRuntime {
         client: &mut ApiClient,
         selection: ModelPickerSelection,
     ) -> Result<Option<String>> {
+        let persist_provider = selection.provider_id.clone();
         let mut providers = Settings::provider_catalog(options)?;
         bind_catalog_to_provider(
             &mut providers,
@@ -510,11 +522,13 @@ impl ModelRuntime {
             .and_then(|id| providers.provider(id))
             .or_else(|| providers.current());
         let model = match selection.model.as_deref() {
+            Some(model) if selection.is_literal_model => model.trim().to_owned(),
             Some(model) => defaults.resolve_profile_model(model, profile)?,
             None => default_model(options, &providers, &defaults, &self.paths, client)?,
         };
         let route = selection.provider_id.clone().or_else(|| {
-            if options.base_url.is_some()
+            if selection.is_literal_model
+                || options.base_url.is_some()
                 || options.provider.is_some()
                 || options.api_format.is_some()
             {
@@ -564,7 +578,7 @@ impl ModelRuntime {
             write_document(&user_path, &user)?;
         }
         if selection.origin == ModelPickerOrigin::SlashCommand {
-            if let Some(id) = selection.provider_id.as_deref() {
+            if let Some(id) = persist_provider.as_deref() {
                 if let Err(error) = Settings::select_provider(options, id) {
                     if user_changed {
                         restore_original(&user_path, before.as_deref()).context(
@@ -1018,10 +1032,9 @@ fn oauth_file_has_token(codeness_home: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// `getDefaultMainLoopModel()` for a session whose provider is already known —
-/// the entry point `config::SettingsResolver` uses when nothing supplied a
-/// model. Separate from [`ModelRuntime`] because resolution happens before any
-/// client exists.
+/// The configured main-loop deployment for a known provider, or an empty
+/// string when its default tier has no binding. Metadata never supplies an ID.
+#[allow(dead_code)]
 pub(crate) fn default_model_for(
     kind: ProviderKind,
     settings: &Value,
@@ -1031,9 +1044,9 @@ pub(crate) fn default_model_for(
     account_defaults(kind, settings, &environment, codeness_home).default_model()
 }
 
-/// The concrete first-party deployment for one capability tier. Command
-/// surfaces (advisor, `/model` display) use this when `modelSelection` has no
-/// binding, instead of leaking the capability name ("quality") as a model ID.
+/// The configured deployment for one capability tier. An unbound tier is an
+/// empty string so infallible callers reach their existing model validation
+/// instead of receiving a compiled-in model or a capability name as an ID.
 pub(crate) fn tier_default_model(
     tier: crate::model_tiers::ModelTier,
     settings: &Value,
@@ -1136,6 +1149,40 @@ fn provider_options(
     rows
 }
 
+fn append_gateway_models(
+    rows: &mut Vec<ModelPickerOption>,
+    models: Vec<GatewayModel>,
+    provider_id: Option<String>,
+    kind: ProviderKind,
+    base_url: &str,
+    defaults: &ModelDefaults,
+    env: &ModelEnvironment,
+) {
+    for model in models {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.model.as_deref() == Some(model.id.as_str())
+                && row.provider_id.as_deref() == provider_id.as_deref()
+        }) {
+            row.label = model.label;
+            row.description = model.description;
+            row.is_literal_model = true;
+            continue;
+        }
+        let mut row = option(
+            Some(model.id),
+            provider_id.clone(),
+            &model.label,
+            &model.description,
+            kind,
+            base_url,
+            defaults,
+            env,
+        );
+        row.is_literal_model = true;
+        rows.push(row);
+    }
+}
+
 /// The endpoint a provider row will actually send to. Official model effort
 /// levels depend on the host as well as the model id and wire format.
 fn effective_provider_base_url(provider: &ProviderCatalogEntry) -> String {
@@ -1160,12 +1207,16 @@ fn option(
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
 ) -> ModelPickerOption {
+    // Provider rows already name concrete deployments. Resolving their text
+    // through a global alias table makes the effort metadata describe a
+    // different model from the literal ID the adapter will send.
     let resolved = model
         .as_deref()
-        .map(|model| defaults.resolve(model))
+        .map(str::to_owned)
         .unwrap_or_else(|| defaults.default_model());
     ModelPickerOption {
         model,
+        is_literal_model: false,
         provider_id,
         label: label.to_owned(),
         description: description.to_owned(),
@@ -1187,23 +1238,26 @@ fn default_options(
     // configured with a context suffix keeps the value it was configured with.
     let first_party_provider = first_party(kind);
     let default_model = defaults.default_model();
-    let mut default_description = format!(
-        "Use the default model (currently {})",
-        render_model_display(defaults, &default_model)
-    );
-    if first_party_provider {
-        default_description.push_str(&format!(" · {}", model_pricing(&default_model)));
+    let mut rows = Vec::new();
+    if !default_model.trim().is_empty() {
+        let mut default_description = format!(
+            "Use the default model (currently {})",
+            render_model_display(defaults, &default_model)
+        );
+        if first_party_provider {
+            default_description.push_str(&format!(" · {}", model_pricing(&default_model)));
+        }
+        rows.push(option(
+            None,
+            None,
+            "Default (recommended)",
+            &default_description,
+            kind,
+            base_url,
+            defaults,
+            env,
+        ));
     }
-    let mut rows = vec![option(
-        None,
-        None,
-        "Default (recommended)",
-        &default_description,
-        kind,
-        base_url,
-        defaults,
-        env,
-    )];
     for (tier, description) in [
         (ModelTier::Fast, "Fastest"),
         (ModelTier::Balance, "Best for everyday tasks"),
@@ -1337,6 +1391,9 @@ fn fast_mode_notice(
         return None;
     }
     let fast_model = defaults.default_for_tier(ModelTier::Quality);
+    if fast_model.trim().is_empty() {
+        return None;
+    }
     let model = crate::attribution::public_model_display_name(fast_model, false)
         .unwrap_or_else(|| fast_model.clone());
     let main_model = selected_model
@@ -1421,48 +1478,38 @@ fn default_model(
         .and_then(|file: &Value| file.get("model")?.as_str())
     {
         Some(model) => defaults.resolve_profile_model(model, current),
-        None if !Settings::has_native_model_defaults(
-            client.provider(),
-            &client.settings_snapshot().base_url,
-        ) =>
-        {
+        None => {
             let active = client.settings_snapshot();
-            // The resolver already chose this session's model
-            // (`SettingsResolver::resolve_selection`: an explicit `--model`, a
-            // `CODENESS_MODEL`, the provider row, or `settings.model`). For an
-            // Anthropic-kind route that is not the first-party endpoint,
-            // `has_native_model_defaults` is false, so this branch runs — and
-            // `without_parent(None, None, …)` has no tier, no id and no parent
-            // to inherit from, so it returns an EMPTY string. Treating that as
-            // "no model configured" overwrote a perfectly resolved model with a
-            // fatal error. Keep the resolver's answer; only a genuinely empty
-            // one falls through to the tier/route lookup below.
+            // Keep an already resolved session deployment for every provider.
+            // An empty native route is not permission to select a shipped ID.
             if !active.model.trim().is_empty() {
-                // Resolve like the two legs above: `settings.model` may be a
-                // capability alias (`sonnet`, a tier), and a compat deployment
-                // still owes the organization allowlist check. Returning the
-                // raw string would send an alias to a wire that never had it.
                 return defaults.resolve_profile_model(&active.model, current);
+            }
+            let configured = defaults.default_model();
+            if !configured.trim().is_empty() {
+                return Ok(configured);
             }
             let config =
                 crate::model_tiers::AgentModelRoutes::catalog_settings(&chain, &active, providers);
             crate::model_tiers::AgentModelRoutes::from_settings(&config, &active)
                 .without_parent(None, None, &active)
         }
-        None => Ok(defaults.default_model()),
     }
+}
+
+fn is_configured_deployment(profile: &ProviderCatalogEntry, model: &str) -> bool {
+    profile
+        .model
+        .iter()
+        .chain(&profile.saved_models)
+        .any(|id| id.trim() == model.trim())
 }
 
 fn is_compat_deployment(profile: &ProviderCatalogEntry, model: &str) -> bool {
     let kind = profile
         .provider
         .unwrap_or_else(|| ProviderKind::from_format(profile.api_format));
-    !kind.is_anthropic_messages()
-        && profile
-            .model
-            .iter()
-            .chain(&profile.saved_models)
-            .any(|id| id.trim() == model)
+    !kind.is_anthropic_messages() && is_configured_deployment(profile, model)
 }
 
 fn configured_provider_for_model(
@@ -1484,9 +1531,7 @@ fn configured_provider_for_model(
                 } else {
                     configured.to_owned()
                 };
-            if model_allowed(configured, settings, defaults)
-                && defaults.resolve(&configured_with_context) == model
-            {
+            if model_allowed(configured, settings, defaults) && configured_with_context == model {
                 return Some(id.to_owned());
             }
         }
@@ -1537,7 +1582,6 @@ impl ModelEnvironment {
             "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
             "CLAUDE_CODE_EFFORT_LEVEL",
             "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-            "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP",
         ];
         Self(
             names
@@ -1571,41 +1615,16 @@ impl ModelEnvironment {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ModelDefaults {
     balance: String,
-    current_balance: String,
     quality: String,
     fast: String,
     settings: Value,
-    /// The account facts `getDefaultMainLoopModelSetting()` branches on. Built
-    /// from the environment in [`Self::new`] and refined by [`Self::with_account`]
-    /// when a stored account record can answer it.
+    /// Account facts choose a configured default tier, not a shipped model.
+    /// Refined by [`Self::with_account`] when a stored record can answer it.
     tier: AccountTier,
-    /// `isLegacyModelRemapEnabled()` (`model.ts:671-673`): the opt-out for the
-    /// first-party Opus 4.0/4.1 remap.
-    legacy_remap: bool,
 }
 
-/// The four inputs `getDefaultMainLoopModelSetting()` (`model.ts:195-217`) needs,
-/// and nothing else.
-///
-/// Legacy's ladder, in its own order:
-///
-/// * `USER_TYPE === 'ant'` → `getAntModelOverrideConfig()?.defaultModel ??
-///   getDefaultOpusModel() + '[1m]'`. The GrowthBook override is not reachable
-///   here (`attachments.rs:7354-7363` records why: this build never talks to
-///   GrowthBook), so the ant branch is the unconditional `opus + "[1m]"`.
-/// * Max (`subscriptionType === 'max'`) → `opus`, plus `[1m]` when
-///   `isOpus1mMergeEnabled()` (`model.ts:389-407`).
-/// * Team Premium (`subscriptionType === 'team'` **and**
-///   `rateLimitTier === 'default_claude_max_5x'`, `auth.ts:1691-1696`) → the same
-///   Opus answer.
-/// * everything else — PAYG 1P/3P, Enterprise, Team Standard, Pro — →
-///   `getDefaultSonnetModel()`.
-///
-/// The suffix is appended to a CONCRETE id, not to an alias: legacy appends it
-/// before handing the string to `parseUserSpecifiedModel`, which only consults
-/// `modelSelection` for aliases. Resolving the alias `"opus[1m]"` here instead
-/// would let a configured `quality` tier silently replace the default, which is
-/// not what `getDefaultMainLoopModel()` does.
+/// Account facts retained for default-tier choice and migration eligibility.
+/// They never choose a deployment ID or append context to configured targets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AccountTier {
     first_party: bool,
@@ -1726,22 +1745,6 @@ impl AccountTier {
         self.subscription_type.as_deref() == Some("team")
             && self.rate_limit_tier.as_deref() == Some("default_claude_max_5x")
     }
-
-    fn is_pro(&self) -> bool {
-        self.subscription_type.as_deref() == Some("pro")
-    }
-
-    /// `isOpus1mMergeEnabled()` (`model.ts:389-407`), in legacy's order.
-    fn opus_1m_merge_enabled(&self) -> bool {
-        if self.one_m_disabled || self.is_pro() || !self.first_party {
-            return false;
-        }
-        // Fail closed for a subscriber whose tier is unknown (`:403-405`).
-        if self.claude_ai_session && self.subscription_type.is_none() {
-            return false;
-        }
-        true
-    }
 }
 
 /// `(subscriptionType, rateLimitTier)` off this CLI's own credential store.
@@ -1780,18 +1783,15 @@ fn snake_case(name: &str) -> String {
 
 impl ModelDefaults {
     fn new(kind: ProviderKind, settings: &Value, env: &ModelEnvironment) -> Self {
-        // Capability defaults. The deployment IDs live in the model catalog,
-        // not in this module: `modelSelection` and the generic
-        // `CODENESS_MODEL_{FAST,BALANCE,QUALITY}` variables are the supported
-        // inputs. The retired ANTHROPIC_DEFAULT_*_MODEL names are read only by
-        // the explicit migration boundary below.
+        // A tier names only a deployment explicitly supplied by the operator.
+        // The metadata catalog and modelOverrides cannot create a selection.
         let capability = |tier: ModelTier| {
             let tier_name = tier.as_str();
             env.get(&format!(
                 "CODENESS_MODEL_{}",
                 tier_name.to_ascii_uppercase()
             ))
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| {
                 let entry = &settings["modelSelection"][tier_name];
@@ -1801,67 +1801,35 @@ impl ModelDefaults {
                     .filter(|value| !value.trim().is_empty())
                     .map(str::to_owned)
             })
-            .or_else(|| {
-                let canonical = crate::model_catalog::builtin_id_for_tier(kind, tier)?;
-                settings["modelOverrides"]
-                    .get(canonical)
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        Some(crate::model_catalog::provider_model_id(kind, canonical).to_owned())
-                    })
-            })
             .unwrap_or_default()
         };
-        let balance_canonical =
-            crate::model_catalog::builtin_id_for_tier(kind, ModelTier::Balance).unwrap_or_default();
         Self {
             balance: capability(ModelTier::Balance),
-            current_balance: settings["modelOverrides"]
-                .get(balance_canonical)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| crate::model_catalog::provider_model_id(kind, balance_canonical))
-                .to_owned(),
             quality: capability(ModelTier::Quality),
             fast: capability(ModelTier::Fast),
             settings: settings.clone(),
             tier: AccountTier::from_env(kind, env),
-            legacy_remap: !env.truthy("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP"),
         }
-        .with_legacy_model_env(kind, settings, env)
+        .with_legacy_model_env(env, crate::model_tiers::legacy_model_migration_enabled())
     }
 
-    /// The single migration boundary for the retired `ANTHROPIC_DEFAULT_*`
-    /// variables. Only reached when `CODENESS_LEGACY_MODEL_MIGRATION` is on.
-    fn with_legacy_model_env(
-        mut self,
-        kind: ProviderKind,
-        settings: &Value,
-        env: &ModelEnvironment,
-    ) -> Self {
-        if !crate::model_tiers::legacy_model_migration_enabled() {
+    /// Opt-in migration imports explicit legacy values into otherwise unbound
+    /// tiers; neither missing variables nor modelOverrides invent deployments.
+    fn with_legacy_model_env(mut self, env: &ModelEnvironment, enabled: bool) -> Self {
+        if !enabled {
             return self;
         }
-        let model = |canonical: &str, variable: &str| {
-            env.get(variable)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    settings["modelOverrides"]
-                        .get(canonical)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            crate::model_catalog::provider_model_id(kind, canonical).to_owned()
-                        })
-                })
-        };
-        let (balance, quality, fast) = crate::model_catalog::legacy_default_ids(kind);
-        self.balance = model(balance, "ANTHROPIC_DEFAULT_SONNET_MODEL");
-        self.quality = model(quality, "ANTHROPIC_DEFAULT_OPUS_MODEL");
-        self.fast = model(fast, "ANTHROPIC_DEFAULT_HAIKU_MODEL");
+        for (target, variable) in [
+            (&mut self.balance, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+            (&mut self.quality, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+            (&mut self.fast, "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+        ] {
+            if target.is_empty()
+                && let Some(model) = env.get(variable).filter(|value| !value.trim().is_empty())
+            {
+                *target = model.to_owned();
+            }
+        }
         self
     }
 
@@ -1875,105 +1843,61 @@ impl ModelDefaults {
         self
     }
 
-    /// `getDefaultMainLoopModel()` (`model.ts:223-225`) —
-    /// `parseUserSpecifiedModel(getDefaultMainLoopModelSetting())`.
-    ///
-    /// The default is a capability plus an optional context marker. Resolution
-    /// applies `modelSelection`, provider defaults and `modelOverrides` in one
-    /// provider-neutral path.
+    /// Account facts may choose a capability, never its deployment or context.
+    /// The configured target is literal, even when it is also an alias name.
     fn default_model(&self) -> String {
-        self.resolve(&self.default_model_setting())
-    }
-
-    /// `getDefaultMainLoopModelSetting()` in capability form. Resolving the
-    /// capability through `modelSelection` lets every provider bind its own
-    /// deployment.
-    fn default_model_setting(&self) -> String {
-        // Capability names, never a vendor family. The paid-plan ladder picks a
-        // tier; `modelSelection` or `CODENESS_MODEL_*` decides the deployment.
-        if self.tier.ant {
-            return format!("{}[1m]", ModelTier::Quality.as_str());
-        }
-        if self.tier.is_max() || self.tier.is_team_premium() {
-            let suffix = if self.tier.opus_1m_merge_enabled() {
-                "[1m]"
-            } else {
-                ""
-            };
-            return format!("{}{suffix}", ModelTier::Quality.as_str());
-        }
-        ModelTier::Balance.as_str().to_owned()
+        let tier = if self.tier.ant || self.tier.is_max() || self.tier.is_team_premium() {
+            ModelTier::Quality
+        } else {
+            ModelTier::Balance
+        };
+        self.default_for_tier(tier).clone()
     }
     fn resolve_profile_model(
         &self,
         model: &str,
         profile: Option<&ProviderCatalogEntry>,
     ) -> Result<String> {
-        if profile.is_some_and(|entry| is_compat_deployment(entry, model)) {
-            if !compat_deployment_allowed(model, &self.settings) {
+        if model.trim().is_empty() {
+            bail!("model name must be nonempty");
+        }
+        let configured = profile.is_some_and(|entry| is_configured_deployment(entry, model))
+            || ModelTier::ALL
+                .into_iter()
+                .any(|tier| self.default_for_tier(tier).as_str() == model);
+        if configured {
+            if profile.is_some_and(|entry| is_compat_deployment(entry, model))
+                && !compat_deployment_allowed(model, &self.settings)
+            {
                 bail!("model is not available; your organization restricts model selection");
             }
-            return Ok(model.to_owned());
+            return Ok(model.trim().to_owned());
         }
-        Ok(self.resolve(model))
+        let resolved = self.resolve(model);
+        if resolved.trim().is_empty() {
+            bail!("No model configured for '{model}'. Configure a deployment for its model tier.");
+        }
+        Ok(resolved)
     }
 
     fn resolve(&self, model: &str) -> String {
-        self.resolve_inner(model, &mut Vec::new())
-    }
-    fn resolve_inner(&self, model: &str, visited: &mut Vec<ModelTier>) -> String {
         let (base, suffix) = crate::model_tiers::split_context_suffix(model);
-        if crate::model_tiers::legacy_remap_capability(base).is_some() {
-            if self.tier.first_party && self.legacy_remap {
-                return crate::model_tiers::with_context(&self.quality, suffix);
-            }
-            return model.trim().to_owned();
-        }
-        let (tier, fallback) = match crate::model_tiers::model_alias(&self.settings, base) {
+        let target = match crate::model_tiers::model_alias(&self.settings, base) {
             Some(crate::model_tiers::ModelAliasTarget::Tier(tier)) => {
-                (Some(tier), Some(self.default_for_tier(tier)))
+                self.default_for_tier(tier).clone()
             }
-            Some(crate::model_tiers::ModelAliasTarget::Best) => {
-                // Legacy `case 'best': return getBestModel()` (`model.ts:557-558`)
-                // drops the context suffix; only the tier/default aliases carry
-                // it through.
-                return self.quality.clone();
-            }
-            Some(crate::model_tiers::ModelAliasTarget::Plan) => {
-                (Some(ModelTier::Balance), Some(&self.balance))
-            }
-            Some(crate::model_tiers::ModelAliasTarget::Model {
-                model: configured, ..
-            }) => {
-                return crate::model_tiers::with_context(&configured, suffix);
-            }
-            None => (None, None),
+            Some(crate::model_tiers::ModelAliasTarget::Best) => return self.quality.clone(),
+            Some(crate::model_tiers::ModelAliasTarget::Plan) => self.balance.clone(),
+            Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => model,
+            None => return model.trim().to_owned(),
         };
-        if let Some(tier) = tier {
-            if !visited.contains(&tier) {
-                let value = &self.settings["modelSelection"][tier.as_str()];
-                if let Some(configured) = value
-                    .as_str()
-                    .or_else(|| value.get("model").and_then(Value::as_str))
-                {
-                    if !configured.trim().is_empty() {
-                        visited.push(tier);
-                        let input = if !suffix.is_empty() && strip_context(configured).1.is_empty()
-                        {
-                            format!("{configured}{suffix}")
-                        } else {
-                            configured.to_owned()
-                        };
-                        let resolved = self.resolve_inner(&input, visited);
-                        visited.pop();
-                        return resolved;
-                    }
-                }
-            }
+        // Targets are deployment IDs, not further aliases. Preserve an explicit
+        // context request, but never synthesize a context-only ID for an unbound tier.
+        if target.trim().is_empty() {
+            String::new()
+        } else {
+            crate::model_tiers::with_context(&target, suffix)
         }
-        fallback
-            .map(|model| crate::model_tiers::with_context(model, suffix))
-            .unwrap_or_else(|| model.trim().to_owned())
     }
 
     fn default_for_tier(&self, tier: ModelTier) -> &String {
@@ -2420,6 +2344,7 @@ fn effort_caps(
         supported,
         // Offer Max when it selects a distinct level above High on this route.
         supports_max: supported && max_effort_reaches_the_wire(model, kind, base_url),
+        supports_xhigh: supported && max_effort_reaches_the_wire(model, kind, base_url),
         supports_none: supported
             && matches!(
                 kind,
@@ -2655,2481 +2580,311 @@ fn restore_original(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod configured_deployment_tests {
+    use super::*;
+    use crate::config::{ApiFormat, ProviderCatalogBackend};
+
+    const KINDS: [ProviderKind; 6] = [
+        ProviderKind::Anthropic,
+        ProviderKind::Bedrock,
+        ProviderKind::Vertex,
+        ProviderKind::OpenAiChat,
+        ProviderKind::OpenAiResponses,
+        ProviderKind::Gemini,
+    ];
+
+    fn environment(values: &[(&str, &str)]) -> ModelEnvironment {
+        ModelEnvironment(
+            values
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn profile(kind: ProviderKind) -> ProviderCatalogEntry {
+        ProviderCatalogEntry {
+            id: "configured-service".to_owned(),
+            name: "Configured service".to_owned(),
+            api_format: match kind {
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                    ApiFormat::Anthropic
+                }
+                ProviderKind::OpenAiChat | ProviderKind::Gemini => ApiFormat::Openai,
+                ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
+            },
+            provider: Some(kind),
+            base_url: Some("https://models.example.test".to_owned()),
+            model: Some("service/opaque-v7".to_owned()),
+            saved_models: vec!["claude-opus-4-1-20250805".to_owned(), "quality".to_owned()],
+            has_api_key: false,
+        }
+    }
+
+    #[test]
+    fn empty_configuration_has_no_default_deployments_or_picker_rows() {
+        let env = ModelEnvironment::default();
+        for kind in KINDS {
+            let defaults = ModelDefaults::new(kind, &json!({}), &env);
+            assert!(defaults.default_model().is_empty());
+            for tier in ModelTier::ALL {
+                assert!(defaults.default_for_tier(tier).is_empty());
+                assert!(defaults.resolve(tier.as_str()).is_empty());
+                assert!(defaults.resolve_profile_model(tier.as_str(), None).is_err());
+            }
+            for alias in ["best", "plan", "opusplan", "quality[1m]"] {
+                assert!(defaults.resolve(alias).is_empty());
+            }
+            assert!(defaults.resolve_profile_model("", None).is_err());
+            assert!(
+                default_options(
+                    kind,
+                    "https://models.example.test",
+                    &defaults,
+                    &env,
+                    false,
+                    false,
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn tier_and_role_aliases_resolve_once_to_literal_configured_targets() {
+        let settings = json!({
+            "modelSelection": {
+                "fast": "quality",
+                "balance": {"model": "fast", "providerId": "configured-service"},
+                "quality": "service/opaque-quality"
+            },
+            "modelAliases": {
+                "draft": "fast",
+                "literal": {"model": "quality"},
+                "previous": {"model": "claude-opus-4-1-20250805"}
+            }
+        });
+        let defaults = ModelDefaults::new(
+            ProviderKind::Anthropic,
+            &settings,
+            &ModelEnvironment::default(),
+        );
+        for (alias, target) in [
+            ("fast", "quality"),
+            ("draft", "quality"),
+            ("literal", "quality"),
+            ("balance", "fast"),
+            ("plan", "fast"),
+            ("opusplan", "fast"),
+            ("quality", "service/opaque-quality"),
+            ("best", "service/opaque-quality"),
+            ("previous", "claude-opus-4-1-20250805"),
+        ] {
+            assert_eq!(defaults.resolve(alias), target);
+        }
+        assert_eq!(defaults.default_model(), "fast");
+        // Picker rows already contain deployments, even if those IDs are also tiers.
+        assert_eq!(
+            defaults.resolve_profile_model("quality", None).unwrap(),
+            "quality"
+        );
+        assert_eq!(
+            defaults.resolve_profile_model("fast", None).unwrap(),
+            "fast"
+        );
+    }
+
+    #[test]
+    fn provider_models_and_saved_models_are_literal_for_every_provider() {
+        let env = ModelEnvironment::default();
+        let settings = json!({"modelSelection": {"quality": "service/not-the-saved-id"}});
+        for kind in KINDS {
+            let defaults = ModelDefaults::new(kind, &settings, &env);
+            let profile = profile(kind);
+            let providers = ProviderCatalog {
+                backend: ProviderCatalogBackend::Native,
+                current_provider_id: Some(profile.id.clone()),
+                providers: vec![profile.clone()],
+            };
+            let rows = provider_options(&providers, &defaults, &env);
+            let expected: Vec<_> = profile.model.iter().chain(&profile.saved_models).collect();
+            assert_eq!(rows.len(), expected.len());
+            for (row, model) in rows.iter().zip(expected) {
+                assert_eq!(row.model.as_ref(), Some(model));
+                assert_eq!(row.provider_id.as_deref(), Some(profile.id.as_str()));
+                assert_eq!(
+                    defaults
+                        .resolve_profile_model(model, Some(&profile))
+                        .unwrap(),
+                    model.as_str(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_models_join_picker_without_changing_the_active_provider() {
+        let env = ModelEnvironment::default();
+        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
+        let mut rows = vec![option(
+            Some("fixture/model-one".to_owned()),
+            None,
+            "fixture/model-one",
+            "Current model",
+            ProviderKind::Anthropic,
+            "http://127.0.0.1:3425",
+            &defaults,
+            &env,
+        )];
+        append_gateway_models(
+            &mut rows,
+            vec![
+                GatewayModel {
+                    id: "fixture/model-one".to_owned(),
+                    label: "Model One".to_owned(),
+                    description: "owner · via magpie".to_owned(),
+                },
+                GatewayModel {
+                    id: "fixture/model-two".to_owned(),
+                    label: "Model Two".to_owned(),
+                    description: "Listed by current gateway".to_owned(),
+                },
+                GatewayModel {
+                    id: "fixture/model-two".to_owned(),
+                    label: "Model Two".to_owned(),
+                    description: "Listed by current gateway".to_owned(),
+                },
+            ],
+            None,
+            ProviderKind::Anthropic,
+            "http://127.0.0.1:3425",
+            &defaults,
+            &env,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Model One");
+        assert_eq!(rows[0].description, "owner · via magpie");
+        assert_eq!(rows[1].model.as_deref(), Some("fixture/model-two"));
+        assert_eq!(rows[1].label, "Model Two");
+        assert_eq!(rows[1].provider_id, None);
+        assert!(rows[1].is_literal_model);
+        assert_eq!(rows[1].description, "Listed by current gateway");
+    }
+
+    #[test]
+    fn picker_omits_unbound_tiers_and_an_unbound_default() {
+        let env = ModelEnvironment::default();
+        let defaults = ModelDefaults::new(
+            ProviderKind::Anthropic,
+            &json!({"modelSelection": {"quality": "service/only-configured-model"}}),
+            &env,
+        );
+        let rows = default_options(
+            ProviderKind::Anthropic,
+            "https://models.example.test",
+            &defaults,
+            &env,
+            false,
+            false,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].model.as_deref(),
+            Some("service/only-configured-model")
+        );
+    }
+
+    #[test]
+    fn legacy_migration_only_imports_explicit_values_into_unbound_tiers() {
+        let env = environment(&[
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "service/legacy-balance"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-4-1-20250805"),
+        ]);
+        let defaults = ModelDefaults::default().with_legacy_model_env(&env, false);
+        assert!(defaults.balance.is_empty());
+        assert!(defaults.quality.is_empty());
+        let defaults = defaults.with_legacy_model_env(&env, true);
+        assert_eq!(defaults.balance, "service/legacy-balance");
+        assert_eq!(defaults.quality, "claude-opus-4-1-20250805");
+        assert!(defaults.fast.is_empty());
+        let configured = ModelDefaults {
+            balance: "service/new-balance".to_owned(),
+            ..Default::default()
+        }
+        .with_legacy_model_env(&env, true);
+        assert_eq!(configured.balance, "service/new-balance");
+        let empty =
+            ModelDefaults::default().with_legacy_model_env(&ModelEnvironment::default(), true);
+        assert!(empty.default_model().is_empty());
+        assert!(empty.fast.is_empty());
+        assert!(empty.quality.is_empty());
+    }
+
+    #[test]
+    fn overrides_and_account_entitlements_do_not_synthesize_deployments() {
+        let env = ModelEnvironment::default();
+        let overrides = json!({"modelOverrides": {"claude-sonnet-4-6": "service/override"}});
+        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &overrides, &env);
+        assert!(defaults.default_model().is_empty());
+        for tier in [
+            AccountTier {
+                ant: true,
+                ..Default::default()
+            },
+            AccountTier {
+                first_party: true,
+                subscription_type: Some("max".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                defaults
+                    .clone()
+                    .with_account(tier.clone())
+                    .default_model()
+                    .is_empty()
+            );
+            let configured = ModelDefaults::new(
+                ProviderKind::Anthropic,
+                &json!({"modelSelection": {"quality": "service/literal-quality"}}),
+                &env,
+            )
+            .with_account(tier);
+            assert_eq!(configured.default_model(), "service/literal-quality");
+        }
+    }
+
+    #[test]
+    fn generic_tier_environment_wins_without_reinterpreting_its_value() {
+        let env = environment(&[("CODENESS_MODEL_BALANCE", "quality")]);
+        let settings = json!({"modelSelection": {
+            "balance": "service/from-settings", "quality": "service/different-deployment"
+        }});
+        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
+        assert_eq!(defaults.default_model(), "quality");
+        assert_eq!(defaults.resolve("balance"), "quality");
+    }
+
+    #[test]
+    fn explicit_opaque_and_old_claude_ids_are_not_rewritten() {
+        let settings = json!({
+            "modelSelection": {"quality": "service/current-quality"},
+            "modelOverrides": {"claude-opus-4-1-20250805": "service/override"}
+        });
+        for kind in KINDS {
+            let defaults = ModelDefaults::new(kind, &settings, &ModelEnvironment::default());
+            for model in [
+                "service/Opaque-Max.v7",
+                "claude-opus-4-20250514",
+                "claude-opus-4-1-20250805",
+                "claude-opus-4-0",
+                "claude-opus-4-1",
+                "claude-opus-4-1-20250805[1m]",
+            ] {
+                assert_eq!(defaults.resolve(model), model);
+                assert_eq!(defaults.resolve_profile_model(model, None).unwrap(), model);
+            }
+        }
+    }
+}

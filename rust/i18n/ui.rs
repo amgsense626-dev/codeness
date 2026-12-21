@@ -1,4 +1,4 @@
-﻿use crate::i18n::{I18n, Locale, truncate_to_width};
+use crate::i18n::{I18n, Locale, truncate_to_width};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -206,64 +206,3 @@ fn language_row_label(selected: bool, current: bool, native_name: &str) -> Strin
     let marker = if current { "\u{25cf} " } else { "  " };
     format!("{pointer}{marker}{native_name}")
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

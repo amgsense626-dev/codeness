@@ -1,4 +1,4 @@
-﻿//! Agent lifecycle management system
+//! Agent lifecycle management system
 //!
 //! Provides state machine, transition management, and lifecycle event tracking
 //! for agent execution. Ensures proper cleanup and state consistency.
@@ -126,7 +126,7 @@ impl AgentLifecycle {
     pub fn new(agent_id: String) -> Self {
         let now = Instant::now();
         Self {
-            agent_id: agent_id.clone(),
+            agent_id,
             state: AgentLifecycleState::Created,
             state_history: vec![(AgentLifecycleState::Created, now)],
             pause_token: None,
@@ -148,64 +148,38 @@ impl AgentLifecycle {
     pub fn uptime(&self) -> std::time::Duration {
         self.state_history
             .first()
-            .map(|(_, timestamp)| timestamp.elapsed())
-            .unwrap_or_default()
+            .map_or_default(|(_, timestamp)| timestamp.elapsed())
     }
 
     /// Time in current state
     pub fn time_in_state(&self) -> std::time::Duration {
         self.state_history
             .last()
-            .map(|(_, timestamp)| timestamp.elapsed())
-            .unwrap_or_default()
+            .map_or_default(|(_, timestamp)| timestamp.elapsed())
     }
 
     /// Whether transition is valid
     fn can_transition(&self, to: AgentLifecycleState) -> bool {
-        use AgentLifecycleState::*;
+        use AgentLifecycleState::{
+            Cancelled, Created, Failed, Paused, Running, Starting, Stopped, Stopping,
+            WaitingForInput,
+        };
 
-        match (self.state, to) {
-            // Can't transition to same state
-            (a, b) if a == b => false,
-
-            // Terminal states can't transition
-            (Failed, _) | (Stopped, _) | (Cancelled, _) => false,
-
-            // Cancellation and startup failure are terminal outcomes even if a
-            // worker never reached Running.
-            (Created, Starting)
-            | (Created, Stopping)
-            | (Created, Failed)
-            | (Created, Cancelled) => true,
-
-            // Startup may finish, be interrupted, or fail.
-            (Starting, Running)
-            | (Starting, Stopping)
-            | (Starting, Failed)
-            | (Starting, Cancelled) => true,
-
-            // Running -> anything except Created/Starting
-            (Running, Paused)
-            | (Running, WaitingForInput)
-            | (Running, Stopping)
-            | (Running, Failed)
-            | (Running, Cancelled) => true,
-
-            // Paused -> Running, Stopping, Failed, Cancelled
-            (Paused, Running) | (Paused, Stopping) | (Paused, Failed) | (Paused, Cancelled) => true,
-
-            // WaitingForInput -> Running, Stopping, Failed, Cancelled
-            (WaitingForInput, Running)
-            | (WaitingForInput, Stopping)
-            | (WaitingForInput, Failed)
-            | (WaitingForInput, Cancelled) => true,
-
-            // Cleanup can finish normally or report a failure/cancellation
-            // without pretending the run is still active.
-            (Stopping, Stopped) | (Stopping, Failed) | (Stopping, Cancelled) => true,
-
-            _ => false,
-        }
+        // The listed transitions are the complete set of accepted state changes.
+        // This excludes same-state transitions and all transitions out of terminal states.
+        matches!(
+            (self.state, to),
+            (Created, Starting | Stopping | Failed | Cancelled)
+                | (
+                    Starting | Paused | WaitingForInput,
+                    Running | Stopping | Failed | Cancelled,
+                )
+                | (
+                    Running,
+                    Paused | WaitingForInput | Stopping | Failed | Cancelled
+                )
+                | (Stopping, Stopped | Failed | Cancelled)
+        )
     }
 
     /// Transition to new state
@@ -339,7 +313,7 @@ impl AgentLifecycleManager {
     /// Create new agent lifecycle
     pub fn create_agent(&mut self, agent_id: String) -> Result<()> {
         if self.agents.contains_key(&agent_id) {
-            bail!("Agent {} already exists in lifecycle manager", agent_id);
+            bail!("Agent {agent_id} already exists in lifecycle manager");
         }
 
         let lifecycle = AgentLifecycle::new(agent_id.clone());
@@ -362,7 +336,7 @@ impl AgentLifecycleManager {
             let lifecycle = self
                 .agents
                 .get_mut(agent_id)
-                .with_context(|| format!("Agent {} not found in lifecycle manager", agent_id))?;
+                .with_context(|| format!("Agent {agent_id} not found in lifecycle manager"))?;
             let event = lifecycle.transition(to)?;
             let cleanup_result = if to.is_terminal() {
                 lifecycle.cleanup()
@@ -386,7 +360,7 @@ impl AgentLifecycleManager {
         let lifecycle = self
             .agents
             .get_mut(agent_id)
-            .with_context(|| format!("Agent {} not found", agent_id))?;
+            .with_context(|| format!("Agent {agent_id} not found"))?;
 
         let token = lifecycle.pause()?;
 
@@ -402,11 +376,11 @@ impl AgentLifecycleManager {
     }
 
     /// Resume paused agent
-    pub fn resume_agent(&mut self, agent_id: &str, token: PauseToken) -> Result<()> {
+    pub fn resume_agent(&mut self, agent_id: &str, token: &PauseToken) -> Result<()> {
         let lifecycle = self
             .agents
             .get_mut(agent_id)
-            .with_context(|| format!("Agent {} not found", agent_id))?;
+            .with_context(|| format!("Agent {agent_id} not found"))?;
 
         lifecycle.resume(&token)?;
 
@@ -430,7 +404,7 @@ impl AgentLifecycleManager {
         let lifecycle = self
             .agents
             .get_mut(agent_id)
-            .with_context(|| format!("Agent {} not found", agent_id))?;
+            .with_context(|| format!("Agent {agent_id} not found"))?;
 
         lifecycle.register_cleanup(handler);
         Ok(())
@@ -438,17 +412,17 @@ impl AgentLifecycleManager {
 
     /// Get current state
     pub fn get_state(&self, agent_id: &str) -> Option<AgentLifecycleState> {
-        self.agents.get(agent_id).map(|l| l.state())
+        self.agents.get(agent_id).map(AgentLifecycle::state)
     }
 
     /// Get agent uptime
     pub fn get_uptime(&self, agent_id: &str) -> Option<std::time::Duration> {
-        self.agents.get(agent_id).map(|l| l.uptime())
+        self.agents.get(agent_id).map(AgentLifecycle::uptime)
     }
 
     /// Get time in current state
     pub fn get_time_in_state(&self, agent_id: &str) -> Option<std::time::Duration> {
-        self.agents.get(agent_id).map(|l| l.time_in_state())
+        self.agents.get(agent_id).map(AgentLifecycle::time_in_state)
     }
 
     /// Get all agents in a specific state
@@ -470,7 +444,7 @@ impl AgentLifecycleManager {
         let lifecycle = self
             .agents
             .get(agent_id)
-            .with_context(|| format!("Agent {} not found", agent_id))?;
+            .with_context(|| format!("Agent {agent_id} not found"))?;
 
         if !lifecycle.state().is_terminal() {
             bail!(
@@ -482,7 +456,7 @@ impl AgentLifecycleManager {
 
         self.agents
             .remove(agent_id)
-            .with_context(|| format!("Agent {} disappeared during removal", agent_id))
+            .with_context(|| format!("Agent {agent_id} disappeared during removal"))
     }
 
     /// Log lifecycle event
@@ -544,164 +518,3 @@ pub type SharedLifecycleManager = Arc<Mutex<AgentLifecycleManager>>;
 pub fn create_shared_manager() -> SharedLifecycleManager {
     Arc::new(Mutex::new(AgentLifecycleManager::new()))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

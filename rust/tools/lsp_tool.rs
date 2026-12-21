@@ -100,6 +100,13 @@ use super::ToolDefinition;
 use super::json_ordered::Json;
 use super::ordered_json::{Object, array, from_value};
 
+#[cfg(test)]
+#[path = "lsp_tool/discovery_tests.rs"]
+mod discovery_tests;
+#[cfg(test)]
+#[path = "lsp_tool/tests.rs"]
+mod tests;
+
 // ============================================================================
 // Tool identity — src/tools/LSPTool/prompt.ts
 // ============================================================================
@@ -789,69 +796,38 @@ impl Drop for LspClient {
     }
 }
 
-/// `GHA_SUBPROCESS_SCRUB` (`src/utils/subprocessEnv.ts:17-50`): the inherited
-/// secrets `subprocessEnv()` strips from every child process — LSP servers are
-/// one of the listed children (`:97` spawns with `subprocessEnv()`), while an
-/// explicit `config.env` entry is spread AFTER the scrub and therefore wins.
-///
-/// The list is duplicated from `tools/shell_tools.rs` rather than shared
-/// because that helper is private to its module; the credential key follows
-/// the current brand while the scrub and INPUT_ duplicate policy stay intact.
-const SUBPROCESS_ENV_SCRUB_KEYS: [&str; 23] = [
-    "CODENESS_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "AZURE_CLIENT_SECRET",
-    "AZURE_CLIENT_CERTIFICATE_PATH",
-    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_RUNTIME_URL",
-    "ALL_INPUTS",
-    "OVERRIDE_GITHUB_TOKEN",
-    "DEFAULT_WORKFLOW_TOKEN",
-    "SSH_SIGNING_KEY",
-];
-
-/// `isEnvTruthy(process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB)`.
-fn subprocess_env_scrub_enabled() -> bool {
-    crate::config::env_truthy("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
+#[cfg(test)]
+fn is_lsp_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name(name)
 }
 
-/// Apply `subprocessEnv()`'s scrub to one child command.
+#[cfg(test)]
+fn lsp_secret_env_names(
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    names
+        .into_iter()
+        .filter(|name| is_lsp_secret_env_name(&name.to_string_lossy()))
+        .collect()
+}
+
+/// Apply the LSP child-process environment policy.
 ///
-/// `enabled` is a parameter so the list and the `INPUT_` duplicate rule are
-/// testable without mutating the process environment. `start_with_timeout`
-/// passes [`subprocess_env_scrub_enabled`], and the call happens before
-/// `config.env` is applied — legacy's spread order.
-fn scrub_subprocess_environment(command: &mut Command, enabled: bool) {
-    // `subprocessEnv()` (`src/utils/subprocessEnv.ts:84-88`) spreads the
-    // upstreamproxy map into every child. Site 1's helper in
-    // `tools/shell_tools.rs` is private, so this asks the process-global map
-    // directly — same source, same order (spread first, then scrub), and no
-    // proxy key is in `SUBPROCESS_ENV_SCRUB_KEYS`.
+/// LSP servers are plugin-controlled processes, so this scrub is always on;
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` no longer controls their credential
+/// boundary. Ordinary inherited variables remain available, as do the
+/// `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` metadata entries injected by
+/// discovery. `config.env` is applied after this inherited scrub so explicit
+/// non-secret settings and deliberate plugin metadata keep their existing
+/// precedence. An explicit plugin env entry may intentionally re-add a secret;
+/// that is an explicit per-server grant rather than inherited ambient access.
+fn scrub_lsp_environment(command: &mut Command) {
+    // `subprocessEnv()` spreads the upstream-proxy map into every child. Keep
+    // that existing launch behavior before removing inherited credential names.
     for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
         command.env(key, value);
     }
-    if !enabled {
-        return;
-    }
-    for key in SUBPROCESS_ENV_SCRUB_KEYS {
-        command.env_remove(key);
-        // GitHub Actions auto-creates `INPUT_<NAME>` for `with:` inputs,
-        // duplicating secrets like `INPUT_CODENESS_API_KEY` (`subprocessEnv.ts:79`).
-        command.env_remove(format!("INPUT_{key}"));
-    }
+    crate::lifecycle::windows_process::subprocess_env::apply_lsp_environment(command, true, &[]);
 }
 
 /// `config.workspaceFolder || getCwd()` (`LSPServerInstance.ts:164`), with the
@@ -944,8 +920,8 @@ impl LspClient {
     ) -> Result<Self> {
         let folder = resolve_workspace_folder(config, workspace_root);
         let mut command = Command::new(&config.command);
-        // Before `config.env`: `{ ...subprocessEnv(), ...options.env }`.
-        scrub_subprocess_environment(&mut command, subprocess_env_scrub_enabled());
+        // Scrub inherited credentials before the explicit per-server env overlay.
+        scrub_lsp_environment(&mut command);
         command
             .args(config.args.clone().unwrap_or_default())
             .stdin(Stdio::piped())
@@ -3154,513 +3130,3 @@ pub fn execute_from_process(
     let runtime = LspToolRuntime::new(workspace_root, &home);
     execute(pool, input, &runtime.context())
 }
-
-
-
-          
-
-
-
-                    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

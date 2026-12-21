@@ -1,4 +1,4 @@
-﻿use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{ProviderKind, RichOptions};
@@ -14,6 +14,12 @@ pub(crate) enum EffortReport {
     RequestedWithBudget {
         level: String,
         tokens: u64,
+    },
+    /// Preserve the selected level when protocol/capability resolution changed
+    /// it. The nested report is the request state, not server confirmation.
+    Adjusted {
+        selected: String,
+        request: Box<EffortReport>,
     },
     Budget(u64),
     SwitchOnly,
@@ -55,9 +61,26 @@ impl EffortPlan {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EffortReport {
+    pub(crate) fn with_selection(self, selected: Option<&str>) -> Self {
+        let Some(selected) = selected.filter(|level| *level != "none") else {
+            return self;
+        };
+        if self.requested_level() == Some(selected)
+            || matches!(self, Self::CustomBody | Self::Adjusted { .. })
+        {
+            return self;
+        }
+        Self::Adjusted {
+            selected: selected.to_owned(),
+            request: Box::new(self),
+        }
+    }
+
+    /// The level put on the request, not the user's possibly mapped selection.
     pub(crate) fn requested_level(&self) -> Option<&str> {
         match self {
             Self::Requested(level) | Self::RequestedWithBudget { level, .. } => Some(level),
+            Self::Adjusted { request, .. } => request.requested_level(),
             _ => None,
         }
     }
@@ -70,6 +93,7 @@ impl EffortReport {
             Self::RequestedWithBudget { level, tokens } => {
                 format!("{level} requested · {tokens} token budget")
             }
+            Self::Adjusted { .. } => self.compact_label(),
             Self::Budget(n) => format!("{n} token budget"),
             Self::SwitchOnly => "on (provider-set effort)".into(),
             Self::CustomBody => "custom request".into(),
@@ -77,11 +101,24 @@ impl EffortReport {
         }
     }
 
-    /// A concise label that describes the thinking state actually sent on the
-    /// wire, rather than what the user requested.
+    /// A compact, whitespace-free mapping for status chips. This describes
+    /// local request construction, never proof of provider-side execution.
+    pub(crate) fn compact_label(&self) -> String {
+        match self {
+            Self::Requested(level) | Self::RequestedWithBudget { level, .. } => level.clone(),
+            Self::Adjusted { selected, request } => {
+                format!("{selected}→{}", request.compact_label())
+            }
+            Self::SwitchOnly => "provider-set".into(),
+            Self::Budget(tokens) => format!("{tokens}-token-budget"),
+            other => other.label(),
+        }
+    }
+
+    /// A concise label describing the locally constructed request.
     ///
-    /// - `Requested` without a budget means the provider applies adaptive
-    ///   thinking at the named level, so it shows `"<level> · adaptive"`.
+    /// - `Requested` is a level sent to the provider, not an acknowledgment of
+    ///   adaptive thinking or of a particular amount of server-side reasoning.
     /// - `RequestedWithBudget` shows `"<level> · <n>k tokens"` (rounded).
     /// - `Budget` (gateway-only, no level) shows `"<n>k tokens"`.
     /// - `Off` shows the warning form `"⚠ thinking off"`.
@@ -89,7 +126,10 @@ impl EffortReport {
     /// - Everything else falls back to [`Self::label`].
     pub(crate) fn wire_label(&self) -> String {
         match self {
-            Self::Requested(level) => format!("{level} · adaptive"),
+            Self::Requested(level) => format!("{level} · request"),
+            Self::Adjusted { selected, request } => {
+                format!("{selected} → {}", request.wire_label())
+            }
             Self::RequestedWithBudget { level, tokens } => {
                 format!("{level} · {}k tokens", tokens / 1000)
             }
@@ -110,6 +150,10 @@ impl EffortReport {
             Self::RequestedWithBudget { level, tokens } => {
                 format!("Request effort: {level}. Requested thinking budget: {tokens} tokens. The provider decides how to apply them.")
             }
+            Self::Adjusted { selected, request } => format!(
+                "Selected effort: {selected}; request resolved to {}. {}",
+                request.compact_label(), request.description()
+            ),
             Self::Budget(n) => format!("Thinking budget on the wire: {n} tokens."),
             Self::SwitchOnly => {
                 "Thinking switch only; the provider controls effort. No level is sent.".into()
@@ -128,39 +172,109 @@ pub(super) struct GatewaySupport {
     /// for one base URL, but including it in the key keeps the cache honest if
     /// that ever stops being true and keeps two gateways from sharing an entry.
     origin: String,
+    kind: Option<ProviderKind>,
     rejected: Mutex<BTreeMap<String, EffortRejection>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EffortRejection {
     Field,
-    MaxAs(&'static str),
+    Parent,
+    LevelAs {
+        rejected: &'static str,
+        alternative: &'static str,
+    },
+}
+
+pub(super) fn effort_field(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::OpenAiChat => Some("reasoning_effort"),
+        ProviderKind::OpenAiResponses => Some("reasoning.effort"),
+        kind if kind.is_anthropic_messages() => Some("output_config.effort"),
+        _ => None,
+    }
+}
+
+pub(super) fn effort_value<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
+    match field.split_once('.') {
+        Some((parent, leaf)) => body.get(parent)?.get(leaf)?.as_str(),
+        None => body.get(field)?.as_str(),
+    }
+}
+
+pub(super) fn effort_pinned(kind: ProviderKind, extra: &serde_json::Map<String, Value>) -> bool {
+    match kind {
+        ProviderKind::OpenAiChat => extra.contains_key("reasoning_effort"),
+        ProviderKind::OpenAiResponses => extra.contains_key("reasoning"),
+        kind if kind.is_anthropic_messages() => extra.get("output_config").is_some_and(|value| {
+            value
+                .as_object()
+                .is_none_or(|fields| fields.contains_key("effort"))
+        }),
+        _ => true,
+    }
 }
 
 impl EffortRejection {
-    /// Change only the generated field rejected by the provider. An enum
-    /// restriction on `max` has no effect on any other requested level.
+    pub(super) fn removes_level(self) -> bool {
+        matches!(self, Self::Field | Self::Parent)
+    }
+
+    /// Mutate only the explicitly rejected request path. A rejected parent can
+    /// be dropped only when it contains no independent output format/budget.
     pub(super) fn apply(self, body: &mut Value, field: &str) -> bool {
         let Some(fields) = body.as_object_mut() else {
             return false;
         };
-        match self {
-            Self::Field => fields.remove(field).is_some(),
-            Self::MaxAs(level) if fields.get(field).and_then(Value::as_str) == Some("max") => {
-                fields.insert(field.into(), json!(level));
+        let (parent, leaf) = field
+            .split_once('.')
+            .map_or((None, field), |(p, l)| (Some(p), l));
+        if self == Self::Parent {
+            let Some(parent) = parent else {
+                return fields.remove(leaf).is_some();
+            };
+            let Some(object) = fields.get(parent).and_then(Value::as_object) else {
+                return false;
+            };
+            let generated_only = object.keys().all(|key| {
+                key == "effort"
+                    || (parent == "reasoning" && key == "summary" && object[key] == "auto")
+            });
+            return generated_only && fields.remove(parent).is_some();
+        }
+        let update = |object: &mut serde_json::Map<String, Value>| match self {
+            Self::Field => object.remove(leaf).is_some(),
+            Self::LevelAs {
+                rejected,
+                alternative,
+            } if object.get(leaf).and_then(Value::as_str) == Some(rejected) => {
+                object.insert(leaf.into(), json!(alternative));
                 true
             }
-            Self::MaxAs(_) => false,
+            _ => false,
+        };
+        if let Some(parent) = parent {
+            let Some(object) = fields.get_mut(parent).and_then(Value::as_object_mut) else {
+                return false;
+            };
+            let changed = update(object);
+            if changed && object.is_empty() {
+                fields.remove(parent);
+            }
+            changed
+        } else {
+            update(fields)
         }
     }
 }
 
 /// The standard/gateway split for one (kind, host) pair.
 ///
-/// `standard` selects the OpenAI field layout. `toggle_only` selects the
-/// gateway's switch-only mode. The request encoder and model picker use
-/// this split before looking up the model's effort levels.
-pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result<(bool, bool)> {
+/// `standard` selects the OpenAI field layout. `toggle_only` is an explicit
+/// compatibility override for gateways that do not accept the standard field.
+/// Custom deployments start with the provider-neutral OpenAI contract and
+/// negotiate down only after an explicit rejection.
+pub(super) fn chat_effort_wire(kind: ProviderKind, _host: Option<&str>) -> Result<(bool, bool)> {
     if kind == ProviderKind::OpenAiResponses {
         // `/v1/responses` encodes the level in `reasoning.effort`.
         return Ok((true, false));
@@ -173,7 +287,7 @@ pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result
             .unwrap_or_default()
             .trim()
         {
-            "" | "auto" => (host == Some("api.openai.com"), false),
+            "" | "auto" => (true, false),
             "standard" => (true, false),
             "toggle-only" => (false, true),
             _ => bail!("CODENESS_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
@@ -188,23 +302,30 @@ impl GatewaySupport {
             standard,
             force_switch,
             origin: origin.to_owned(),
+            kind: Some(kind),
             ..Self::default()
         })
     }
 
     pub(super) fn is_standard(&self) -> bool {
-        self.standard
+        self.standard && !self.force_switch
     }
 
-    /// One rejection is scoped to the (gateway origin, model, field) tuple. The
-    /// field is fixed today (`reasoning_effort`), so the key is explicit about
-    /// it rather than implicitly keyed on the whole body.
+    /// A client has one wire family; never share learned request contracts
+    /// across endpoints, wire formats, model IDs or effort paths.
     fn rejection_key(&self, model: &str) -> String {
-        format!("{}|{}|reasoning_effort", self.origin, model)
+        let kind = self.kind.unwrap_or(ProviderKind::OpenAiChat);
+        format!(
+            "{}|{}|{}|{}",
+            self.origin,
+            kind.as_str(),
+            model,
+            effort_field(kind).unwrap_or("")
+        )
     }
 
     pub(super) fn rejection(&self, model: &str) -> Option<EffortRejection> {
-        if self.force_switch {
+        if self.force_switch && !self.standard {
             return Some(EffortRejection::Field);
         }
         self.rejected
@@ -215,16 +336,20 @@ impl GatewaySupport {
     }
 
     pub(super) fn switch_only(&self, model: &str) -> bool {
-        self.rejection(model) == Some(EffortRejection::Field)
+        self.rejection(model)
+            .is_some_and(EffortRejection::removes_level)
     }
 
     pub(super) fn record_rejection(&self, model: &str, rejection: EffortRejection) {
+        if self.force_switch {
+            return;
+        }
         self.rejected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(self.rejection_key(model))
             .and_modify(|known| {
-                if *known != EffortRejection::Field {
+                if !known.removes_level() {
                     *known = rejection;
                 }
             })
@@ -308,76 +433,21 @@ pub(super) fn effective_request_budget(
     Some(requested.min(u64::from(cap - 1)).max(minimum))
 }
 
-/// The distinct level above `high` documented by OpenAI for this deployment.
-/// Model pages list snapshots and supported endpoints at
-/// <https://developers.openai.com/api/docs/models>. A proxy can give a
-/// deployment the same ID with a different contract.
-pub(super) fn standard_max_level(
-    kind: ProviderKind,
-    host: Option<&str>,
-    model: &str,
-) -> Option<&'static str> {
-    if host != Some("api.openai.com")
-        || !matches!(
-            kind,
-            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
-        )
-    {
-        return None;
-    }
-    match model {
-        "gpt-5.2"
-        | "gpt-5.2-2025-12-11"
-        | "gpt-5.4"
-        | "gpt-5.4-2026-03-05"
-        | "gpt-5.4-mini"
-        | "gpt-5.4-mini-2026-03-17"
-        | "gpt-5.4-nano"
-        | "gpt-5.4-nano-2026-03-17"
-        | "gpt-5.5"
-        | "gpt-5.5-2026-04-23" => Some("xhigh"),
-        "gpt-5.2-pro"
-        | "gpt-5.2-pro-2025-12-11"
-        | "gpt-5.2-codex"
-        | "gpt-5.3-codex"
-        | "gpt-5.4-pro"
-        | "gpt-5.4-pro-2026-03-05"
-        | "gpt-5.5-pro"
-        | "gpt-5.5-pro-2026-04-23"
-            if kind == ProviderKind::OpenAiResponses =>
-        {
-            Some("xhigh")
-        }
-        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "gpt-6-astra"
-        | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => Some("max"),
-        _ => None,
-    }
-}
-
 fn standard_level<'a>(
     options: &'a RichOptions,
     kind: ProviderKind,
-    host: Option<&str>,
+    _host: Option<&str>,
     model: &str,
 ) -> Result<Option<&'a str>> {
     if explicitly_off(options) {
         return Ok(Some("none"));
     }
     match options.reasoning_effort.as_deref() {
-        Some("max") => Ok(Some(
-            // A gateway deployment can declare `xhigh_effort`/`max_effort`
-            // through `CLAUDE_CODE_MODEL_CAPABILITIES`. For those ids the table
-            // has no host row, so the declared capability is what makes `max`
-            // select `xhigh` instead of silently degrading to `high`.
-            standard_max_level(kind, host, model)
-                .or_else(|| {
-                    super::providers::model_declares_effort_above_high(model, kind)
-                        .then_some("xhigh")
-                })
-                .unwrap_or("high"),
-        )),
+        Some(level @ ("max" | "xhigh")) => Ok(Some(super::providers::request_effort_level(
+            model, kind, level,
+        ))),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
-        Some(level @ ("low" | "medium" | "high" | "xhigh")) => Ok(Some(level)),
+        Some(level @ ("low" | "medium" | "high")) => Ok(Some(level)),
         // `None` is the provider-default/auto intent. Keep it absent from the
         // wire: an explicit `--effort auto` must not silently become medium.
         // The report path reads the resulting absent field and returns
@@ -576,14 +646,48 @@ pub(super) fn operator_controls(
     fields.contains_key("model") || keys.iter().any(|k| fields.contains_key(*k))
 }
 
-pub(super) fn field_rejected(status: u16, body: &str) -> bool {
-    field_rejected_for(status, body, "reasoning_effort")
+const EFFORT_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub(super) fn named_level(level: &str) -> Option<&'static str> {
+    EFFORT_LEVELS.iter().copied().find(|&known| known == level)
+}
+
+fn field_location(field: &str) -> Value {
+    json!(
+        std::iter::once("body")
+            .chain(field.split('.'))
+            .collect::<Vec<_>>()
+    )
+}
+
+pub(super) fn rejection_for(
+    kind: ProviderKind,
+    status: u16,
+    body: &str,
+    attempted: Option<&str>,
+) -> Option<EffortRejection> {
+    let field = effort_field(kind)?;
+    // Do not turn a rejection of an unrelated/missing value into a replay.
+    let attempted = attempted.filter(|level| *level != "none")?;
+    if field_rejected_for(status, body, field) {
+        return Some(EffortRejection::Field);
+    }
+    if let Some((parent, _)) = field.split_once('.') {
+        if field_rejected_for(status, body, parent) {
+            return Some(EffortRejection::Parent);
+        }
+    }
+    let rejected = *EFFORT_LEVELS.iter().find(|&&level| level == attempted)?;
+    level_alternative(status, body, field, rejected).map(|alternative| EffortRejection::LevelAs {
+        rejected,
+        alternative,
+    })
 }
 
 /// A value error can still leave the effort field usable. Restrict the retry
 /// to a provider-declared list for the exact field. Messages about budgets,
 /// tools, or unrelated validation failures keep their original error.
-pub(super) fn max_alternative(status: u16, body: &str) -> Option<&'static str> {
+fn level_alternative(status: u16, body: &str, field: &str, rejected: &str) -> Option<&'static str> {
     if !matches!(status, 400 | 422) {
         return None;
     }
@@ -592,16 +696,26 @@ pub(super) fn max_alternative(status: u16, body: &str) -> Option<&'static str> {
         let [error] = details.as_slice() else {
             return None;
         };
-        if error["loc"] != json!(["body", "reasoning_effort"])
+        if error["loc"] != field_location(field)
             || error["type"] != "literal_error"
-            || error["input"] != "max"
+            || error["input"] != rejected
         {
             return None;
         }
         error.pointer("/ctx/expected")?.as_str()?
     } else {
         let error = value.get("error").unwrap_or(&value);
-        if error["param"] != "reasoning_effort"
+        let message = error["message"].as_str()?;
+        // Messages errors lack param/code. Accept only this exact named-path
+        // validation grammar, never arbitrary prose mentioning effort.
+        let messages_list = (error["type"] == "invalid_request_error"
+            && error.get("param").is_none())
+        .then(|| message.strip_prefix(&format!("{field}: Input should be ")))
+        .flatten();
+        if let Some(list) = messages_list {
+            return lower_allowed_level(list, rejected);
+        }
+        if error["param"] != field
             || !matches!(
                 error["code"].as_str(),
                 Some("invalid_value" | "unsupported_value" | "invalid_enum_value")
@@ -618,23 +732,27 @@ pub(super) fn max_alternative(status: u16, body: &str) -> Option<&'static str> {
         let message = error["message"].as_str()?;
         &message[LIST.find(message)?.end()..]
     };
-    let levels = ["minimal", "low", "medium", "high", "xhigh"];
+    lower_allowed_level(allowed, rejected)
+}
+
+fn lower_allowed_level(allowed: &str, rejected: &str) -> Option<&'static str> {
+    let rejected_rank = EFFORT_LEVELS.iter().position(|&level| level == rejected)?;
     let mut highest = None;
     for word in allowed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         match word {
             "" | "and" | "or" | "none" => continue,
-            "max" => return None,
-            level => match levels.iter().position(|&known| known == level) {
-                Some(rank) => highest = highest.max(Some(rank)),
+            level => match EFFORT_LEVELS.iter().position(|&known| known == level) {
+                Some(rank) if rank == rejected_rank => return None,
+                Some(rank) if rank < rejected_rank => highest = highest.max(Some(rank)),
+                Some(_) => {}
                 None => return None,
             },
         }
     }
-    highest.map(|rank| levels[rank])
+    highest.map(|rank| EFFORT_LEVELS[rank])
 }
 
-/// Like [`field_rejected`], for a named effort field. Standard Chat rejects
-/// `reasoning_effort`; standard Responses rejects the nested `reasoning` object.
+/// Strict field rejection for an exact protocol path (including nested paths).
 pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
     if !matches!(status, 400 | 422) {
         return false;
@@ -644,7 +762,7 @@ pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
     };
     if let Some(items) = value.get("detail").and_then(Value::as_array) {
         return items.len() == 1
-            && items[0].get("loc") == Some(&serde_json::json!(["body", field]))
+            && items[0].get("loc") == Some(&field_location(field))
             && matches!(
                 items[0]["type"].as_str(),
                 Some("extra_forbidden" | "value_error.extra")
@@ -694,6 +812,182 @@ mod tests {
             ("CLAUDE_CODE_MODEL_CAPABILITIES", ""),
             ("MAX_THINKING_TOKENS", ""),
         ])
+    }
+
+    #[test]
+    fn rejection_parser_requires_an_exact_field_and_explicit_lower_alternative() {
+        let chat = json!({"detail":[{"loc":["body","reasoning_effort"],"type":"literal_error","input":"max","ctx":{"expected":"'low', 'medium' or 'high'"}}]}).to_string();
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiChat, 422, &chat, Some("max")),
+            Some(EffortRejection::LevelAs {
+                rejected: "max",
+                alternative: "high"
+            })
+        );
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiChat, 500, &chat, Some("max")),
+            None
+        );
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiChat, 422, &chat, Some("xhigh")),
+            None
+        );
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiResponses, 422, &chat, Some("max")),
+            None
+        );
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiChat, 422, &chat, None),
+            None
+        );
+        let responses = json!({"error":{"code":"invalid_value", "param":"reasoning.effort", "message":"Unsupported value: 'max'. Supported values are: 'low', 'medium', and 'high'."}}).to_string();
+        assert_eq!(
+            rejection_for(ProviderKind::OpenAiResponses, 400, &responses, Some("max")),
+            Some(EffortRejection::LevelAs {
+                rejected: "max",
+                alternative: "high"
+            })
+        );
+        let messages = json!({"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort: Input should be 'low', 'medium' or 'high'"}}).to_string();
+        assert_eq!(
+            rejection_for(ProviderKind::Anthropic, 400, &messages, Some("xhigh")),
+            Some(EffortRejection::LevelAs {
+                rejected: "xhigh",
+                alternative: "high"
+            })
+        );
+        assert_eq!(
+            rejection_for(ProviderKind::Anthropic, 400, &messages, Some("medium")),
+            None,
+            "a list that permits the attempted value is not an effort rejection"
+        );
+        for body in [
+            json!({"error":{"param":"tools", "code":"invalid_value", "message":"Supported values are 'low', 'high'"}}).to_string(),
+            json!({"detail":[{"loc":["body","reasoning_effort"],"type":"literal_error","input":"max","ctx":{"expected":"'high'"}},{"loc":["body","model"],"type":"value_error"}]}).to_string(),
+            json!({"error":{"param":"reasoning_effort", "code":"invalid_value", "message":"Supported values are 'high', 'turbo'"}}).to_string(),
+            json!({"error":{"message":"max effort is unsupported because the token budget is too small"}}).to_string(),
+            "not json".into(),
+        ] { assert_eq!(rejection_for(ProviderKind::OpenAiChat,400,&body,Some("max")), None, "{body}"); }
+        assert_eq!(
+            lower_allowed_level("'xhigh'", "high"),
+            None,
+            "never raise effort after rejection"
+        );
+    }
+
+    #[test]
+    fn nested_effort_rejections_preserve_independent_request_fields() {
+        for (kind, field, parent) in [
+            (
+                ProviderKind::OpenAiResponses,
+                "reasoning.effort",
+                "reasoning",
+            ),
+            (
+                ProviderKind::Anthropic,
+                "output_config.effort",
+                "output_config",
+            ),
+        ] {
+            let reject =
+                json!({"error":{"code":"unsupported_parameter","param":field}}).to_string();
+            let parsed = rejection_for(kind, 400, &reject, Some("max")).unwrap();
+            assert_eq!(parsed, EffortRejection::Field);
+            assert_eq!(
+                rejection_for(kind, 400, &reject, Some("none")),
+                None,
+                "an explicit off instruction must not become a provider default"
+            );
+            let mut body = json!({parent:{"effort":"max", "format":{"type":"json_schema"},"task_budget":{"type":"tokens","total":20000}}});
+            assert!(parsed.apply(&mut body, field));
+            assert!(body[parent].get("effort").is_none());
+            assert!(body[parent].get("format").is_some());
+            assert!(body[parent].get("task_budget").is_some());
+            assert!(!EffortRejection::Parent.apply(&mut body, field));
+            let mut body = json!({parent:{"effort":"max"}});
+            assert!(parsed.apply(&mut body, field));
+            assert!(body.get(parent).is_none(), "remove empty parent");
+            let mut body = json!({parent:{"effort":"max","summary":"auto"}});
+            assert_eq!(
+                EffortRejection::Parent.apply(&mut body, field),
+                parent == "reasoning"
+            );
+            let mut body = json!({parent:{"effort":"low"}});
+            assert!(
+                !EffortRejection::LevelAs {
+                    rejected: "max",
+                    alternative: "high"
+                }
+                .apply(&mut body, field)
+            );
+            assert_eq!(body[parent]["effort"], "low");
+        }
+    }
+
+    #[test]
+    fn learned_effort_contract_is_scoped_to_endpoint_wire_and_model() {
+        let a =
+            GatewaySupport::for_client(ProviderKind::Anthropic, None, "https://one.example.test")
+                .unwrap();
+        let b = GatewaySupport::for_client(
+            ProviderKind::OpenAiResponses,
+            None,
+            "https://one.example.test",
+        )
+        .unwrap();
+        let c =
+            GatewaySupport::for_client(ProviderKind::Anthropic, None, "https://two.example.test")
+                .unwrap();
+        a.record_rejection("deployment", EffortRejection::Field);
+        assert_eq!(a.rejection("deployment"), Some(EffortRejection::Field));
+        assert_eq!(a.rejection("other"), None);
+        assert_eq!(b.rejection("deployment"), None);
+        assert_eq!(c.rejection("deployment"), None);
+        assert_ne!(a.rejection_key("deployment"), b.rejection_key("deployment"));
+        assert_ne!(a.rejection_key("deployment"), c.rejection_key("deployment"));
+        a.clear_rejections_for("deployment");
+        assert_eq!(a.rejection("deployment"), None);
+    }
+
+    #[test]
+    fn adjusted_reports_retain_selection_without_claiming_server_execution() {
+        for (request, expected) in [
+            (EffortReport::Requested("high".into()), "max→high"),
+            (EffortReport::Requested("xhigh".into()), "max→xhigh"),
+            (EffortReport::SwitchOnly, "max→provider-set"),
+            (EffortReport::Unavailable, "max→unavailable"),
+            (EffortReport::Off, "max→off"),
+        ] {
+            let report = request.with_selection(Some("max"));
+            assert_eq!(report.compact_label(), expected);
+            assert_eq!(report.label(), expected);
+            assert!(report.description().contains("Selected effort: max"));
+        }
+        let report = EffortReport::RequestedWithBudget {
+            level: "high".into(),
+            tokens: 2048,
+        }
+        .with_selection(Some("max"));
+        assert_eq!(report.requested_level(), Some("high"));
+        assert!(report.wire_label().contains("2k tokens"));
+        assert!(
+            !EffortReport::Requested("max".into())
+                .wire_label()
+                .contains("adaptive")
+        );
+        assert_eq!(EffortReport::Auto.with_selection(None), EffortReport::Auto);
+        assert_eq!(
+            EffortReport::Off.with_selection(Some("none")),
+            EffortReport::Off
+        );
+        assert_eq!(
+            EffortReport::CustomBody.with_selection(Some("max")),
+            EffortReport::CustomBody
+        );
+        assert_eq!(
+            EffortReport::Requested("max".into()).with_selection(Some("max")),
+            EffortReport::Requested("max".into())
+        );
     }
 
     #[test]
@@ -800,1284 +1094,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

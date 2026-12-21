@@ -1,0 +1,69 @@
+[package]
+name = "codeness-permission-dispatch-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+build = "build.rs"
+
+# Compile the production CLI module tree so the regression reaches the real
+# Permissions -> tool_loop boundary. This development package owns the focused
+# test build and avoids rebuilding the root binary test target.
+[lib]
+name = "permission_dispatch"
+path = "../../rust/main.rs"
+test = true
+doctest = false
+
+[features]
+hot-path-probes = []
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = false
+
+[dependencies]
+codeness = { path = "../.." }
+anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+getrandom = "0.3"
+jsonschema = { version = "0.26.2", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots", "url"] }
+http = "1"
+ctrlc = "3.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2.6"
+flate2 = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+walkdir = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+globset = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+icu_normalizer = "2"
+parking_lot = "0.12"
+once_cell = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]

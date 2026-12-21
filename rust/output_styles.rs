@@ -528,482 +528,106 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     (identity != (0, 0)).then_some(identity)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod builtin_style_tests {
+    use std::collections::BTreeSet;
+
+    use super::builtin;
+
+    #[test]
+    fn builtin_style_asset_has_stable_variants_and_required_fields() {
+        let assets: serde_json::Value =
+            serde_json::from_str(include_str!("prompts/output_styles.json"))
+                .expect("built-in output styles should be valid JSON");
+        let variants = assets
+            .as_object()
+            .expect("output styles should have platform variants");
+        assert_eq!(
+            variants.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["fallback", "main"]),
+        );
+
+        let expected_fields = BTreeSet::from([
+            "description",
+            "keepCodingInstructions",
+            "name",
+            "prompt",
+            "source",
+        ]);
+        for variant in ["main", "fallback"] {
+            let styles = assets[variant]
+                .as_object()
+                .expect("variant should be an object");
+            assert_eq!(
+                styles.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                BTreeSet::from(["default", "Explanatory", "Learning"]),
+            );
+            assert!(styles["default"].is_null());
+
+            for name in ["Explanatory", "Learning"] {
+                let entry = styles[name]
+                    .as_object()
+                    .expect("active built-in style should be an object");
+                assert_eq!(
+                    entry.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                    expected_fields,
+                );
+                assert_eq!(entry["name"].as_str(), Some(name));
+                assert_eq!(entry["source"].as_str(), Some("built-in"));
+                assert!(
+                    entry["description"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                );
+                assert!(entry["keepCodingInstructions"].is_boolean());
+                assert!(
+                    entry["prompt"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_loader_returns_only_named_active_styles() {
+        for unicode in [false, true] {
+            assert!(
+                builtin("default", unicode)
+                    .expect("built-in asset should parse")
+                    .is_none()
+            );
+
+            for name in ["Explanatory", "Learning"] {
+                let style = builtin(name, unicode)
+                    .expect("built-in asset should parse")
+                    .expect("named style should be available");
+                assert_eq!(style.name, name);
+                assert!(!style.prompt.is_empty());
+                assert!(style.keep_coding_instructions);
+            }
+        }
+        assert!(
+            builtin("unknown", true)
+                .expect("built-in asset should parse")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn output_style_section_is_absent_until_a_style_is_selected() {
+        use crate::system_prompt::output_style_section;
+
+        assert_eq!(output_style_section(None), None);
+
+        let style = super::OutputStyle {
+            name: "Example".to_owned(),
+            prompt: "Use concise explanations.".to_owned(),
+            keep_coding_instructions: false,
+        };
+        assert_eq!(
+            output_style_section(Some(&style)).as_deref(),
+            Some("# Output Style: Example\nUse concise explanations."),
+        );
+    }
+}

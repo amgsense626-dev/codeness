@@ -1,0 +1,6 @@
+{"case":"animation","count":30,"first":[387,0,false],"middle":[3500,0,false],"last":[4000,0,false],"sleeps":30}
+{"case":"retina","target":[1389,868]}
+{"case":"immediate-native-call","events":["retain","work","release"]}
+{"case":"pending-native-call","events":["retain","work","tick","release"]}
+{"case":"recovery-race","winner":"{\"sessionId\":\"s2\",\"pid\":22}","result":{"kind":"blocked","by":"s2"},"attempts":2}
+{"case":"recovery-race","winner":"half-written by the winner","result":{"kind":"blocked","by":"unknown"},"attempts":2}

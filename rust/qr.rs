@@ -23,7 +23,7 @@ impl Bits {
         Self { bits: Vec::new() }
     }
 
-    fn push(&mut self, value: u32, count: usize) {
+    fn push(&mut self, value: usize, count: usize) {
         for shift in (0..count).rev() {
             self.bits.push((value >> shift) & 1 == 1);
         }
@@ -118,19 +118,19 @@ fn encode_segments(segments: &[Segment], version: usize) -> Bits {
         match segment {
             Segment::Numeric(text) => {
                 bits.push(0b0001, 4);
-                bits.push(text.len() as u32, char_count_bits(segment, version));
+                bits.push(text.len(), char_count_bits(segment, version));
                 let digits = text.as_bytes();
                 let mut index = 0;
                 while index + 3 <= digits.len() {
-                    let group = (text[index..index + 3]).parse::<u32>().unwrap_or(0);
+                    let group = text[index..index + 3].parse::<usize>().unwrap_or(0);
                     bits.push(group, 10);
                     index += 3;
                 }
                 match digits.len() - index {
-                    1 => bits.push((digits[index] - b'0') as u32, 4),
+                    1 => bits.push(usize::from(digits[index] - b'0'), 4),
                     2 => {
-                        let group = ((digits[index] - b'0') as u32) * 10
-                            + (digits[index + 1] - b'0') as u32;
+                        let group = usize::from(digits[index] - b'0') * 10
+                            + usize::from(digits[index + 1] - b'0');
                         bits.push(group, 7);
                     }
                     _ => {}
@@ -138,9 +138,9 @@ fn encode_segments(segments: &[Segment], version: usize) -> Bits {
             }
             Segment::Byte(bytes) => {
                 bits.push(0b0100, 4);
-                bits.push(bytes.len() as u32, char_count_bits(segment, version));
+                bits.push(bytes.len(), char_count_bits(segment, version));
                 for byte in bytes {
-                    bits.push(*byte as u32, 8);
+                    bits.push(usize::from(*byte), 8);
                 }
             }
         }
@@ -151,13 +151,15 @@ fn encode_segments(segments: &[Segment], version: usize) -> Bits {
 fn gf_tables() -> ([u8; 256], [u8; 256]) {
     let mut exp = [0u8; 256];
     let mut log = [0u8; 256];
-    let mut value = 1u16;
-    for entry in 0..255 {
-        exp[entry] = value as u8;
-        log[value as usize] = entry as u8;
+    let mut value = 1u8;
+    for (entry, slot) in (0..u8::MAX).zip(&mut exp) {
+        *slot = value;
+        log[usize::from(value)] = entry;
+        // A carry out of bit 7 requires reduction by the polynomial 0x11D.
+        let carry = value & 0x80 != 0;
         value <<= 1;
-        if value & 0x100 != 0 {
-            value ^= 0x11D;
+        if carry {
+            value ^= 0x1D;
         }
     }
     exp[255] = exp[0];
@@ -166,12 +168,13 @@ fn gf_tables() -> ([u8; 256], [u8; 256]) {
 
 fn rs_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
     let (exp, log) = gf_tables();
+    let logarithm = |byte: u8| usize::from(log[usize::from(byte)]);
     let mut generator = vec![1u8];
     for degree in 0..ec_len {
         let mut next = vec![0u8; generator.len() + 1];
-        for (index, coefficient) in generator.iter().enumerate() {
+        for (index, &coefficient) in generator.iter().enumerate() {
             next[index] ^= coefficient;
-            next[index + 1] ^= exp[(log[*coefficient as usize] as usize + degree) % 255];
+            next[index + 1] ^= exp[(logarithm(coefficient) + degree) % 255];
         }
         generator = next;
     }
@@ -184,8 +187,7 @@ fn rs_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
             remainder[index] ^= if factor == 0 {
                 0
             } else {
-                exp[(log[factor as usize] as usize + log[generator[index + 1] as usize] as usize)
-                    % 255]
+                exp[(logarithm(factor) + logarithm(generator[index + 1])) % 255]
             };
         }
     }
@@ -198,7 +200,7 @@ fn codewords(segments: &[Segment], version: usize) -> Vec<u8> {
     let mut bits = encode_segments(segments, version);
     let terminator = (capacity - bits.len()).min(4);
     bits.push(0, terminator);
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push(0, 1);
     }
     let mut data = Vec::with_capacity(capacity / 8);
@@ -219,10 +221,10 @@ fn codewords(segments: &[Segment], version: usize) -> Vec<u8> {
     data
 }
 
-fn format_bits(mask: usize) -> u32 {
+fn format_bits(mask: u32) -> u32 {
     const G15: u32 = 0x537;
     const G15_MASK: u32 = 0x5412;
-    let data = ((1u32 << 3) | mask as u32) << 10;
+    let data = ((1u32 << 3) | mask) << 10;
     let mut remainder = data;
     let bch_digit = |value: u32| 32 - value.leading_zeros();
     while bch_digit(remainder) >= bch_digit(G15) {
@@ -247,15 +249,10 @@ impl Matrix {
         }
     }
 
-    fn set(&mut self, x: isize, y: isize, dark: bool, reserved: bool) {
-        if x < 0 || y < 0 || x >= self.size as isize || y >= self.size as isize {
-            return;
-        }
-        let index = y as usize * self.size + x as usize;
+    fn set_reserved(&mut self, x: usize, y: usize, dark: bool) {
+        let index = y * self.size + x;
         self.dark[index] = dark;
-        if reserved {
-            self.reserved[index] = true;
-        }
+        self.reserved[index] = true;
     }
 
     fn get(&self, x: usize, y: usize) -> bool {
@@ -266,73 +263,56 @@ impl Matrix {
         self.reserved[y * self.size + x]
     }
 
-    fn draw_finder(&mut self, x0: isize, y0: isize) {
-        for dy in -1..=7 {
-            for dx in -1..=7 {
-                let inside = (0..7).contains(&dx) && (0..7).contains(&dy);
-                let dark = inside
-                    && (dx == 0
-                        || dx == 6
-                        || dy == 0
-                        || dy == 6
-                        || ((2..=4).contains(&dx) && (2..=4).contains(&dy)));
-                self.set(x0 + dx, y0 + dy, dark, true);
+    fn draw_finder(&mut self, x0: usize, y0: usize) {
+        // Clip the white separator to the matrix edges around the 7x7 finder.
+        for y in y0.saturating_sub(1)..(y0 + 8).min(self.size) {
+            for x in x0.saturating_sub(1)..(x0 + 8).min(self.size) {
+                let radius = x.abs_diff(x0 + 3).max(y.abs_diff(y0 + 3));
+                self.set_reserved(x, y, radius <= 1 || radius == 3);
             }
         }
     }
 
-    fn draw_alignment(&mut self, cx: isize, cy: isize) {
-        if self.reserved_at(cx, cy) {
+    fn draw_alignment(&mut self, cx: usize, cy: usize) {
+        if self.is_reserved(cx, cy) {
             return;
         }
-        for dy in -2isize..=2 {
-            for dx in -2isize..=2 {
-                let dark = dx.unsigned_abs() == 2 || dy.unsigned_abs() == 2 || (dx == 0 && dy == 0);
-                self.set(cx + dx, cy + dy, dark, true);
+        for y in cy - 2..=cy + 2 {
+            for x in cx - 2..=cx + 2 {
+                let radius = x.abs_diff(cx).max(y.abs_diff(cy));
+                self.set_reserved(x, y, radius == 0 || radius == 2);
             }
         }
     }
 
-    fn reserved_at(&self, x: isize, y: isize) -> bool {
-        x >= 0
-            && y >= 0
-            && x < self.size as isize
-            && y < self.size as isize
-            && self.is_reserved(x as usize, y as usize)
-    }
-
-    fn write_format(&mut self, mask: usize) {
+    fn write_format(&mut self, mask: u32) {
         let bits = format_bits(mask);
-        for i in 0..15isize {
+        for i in 0..15 {
             let dark = (bits >> i) & 1 == 1;
             // qrcode's `matrix.set(row, col)` takes row first: the vertical
             // strip is column 8, the horizontal strip is row 8.
-            let (vx, vy) = if i < 6 {
-                (8, i)
-            } else if i < 8 {
-                (8, i + 1)
-            } else {
-                (8, self.size as isize - 15 + i)
+            let y = match i {
+                0..=5 => i,
+                6..=7 => i + 1,
+                _ => self.size - 15 + i,
             };
-            let (hx, hy) = if i < 8 {
-                (self.size as isize - i - 1, 8)
-            } else if i < 9 {
-                (15 - i - 1 + 1, 8)
-            } else {
-                (15 - i - 1, 8)
+            let x = match i {
+                0..=7 => self.size - i - 1,
+                8 => 7,
+                _ => 14 - i,
             };
-            self.set(vx, vy, dark, true);
-            self.set(hx, hy, dark, true);
+            self.set_reserved(8, y, dark);
+            self.set_reserved(x, 8, dark);
         }
         // Fixed dark module: qrcode `set(size - 8, 8)` is row `size-8`,
         // column 8.
-        self.set(8, self.size as isize - 8, true, true);
+        self.set_reserved(8, self.size - 8, true);
     }
 
     fn setup_data(&mut self, data: &[u8]) {
         let mut bit_index = 0usize;
         let mut upward = true;
-        let mut right = self.size as isize - 1;
+        let mut right = self.size - 1;
         while right > 0 {
             if right == 6 {
                 right -= 1;
@@ -340,21 +320,21 @@ impl Matrix {
             for step in 0..self.size {
                 let y = if upward { self.size - 1 - step } else { step };
                 for column in [right, right - 1] {
-                    if self.is_reserved(column as usize, y) {
+                    if self.is_reserved(column, y) {
                         continue;
                     }
                     let dark = bit_index / 8 < data.len()
                         && (data[bit_index / 8] >> (7 - bit_index % 8)) & 1 == 1;
-                    self.dark[y * self.size + column as usize] = dark;
+                    self.dark[y * self.size + column] = dark;
                     bit_index += 1;
                 }
             }
             upward = !upward;
-            right -= 2;
+            right = right.saturating_sub(2);
         }
     }
 
-    fn apply_mask(&mut self, mask: usize) {
+    fn apply_mask(&mut self, mask: u32) {
         for y in 0..self.size {
             for x in 0..self.size {
                 if self.is_reserved(x, y) {
@@ -368,13 +348,13 @@ impl Matrix {
         }
     }
 
-    fn penalty(&self) -> u32 {
+    fn penalty(&self) -> usize {
         let size = self.size;
-        let mut points = 0u32;
+        let mut points = 0usize;
         // N1
         for line in 0..size {
-            let mut run_row = 1u32;
-            let mut run_col = 1u32;
+            let mut run_row = 1usize;
+            let mut run_col = 1usize;
             for index in 1..size {
                 if self.get(index, line) == self.get(index - 1, line) {
                     run_row += 1;
@@ -403,11 +383,11 @@ impl Matrix {
         // N2
         for y in 0..size - 1 {
             for x in 0..size - 1 {
-                let value = self.get(x, y) as u8
-                    + self.get(x + 1, y) as u8
-                    + self.get(x, y + 1) as u8
-                    + self.get(x + 1, y + 1) as u8;
-                if value == 0 || value == 4 {
+                let value = self.get(x, y);
+                if value == self.get(x + 1, y)
+                    && value == self.get(x, y + 1)
+                    && value == self.get(x + 1, y + 1)
+                {
                     points += 3;
                 }
             }
@@ -427,24 +407,23 @@ impl Matrix {
                 }
             }
         }
-        // N4
-        let dark = self.dark.iter().filter(|value| **value).count() as f64;
-        let total = (size * size) as f64;
-        let k = ((dark * 100.0 / total / 5.0).ceil() - 10.0).abs();
-        points + k as u32 * 10
+        // N4: qrcode rounds the dark fraction up to the next 5% bucket.
+        let dark = self.dark.iter().filter(|value| **value).count();
+        let bucket = (dark * 20).div_ceil(self.dark.len());
+        points + bucket.abs_diff(10) * 10
     }
 }
 
-fn mask_bit(mask: usize, x: usize, y: usize) -> bool {
+fn mask_bit(mask: u32, x: usize, y: usize) -> bool {
     match mask {
-        0 => (x + y) % 2 == 0,
-        1 => y % 2 == 0,
-        2 => x % 3 == 0,
-        3 => (x + y) % 3 == 0,
-        4 => (y / 2 + x / 3) % 2 == 0,
+        0 => (x + y).is_multiple_of(2),
+        1 => y.is_multiple_of(2),
+        2 => x.is_multiple_of(3),
+        3 => (x + y).is_multiple_of(3),
+        4 => (y / 2 + x / 3).is_multiple_of(2),
         5 => (x * y) % 2 + (x * y) % 3 == 0,
-        6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0,
-        _ => ((x * y) % 3 + (x + y) % 2) % 2 == 0,
+        6 => ((x * y) % 2 + (x * y) % 3).is_multiple_of(2),
+        _ => ((x * y) % 3 + (x + y) % 2).is_multiple_of(2),
     }
 }
 
@@ -465,27 +444,27 @@ fn build(text: &str) -> Option<(Vec<bool>, usize)> {
     let data = codewords(&segments, version);
     let mut matrix = Matrix::new(version);
     matrix.draw_finder(0, 0);
-    matrix.draw_finder(matrix.size as isize - 7, 0);
-    matrix.draw_finder(0, matrix.size as isize - 7);
+    matrix.draw_finder(matrix.size - 7, 0);
+    matrix.draw_finder(0, matrix.size - 7);
     // Timing patterns.
     for index in 8..matrix.size - 8 {
-        let dark = index % 2 == 0;
-        matrix.set(index as isize, 6, dark, true);
-        matrix.set(6, index as isize, dark, true);
+        let dark = index.is_multiple_of(2);
+        matrix.set_reserved(index, 6, dark);
+        matrix.set_reserved(6, index, dark);
     }
     // Alignment patterns (v2–5).
     let centers = ALIGNMENT[version - 1];
     for &cx in centers {
         for &cy in centers {
-            matrix.draw_alignment(cx as isize, cy as isize);
+            matrix.draw_alignment(cx, cy);
         }
     }
     // qrcode reserves the format modules with mask 0 before placing data.
     matrix.write_format(0);
     matrix.setup_data(&data);
 
-    let mut best_mask = 0usize;
-    let mut best_penalty = u32::MAX;
+    let mut best_mask = 0;
+    let mut best_penalty = usize::MAX;
     for mask in 0..8 {
         matrix.write_format(mask);
         matrix.apply_mask(mask);
@@ -503,6 +482,7 @@ fn build(text: &str) -> Option<(Vec<bool>, usize)> {
 
 /// The qrcode@1.5.4 `renderer/utf8.js` shape: margin 4, two-space vertical
 /// border rows, half blocks, no trailing newline.
+#[must_use]
 pub fn render_utf8(text: &str) -> Option<String> {
     let (dark, size) = build(text)?;
     let block = |top: bool, bottom: bool| match (top, bottom) {
@@ -535,33 +515,3 @@ pub fn render_utf8(text: &str) -> Option<String> {
     lines.push(blank);
     Some(lines.join("\n"))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

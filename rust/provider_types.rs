@@ -15,7 +15,7 @@ pub enum ApiFormat {
     /// Anthropic Messages API (default)
     #[default]
     Anthropic,
-    /// OpenAI Chat Completions API
+    /// `OpenAI` Chat Completions API
     Openai,
     /// OpenAI-compatible with response format extensions
     #[serde(rename = "openai_responses")]
@@ -37,6 +37,7 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    #[must_use]
     pub fn from_format(format: ApiFormat) -> Self {
         match format {
             ApiFormat::Anthropic => Self::Anthropic,
@@ -45,6 +46,7 @@ impl ProviderKind {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
@@ -58,6 +60,7 @@ impl ProviderKind {
 
     /// Resolve a configured provider name. This lets the config layer expose
     /// Gemini/Bedrock/Vertex without this module having to know its enum.
+    #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "anthropic" => Some(Self::Anthropic),
@@ -72,12 +75,14 @@ impl ProviderKind {
 
     /// Anthropic Messages wire format: the direct API, Bedrock and Vertex all
     /// encode and decode the same message/block shapes.
+    #[must_use]
     pub fn is_anthropic_messages(self) -> bool {
         matches!(self, Self::Anthropic | Self::Bedrock | Self::Vertex)
     }
 
     /// Legacy injects the client-generated `x-client-request-id` only where the
     /// endpoint is known to log it: Bedrock and Vertex reject unknown headers.
+    #[must_use]
     pub fn accepts_client_request_id(self) -> bool {
         !matches!(self, Self::Bedrock | Self::Vertex)
     }

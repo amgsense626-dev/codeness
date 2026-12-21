@@ -1,4 +1,4 @@
-﻿//! Port of `src/services/mcp/officialRegistry.ts`.
+//! Port of `src/services/mcp/officialRegistry.ts`.
 //!
 //! Legacy keeps one module-global `Set<string>` of normalized official MCP
 //! server URLs. A fire-and-forget fetch at startup fills it, and the analytics
@@ -104,10 +104,16 @@ fn parse_registry_urls(body: &str) -> Result<HashSet<String>> {
     Ok(urls)
 }
 
+const MAX_MCP_REGISTRY_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// The network half. `reqwest::blocking` matches the MCP remote client in
 /// `mcp.rs`, and the builder timeout is the axios 5 s bound.
 fn fetch_registry_body(url: &str) -> Result<String> {
+    use std::io::Read as _;
+
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(OFFICIAL_MCP_REGISTRY_TIMEOUT)
         .timeout(OFFICIAL_MCP_REGISTRY_TIMEOUT)
         .build()
         .context("could not create the MCP registry HTTP client")?;
@@ -121,9 +127,21 @@ fn fetch_registry_body(url: &str) -> Result<String> {
         // previous (or `None`) set.
         bail!("MCP registry request failed with status {status}");
     }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MCP_REGISTRY_BODY_BYTES as u64)
+    {
+        bail!("MCP registry response body exceeds {MAX_MCP_REGISTRY_BODY_BYTES} bytes");
+    }
+    let mut bytes = Vec::new();
     response
-        .text()
-        .context("MCP registry response body was unreadable")
+        .take(MAX_MCP_REGISTRY_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("MCP registry response body was unreadable")?;
+    if bytes.len() > MAX_MCP_REGISTRY_BODY_BYTES {
+        bail!("MCP registry response body exceeds {MAX_MCP_REGISTRY_BODY_BYTES} bytes");
+    }
+    String::from_utf8(bytes).context("MCP registry response body was not valid UTF-8")
 }
 
 /// Fire-and-forget fetch of the official MCP registry
@@ -169,125 +187,3 @@ pub fn is_official_mcp_url(normalized_url: &str) -> bool {
         .as_ref()
         .is_some_and(|urls| urls.contains(normalized_url))
 }
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -5,9 +5,10 @@
 //!
 //! The implementation follows Bun 1.4.0's `src/jsc/bindings/wrapAnsi.cpp` and
 //! its shared `ANSIHelpers.h` grammar, which is the source of the observable
-//! byte output — NOT the npm `wrap-ansi` package the Bun fallback uses. The two
-//! implementations agree on plain text but differ in four places the oracle in
-//! `tests/golden/ink_wrap_oracle.jsonl` pins:
+//! byte output — NOT the npm `wrap-ansi` package the Bun fallback uses. Earlier
+//! comparisons noted several differences from that fallback. The referenced
+//! oracle fixture is not present in this checkout, so these notes are not
+//! backed by a currently runnable differential test.
 //!
 //! * tabs are kept verbatim and measure as zero columns (npm expands them to
 //!   eight-column stops);
@@ -23,10 +24,11 @@
 //!   rewrites.
 //!
 //! Widths use this crate's terminal rules: whole-string/word measurement is
-//! [`display_width`] over the ANSI-stripped text (the same `unicode-width` 0.2
-//! backend `Bun.stringWidth(str, {ambiguousIsNarrow: true})` is pinned against
-//! in `ink_string_width_oracle.jsonl`), while a single scalar's width in the
-//! hard-break loop is rendered through ratatui's one-character `Span`.
+//! [`display_width`] over the ANSI-stripped text, while a single scalar's width
+//! in the hard-break loop is rendered through ratatui's one-character `Span`.
+//! Earlier notes compare this behavior with Bun's `stringWidth` using the
+//! `unicode-width` 0.2 backend, but the referenced width oracle is not present
+//! in this checkout.
 //!
 //! Deliberate limits, none of which Ink's call sites exercise:
 //! * OSC 8 hyperlinks are preserved as opaque zero-width sequences but are not
@@ -39,8 +41,8 @@
 //!   can differ from Bun's cluster fallback in two narrow cases: a halfwidth
 //!   sound mark (`U+FF9E`/`U+FF9F`) trailing an emoji cluster measures one
 //!   column wider here, and a VS16+keycap pair split from its base by a hard
-//!   break measures one column narrower. The oracle rows avoid those classes;
-//!   ordinary emoji, ZWJ sequences and `1️⃣`-style keycaps agree.
+//!   break measures one column narrower. These are recorded comparison notes,
+//!   not verified against an available oracle in this checkout.
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -852,107 +854,3 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
     }
     rows
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

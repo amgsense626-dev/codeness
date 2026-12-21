@@ -1,4 +1,4 @@
-//! Local authentication for the Rust-native CodeNess CLI.
+//! Local authentication for the Rust-native `CodeNess` CLI.
 //!
 //! Three credential paths live here. The verb-surface port made the COMMAND LINE
 //! match legacy's, and legacy has no flag for two of the Rust-only entry points,
@@ -165,13 +165,13 @@ fn configured_client_id() -> String {
 /// base and never learn it was rejected.
 ///
 /// Returning `Err` rather than falling back to production is deliberate and is
-/// the difference between parity and a footgun: a FedStart operator whose
+/// the difference between parity and a footgun: a `FedStart` operator whose
 /// mistyped base quietly pointed a real login at `claude.com` would get a token
-/// exchanged with Anthropic instead of their IdP, with nothing printed to say so.
+/// exchanged with Anthropic instead of their `IdP`, with nothing printed to say so.
 ///
 /// The pin is NOT itself narrowed by the allowlist. `CLAUDE_CODE_OAUTH_TOKEN_URL`
 /// has no legacy counterpart (measured: 0 hits in `src/`) and exists to make a
-/// non-Anthropic IdP reachable; gating it would break a working configuration
+/// non-Anthropic `IdP` reachable; gating it would break a working configuration
 /// rather than restore a legacy one, which is a product call — see NOTES.
 fn configured_token_url() -> Result<String> {
     let custom = custom_oauth_base()?;
@@ -238,7 +238,7 @@ fn custom_manual_redirect_url(base: &str) -> String {
 /// production default. Kept a free function taking the already-gated base so the
 /// precedence is testable the way [`configured_scopes`] is — the sibling
 /// `code_capture_for` is separated from the flow for the same reason.
-fn resolve_authorize_url(custom_base: &Option<String>) -> Result<String> {
+fn resolve_authorize_url(custom_base: Option<&str>) -> Result<String> {
     // An operator-set authorize URL is validated before it is printed or opened;
     // the built-in default is a constant and needs no runtime gate. A bad value
     // is an error rather than a silent fall back to production, because quietly
@@ -262,9 +262,9 @@ fn resolve_authorize_url(custom_base: &Option<String>) -> Result<String> {
 /// The paste-flow `redirect_uri` when no loopback listener and no pin applies:
 /// legacy's `MANUAL_REDIRECT_URL`, which its custom-base branch rewrites to
 /// `${base}/oauth/code/callback` (`src/constants/oauth.ts:219`). Without the
-/// rewrite an approved FedStart deployment would authorize against its own IdP
+/// rewrite an approved `FedStart` deployment would authorize against its own `IdP`
 /// and then send the user to Anthropic's callback page.
-fn resolve_manual_redirect_url(custom_base: &Option<String>) -> String {
+fn resolve_manual_redirect_url(custom_base: Option<&str>) -> String {
     match custom_base {
         Some(base) => custom_manual_redirect_url(base),
         None => MANUAL_REDIRECT_URL.to_owned(),
@@ -346,14 +346,6 @@ const UPSTREAM_OAUTH_DISABLED_MARKER: &str = "upstream-oauth-disabled";
 const UPSTREAM_OAUTH_DISABLED_CONTENTS: &str = "disabled by `codeness auth logout`\n";
 pub(crate) const LOGOUT_COMPLETION_MARKER: &str =
     "Claude Code credentials will not be reused until the next CodeNess login.";
-
-
-                       
-
-
-
-
- 
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -452,8 +444,7 @@ impl std::fmt::Debug for StoredOAuth {
                 &self
                     .refresh_token
                     .as_deref()
-                    .map(redacted_presence)
-                    .unwrap_or("<absent>"),
+                    .map_or("<absent>", redacted_presence),
             )
             .field("expires_at", &self.expires_at)
             .field("scopes", &self.scopes)
@@ -461,6 +452,15 @@ impl std::fmt::Debug for StoredOAuth {
             .field("rate_limit_tier", &self.rate_limit_tier)
             .field("account", &self.account)
             .finish()
+    }
+}
+
+impl Drop for StoredOAuth {
+    fn drop(&mut self) {
+        let _ = credential_document::ZeroizingString::new(std::mem::take(&mut self.access_token));
+        if let Some(refresh_token) = self.refresh_token.take() {
+            let _ = credential_document::ZeroizingString::new(refresh_token);
+        }
     }
 }
 
@@ -677,9 +677,9 @@ fn legacy_auth_status_json(status: &AuthStatus) -> Result<String> {
             .and_then(|dir| read_stored_oauth(&dir).ok());
         let account = stored.as_ref().and_then(|record| record.account.as_ref());
         let optional = |value: Option<&String>| {
-            value
-                .map(|text| serde_json::Value::String(text.clone()))
-                .unwrap_or(serde_json::Value::Null)
+            value.map_or(serde_json::Value::Null, |text| {
+                serde_json::Value::String(text.clone())
+            })
         };
         output.insert(
             "email".to_owned(),
@@ -873,21 +873,21 @@ fn account_properties(account: Option<&TextAccountInfo>, demo: bool) -> Vec<Auth
     // `if (accountInfo.organization && !process.env.IS_DEMO)` — a non-empty
     // IS_DEMO hides both sensitive rows.
     if !demo {
-        if let Some(organization) = &account.organization {
-            if !organization.is_empty() {
-                properties.push(AuthTextProperty {
-                    label: Some("Organization"),
-                    value: organization.clone(),
-                });
-            }
+        if let Some(organization) = &account.organization
+            && !organization.is_empty()
+        {
+            properties.push(AuthTextProperty {
+                label: Some("Organization"),
+                value: organization.clone(),
+            });
         }
-        if let Some(email) = &account.email {
-            if !email.is_empty() {
-                properties.push(AuthTextProperty {
-                    label: Some("Email"),
-                    value: email.clone(),
-                });
-            }
+        if let Some(email) = &account.email
+            && !email.is_empty()
+        {
+            properties.push(AuthTextProperty {
+                label: Some("Email"),
+                value: email.clone(),
+            });
         }
     }
     properties
@@ -895,10 +895,10 @@ fn account_properties(account: Option<&TextAccountInfo>, demo: bool) -> Vec<Auth
 
 /// `getProxyUrl()` (`src/utils/proxy.ts:64-66`): lowercase variants win over
 /// uppercase, in this order.
-fn proxy_url_from(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<String> {
+fn proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
     ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
         .into_iter()
-        .find_map(|name| lookup(name))
+        .find_map(lookup)
 }
 
 /// The non-empty environment value, matching JavaScript truthiness for
@@ -1079,9 +1079,7 @@ fn request_refresh_token_body(refresh_token: &str, scope: &str) -> Result<serde_
     if !status.is_success() {
         let message = oauth_endpoint_error_message(&body, "token refresh failed");
         bail!(
-            "OAuth token refresh failed (HTTP {}): {}. Check your network connection and verify your refresh token.",
-            status,
-            message
+            "OAuth token refresh failed (HTTP {status}): {message}. Check your network connection and verify your refresh token."
         );
     }
     Ok(body)
@@ -1149,7 +1147,7 @@ fn login_command(args: &[String]) -> Result<()> {
 }
 
 /// Legacy `expiresIn` for `setup-token` (`src/components/ConsoleOAuthFlow.tsx:361`):
-/// one year, requested as the snake_case `expires_in` field of the token POST
+/// one year, requested as the `snake_case` `expires_in` field of the token POST
 /// (`src/services/oauth/client.ts:126-127`), *not* a camelCase body key.
 const SETUP_TOKEN_EXPIRES_IN_SECS: u64 = 365 * 24 * 60 * 60;
 
@@ -1295,6 +1293,8 @@ fn fetch_profile_from_token_with_base(
     }
     let endpoint = validate_oauth_endpoint(&format!("{api_base}/api/oauth/profile")).ok()?;
     let response = reqwest::blocking::Client::builder()
+        // Never replay Bearer credentials at a redirected endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?
@@ -1306,7 +1306,15 @@ fn fetch_profile_from_token_with_base(
     if !response.status().is_success() {
         return None;
     }
-    response.json().ok()
+    let content_length = response.content_length();
+    let body = read_limited_body(
+        response,
+        content_length,
+        MAX_OAUTH_RESPONSE_BYTES,
+        "OAuth profile endpoint",
+    )
+    .ok()?;
+    serde_json::from_slice(&body).ok()
 }
 
 /// [`fetch_profile_from_token_with_base`] over [`configured_api_base_url`].
@@ -1319,6 +1327,8 @@ fn fetch_profile_from_token(access_token: &str) -> Option<serde_json::Value> {
 fn fetch_and_store_user_roles_with_base(stored: &mut StoredOAuth, api_base: &str) -> Result<()> {
     let endpoint = validate_oauth_endpoint(&format!("{api_base}/api/oauth/claude_cli/roles"))?;
     let response = reqwest::blocking::Client::builder()
+        // Never replay Bearer credentials at a redirected endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()?
         .get(endpoint)
@@ -1331,9 +1341,15 @@ fn fetch_and_store_user_roles_with_base(stored: &mut StoredOAuth, api_base: &str
             response.status().as_str()
         );
     }
-    let body: serde_json::Value = response
-        .json()
-        .context("OAuth roles endpoint returned invalid JSON")?;
+    let content_length = response.content_length();
+    let raw_body = read_limited_body(
+        response,
+        content_length,
+        MAX_OAUTH_RESPONSE_BYTES,
+        "OAuth roles endpoint",
+    )?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&raw_body).context("OAuth roles endpoint returned invalid JSON")?;
     let Some(account) = stored.account.as_mut() else {
         bail!("OAuth account information not found in config");
     };
@@ -1353,6 +1369,8 @@ fn create_api_key_with_base(access_token: &str, api_base: &str) -> Result<String
     let endpoint =
         validate_oauth_endpoint(&format!("{api_base}/api/oauth/claude_cli/create_api_key"))?;
     let response = reqwest::blocking::Client::builder()
+        // Never replay Bearer credentials at a redirected endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()?
         .post(endpoint)
@@ -1365,9 +1383,17 @@ fn create_api_key_with_base(access_token: &str, api_base: &str) -> Result<String
             response.status().as_str()
         );
     }
-    let body: serde_json::Value = response
-        .json()
-        .context("OAuth API-key endpoint returned invalid JSON")?;
+    let content_length = response.content_length();
+    let raw_body = credential_document::ZeroizingBytes::new(read_limited_body(
+        response,
+        content_length,
+        MAX_OAUTH_RESPONSE_BYTES,
+        "OAuth API-key endpoint",
+    )?);
+    let body = credential_document::ZeroizingJsonValue::new(
+        serde_json::from_slice(&raw_body)
+            .context("OAuth API-key endpoint returned invalid JSON")?,
+    );
     body.get("raw_key")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
@@ -1402,28 +1428,26 @@ fn attach_profile_and_roles(
             }
         }
         None if stored.account.is_none() => {
-            if stored.account.is_none() {
-                stored.account = token_body.as_ref().and_then(|body| {
-                    token_account_envelope(
-                        body.get("account")
-                            .and_then(|account| account.get("uuid"))
-                            .and_then(serde_json::Value::as_str),
-                        body.get("account")
-                            .and_then(|account| account.get("email_address"))
-                            .and_then(serde_json::Value::as_str),
-                        body.get("organization")
-                            .and_then(|organization| organization.get("uuid"))
-                            .and_then(serde_json::Value::as_str),
-                    )
-                });
-            }
+            stored.account = token_body.as_ref().and_then(|body| {
+                token_account_envelope(
+                    body.get("account")
+                        .and_then(|account| account.get("uuid"))
+                        .and_then(serde_json::Value::as_str),
+                    body.get("account")
+                        .and_then(|account| account.get("email_address"))
+                        .and_then(serde_json::Value::as_str),
+                    body.get("organization")
+                        .and_then(|organization| organization.get("uuid"))
+                        .and_then(serde_json::Value::as_str),
+                )
+            });
         }
         _ => {}
     }
-    if stored.account.is_some() {
-        if let Ok(api_base) = configured_api_base_url() {
-            let _ = fetch_and_store_user_roles_with_base(&mut stored, &api_base);
-        }
+    if stored.account.is_some()
+        && let Ok(api_base) = configured_api_base_url()
+    {
+        let _ = fetch_and_store_user_roles_with_base(&mut stored, &api_base);
     }
     Ok(stored)
 }
@@ -1489,11 +1513,11 @@ fn account_info_from_env() -> Option<OauthAccountInfo> {
 fn populate_account_info_if_needed(stored: &StoredOAuth) -> Result<(StoredOAuth, bool)> {
     let mut stored = stored.clone();
     let mut changed = false;
-    if stored.account.is_none() {
-        if let Some(account) = account_info_from_env() {
-            stored.account = Some(account);
-            changed = true;
-        }
+    if stored.account.is_none()
+        && let Some(account) = account_info_from_env()
+    {
+        stored.account = Some(account);
+        changed = true;
     }
     let subscriber = should_use_claude_ai_auth(&stored.scopes);
     if !account_info_needs_populating(&stored, subscriber) {
@@ -1869,8 +1893,7 @@ impl std::fmt::Debug for OAuthCredential {
                 &self
                     .refresh_token
                     .as_deref()
-                    .map(redacted_presence)
-                    .unwrap_or("<absent>"),
+                    .map_or("<absent>", redacted_presence),
             )
             .field("expires_at", &self.expires_at)
             .field("scopes", &self.scopes)
@@ -2120,7 +2143,7 @@ fn manual_login_capture(
     // operator also pinned `CLAUDE_CODE_OAUTH_AUTHORIZE_URL` — the throw is a
     // property of the config read, not of the field that would have used it.
     let custom_base = custom_oauth_base()?;
-    let authorize_url = resolve_authorize_url(&custom_base)?;
+    let authorize_url = resolve_authorize_url(custom_base.as_deref())?;
 
     let capture = code_capture_for(authorization_code.as_deref(), manual_requested);
     // A pinned `CLAUDE_CODE_OAUTH_REDIRECT_URI` replaces the loopback listener;
@@ -2149,7 +2172,7 @@ fn manual_login_capture(
         (_, Some(uri)) => uri.clone(),
         // The paste-flow redirect; see `resolve_manual_redirect_url` for why an
         // approved custom base has to rewrite it.
-        (None, None) => resolve_manual_redirect_url(&custom_base),
+        (None, None) => resolve_manual_redirect_url(custom_base.as_deref()),
     };
     // The PKCE bundle: [`PendingOAuthLogin::generate`] is legacy's
     // `generateCodeVerifier()`/`generateState()` pair, and the same bundle is
@@ -2358,6 +2381,7 @@ fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'stat
 
 #[path = "credential_document.rs"]
 mod credential_document;
+pub(crate) use credential_document::ZeroizingBytes;
 use credential_document::encode_credential_document;
 
 /// Redact the legacy plaintext managed key before creating config backups.
@@ -2411,10 +2435,10 @@ fn sanitize_managed_key_backups(paths: &crate::config::SettingsPaths) -> Result<
                 path.display()
             );
         }
-        let bytes = fs::read(&path)?;
+        let bytes = credential_document::ZeroizingBytes::new(fs::read(&path)?);
         let redacted = redact_config_backup(&bytes)
             .with_context(|| format!("could not sanitize config backup {}", path.display()))?;
-        if redacted != bytes {
+        if redacted.as_slice() != &*bytes {
             crate::config::write_text_atomically(&path, &redacted)?;
         }
     }
@@ -2429,6 +2453,49 @@ fn warn_unsanitized_managed_key_backups(paths: &crate::config::SettingsPaths) {
     }
 }
 
+pub(crate) fn read_private_credential_file_zeroizing(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+    recovery: &str,
+) -> Result<ZeroizingBytes> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
+    if metadata.len() > max_bytes {
+        bail!(
+            "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
+            path.display()
+        );
+    }
+    // Metadata is an early rejection only. A file can grow or be replaced
+    // between the metadata check and open, so enforce the limit on the open
+    // handle itself and never read more than one byte past the limit.
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
+    let bytes = read_bounded_credential_bytes(file, max_bytes)
+        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
+    credential_document::decode_credential_document(&bytes, path, max_bytes, what, recovery)
+}
+
+fn read_bounded_credential_bytes(reader: impl Read, max_bytes: u64) -> Result<ZeroizingBytes> {
+    let read_limit = max_bytes
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("credential file size limit is too large"))?;
+    let read_limit = usize::try_from(read_limit)
+        .map_err(|_| anyhow::anyhow!("credential file size limit is too large"))?;
+
+    let mut buffer = Vec::new();
+    let read_result = reader.take(read_limit as u64).read_to_end(&mut buffer);
+    // Wrap the partial buffer before propagating any I/O error, so bytes read
+    // before a failure are wiped on the error path too.
+    let bytes = credential_document::ZeroizingBytes::new(buffer);
+    read_result.context("could not read bounded credential bytes")?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("credential file exceeded the {max_bytes}-byte limit");
+    }
+    Ok(bytes)
+}
+
 /// Read a credential file with a hard size bound. A protected envelope is
 /// decrypted with current-user DPAPI; a legacy plaintext JSON document is
 /// returned as-is so existing installs keep working. An envelope that is
@@ -2441,23 +2508,10 @@ pub(crate) fn read_private_credential_file(
     what: &str,
     recovery: &str,
 ) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
-    if metadata.len() > max_bytes {
-        bail!(
-            "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
-            path.display()
-        );
-    }
-    let bytes = fs::read(path)
-        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
-    if bytes.len() as u64 > max_bytes {
-        bail!(
-            "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
-            path.display()
-        );
-    }
-    credential_document::decode_credential_document(&bytes, path, max_bytes, what, recovery)
+    Ok(
+        read_private_credential_file_zeroizing(path, max_bytes, what, recovery)?
+            .into_vec_unprotected(),
+    )
 }
 
 /// Shared private-file writer for credentials owned by this CLI. The plaintext
@@ -2484,7 +2538,7 @@ pub(crate) fn write_bounded_private_credential_file(
 }
 
 /// Merge an owned private JSON store, preserving decoded existing fields.
-/// This is deliberately not update_global_config: credentials must never enter
+/// This is deliberately not `update_global_config`: credentials must never enter
 /// global-config backups or be parsed as an opaque DPAPI envelope by a caller.
 pub(crate) fn update_private_credential_document<T>(
     path: &Path,
@@ -2492,9 +2546,9 @@ pub(crate) fn update_private_credential_document<T>(
 ) -> Result<T> {
     const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
     crate::config::with_document_lock(path, || {
-        let mut document = match fs::metadata(path) {
+        let mut document = credential_document::ZeroizingJsonValue::new(match fs::metadata(path) {
             Ok(_) => {
-                let bytes = read_private_credential_file(
+                let bytes = read_private_credential_file_zeroizing(
                     path,
                     MAX_DOCUMENT_BYTES,
                     "provider credentials",
@@ -2504,11 +2558,12 @@ pub(crate) fn update_private_credential_document<T>(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
             Err(error) => return Err(error).context("could not read private credential store"),
-        };
-        let before = document.clone();
+        });
+        let before = credential_document::ZeroizingJsonValue::new(document.clone());
         let result = update(&mut document)?;
-        if document != before {
-            let contents = serde_json::to_vec(&document)?;
+        if *document != *before {
+            let contents =
+                credential_document::ZeroizingBytes::new(serde_json::to_vec(&*document)?);
             let protected = credential_document::encode_bounded_credential_document(
                 &contents,
                 MAX_DOCUMENT_BYTES,
@@ -2598,9 +2653,8 @@ pub(crate) fn tighten_windows_acl(path: &Path) -> bool {
 
 fn persist_account_info(config_dir: &Path, stored: &StoredOAuth) -> Result<()> {
     let path = config_dir.join("oauth.json");
-    if let Some(warning) =
-        write_oauth_credentials(&path, crate::json::to_string_js(stored)?.as_bytes())?
-    {
+    let serialized = credential_document::ZeroizingString::new(crate::json::to_string_js(stored)?);
+    if let Some(warning) = write_oauth_credentials(&path, serialized.as_bytes())? {
         eprintln!("{warning}");
     }
     Ok(())
@@ -2615,8 +2669,57 @@ fn persist_oauth(stored: &StoredOAuth) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/historical_credential_backup_regressions.rs"]
+mod historical_credential_backup_regressions;
+
+#[cfg(test)]
+#[path = "../tests/protected_custom_credential_read_regressions.rs"]
+mod protected_custom_credential_read_regressions;
+
+#[cfg(test)]
 mod oauth_persistence_size_tests {
     use super::*;
+    use std::io::{self, Cursor};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingReader {
+        cursor: Cursor<Vec<u8>>,
+        bytes_read: Arc<AtomicUsize>,
+        fail_after: Option<usize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let position = self.cursor.position() as usize;
+            if self.fail_after.is_some_and(|limit| position >= limit) {
+                return Err(io::Error::other("synthetic reader failure"));
+            }
+            let available = self.fail_after.map_or(buffer.len(), |limit| {
+                limit.saturating_sub(position).min(buffer.len())
+            });
+            let read = self.cursor.read(&mut buffer[..available])?;
+            self.bytes_read.fetch_add(read, Ordering::SeqCst);
+            Ok(read)
+        }
+    }
+
+    fn counting_reader(
+        data: &[u8],
+        fail_after: Option<usize>,
+    ) -> (CountingReader, Arc<AtomicUsize>) {
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        (
+            CountingReader {
+                cursor: Cursor::new(data.to_vec()),
+                bytes_read: Arc::clone(&bytes_read),
+                fail_after,
+            },
+            bytes_read,
+        )
+    }
 
     fn native_oauth_document_with_size(size: usize) -> Vec<u8> {
         const PREFIX: &[u8] = br#"{"access_token":"synthetic-token","padding":""#;
@@ -2676,6 +2779,27 @@ mod oauth_persistence_size_tests {
         assert!(read_stored_oauth(directory.path()).is_err());
     }
 
+    #[test]
+    fn bounded_credential_reader_accepts_exact_limit_and_rejects_one_extra_byte() {
+        let exact = read_bounded_credential_bytes(Cursor::new(b"abcd".to_vec()), 4)
+            .expect("accept exact-limit credential input");
+        assert_eq!(exact.as_ref(), b"abcd");
+
+        let (reader, bytes_read) = counting_reader(b"abcde-further-data", None);
+        assert!(read_bounded_credential_bytes(reader, 4).is_err());
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn bounded_credential_reader_zeroizes_partial_bytes_after_read_error() {
+        credential_document::reset_thread_zeroized_bytes();
+        let (reader, bytes_read) = counting_reader(b"partial-secret", Some(4));
+
+        assert!(read_bounded_credential_bytes(reader, 32).is_err());
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 4);
+        assert!(credential_document::thread_zeroized_bytes() >= 4);
+    }
+
     #[cfg(windows)]
     #[test]
     fn oauth_below_resolver_file_limit_round_trips_from_temp_path() {
@@ -2702,8 +2826,14 @@ mod oauth_persistence_size_tests {
         assert_eq!(decoded.access_token, record.access_token);
         assert_eq!(decoded.refresh_token, record.refresh_token);
         assert_eq!(
-            decoded.account.and_then(|account| account.display_name),
-            record.account.and_then(|account| account.display_name)
+            decoded
+                .account
+                .as_ref()
+                .and_then(|account| account.display_name.as_deref()),
+            record
+                .account
+                .as_ref()
+                .and_then(|account| account.display_name.as_deref())
         );
     }
 
@@ -2832,10 +2962,10 @@ pub fn inspect() -> Result<AuthStatus> {
     let persistent_credentials = stored.is_some();
 
     let mut candidates = vec!["CODENESS_API_KEY"];
-    if let Some(name) = provider.api_key_env.as_deref() {
-        if is_safe_env_name(name) {
-            candidates.push(name);
-        }
+    if let Some(name) = provider.api_key_env.as_deref()
+        && is_safe_env_name(name)
+    {
+        candidates.push(name);
     }
     match provider.format.as_str() {
         "anthropic" => candidates.push("ANTHROPIC_API_KEY"),
@@ -2909,7 +3039,7 @@ pub fn inspect() -> Result<AuthStatus> {
 
 fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
     let path = config_dir.join("oauth.json");
-    let contents = read_private_credential_file(
+    let contents = read_private_credential_file_zeroizing(
         &path,
         crate::config::MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
@@ -2924,14 +3054,14 @@ fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
 }
 
 fn stored_oauth_is_usable(value: &StoredOAuth) -> bool {
-    !value.access_token.trim().is_empty() && !oauth_expired_with_buffer(value.expires_at)
+    !value.access_token.trim().is_empty() && !oauth_expired(value.expires_at)
 }
 
 /// Claude Code's own config home, read-only.
 ///
 /// `$CLAUDE_CONFIG_DIR` is Claude Code's documented relocation knob and wins
 /// outright. With it unset, the default `~/.claude` is consulted only when this
-/// process is not pinned to an isolated CodeNess home: `$CODENESS_CONFIG_DIR`
+/// process is not pinned to an isolated `CodeNess` home: `$CODENESS_CONFIG_DIR`
 /// means "do not borrow another user's default home", the same rule
 /// `SettingsResolver::codeness_root` applies to `~/.codeness`.
 fn upstream_claude_config_home() -> Option<PathBuf> {
@@ -2944,12 +3074,7 @@ fn upstream_claude_config_home() -> Option<PathBuf> {
     if env::var_os("CODENESS_CONFIG_DIR").is_some() {
         return None;
     }
-    
 
-
-
-
-     
     crate::config::home_dir().map(|home| home.join(".claude"))
 }
 
@@ -2992,7 +3117,9 @@ pub(crate) fn clear_upstream_oauth_logged_out(config_dir: &Path) -> Result<()> {
 }
 
 fn usable_for_inference(record: &StoredOAuth) -> bool {
-    stored_oauth_is_usable(record) && should_use_claude_ai_auth(&record.scopes)
+    stored_oauth_is_usable(record)
+        && !oauth_expired_with_buffer(record.expires_at)
+        && should_use_claude_ai_auth(&record.scopes)
 }
 
 /// Parse every record Claude Code keeps in `home`, preserving its file
@@ -3009,7 +3136,7 @@ fn read_upstream_oauth_records(home: &Path) -> Vec<LocatedOAuth> {
         ),
     ] {
         let path = home.join(name);
-        let Ok(contents) = read_private_credential_file(
+        let Ok(contents) = read_private_credential_file_zeroizing(
             &path,
             MAX_UPSTREAM_OAUTH_BYTES,
             "Claude Code credentials",
@@ -3020,12 +3147,13 @@ fn read_upstream_oauth_records(home: &Path) -> Vec<LocatedOAuth> {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&contents) else {
             continue;
         };
-        let value = if provenance == OAuthProvenance::ClaudeCodeCredentialsJson {
-            value.get("claudeAiOauth").cloned().unwrap_or(value)
+        let value = credential_document::ZeroizingJsonValue::new(value);
+        let target = if provenance == OAuthProvenance::ClaudeCodeCredentialsJson {
+            value.get("claudeAiOauth").unwrap_or(&*value)
         } else {
-            value
+            &*value
         };
-        if let Ok(record) = serde_json::from_value::<StoredOAuth>(value) {
+        if let Ok(record) = StoredOAuth::deserialize(target) {
             records.push(LocatedOAuth { record, provenance });
         }
     }
@@ -3114,11 +3242,7 @@ fn request_usable_oauth_record(config_dir: &Path) -> Option<(StoredOAuth, &'stat
 #[cfg(test)]
 mod stored_oauth_base_url_tests {
     use super::*;
-    use std::{
-        ffi::OsString,
-        path::Path,
-        sync::MutexGuard,
-    };
+    use std::{ffi::OsString, path::Path, sync::MutexGuard};
 
     const ENV_NAMES: &[&str] = &[
         "ANTHROPIC_BASE_URL",
@@ -3378,10 +3502,10 @@ mod stored_oauth_base_url_tests {
                         upstream_allowed,
                         "{case}"
                     );
-                    let request_credential = crate::config::anthropic_oauth_credential(
-                        effective_base_url,
-                        || Some(native.clone()),
-                    );
+                    let request_credential =
+                        crate::config::anthropic_oauth_credential(effective_base_url, || {
+                            Some(native.clone())
+                        });
                     let status = inspect().expect(&case);
                     let token_source = auth_token_source(false, &paths, &native);
                     let turn_has_credential =
@@ -3393,7 +3517,11 @@ mod stored_oauth_base_url_tests {
                         .map(|(name, _)| name)
                         .or_else(|| stored_available.then(|| stored.source()));
                     let expected_source = environment_oauth.map_or(
-                        if stored_available { "claude.ai" } else { "none" },
+                        if stored_available {
+                            "claude.ai"
+                        } else {
+                            "none"
+                        },
                         |(name, _)| name,
                     );
                     let expected_method = if environment_oauth.is_some() {
@@ -3419,12 +3547,196 @@ mod stored_oauth_base_url_tests {
                     );
                     assert_eq!(
                         usable_oauth_record(&native)
-                            .map(|(record, _)| record.access_token)
+                            .map(|(record, _)| record.access_token.clone())
                             .as_deref(),
                         Some(stored.token()),
                         "general-purpose reader must remain ungated: {case}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn native_oauth_shapes_and_expiry_match_status_preflight_and_request() {
+        const TOKEN: &str = "synthetic-native-shape-oauth";
+        let environment = IsolatedEnvironment::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("test time after Unix epoch")
+            .as_secs();
+        let future = now + 3_600;
+        let cases = [
+            (
+                "snake-case",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "refresh_token": "synthetic-refresh",
+                    "expires_at": future,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "camel-case-milliseconds",
+                serde_json::json!({
+                    "accessToken": TOKEN,
+                    "refreshToken": "synthetic-refresh",
+                    "expiresAt": future * 1_000,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "string-scopes",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": future,
+                    "scopes": "user:profile user:inference",
+                }),
+                true,
+            ),
+            (
+                "mixed-scope-array",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": future,
+                    "scopes": ["user:inference", 1, null],
+                }),
+                true,
+            ),
+            (
+                "missing-expiry",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "inside-expiry-buffer",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": now + 60,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "at-refresh-buffer-boundary",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": now + 300,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "outside-refresh-buffer",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": now + 301,
+                    "scopes": ["user:inference"],
+                }),
+                true,
+            ),
+            (
+                "at-expiry-boundary",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": now,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+            (
+                "expired-snake-case",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expires_at": now - 1,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+            (
+                "expired-camel-case-field",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "expiresAt": (now - 1) * 1_000,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+            (
+                "duplicate-token-aliases",
+                serde_json::json!({
+                    "access_token": TOKEN,
+                    "accessToken": "synthetic-other-token",
+                    "expires_at": future,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+            (
+                "missing-token",
+                serde_json::json!({
+                    "expires_at": future,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+            (
+                "empty-token",
+                serde_json::json!({
+                    "access_token": " ",
+                    "expires_at": future,
+                    "scopes": ["user:inference"],
+                }),
+                false,
+            ),
+        ];
+
+        for (label, document, available) in cases {
+            for base_url in [
+                crate::config::DEFAULT_ANTHROPIC_BASE_URL,
+                "https://proxy.example.test",
+            ] {
+                let root = tempfile::tempdir().expect("native OAuth shape root");
+                let native = root.path().join("codeness");
+                let upstream = root.path().join("claude");
+                fs::create_dir_all(&native).expect("native config directory");
+                fs::write(native.join("config.json"), "{}").expect("native config");
+                fs::write(
+                    native.join("oauth.json"),
+                    serde_json::to_vec(&document).expect("native OAuth shape fixture"),
+                )
+                .expect("write native OAuth shape fixture");
+                let paths = synthetic_paths(root.path(), &native, &upstream);
+                environment.set("CODENESS_BASE_URL", base_url);
+                environment.set_path("CODENESS_CONFIG_DIR", &native);
+                environment.set_path("CLAUDE_CONFIG_DIR", &upstream);
+                environment.set_path("USERPROFILE", root.path());
+                environment.set_path("HOME", root.path());
+                let case = format!("shape={label}, base={base_url}");
+                let expected = available.then_some(TOKEN);
+
+                let credential =
+                    crate::config::anthropic_oauth_credential(base_url, || Some(native.clone()));
+                let status = inspect().expect(&case);
+                assert_eq!(credential.as_deref(), expected, "{case}");
+                assert_eq!(status.logged_in, available, "{case}");
+                assert_eq!(status.persistent_credentials, available, "{case}");
+                assert_eq!(status.oauth_supported, available, "{case}");
+                assert_eq!(
+                    auth_token_source(false, &paths, &native),
+                    if available { "claude.ai" } else { "none" },
+                    "{case}"
+                );
+                assert_eq!(
+                    turn_has_credential(false, false, &paths, &native, false),
+                    available,
+                    "{case}"
+                );
             }
         }
     }
@@ -3444,17 +3756,20 @@ mod stored_oauth_base_url_tests {
         environment.set_path("USERPROFILE", root.path());
         environment.set_path("HOME", root.path());
 
-        let credential = crate::config::anthropic_oauth_credential(
-            "https://proxy.example.test",
-            || Some(native.clone()),
-        );
+        let credential =
+            crate::config::anthropic_oauth_credential("https://proxy.example.test", || {
+                Some(native.clone())
+            });
         let status = inspect().expect("native and upstream stores");
         let (record, source) = request_usable_oauth_record(&native).expect("native record");
 
         assert_eq!(credential.as_deref(), Some(StoredLocation::Native.token()));
         assert_eq!(record.access_token, StoredLocation::Native.token());
         assert_eq!(source, "Rust oauth.json");
-        assert_eq!(status.oauth_token_source.as_deref(), Some("Rust oauth.json"));
+        assert_eq!(
+            status.oauth_token_source.as_deref(),
+            Some("Rust oauth.json")
+        );
         assert_eq!(status.auth_method, "stored_credentials");
         assert!(status.logged_in);
         assert!(status.oauth_supported);
@@ -3488,7 +3803,14 @@ mod stored_oauth_base_url_tests {
 /// resolved separately without that predicate.
 pub(crate) fn upstream_oauth_token(config_dir: &Path) -> Option<String> {
     upstream_oauth_record(config_dir, usable_for_inference)
-        .map(|located| located.record.access_token)
+        .map(|located| located.record.access_token.clone())
+}
+
+/// A usable native access token with the same parsing and expiry policy as
+/// authentication status and preflight.
+pub(crate) fn native_oauth_token(config_dir: &Path) -> Option<String> {
+    let record = read_stored_oauth(config_dir).ok()?;
+    stored_oauth_is_usable(&record).then(|| record.access_token.clone())
 }
 
 /// Legacy `getBridgeAccessToken` (`src/bridge/bridgeConfig.ts:38-40`): the
@@ -3502,7 +3824,7 @@ pub(crate) fn stored_access_token(config_dir: &Path) -> Option<String> {
     {
         return Some(token);
     }
-    usable_oauth_record(config_dir).map(|(record, _)| record.access_token)
+    usable_oauth_record(config_dir).map(|(record, _)| record.access_token.clone())
 }
 
 /// The Claude OAuth token that may be placed in a repository secret for CI.
@@ -3552,7 +3874,8 @@ pub(crate) fn settings_sync_oauth_tokens(config_dir: &Path) -> Option<(String, V
     {
         return Some((token, vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()]));
     }
-    usable_oauth_record(config_dir).map(|(record, _)| (record.access_token, record.scopes))
+    usable_oauth_record(config_dir)
+        .map(|(record, _)| (record.access_token.clone(), record.scopes.clone()))
 }
 
 fn oauth_expired(expires_at: Option<u64>) -> bool {
@@ -3590,10 +3913,6 @@ fn configured_environment_sources() -> Vec<String> {
 }
 
 pub(crate) fn config_dir() -> Result<PathBuf> {
-    
-
-
-     
     if let Some(value) = env::var_os("CODENESS_CONFIG_DIR") {
         let path = PathBuf::from(value);
         if !path.as_os_str().is_empty() {
@@ -3627,8 +3946,7 @@ fn read_provider(config_dir: &Path) -> Result<ProviderInfo> {
     let format = value
         .get("api_format")
         .and_then(serde_json::Value::as_str)
-        .map(normalize_format)
-        .unwrap_or_else(|| "anthropic".to_owned());
+        .map_or_else(|| "anthropic".to_owned(), normalize_format);
     let mut api_key_env = None;
     if let Some(providers) = value.get("providers").and_then(serde_json::Value::as_array) {
         let selected_id = value
@@ -3689,8 +4007,31 @@ fn is_loopback_oauth_host(host: &str) -> bool {
 
 fn validate_oauth_endpoint(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value).context("invalid OAuth token URL")?;
+    // WHATWG special-URL parsing accepts slash and backslash variants such as
+    // https:/@host and normalizes an empty user-info delimiter away. Inspect
+    // the raw authority after the scheme so those spellings cannot bypass the
+    // credential delimiter check.
+    let has_userinfo_delimiter = value
+        .split_once(':')
+        .map(|(_, after_scheme)| {
+            // The WHATWG parser ignores ASCII tabs and newlines. Remove only
+            // those bytes for this raw-authority security check so a split
+            // user-info delimiter stays visible without changing how valid
+            // URL path bytes are interpreted.
+            let authority = after_scheme
+                .chars()
+                .filter(|character| !matches!(*character, '\t' | '\n' | '\r'))
+                .collect::<String>();
+            authority
+                .trim_start_matches(['/', '\\'])
+                .split(['/', '\\', '?', '#'])
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        })
+        .unwrap_or(false);
     if url.query().is_some()
         || url.fragment().is_some()
+        || has_userinfo_delimiter
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -3923,18 +4264,18 @@ fn candidate_with_provenance(
 }
 
 /// Legacy `isOAuthTokenExpired` (`src/services/oauth/client.ts:344-353`): a
-/// token counts as expired **5 minutes before** its stated expiry, so a request
-/// in flight never races the boundary. Deliberately separate from
-/// [`oauth_expired`], which answers "is this credential usable at all" for
-/// `auth status` and has no such buffer in legacy.
+/// token counts as expired **5 minutes before** its stated expiry.
 fn oauth_expired_with_buffer(expires_at: Option<u64>) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_secs());
+    oauth_expired_with_buffer_at(expires_at, now)
+}
+
+fn oauth_expired_with_buffer_at(expires_at: Option<u64>, now: u64) -> bool {
     let Some(expires_at) = expires_at else {
         return false;
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
     now.saturating_add(OAUTH_EXPIRY_BUFFER_SECS) >= expires_at
 }
 
@@ -4128,7 +4469,7 @@ pub fn sdk_account_information(
     if token_source == "claude.ai" || info.api_key_source.as_deref() == Some("/login managed key") {
         if let Some(account) = read_stored_oauth(&config_dir)
             .ok()
-            .and_then(|record| record.account)
+            .and_then(|record| record.account.clone())
         {
             info.organization = account.organization_name.filter(|value| !value.is_empty());
             info.email = Some(account.email_address).filter(|value| !value.is_empty());
@@ -4205,11 +4546,11 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 ///
 /// This is the gate the turn start consults BEFORE building a request. It
 /// answers legacy's `isAnthropicAuthEnabled` / `getAuthTokenSource` /
-/// `getAnthropicApiKeyWithSource` composition, with one deliberate CodeNess
+/// `getAnthropicApiKeyWithSource` composition, with one deliberate `CodeNess`
 /// extension: the two credential names this port documents for its own users
 /// — `CODENESS_API_KEY` and `ANTHROPIC_API_KEY` — count as authentication.
 /// The legacy audit refused them because the fork it was compared against read
-/// only the product-specific API key; for a standalone CodeNess install, a user who exported
+/// only the product-specific API key; for a standalone `CodeNess` install, a user who exported
 /// one of those keys must not be told "Not logged in" after the TUI painted
 /// "Ready".
 ///
@@ -4244,8 +4585,7 @@ pub fn turn_has_credential(
         return true;
     }
     if anthropic_api_key_with_source(bare, prefer_third_party, paths)
-        .map(|resolved| resolved.source != "none")
-        .unwrap_or(false)
+        .is_ok_and(|resolved| resolved.source != "none")
     {
         return true;
     }
@@ -4355,6 +4695,7 @@ fn acquire_refresh_file_lock(
     let _ = fs::create_dir_all(config_dir);
     let file = match fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
@@ -4462,8 +4803,8 @@ fn refresh_stored_oauth_with_wait(
         let registry = REFRESH_FLIGHTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         let mut flights = registry
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = flights.get(config_dir).and_then(|weak| weak.upgrade()) {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = flights.get(config_dir).and_then(std::sync::Weak::upgrade) {
             return existing;
         }
         let flight = std::sync::Arc::new(Mutex::new(()));
@@ -4488,7 +4829,7 @@ fn refresh_stored_oauth_with_wait(
     let flight = flight_lock(config_dir);
     let _flight_guard = flight
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Second read under the in-process flight lock. While this call waited, a
     // caller in this process may have completed the exchange; adopt that token
@@ -4620,7 +4961,7 @@ fn refresh_stored_oauth_with_wait(
                 }
             }
             Ok(Some(RefreshedCredential {
-                access_token: fresh.access_token,
+                access_token: fresh.access_token.clone(),
                 expires_at: fresh.expires_at,
             }))
         }
@@ -4851,7 +5192,9 @@ fn store_primary_api_key(api_key: &str, paths: &crate::config::SettingsPaths) ->
         let object = config
             .as_object_mut()
             .context("global config is not a JSON object")?;
-        object.insert("primaryApiKey".to_owned(), protected);
+        if let Some(mut previous) = object.insert("primaryApiKey".to_owned(), protected) {
+            credential_document::zeroize_json_value(&mut previous);
+        }
         let normalized = normalize_api_key_for_config(api_key);
         let responses = object
             .entry("customApiKeyResponses")
@@ -4944,15 +5287,15 @@ pub(crate) fn oauth_config_file_suffix() -> &'static str {
     ""
 }
 
-/// Legacy `getGlobalClaudeFile` (`src/utils/env.ts:18-34`) lives in exactly one
-/// place — [`crate::config::SettingsPaths::legacy_global_config_file`]. This
-/// module used to carry its own faithful copy while `config.rs` carried a
-/// simplified `.claude.json`-only one, and six production call sites read the
-/// simplified one: a split-brain where the same user's approval lived in
-/// `.config.json` (or `.claude-local-oauth.json`) and the reader looked at
-/// `.claude.json`. The ladder was collapsed into the settings-path type so the
-/// suffix helper here and the resolver there cannot drift apart. `oauth_config_file_suffix`
-/// above is the piece `config.rs` calls back into.
+// Legacy `getGlobalClaudeFile` (`src/utils/env.ts:18-34`) lives in exactly one
+// place — [`crate::config::SettingsPaths::legacy_global_config_file`]. This
+// module used to carry its own faithful copy while `config.rs` carried a
+// simplified `.claude.json`-only one, and six production call sites read the
+// simplified one: a split-brain where the same user's approval lived in
+// `.config.json` (or `.claude-local-oauth.json`) and the reader looked at
+// `.claude.json`. The ladder was collapsed into the settings-path type so the
+// suffix helper here and the resolver there cannot drift apart. `oauth_config_file_suffix`
+// above is the piece `config.rs` calls back into.
 
 fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     fs::read_to_string(path)
@@ -4960,17 +5303,24 @@ fn read_json_file(path: &Path) -> Option<serde_json::Value> {
         .and_then(|contents| serde_json::from_str(&contents).ok())
 }
 
-/// Legacy `readCustomApiStorage().apiKey` (`src/utils/customApiStorage.ts:38-81`)
-/// on this host: `getSecureStorage()` is the plaintext store off macOS
-/// (`src/utils/secureStorage/index.ts:10-16`), so the key lives in
-/// `{legacy_home}/.credentials.json` under `customApiEndpoint` — either the
+/// `readCustomApiStorage().apiKey` (`src/utils/customApiStorage.ts:38-81`) is
+/// backed by `{legacy_home}/.credentials.json` under `customApiEndpoint` — either the
 /// providers-shaped object (current id match, else the first valid entry) or the
 /// old single-endpoint shape. An empty-string stored key is JS-falsy in
 /// `apiKeyEnv || persistedCustomApiKey` (`auth.ts:258`), so it maps to `None`.
-/// The macOS keychain wrapper (`createFallbackStorage(macOsKeychainStorage, …)`)
-/// has no Rust equivalent and does not apply on this host.
+/// Both the legacy plaintext form and the current DPAPI envelope are decoded
+/// through the same bounded reader as provider CRUD.
 fn custom_api_key_from_store(legacy_home: &Path) -> Option<String> {
-    let data = read_json_file(&legacy_home.join(".credentials.json"))?;
+    const MAX_PROVIDER_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+    let path = legacy_home.join(".credentials.json");
+    let bytes = read_private_credential_file_zeroizing(
+        &path,
+        MAX_PROVIDER_CREDENTIAL_FILE_BYTES,
+        "custom provider credentials",
+        "run 'codeness auth login' again",
+    )
+    .ok()?;
+    let data = serde_json::from_slice(&bytes).ok()?;
     // One implementation for the two-store reader: the pure port owns the
     // providers-vs-single-endpoint selection (`customApiStorage.ts:38-81`),
     // including that a providers-shaped list is read through the NORMALIZED
@@ -4988,56 +5338,56 @@ fn custom_api_key_from_store(legacy_home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// ---------------------------------------------------------------------------
-/// `apiKeyHelper` execution + TTL cache
-/// (`src/utils/auth.ts:82`, `:354-381`, `:434-607`)
-/// ---------------------------------------------------------------------------
-///
-/// Legacy does not merely *report* an `apiKeyHelper`: it runs the configured
-/// shell command, trims stdout, and uses that as the API key
-/// (`auth.ts:562-577`), cached for `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`
-/// (default 5 min, `auth.ts:82`, `:439-454`). Until this section the Rust port
-/// had no such thing — `auth.rs` said so outright ("a cache this tree never
-/// populates (no helper subprocess execution exists in Rust)"), and
-/// `api.rs:1767` repeated it. This is the executor half only.
-///
-/// ## Trust is NOT decided here — by design
-///
-/// Legacy refuses to run a project-/local-settings helper before the workspace
-/// trust dialog (`auth.ts:550-560`, mirrored by `prefetchApiKeyFromApiKeyHelperIfSafe`
-/// at `:595-607`). That enforcement belongs to another lane, so it is a
-/// parameter here: [`ApiKeyHelperGate::may_execute`] is consulted immediately
-/// before the spawn and, if it says no, nothing is executed and `None` is
-/// returned exactly like legacy's `return null`. The default
-/// [`AllowAllHelperExecution`] adds no policy of its own — it exists so this
-/// module can be used before a gate is wired, not to stand in for one. A gate
-/// implementation needs only the *provenance* the port already computes
-/// ([`configured_api_key_helper_provenance`]), never the cache internals.
-///
-/// ## It must not become a Codeness credential source
-///
-/// The ratified contract is that explicit provider routes never borrow a
-/// stored Codeness credential (`config.rs:830 codeness_api_key`). Reading that rule
-/// the other way — a helper output flowing into provider resolution — would
-/// silently reverse it, so this executor is reachable ONLY from
-/// [`anthropic_api_key_with_source`] (legacy's Anthropic provenance path,
-/// `auth.ts:324-341`) and from callers a gate wraps. Nothing in
-/// `SettingsResolver` reads this cache; `config.rs` has a test pinning that.
-///
-/// ## Recorded divergences (never invented around)
-///
-/// - SWR refresh is *blocking* here. Legacy returns the stale value at once and
-///   refreshes in the background (`auth.ts:484-494`); a synchronous port cannot
-///   own a promise, so a stale read runs the helper inline and still returns
-///   the stale value — the observable value is identical, the latency is not.
-///   Concurrent cold reads are deduplicated by holding the run lock and
-///   re-checking the cache, which is legacy's `_apiKeyHelperInflight` outcome
-///   (`:497`) for the value, if not for the concurrency.
-/// - `_apiKeyHelperEpoch` is kept (`:457-466`, `:512`, `:518`, `:536`) so a
-///   [`clear_api_key_helper_cache`] from another thread between the decision to
-///   run and the write-back still prevents a stale write.
-/// - `execa`'s `exitCode: undefined` on a spawn failure prints `exited undefined`
-///   in legacy; this port says `could not be started: <os error>` instead.
+// ---------------------------------------------------------------------------
+// `apiKeyHelper` execution + TTL cache
+// (`src/utils/auth.ts:82`, `:354-381`, `:434-607`)
+// ---------------------------------------------------------------------------
+//
+// Legacy does not merely *report* an `apiKeyHelper`: it runs the configured
+// shell command, trims stdout, and uses that as the API key
+// (`auth.ts:562-577`), cached for `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`
+// (default 5 min, `auth.ts:82`, `:439-454`). Until this section the Rust port
+// had no such thing — `auth.rs` said so outright ("a cache this tree never
+// populates (no helper subprocess execution exists in Rust)"), and
+// `api.rs:1767` repeated it. This is the executor half only.
+//
+// ## Trust is NOT decided here — by design
+//
+// Legacy refuses to run a project-/local-settings helper before the workspace
+// trust dialog (`auth.ts:550-560`, mirrored by `prefetchApiKeyFromApiKeyHelperIfSafe`
+// at `:595-607`). That enforcement belongs to another lane, so it is a
+// parameter here: [`ApiKeyHelperGate::may_execute`] is consulted immediately
+// before the spawn and, if it says no, nothing is executed and `None` is
+// returned exactly like legacy's `return null`. The default
+// [`AllowAllHelperExecution`] adds no policy of its own — it exists so this
+// module can be used before a gate is wired, not to stand in for one. A gate
+// implementation needs only the *provenance* the port already computes
+// ([`configured_api_key_helper_provenance`]), never the cache internals.
+//
+// ## It must not become a Codeness credential source
+//
+// The ratified contract is that explicit provider routes never borrow a
+// stored Codeness credential (`config.rs:830 codeness_api_key`). Reading that rule
+// the other way — a helper output flowing into provider resolution — would
+// silently reverse it, so this executor is reachable ONLY from
+// [`anthropic_api_key_with_source`] (legacy's Anthropic provenance path,
+// `auth.ts:324-341`) and from callers a gate wraps. Nothing in
+// `SettingsResolver` reads this cache; `config.rs` has a test pinning that.
+//
+// ## Recorded divergences (never invented around)
+//
+// - SWR refresh is *blocking* here. Legacy returns the stale value at once and
+//   refreshes in the background (`auth.ts:484-494`); a synchronous port cannot
+//   own a promise, so a stale read runs the helper inline and still returns
+//   the stale value — the observable value is identical, the latency is not.
+//   Concurrent cold reads are deduplicated by holding the run lock and
+//   re-checking the cache, which is legacy's `_apiKeyHelperInflight` outcome
+//   (`:497`) for the value, if not for the concurrency.
+// - `_apiKeyHelperEpoch` is kept (`:457-466`, `:512`, `:518`, `:536`) so a
+//   [`clear_api_key_helper_cache`] from another thread between the decision to
+//   run and the write-back still prevents a stale write.
+// - `execa`'s `exitCode: undefined` on a spawn failure prints `exited undefined`
+//   in legacy; this port says `could not be started: <os error>` instead.
 
 /// `DEFAULT_API_KEY_HELPER_TTL` (`auth.ts:82`) — 5 minutes.
 pub const DEFAULT_API_KEY_HELPER_TTL_MS: u64 = 5 * 60 * 1000;
@@ -5075,117 +5425,164 @@ pub fn configured_api_key_helper(
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,
 ) -> Option<String> {
-    use crate::config::{SettingSource, settings_for_source};
-    if bare {
-        return settings_for_source(paths, SettingSource::Flag, policy)
-            .as_ref()
-            .and_then(|settings| settings.get("apiKeyHelper"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-    }
-    let effective = crate::config::load_settings_with_errors(paths, enabled, policy, None)
-        .settings
-        .get("apiKeyHelper")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)?;
-    // A helper whose ONLY declaration is the legacy fork's home file is not
-    // configured, as far as this CLI is concerned.
-    //
-    // `files_for_source(User)` merges `~/.codeness/settings.json` first
-    // (`rust/config.rs:2339-2351`), so a legacy-era `apiKeyHelper` reaches the
-    // effective value whenever no native file overrides it. Executing it would
-    // be exactly what CLAUDE.md promises not to happen — "the Rust CLI uses
-    // ~/.codeness and never reads old credentials automatically" — and a helper
-    // is the one setting key that RUNS a command rather than supplying a value,
-    // so the automatic read here is automatic execution. Parity says run it
-    // (legacy's chain includes that file, and B12's merge made the port run it);
-    // the fork's contract says no. The guard wins, following the ratified
-    // lane-12 precedent in `docs/rust-rewrite/PROGRESS.md` ("Parity vs the
-    // fork's credential contract could not both hold; guard wins").
-    //
-    // What stays reachable: any native declaration — `~/.codeness/config.json`,
-    // `~/.codeness/settings.json`, `--settings` (bare or not), or managed policy
-    // — plus the value repeated in a project/local file, which remains
-    // ProjectOrLocal-provenanced and trust-gated as before. The comparison is
-    // string equality on the effective value, the same deliberately loose rule
-    // `api_key_helper_from_project_or_local_settings` uses, so a native file
-    // carrying the identical command counts as a native declaration.
-    if !native_declares_helper(paths, enabled, policy, &effective) {
-        return None;
-    }
-    Some(effective)
+    resolve_api_key_helper(bare, paths, enabled, policy).map(|helper| helper.command)
 }
 
-/// Whether any settings file the Rust CLI itself owns declares `effective` as
-/// its `apiKeyHelper` — everything except the legacy home's user file. See
-/// [`configured_api_key_helper`] for why the distinction is enforced there.
-///
-/// "Native" here is broad on purpose: Project and Local count, because a
-/// repository declaring a helper is legitimate — what makes those two unsafe is
-/// running them UNTRUSTED, and `helper_execution_decision` already gates exactly
-/// that via `ApiKeyHelperProvenance::ProjectOrLocal`. This function only answers
-/// "does a non-legacy file declare it", so it must not double as the trust check.
-fn native_declares_helper(
+struct ResolvedApiKeyHelper {
+    command: String,
+    provenance: ApiKeyHelperProvenance,
+    settings_cwd: PathBuf,
+}
+
+/// Bind the executable command and its trust provenance to one parsed value
+/// per settings file. The resolved value remains valid across later edits.
+fn resolve_api_key_helper(
+    bare: bool,
     paths: &crate::config::SettingsPaths,
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,
-    effective: &str,
-) -> bool {
-    // The legacy user file is the only suppressed source, so iterate every
-    // file each enabled source reads and drop just that one. Reading the files
-    // directly rather than the merged value is what makes the question
-    // answerable at all — the merged value cannot say which file it came from.
-    let declared_in = |file: &std::path::Path| -> bool {
-        std::fs::read_to_string(file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|value| {
-                value
-                    .get("apiKeyHelper")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .is_some_and(|value| value == effective)
+) -> Option<ResolvedApiKeyHelper> {
+    resolve_api_key_helper_with_reader(bare, paths, enabled, policy, |file| {
+        paths.parse_settings_at(file).settings
+    })
+}
+
+fn resolve_api_key_helper_with_reader(
+    bare: bool,
+    paths: &crate::config::SettingsPaths,
+    enabled: &[crate::config::SettingSource],
+    policy: &crate::config::PolicySources,
+    mut read_settings: impl FnMut(&Path) -> Option<serde_json::Value>,
+) -> Option<ResolvedApiKeyHelper> {
+    use crate::config::{SettingSource, settings_for_source, validate_settings};
+
+    let sources = if bare {
+        vec![SettingSource::Flag]
+    } else {
+        let mut sources = enabled.to_vec();
+        for source in [
+            SettingSource::Project,
+            SettingSource::Local,
+            SettingSource::Flag,
+            SettingSource::Policy,
+        ] {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        sources
     };
-    let legacy_home_file = paths.legacy_user_settings_file();
-    let mut sources: Vec<crate::config::SettingSource> = enabled.to_vec();
-    // Flag and Policy are not always in `enabled` (bare mode reads Flag alone;
-    // the enabled list is the settings-source selection), but a declaration in
-    // either is always a native one, so consult them regardless.
-    for extra in [
-        crate::config::SettingSource::Flag,
-        crate::config::SettingSource::Policy,
-    ] {
-        if !sources.contains(&extra) {
-            sources.push(extra);
+    let mut documents = std::collections::BTreeMap::new();
+    for source in &sources {
+        if *source == SettingSource::Policy {
+            continue;
+        }
+        for file in paths.files_for_source(*source) {
+            documents
+                .entry(file.clone())
+                .or_insert_with(|| read_settings(&file));
         }
     }
-    for source in sources {
-        for file in paths.files_for_source(source) {
-            if file == legacy_home_file {
-                continue;
-            }
-            if declared_in(&file) {
-                return true;
+    let policy_settings = (!bare)
+        .then(|| settings_for_source(paths, SettingSource::Policy, policy))
+        .flatten();
+    let inline = paths
+        .flag_settings_inline()
+        .filter(|value| validate_settings(value).is_ok());
+    let source_helper = |source| {
+        if source == SettingSource::Policy {
+            return policy_settings
+                .as_ref()
+                .and_then(|settings| settings.get("apiKeyHelper"));
+        }
+        let from_files = paths
+            .files_for_source(source)
+            .iter()
+            .filter_map(|file| documents.get(file)?.as_ref()?.get("apiKeyHelper"))
+            .last();
+        if source == SettingSource::Flag {
+            return inline
+                .and_then(|settings| settings.get("apiKeyHelper"))
+                .or(from_files);
+        }
+        from_files
+    };
+    if bare {
+        let command = source_helper(SettingSource::Flag)?.as_str()?.to_owned();
+        return (!command.is_empty()).then_some(ResolvedApiKeyHelper {
+            command,
+            provenance: ApiKeyHelperProvenance::Flag,
+            settings_cwd: paths.cwd.clone(),
+        });
+    }
+
+    // Apply the settings chain's file de-duplication and source order to the
+    // scalar helper field, including an empty value that clears an earlier one.
+    let mut effective = None;
+    let mut seen_files = BTreeSet::new();
+    for source in enabled {
+        if *source == SettingSource::Policy {
+            effective = source_helper(*source).or(effective);
+            continue;
+        }
+        for file in paths.files_for_source(*source) {
+            if seen_files.insert(file.clone()) {
+                effective = documents
+                    .get(&file)
+                    .and_then(Option::as_ref)
+                    .and_then(|settings| settings.get("apiKeyHelper"))
+                    .or(effective);
             }
         }
+        if *source == SettingSource::Flag {
+            effective = inline
+                .and_then(|settings| settings.get("apiKeyHelper"))
+                .or(effective);
+        }
     }
-    // A `--settings` FLAG value that is not a readable file path (an inline
-    // JSON object) is still operator-supplied and counts; `settings_for_source`
-    // resolves both shapes.
-    [
-        crate::config::SettingSource::Flag,
-        crate::config::SettingSource::Policy,
-    ]
-    .iter()
-    .any(|source| {
-        crate::config::settings_for_source(paths, *source, policy)
-            .as_ref()
-            .and_then(|settings| settings.get("apiKeyHelper"))
-            .and_then(serde_json::Value::as_str)
-            == Some(effective)
+    let command = effective?.as_str()?.to_owned();
+    if command.is_empty() {
+        return None;
+    }
+    let legacy_file = paths.legacy_user_settings_file();
+    let native_declared = enabled
+        .iter()
+        .chain([SettingSource::Flag, SettingSource::Policy].iter())
+        .flat_map(|source| paths.files_for_source(*source))
+        .filter(|file| *file != legacy_file)
+        .any(|file| {
+            documents
+                .get(&file)
+                .and_then(Option::as_ref)
+                .and_then(|settings| settings.get("apiKeyHelper"))
+                .and_then(serde_json::Value::as_str)
+                == Some(command.as_str())
+        })
+        || [SettingSource::Flag, SettingSource::Policy]
+            .iter()
+            .any(|source| {
+                source_helper(*source).and_then(serde_json::Value::as_str) == Some(command.as_str())
+            });
+    if !native_declared {
+        return None;
+    }
+    let provenance = if [SettingSource::Project, SettingSource::Local]
+        .iter()
+        .any(|source| {
+            source_helper(*source).and_then(serde_json::Value::as_str) == Some(command.as_str())
+        }) {
+        ApiKeyHelperProvenance::ProjectOrLocal
+    } else if source_helper(SettingSource::Flag).and_then(serde_json::Value::as_str)
+        == Some(command.as_str())
+    {
+        ApiKeyHelperProvenance::Flag
+    } else {
+        ApiKeyHelperProvenance::Merged
+    };
+    Some(ResolvedApiKeyHelper {
+        command,
+        provenance,
+        settings_cwd: paths.cwd.clone(),
     })
 }
 
@@ -5200,19 +5597,8 @@ pub(crate) fn api_key_helper_from_project_or_local_settings(
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,
 ) -> bool {
-    use crate::config::{SettingSource, settings_for_source};
-    let Some(effective) = configured_api_key_helper(false, paths, enabled, policy) else {
-        return false;
-    };
-    [SettingSource::Project, SettingSource::Local]
-        .iter()
-        .filter_map(|source| settings_for_source(paths, *source, policy))
-        .any(|settings| {
-            settings
-                .get("apiKeyHelper")
-                .and_then(serde_json::Value::as_str)
-                == Some(effective.as_str())
-        })
+    configured_api_key_helper_provenance(false, paths, enabled, policy)
+        == ApiKeyHelperProvenance::ProjectOrLocal
 }
 
 /// The provenance a gate needs, as one call.
@@ -5222,31 +5608,8 @@ pub fn configured_api_key_helper_provenance(
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,
 ) -> ApiKeyHelperProvenance {
-    use crate::config::{SettingSource, settings_for_source};
-    if bare {
-        return if configured_api_key_helper(true, paths, enabled, policy).is_some() {
-            ApiKeyHelperProvenance::Flag
-        } else {
-            ApiKeyHelperProvenance::None
-        };
-    }
-    if configured_api_key_helper(false, paths, enabled, policy).is_none() {
-        return ApiKeyHelperProvenance::None;
-    }
-    if api_key_helper_from_project_or_local_settings(paths, enabled, policy) {
-        return ApiKeyHelperProvenance::ProjectOrLocal;
-    }
-    // A flag-source helper that wins the merge is still flag-sourced; report it
-    // so a gate can tell "the operator passed --settings" from "a repo did".
-    if settings_for_source(paths, SettingSource::Flag, policy)
-        .as_ref()
-        .and_then(|settings| settings.get("apiKeyHelper"))
-        .and_then(serde_json::Value::as_str)
-        == configured_api_key_helper(false, paths, enabled, policy).as_deref()
-    {
-        return ApiKeyHelperProvenance::Flag;
-    }
-    ApiKeyHelperProvenance::Merged
+    resolve_api_key_helper(bare, paths, enabled, policy)
+        .map_or(ApiKeyHelperProvenance::None, |helper| helper.provenance)
 }
 
 /// `calculateApiKeyHelperTTL()` (`auth.ts:439-454`) against the process
@@ -5272,7 +5635,7 @@ pub fn api_key_helper_ttl_from_env(raw: Option<&str>) -> u64 {
     let digits: String = raw
         .trim_start()
         .chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     match digits.parse::<u64>() {
         Ok(parsed) => parsed,
@@ -5310,6 +5673,19 @@ pub struct RealApiKeyHelperRunner;
 /// `10 * 60 * 1000` (`auth.ts:564`).
 pub const API_KEY_HELPER_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
+/// Non-secret helper configuration variables that contain credential-shaped
+/// words (such as `API_KEY`) but are explicitly allowed to reach `apiKeyHelper`.
+const API_KEY_HELPER_ALLOWED_ENV_VARS: &[&str] = &["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"];
+
+#[cfg(test)]
+fn is_api_key_helper_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name_except(name, API_KEY_HELPER_ALLOWED_ENV_VARS)
+}
+
+fn scrub_api_key_helper_environment(command: &mut std::process::Command) {
+    crate::security::scrub_command_credential_env_except(command, API_KEY_HELPER_ALLOWED_ENV_VARS);
+}
+
 impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
     fn run(&self, command: &str, timeout_ms: u64) -> ApiKeyHelperRun {
         use std::io::Read;
@@ -5322,11 +5698,12 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         // (`auth.ts:563`, which captures both streams) can never produce.
         // Caught only by spawning a real child: the recording fakes for this
         // trait return `ApiKeyHelperRun` directly and cannot see the spawn setup.
-        let child = std::process::Command::new("cmd")
-            .args(["/C", command])
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", command])
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
+            .stderr(std::process::Stdio::piped());
+        scrub_api_key_helper_environment(&mut cmd);
+        let child = cmd.spawn();
 
         let child = match child {
             Ok(child) => child,
@@ -5359,12 +5736,12 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         // this thread and reading them never contends with the watchdog.
         let mut stdout_pipe = child
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stdout
             .take();
         let stderr_pipe = child
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stderr
             .take();
 
@@ -5382,7 +5759,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                     let pid = {
                         let mut child = watchdog_child
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         // Only meaningful while the child is still ours to kill.
                         if child.try_wait().ok().flatten().is_some() {
                             None
@@ -5412,21 +5789,18 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                     // spawns a grandchild hangs on exactly this path. The divergence
                     // is therefore on a case where the original does NOT terminate,
                     // not on one where it does.
-                    let treed = pid
-                        .map(|pid| {
-                            std::process::Command::new("taskkill")
-                                .args(["/F", "/T", "/PID", &pid.to_string()])
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .map(|status| status.success())
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
+                    let treed = pid.is_some_and(|pid| {
+                        std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &pid.to_string()])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|status| status.success())
+                    });
                     if pid.is_some() && !treed {
                         let mut child = watchdog_child
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let _ = child.kill();
                     }
                     return;
@@ -5434,7 +5808,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                 {
                     let mut child = watchdog_child
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if child.try_wait().ok().flatten().is_some() {
                         return;
                     }
@@ -5461,7 +5835,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         if let Some(pipe) = stdout_pipe.as_mut() {
             let _ = pipe.read_to_string(&mut stdout);
         }
-        let stderr = stderr_reader.join().unwrap_or_else(|_| String::new());
+        let stderr = stderr_reader.join().unwrap_or_default();
 
         // Pipes are closed, so the child should be gone or going. `kill` can
         // still fail, so this reap is bounded rather than trusted.
@@ -5469,7 +5843,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         let status = loop {
             let polled = child
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_wait();
             match polled {
                 Ok(Some(status)) => break Ok(status),
@@ -5490,16 +5864,187 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         };
         let _ = watchdog.join();
 
-        let exit_code = status.as_ref().ok().and_then(|s| s.code());
+        let exit_code = status
+            .as_ref()
+            .ok()
+            .and_then(std::process::ExitStatus::code);
         ApiKeyHelperRun {
             failed: killed.load(Ordering::SeqCst)
-                || status.as_ref().map(|s| !s.success()).unwrap_or(true),
+                || status.as_ref().map_or(true, |status| !status.success()),
             timed_out: killed.load(Ordering::SeqCst),
             exit_code,
             stderr,
             stdout,
-            spawn_error: status.as_ref().err().map(|e| e.to_string()),
+            spawn_error: status.as_ref().err().map(std::string::ToString::to_string),
         }
+    }
+}
+
+#[cfg(test)]
+mod api_key_helper_env_scrub_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
+
+    struct ScopedTestEnv {
+        saved: Vec<(&'static str, Option<OsString>)>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl ScopedTestEnv {
+        fn new(entries: &[(&'static str, &str)]) -> Self {
+            let lock = crate::env_guard::lock_test_env();
+            let saved = entries
+                .iter()
+                .map(|(name, _)| (*name, env::var_os(name)))
+                .collect();
+            for (name, value) in entries {
+                // SAFETY: the binary-wide test environment lock is held.
+                unsafe { env::set_var(name, value) };
+            }
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for ScopedTestEnv {
+        fn drop(&mut self) {
+            for (name, previous) in self.saved.drain(..) {
+                // SAFETY: the lock is still owned by self while restoring.
+                unsafe {
+                    match previous {
+                        Some(value) => env::set_var(name, value),
+                        None => env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn api_key_helper_env_policy_scrubs_secrets_and_keeps_system_and_helper_vars() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CODENESS_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_CLIENT_SECRET",
+            "INPUT_OPENAI_API_KEY",
+            "CUSTOM_VAULT_ACCESS_TOKEN",
+            "SYNTHETIC_CLIENT_CERTIFICATE_PATH",
+        ] {
+            assert!(
+                is_api_key_helper_secret_env_name(secret),
+                "{secret} must be scrubbed from apiKeyHelper children"
+            );
+        }
+
+        for benign in [
+            "PATH",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+            "CODENESS_HELPER_BENIGN_MARKER",
+        ] {
+            assert!(
+                !is_api_key_helper_secret_env_name(benign),
+                "{benign} must remain available to apiKeyHelper children"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn api_key_helper_child_does_not_inherit_synthetic_secret_env_vars() {
+        let secret_entries = [
+            ("ANTHROPIC_API_KEY", "synthetic-anthropic-secret-marker"),
+            ("OPENAI_API_KEY", "synthetic-openai-secret-marker"),
+            ("CODENESS_API_KEY", "synthetic-codeness-secret-marker"),
+            ("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret-marker"),
+            ("GITHUB_TOKEN", "synthetic-github-token-marker"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-oauth-token-marker"),
+            ("INPUT_SYNTHETIC_API_KEY", "synthetic-input-secret-marker"),
+            ("CUSTOM_VAULT_ACCESS_TOKEN", "synthetic-vault-token-marker"),
+        ];
+        let _env = ScopedTestEnv::new(&[
+            secret_entries[0],
+            secret_entries[1],
+            secret_entries[2],
+            secret_entries[3],
+            secret_entries[4],
+            secret_entries[5],
+            secret_entries[6],
+            secret_entries[7],
+            ("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "45000"),
+            ("CODENESS_HELPER_BENIGN_MARKER", "synthetic-benign-keep"),
+        ]);
+
+        // Inspect the full environment block received by the spawned child via `cmd /C set`.
+        let env_dump = RealApiKeyHelperRunner.run("set", 10_000);
+        assert!(
+            !env_dump.failed && !env_dump.timed_out && env_dump.exit_code == Some(0),
+            "env dump helper should succeed: failed={}, timed_out={}, exit={:?}, stderr={:?}",
+            env_dump.failed,
+            env_dump.timed_out,
+            env_dump.exit_code,
+            env_dump.stderr
+        );
+        let child_env: std::collections::BTreeMap<String, String> = env_dump
+            .stdout
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                Some((
+                    key.to_ascii_uppercase(),
+                    value.trim_end_matches('\r').to_owned(),
+                ))
+            })
+            .collect();
+
+        for (name, synthetic_value) in secret_entries {
+            assert!(
+                !child_env.contains_key(name),
+                "secret env var {name} must not be inherited by apiKeyHelper child"
+            );
+            assert!(
+                !env_dump.stdout.contains(synthetic_value),
+                "synthetic secret value for {name} leaked into apiKeyHelper child env"
+            );
+        }
+        assert!(
+            child_env.contains_key("PATH"),
+            "standard PATH must remain available to apiKeyHelper child"
+        );
+        assert_eq!(
+            child_env
+                .get("CLAUDE_CODE_API_KEY_HELPER_TTL_MS")
+                .map(String::as_str),
+            Some("45000"),
+            "explicitly allowed helper TTL var must remain available"
+        );
+        assert_eq!(
+            child_env
+                .get("CODENESS_HELPER_BENIGN_MARKER")
+                .map(String::as_str),
+            Some("synthetic-benign-keep"),
+            "unrelated non-secret env var must remain available"
+        );
+
+        let key = run_api_key_helper(
+            "echo synthetic-helper-returned-key",
+            &RealApiKeyHelperRunner,
+            10_000,
+        )
+        .expect("run_api_key_helper should return synthetic stdout key");
+        assert_eq!(key, "synthetic-helper-returned-key");
     }
 }
 
@@ -5530,10 +6075,310 @@ impl ApiKeyHelperGate for AllowAllHelperExecution {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ApiKeyHelperCache {
     value: String,
+    cache_identity: [u8; 32],
     timestamp_ms: u64,
+}
+
+impl std::fmt::Debug for ApiKeyHelperCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ApiKeyHelperCache")
+            .field("value", &"[REDACTED]")
+            .field("cache_identity", &"[REDACTED]")
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+impl Drop for ApiKeyHelperCache {
+    fn drop(&mut self) {
+        let _ = credential_document::ZeroizingString::new(std::mem::take(&mut self.value));
+    }
+}
+
+#[cfg(test)]
+mod auth_http_and_secret_hardening_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    fn read_http_request_head(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn synthetic_stored_oauth(access_token: &str, refresh_token: Option<&str>) -> StoredOAuth {
+        StoredOAuth {
+            access_token: access_token.to_owned(),
+            refresh_token: refresh_token.map(str::to_owned),
+            expires_at: Some(1_900_000_000),
+            scopes: vec!["user:profile".to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: Some(OauthAccountInfo {
+                account_uuid: "synthetic-account-uuid".to_owned(),
+                email_address: "synthetic@example.invalid".to_owned(),
+                ..OauthAccountInfo::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn oauth_endpoints_require_https_except_for_loopback_and_reject_url_extras() {
+        let accepted = [
+            ("https://auth.example/token", "https", "auth.example"),
+            ("http://localhost:123/token", "http", "localhost"),
+            ("http://127.0.0.1:123/token", "http", "127.0.0.1"),
+            ("http://[::1]:123/token", "http", "[::1]"),
+        ];
+
+        for (value, expected_scheme, expected_host) in accepted {
+            let url = validate_oauth_endpoint(value).unwrap_or_else(|error| {
+                panic!("expected OAuth endpoint to be accepted ({value}): {error:#}")
+            });
+            assert_eq!(url.scheme(), expected_scheme, "{value}");
+            assert_eq!(url.host_str(), Some(expected_host), "{value}");
+        }
+
+        let rejected = [
+            "http://auth.example/token",
+            "ftp://localhost/token",
+            "https://user:password@auth.example/token",
+            "https://@auth.example/token",
+            "https:/@auth.example/token",
+            "https:////@auth.example/token",
+            r"https:\@auth.example\token",
+            "https://auth.example/token?client=synthetic",
+            "https://auth.example/token?",
+            "https://auth.example/token#callback",
+            "https://auth.example/token#",
+            "https://[invalid/token",
+        ];
+
+        for value in rejected {
+            assert!(
+                validate_oauth_endpoint(value).is_err(),
+                "OAuth endpoint policy must reject {value}"
+            );
+        }
+
+        // WHATWG parsing removes these bytes before the empty user-info
+        // delimiter check sees the authority. Keep every slash/backslash form
+        // of that normalization under test using the actual url crate.
+        for control in ['\t', '\n', '\r'] {
+            for separator in ["/", "\\"] {
+                let value = format!("https:{separator}{control}{separator}@auth.example/token");
+                assert!(
+                    validate_oauth_endpoint(&value).is_err(),
+                    "control-byte authority must be rejected before URL normalization: {value:?}"
+                );
+            }
+        }
+        let path_tab = validate_oauth_endpoint("https://auth.example/to\tken")
+            .expect("WHATWG path normalization remains supported");
+        assert_eq!(path_tab.path(), "/token");
+    }
+
+    #[test]
+    fn oauth_expiry_buffer_boundary_is_inclusive_and_overflow_safe() {
+        let now = 1_700_000_000_u64;
+        assert!(!oauth_expired_with_buffer_at(None, now));
+        assert!(!oauth_expired_with_buffer_at(Some(now + 301), now));
+        assert!(oauth_expired_with_buffer_at(Some(now + 300), now));
+        assert!(oauth_expired_with_buffer_at(Some(now + 1), now));
+        assert!(oauth_expired_with_buffer_at(Some(now), now));
+        assert!(oauth_expired_with_buffer_at(Some(now - 1), now));
+        assert!(oauth_expired_with_buffer_at(Some(u64::MAX), u64::MAX - 100));
+    }
+
+    #[test]
+    fn bearer_auth_http_requests_refuse_redirects_without_forwarding_authorization() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let target_port = target_listener.local_addr().unwrap().port();
+        target_listener
+            .set_nonblocking(true)
+            .expect("nonblocking target");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_done = Arc::new(AtomicBool::new(false));
+        let target_hit_bg = Arc::clone(&target_hit);
+        let target_done_bg = Arc::clone(&target_done);
+        let target_thread = std::thread::spawn(move || {
+            while !target_done_bg.load(Ordering::SeqCst) {
+                match target_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        target_hit_bg.store(true, Ordering::SeqCst);
+                        let _ = read_http_request_head(&mut stream);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect origin");
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = origin_listener.accept().expect("accept origin request");
+                let _ = read_http_request_head(&mut stream);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let origin_base = format!("http://127.0.0.1:{origin_port}");
+        let synthetic_token = "synthetic-bearer-token-no-redirect";
+
+        assert!(
+            fetch_profile_from_token_with_base(synthetic_token, &origin_base).is_none(),
+            "profile fetch must reject 302 redirect instead of following it"
+        );
+
+        let mut stored = synthetic_stored_oauth(synthetic_token, Some("synthetic-refresh-token"));
+        let roles_err = fetch_and_store_user_roles_with_base(&mut stored, &origin_base)
+            .expect_err("roles fetch must reject 302 redirect");
+        assert!(
+            roles_err.to_string().contains("HTTP 302"),
+            "unexpected roles error: {roles_err:#}"
+        );
+
+        let key_err = create_api_key_with_base(synthetic_token, &origin_base)
+            .expect_err("API key creation must reject 302 redirect");
+        assert!(
+            key_err.to_string().contains("HTTP 302"),
+            "unexpected create_api_key error: {key_err:#}"
+        );
+
+        origin_thread.join().expect("origin server join");
+        target_done.store(true, Ordering::SeqCst);
+        target_thread.join().expect("target server join");
+
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never receive a forwarded Bearer request"
+        );
+    }
+
+    #[test]
+    fn bearer_auth_http_requests_reject_oversized_response_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversize server");
+        let port = listener.local_addr().unwrap().port();
+        let oversized_padding = "x".repeat(MAX_OAUTH_RESPONSE_BYTES + 128);
+        let oversized_json =
+            format!(r#"{{"raw_key":"synthetic","padding":"{oversized_padding}"}}"#);
+        let server_body = Arc::new(oversized_json);
+        let server_body_bg = Arc::clone(&server_body);
+
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept oversize request");
+                let _ = read_http_request_head(&mut stream);
+                // Intentionally omit Content-Length so the client must enforce its
+                // streaming `take(limit + 1)` cap rather than trusting headers.
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(server_body_bg.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let synthetic_token = "synthetic-bearer-token-oversize";
+
+        assert!(
+            fetch_profile_from_token_with_base(synthetic_token, &base).is_none(),
+            "profile fetch must reject oversized response body"
+        );
+
+        let mut stored = synthetic_stored_oauth(synthetic_token, None);
+        let roles_err = fetch_and_store_user_roles_with_base(&mut stored, &base)
+            .expect_err("roles fetch must reject oversized response body");
+        assert!(
+            roles_err.to_string().contains("byte limit"),
+            "unexpected roles oversize error: {roles_err:#}"
+        );
+
+        let key_err = create_api_key_with_base(synthetic_token, &base)
+            .expect_err("create_api_key must reject oversized response body");
+        assert!(
+            key_err.to_string().contains("byte limit"),
+            "unexpected create_api_key oversize error: {key_err:#}"
+        );
+
+        server_thread.join().expect("oversize server join");
+    }
+
+    #[test]
+    fn api_key_helper_cache_and_stored_oauth_redact_debug_and_zeroize_on_drop() {
+        let synthetic_helper_secret = "synthetic-helper-api-key-99887766";
+        let cache = ApiKeyHelperCache {
+            value: synthetic_helper_secret.to_owned(),
+            cache_identity: [0; 32],
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let cache_debug = format!("{cache:?}");
+        assert!(
+            !cache_debug.contains(synthetic_helper_secret),
+            "ApiKeyHelperCache Debug output must never leak cached secret: {cache_debug}"
+        );
+        assert!(
+            cache_debug.contains("[REDACTED]"),
+            "ApiKeyHelperCache Debug output must show redacted marker: {cache_debug}"
+        );
+        credential_document::reset_thread_zeroized_bytes();
+        drop(cache);
+        assert!(
+            credential_document::thread_zeroized_bytes() >= synthetic_helper_secret.len(),
+            "dropping ApiKeyHelperCache must volatile-zeroize its cached secret bytes"
+        );
+
+        let synthetic_access = "synthetic-oauth-access-44556677";
+        let synthetic_refresh = "synthetic-oauth-refresh-11223344";
+        let stored = synthetic_stored_oauth(synthetic_access, Some(synthetic_refresh));
+        let stored_debug = format!("{stored:?}");
+        assert!(
+            !stored_debug.contains(synthetic_access),
+            "StoredOAuth Debug output must never leak access_token: {stored_debug}"
+        );
+        assert!(
+            !stored_debug.contains(synthetic_refresh),
+            "StoredOAuth Debug output must never leak refresh_token: {stored_debug}"
+        );
+        assert!(
+            stored_debug.contains("<redacted>"),
+            "StoredOAuth Debug output must show redacted marker: {stored_debug}"
+        );
+        credential_document::reset_thread_zeroized_bytes();
+        drop(stored);
+        assert!(
+            credential_document::thread_zeroized_bytes()
+                >= synthetic_access.len() + synthetic_refresh.len(),
+            "dropping StoredOAuth must volatile-zeroize access_token and refresh_token"
+        );
+    }
 }
 
 /// `_apiKeyHelperCache` / `_apiKeyHelperEpoch` (`auth.ts:460-466`). The epoch
@@ -5552,7 +6397,7 @@ fn helper_epoch() -> u64 {
 fn helper_cache() -> std::sync::MutexGuard<'static, Option<ApiKeyHelperCache>> {
     API_KEY_HELPER_CACHE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `clearApiKeyHelperCache()` (`auth.ts:589-593`) — drops the cached key and
@@ -5590,16 +6435,16 @@ fn run_api_key_helper(
     timeout_ms: u64,
 ) -> Result<String> {
     let result = runner.run(command, timeout_ms);
-    if let Some(reason) = &result.spawn_error {
-        if result.failed {
-            bail!("apiKeyHelper could not be started: {reason}");
-        }
+    if let Some(reason) = &result.spawn_error
+        && result.failed
+    {
+        bail!("apiKeyHelper could not be started: {reason}");
     }
     if result.failed {
         let why = if result.timed_out {
             "timed out".to_owned()
         } else {
-            format!("exited {}", result.exit_code.map(i64::from).unwrap_or(-1))
+            format!("exited {}", result.exit_code.map_or(-1, i64::from))
         };
         let stderr = result.stderr.trim();
         return Err(if stderr.is_empty() {
@@ -5644,16 +6489,44 @@ pub fn get_api_key_from_api_key_helper(
     gate: &dyn ApiKeyHelperGate,
     now_ms: u64,
 ) -> Result<Option<String>> {
-    let Some(command) = configured_api_key_helper(bare, paths, enabled, policy) else {
+    let Some(helper) = resolve_api_key_helper(bare, paths, enabled, policy) else {
         return Ok(None);
     };
-    let ttl = calculate_api_key_helper_ttl();
+    get_api_key_from_resolved_helper(&helper, is_non_interactive, runner, gate, now_ms)
+}
+
+fn get_api_key_from_resolved_helper(
+    helper: &ResolvedApiKeyHelper,
+    is_non_interactive: bool,
+    runner: &dyn ApiKeyHelperRunner,
+    gate: &dyn ApiKeyHelperGate,
+    now_ms: u64,
+) -> Result<Option<String>> {
+    get_api_key_from_resolved_helper_with_ttl(
+        helper,
+        is_non_interactive,
+        runner,
+        gate,
+        now_ms,
+        calculate_api_key_helper_ttl(),
+    )
+}
+
+fn get_api_key_from_resolved_helper_with_ttl(
+    helper: &ResolvedApiKeyHelper,
+    is_non_interactive: bool,
+    runner: &dyn ApiKeyHelperRunner,
+    gate: &dyn ApiKeyHelperGate,
+    now_ms: u64,
+    ttl: u64,
+) -> Result<Option<String>> {
+    let cache_identity = helper_cache_identity(helper);
     let request = ApiKeyHelperRequest {
-        provenance: configured_api_key_helper_provenance(bare, paths, enabled, policy),
+        provenance: helper.provenance,
         is_non_interactive,
     };
 
-    // Fast path: a fresh cache never consults the gate and never spawns.
+    // Fast path: a fresh cache consults the gate but never spawns.
     // CORRECTION (r54-b12): this arm is NOT pinned by a test. The comment here
     // used to name a "second call within TTL does not re-run" test, and no such
     // test exists in this repo — there is no recording `ApiKeyHelperRunner`
@@ -5668,17 +6541,26 @@ pub fn get_api_key_from_api_key_helper(
     let stale = {
         let cache = helper_cache();
         match cache.as_ref() {
-            Some(cached) if now_ms.saturating_sub(cached.timestamp_ms) < ttl => {
-                return Ok(Some(cached.value.clone()));
+            Some(cached)
+                if cached.cache_identity == cache_identity
+                    && now_ms.saturating_sub(cached.timestamp_ms) < ttl =>
+            {
+                return if gate.may_execute(request) {
+                    Ok(Some(cached.value.clone()))
+                } else {
+                    Ok(None)
+                };
             }
             // Stale: legacy hands back the stale value now and refreshes behind
             // it (`auth.ts:482-494`).
-            Some(cached) => Some(cached.value.clone()),
+            Some(cached) if cached.cache_identity == cache_identity => Some(cached.value.clone()),
+            Some(_) => None,
             None => None,
         }
     };
     execute_and_cache(
-        &command,
+        &helper.command,
+        cache_identity,
         request,
         stale.is_none(),
         stale.as_deref(),
@@ -5689,12 +6571,22 @@ pub fn get_api_key_from_api_key_helper(
     .map(Some)
 }
 
+fn helper_cache_identity(helper: &ResolvedApiKeyHelper) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update((helper.command.len() as u64).to_le_bytes());
+    digest.update(helper.command.as_bytes());
+    digest.update([helper.provenance as u8]);
+    digest.update(helper.settings_cwd.as_os_str().to_string_lossy().as_bytes());
+    digest.finalize().into()
+}
+
 /// The spawn + write-back half of `_runAndCache`, under the run lock so a
 /// concurrent cold read waits and then finds the value the first run cached,
 /// rather than executing the helper twice (legacy's `_apiKeyHelperInflight`
 /// dedup, `auth.ts:496-502`).
 fn execute_and_cache(
     command: &str,
+    cache_identity: [u8; 32],
     request: ApiKeyHelperRequest,
     is_cold: bool,
     stale: Option<&str>,
@@ -5705,7 +6597,7 @@ fn execute_and_cache(
     let epoch = helper_epoch();
     let _run = API_KEY_HELPER_RUN
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Whoever waited behind that lock may be re-running a read the thread that
     // won it has since resolved; legacy's dedup returns the same promise. The
@@ -5713,7 +6605,9 @@ fn execute_and_cache(
     // (epoch bump) happened while we waited.
     if epoch == helper_epoch() {
         let cache = helper_cache();
-        if let Some(cached) = cache.as_ref() {
+        if let Some(cached) = cache.as_ref()
+            && cached.cache_identity == cache_identity
+        {
             let ttl = calculate_api_key_helper_ttl();
             let fresh = now_ms.saturating_sub(cached.timestamp_ms) < ttl;
             let someone_else_ran = cached.timestamp_ms > 0 && now_ms >= cached.timestamp_ms;
@@ -5740,6 +6634,7 @@ fn execute_and_cache(
             if helper_epoch() == epoch {
                 *helper_cache() = Some(ApiKeyHelperCache {
                     value: value.clone(),
+                    cache_identity,
                     timestamp_ms: now_ms,
                 });
             }
@@ -5762,6 +6657,7 @@ fn execute_and_cache(
                 let value = existing.value.clone();
                 *cache = Some(ApiKeyHelperCache {
                     value: value.clone(),
+                    cache_identity,
                     timestamp_ms: now_ms,
                 });
                 return Ok(value);
@@ -5771,6 +6667,7 @@ fn execute_and_cache(
             // back to OAuth (`auth.ts:532-534`).
             *helper_cache() = Some(ApiKeyHelperCache {
                 value: " ".to_owned(),
+                cache_identity,
                 timestamp_ms: now_ms,
             });
             let _ = stale;
@@ -5828,32 +6725,27 @@ pub fn api_key_helper_credential(
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,
 ) -> ApiKeyHelperCredential {
-    use api_key_helper_gate::{helper_execution_decision, persisted_trust_state};
-    if configured_api_key_helper(bare, paths, enabled, policy).is_none() {
+    use api_key_helper_gate::{persisted_trust_state, prefetch_may_run};
+    let Some(helper) = resolve_api_key_helper(bare, paths, enabled, policy) else {
         return ApiKeyHelperCredential::NotConfigured;
-    }
+    };
     let trust = persisted_trust_state(paths);
-    let decision =
-        helper_execution_decision(bare, is_non_interactive, paths, enabled, policy, &trust);
+    let gate = api_key_helper_gate::ExecutorGate { trust };
+    let request = ApiKeyHelperRequest {
+        provenance: helper.provenance,
+        is_non_interactive,
+    };
     // The intersection of legacy's two rules — see [`api_key_helper_gate`].
-    if !decision.may_run {
+    if !prefetch_may_run(helper.provenance, &trust) || !gate.may_execute(request) {
         return ApiKeyHelperCredential::Gated;
     }
-    let gate = api_key_helper_gate::ExecutorGate { trust };
-    match get_api_key_from_api_key_helper(
-        bare,
+    match get_api_key_from_resolved_helper(
+        &helper,
         is_non_interactive,
-        paths,
-        enabled,
-        policy,
         &RealApiKeyHelperRunner,
         &gate,
         helper_now_ms(),
     ) {
-        // `Ok(None)` is legacy's `return null` from the executor's own trust
-        // check (`auth.ts:551-559`); the chain read above already covered that
-        // case, so this is the "helper vanished between the two reads" shape and
-        // behaves as not configured.
         Ok(None) => ApiKeyHelperCredential::NotConfigured,
         Ok(Some(value)) => ApiKeyHelperCredential::Key(value),
         Err(error) => ApiKeyHelperCredential::Failed(format!("apiKeyHelper failed: {error}")),
@@ -5864,8 +6756,7 @@ pub fn api_key_helper_credential(
 fn helper_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// legacy force-casts into the system/init message (`src/utils/messages/
@@ -6064,12 +6955,16 @@ pub fn anthropic_api_key_with_source(
 
     // 6. /login managed key. Old plaintext values are migrated on use; a
     // malformed/undecryptable envelope is an explicit error, never a fallback.
-    if let Some(key) = credential_document::decode_managed_key(global_config.get("primaryApiKey"))? {
-        if global_config.get("primaryApiKey").is_some_and(serde_json::Value::is_string) {
+    if let Some(key) = credential_document::decode_managed_key(global_config.get("primaryApiKey"))?
+    {
+        if global_config
+            .get("primaryApiKey")
+            .is_some_and(serde_json::Value::is_string)
+        {
             migrate_plaintext_managed_key(&key, paths)?;
         }
         return Ok(AnthropicApiKey {
-            key: Some(key),
+            key: Some(key.into_string_unprotected()),
             source: "/login managed key",
         });
     }
@@ -6645,12 +7540,15 @@ fn auth_parse_options(
         // in commander, both observable: the break pushes the ENTIRE remaining
         // argv into operands (not "operand plus unknown"), and the `_defaultCommandName`
         // arm is skipped because no `auth` command declares one.
-        if positional_options && operands.is_empty() && unknown.is_empty() && verb.is_none() {
-            if AuthVerbSpec::find(token).is_some() || token == "help" {
-                operands.push(token.clone());
-                operands.extend(queue.drain(..).cloned());
-                break;
-            }
+        if positional_options
+            && operands.is_empty()
+            && unknown.is_empty()
+            && verb.is_none()
+            && (AuthVerbSpec::find(token).is_some() || token == "help")
+        {
+            operands.push(token.clone());
+            operands.extend(queue.drain(..).cloned());
+            break;
         }
         if unknown.is_empty() {
             operands.push(token.clone());
@@ -6955,7 +7853,7 @@ fn edit_distance(a: &[char], b: &[char], max_distance: i64) -> i64 {
     }
     for j in 1..=b.len() {
         for i in 1..=a.len() {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            let cost = i64::from(a[i - 1] != b[j - 1]);
             let mut value = d[i - 1][j] + 1; // deletion
             value = value.min(d[i][j - 1] + 1); // insertion
             value = value.min(d[i - 1][j - 1] + cost); // substitution
@@ -6968,5987 +7866,157 @@ fn edit_distance(a: &[char], b: &[char], max_distance: i64) -> i64 {
     d[a.len()][b.len()]
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod api_key_helper_snapshot_tests {
+    use super::{
+        AllowAllHelperExecution, ApiKeyHelperGate, ApiKeyHelperProvenance, ApiKeyHelperRequest,
+        ApiKeyHelperRun, ApiKeyHelperRunner, ResolvedApiKeyHelper, clear_api_key_helper_cache,
+        get_api_key_from_resolved_helper_with_ttl, resolve_api_key_helper_with_reader,
+    };
+    use crate::config::{PolicySources, SettingSource, SettingsPaths};
+    use std::{
+        collections::HashMap,
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    struct RecordingRunner(Mutex<Vec<String>>);
+
+    impl ApiKeyHelperRunner for RecordingRunner {
+        fn run(&self, command: &str, _timeout_ms: u64) -> ApiKeyHelperRun {
+            let mut calls = self.0.lock().expect("runner calls");
+            calls.push(command.to_owned());
+            let call_number = calls.len();
+            ApiKeyHelperRun {
+                failed: false,
+                timed_out: false,
+                exit_code: Some(0),
+                stderr: String::new(),
+                stdout: format!("key-{command}-{call_number}"),
+                spawn_error: None,
+            }
+        }
+    }
+
+    struct DenyGate;
+
+    impl ApiKeyHelperGate for DenyGate {
+        fn may_execute(&self, _request: ApiKeyHelperRequest) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn command_and_provenance_use_one_settings_snapshot() {
+        let root = tempfile::tempdir().expect("snapshot test root");
+        let home = root.path().join("codeness");
+        let legacy = root.path().join("legacy");
+        let cwd = root.path().join("project");
+        let managed = root.path().join("managed");
+        fs::create_dir_all(cwd.join(".claude")).expect("project settings directory");
+        let project_file = cwd.join(".claude/settings.json");
+        fs::write(&project_file, "{}").expect("project settings placeholder");
+        let paths = SettingsPaths::from_parts(&home, &legacy, &cwd, &managed);
+        let reads = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let reads_for_reader = Arc::clone(&reads);
+        let resolved_project_file = paths
+            .project_settings_file(SettingSource::Project)
+            .expect("resolved project settings path");
+        let project_file_for_reader = resolved_project_file.clone();
+        let helper = resolve_api_key_helper_with_reader(
+            false,
+            &paths,
+            &[SettingSource::Project],
+            &PolicySources::default(),
+            move |file| {
+                let key = file.to_string_lossy().into_owned();
+                let mut counts = reads_for_reader.lock().expect("read counter");
+                *counts.entry(key.clone()).or_default() += 1;
+                // A second read of this file would return a different command.
+                // The resolver must retain command and provenance from the
+                // same first read instead of pairing P with a later U or None.
+                if file == project_file_for_reader {
+                    if counts[&key] == 1 {
+                        Some(serde_json::json!({"apiKeyHelper": "P"}))
+                    } else {
+                        Some(serde_json::json!({"apiKeyHelper": "U"}))
+                    }
+                } else {
+                    None
+                }
+            },
+        )
+        .expect("project helper is resolved");
+
+        assert_eq!(helper.command, "P");
+        assert_eq!(helper.provenance, ApiKeyHelperProvenance::ProjectOrLocal);
+        let reads = reads.lock().expect("read counter");
+        assert_eq!(
+            reads[&resolved_project_file.to_string_lossy().into_owned()],
+            1
+        );
+        assert!(
+            reads.values().all(|count| *count == 1),
+            "settings documents must each be read once: {reads:?}"
+        );
+    }
+
+    #[test]
+    fn cached_key_is_bound_to_command_provenance_and_settings_directory() {
+        clear_api_key_helper_cache();
+        let runner = RecordingRunner(Mutex::new(Vec::new()));
+        let allow_gate = AllowAllHelperExecution;
+        let cases = [
+            ("P", ApiKeyHelperProvenance::Merged, "/project", "key-P-1"),
+            (
+                "P",
+                ApiKeyHelperProvenance::ProjectOrLocal,
+                "/project",
+                "key-P-2",
+            ),
+            (
+                "P",
+                ApiKeyHelperProvenance::ProjectOrLocal,
+                "/another-project",
+                "key-P-3",
+            ),
+        ];
+        for (command, provenance, cwd, expected) in cases {
+            let helper = ResolvedApiKeyHelper {
+                command: command.to_owned(),
+                provenance,
+                settings_cwd: std::path::PathBuf::from(cwd),
+            };
+            assert_eq!(
+                get_api_key_from_resolved_helper_with_ttl(
+                    &helper,
+                    false,
+                    &runner,
+                    &allow_gate,
+                    1_000,
+                    300_000,
+                )
+                .expect("helper execution"),
+                Some(expected.to_owned())
+            );
+        }
+
+        let helper = ResolvedApiKeyHelper {
+            command: "P".to_owned(),
+            provenance: ApiKeyHelperProvenance::ProjectOrLocal,
+            settings_cwd: std::path::PathBuf::from("/another-project"),
+        };
+        assert_eq!(
+            get_api_key_from_resolved_helper_with_ttl(
+                &helper, false, &runner, &DenyGate, 1_001, 300_000,
+            )
+            .expect("denied cached helper returns no key"),
+            None
+        );
+        assert_eq!(
+            *runner.0.lock().expect("runner calls"),
+            ["P".to_owned(), "P".to_owned(), "P".to_owned()]
+        );
+        clear_api_key_helper_cache();
+    }
+}

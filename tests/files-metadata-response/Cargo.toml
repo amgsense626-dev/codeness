@@ -1,0 +1,23 @@
+[package]
+name = "codeness-files-metadata-response-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[profile.dev]
+debug = 1
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = 1
+[profile.test.package."*"]
+debug = false

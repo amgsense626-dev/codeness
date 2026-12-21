@@ -1,4 +1,4 @@
-﻿//! UI component integration for theme system
+//! UI component integration for theme system
 //!
 //! Adapts the theme system to work with existing UI components and renderers
 
@@ -88,22 +88,3 @@ pub fn sync_ui_colors() -> Result<(), String> {
     // Implementation depends on how UI components are structured
     Ok(())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

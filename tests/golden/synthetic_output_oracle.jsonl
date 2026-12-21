@@ -1,0 +1,8 @@
+{"name":"dependency","error":"Output does not match required schema: root: must have property b when property a is present"}
+{"name":"multiple-triggers","error":"Output does not match required schema: root: must have properties b, c when property a is present, root: must have properties b, c when property a is present, root: must have property b when property z is present"}
+{"name":"no-trigger","result":{"data":"Structured output provided successfully","structured_output":{"b":1}}}
+{"name":"schema-dependency","error":"Output does not match required schema: root: must have required property 'b'"}
+{"name":"required-before-type","error":"Output does not match required schema: root: must have required property 'b', /a: must be string"}
+{"name":"array-order","error":"Output does not match required schema: /0/c: must be string, /1: must have required property 'c'"}
+{"name":"missing-reference","creationError":"can't resolve reference #/$defs/nope from id #"}
+{"name":"remote-reference","creationError":"can't resolve reference https://example.com/s from id #"}

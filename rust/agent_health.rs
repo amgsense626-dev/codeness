@@ -1,4 +1,4 @@
-﻿//! Agent health monitoring system
+//! Agent health monitoring system
 //!
 //! Provides health checks, status monitoring, and degradation detection
 //! for running agents. Enables proactive issue detection and intervention.
@@ -592,127 +592,80 @@ impl HealthMonitor {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{HealthCheckResult, HealthStatus, Severity};
+
+    #[test]
+    fn empty_and_all_passed_checks_have_full_health_score() {
+        let empty = HealthStatus::new(Vec::new());
+        assert!(empty.healthy);
+        assert_eq!(empty.overall_score, 100.0);
+
+        let passed = HealthStatus::new(vec![
+            HealthCheckResult::ok("resource", "ok"),
+            HealthCheckResult {
+                check_name: "configured-warning".to_string(),
+                passed: true,
+                message: "the check passed despite its severity label".to_string(),
+                severity: Severity::Critical,
+                timestamp: std::time::Instant::now(),
+                metadata: Default::default(),
+            },
+        ]);
+        assert!(passed.healthy);
+        assert_eq!(passed.overall_score, 100.0);
+    }
+
+    #[test]
+    fn failed_checks_deduct_only_their_severity_weight() {
+        let cases = [
+            (Severity::Info, 100.0),
+            (Severity::Warning, 90.0),
+            (Severity::Error, 75.0),
+            (Severity::Critical, 50.0),
+        ];
+
+        for (severity, expected_score) in cases {
+            let score = HealthStatus::new(vec![HealthCheckResult {
+                check_name: "generated-check".to_string(),
+                passed: false,
+                message: "failed".to_string(),
+                severity,
+                timestamp: std::time::Instant::now(),
+                metadata: Default::default(),
+            }]);
+            assert!(!score.healthy, "{severity:?}");
+            assert_eq!(score.overall_score, expected_score, "{severity:?}");
+            assert!((0.0..=100.0).contains(&score.overall_score));
+        }
+
+        let mixed = HealthStatus::new(vec![
+            HealthCheckResult::warning("warning", "failed"),
+            HealthCheckResult::error("error", "failed"),
+            HealthCheckResult::critical("critical", "failed"),
+            HealthCheckResult {
+                check_name: "ignored-passed".to_string(),
+                passed: true,
+                message: "passed despite warning severity".to_string(),
+                severity: Severity::Warning,
+                timestamp: std::time::Instant::now(),
+                metadata: Default::default(),
+            },
+        ]);
+        assert_eq!(mixed.overall_score, 15.0);
+        assert!((0.0..=100.0).contains(&mixed.overall_score));
+    }
+
+    #[test]
+    fn repeated_critical_failures_clamp_score_at_zero() {
+        let checks = (0..7)
+            .map(|index| HealthCheckResult::critical("critical", &format!("failure {index}")))
+            .collect();
+        let status = HealthStatus::new(checks);
+
+        assert!(!status.healthy);
+        assert_eq!(status.overall_score, 0.0);
+        assert!((0.0..=100.0).contains(&status.overall_score));
+    }
+}

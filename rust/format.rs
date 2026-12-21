@@ -38,6 +38,8 @@
 //! reading the source.
 
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
+use std::fmt::Write as _;
+use time::SignedDuration;
 
 // ---------------------------------------------------------------------------
 // Sizes, durations, counts — `src/utils/format.ts:9-135`
@@ -54,8 +56,9 @@ fn js_number_to_string(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
     }
-    if value == value.trunc() && value.abs() < 9.007_199_254_740_992e15 {
-        return format!("{}", value as i64);
+    // Rust already omits the fractional part of integers. JS also hides -0.
+    if value == 0.0 {
+        return "0".to_owned();
     }
     format!("{value}")
 }
@@ -66,7 +69,8 @@ fn js_number_to_string(value: f64) -> String {
 /// `format!("{:.1}", value * 10.0)` prints `"10KB"` for 1024 because it never
 /// undoes the multiply.
 fn to_fixed(value: f64, digits: usize) -> String {
-    let factor = 10f64.powi(digits as i32);
+    let exponent = i32::try_from(digits).expect("decimal precision fits in i32");
+    let factor = 10f64.powi(exponent);
     let scaled = (value * factor).abs();
     let floor = scaled.floor();
     let rounded = if scaled - floor >= 0.5 {
@@ -75,7 +79,7 @@ fn to_fixed(value: f64, digits: usize) -> String {
         floor
     };
     let rounded = rounded * (if value < 0.0 { -1.0 } else { 1.0 }) / factor;
-    format!("{:.digits$}", rounded)
+    format!("{rounded:.digits$}")
 }
 
 fn trim_trailing_dot_zero(text: String) -> String {
@@ -91,6 +95,7 @@ fn trim_trailing_dot_zero(text: String) -> String {
 /// The KB switch is `kb < 1`, i.e. strictly below 1024 bytes, so 1023 prints
 /// `"1023 bytes"` and 1024 prints `"1KB"`. A fractional size below 1 KiB keeps
 /// its fraction (`500.5 bytes`) because that branch prints the raw number.
+#[must_use]
 pub fn format_file_size(size_in_bytes: f64) -> String {
     let kb = size_in_bytes / 1024.0;
     if kb < 1.0 {
@@ -111,6 +116,7 @@ pub fn format_file_size(size_in_bytes: f64) -> String {
 /// decimal, always — unlike [`format_duration`], which floors sub-minute
 /// values. `1` ms is `"0.0s"`, not `"1s"`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_seconds_short(ms: f64) -> String {
     format!("{}s", to_fixed(ms / 1000.0, 1))
 }
@@ -125,6 +131,7 @@ pub struct DurationOptions {
 
 /// `formatDuration` (`src/utils/format.ts:34-95`) with legacy's default options.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_duration(ms: f64) -> String {
     format_duration_with(ms, DurationOptions::default())
 }
@@ -136,6 +143,7 @@ pub fn format_duration(ms: f64) -> String {
 /// `toFixed(1)`. At a minute and above, seconds are `Math.round`ed and the
 /// carry propagates (`59.5 s` → `"1m 0s"`, `23:59:59.5` → `"1d 0h 0m"`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_duration_with(ms: f64, options: DurationOptions) -> String {
     if ms < 60_000.0 {
         if ms == 0.0 {
@@ -144,13 +152,17 @@ pub fn format_duration_with(ms: f64, options: DurationOptions) -> String {
         if ms < 1.0 {
             return format!("{}s", to_fixed(ms / 1000.0, 1));
         }
-        return format!("{}s", (ms / 1000.0).floor() as i64);
+        return format!("{}s", (ms / 1000.0).floor());
     }
 
-    let mut days = (ms / 86_400_000.0).floor() as i64;
-    let mut hours = ((ms % 86_400_000.0) / 3_600_000.0).floor() as i64;
-    let mut minutes = ((ms % 3_600_000.0) / 60_000.0).floor() as i64;
-    let mut seconds = ((ms % 60_000.0) / 1000.0 + 0.5).floor() as i64;
+    // Floor before conversion to keep fractions near a unit boundary from
+    // rounding up. Saturation maps NaN to zero and caps oversized counts.
+    let whole_units =
+        |units: f64| SignedDuration::saturating_seconds_f64(units.floor()).whole_seconds();
+    let mut days = whole_units(ms / 86_400_000.0);
+    let mut hours = whole_units((ms % 86_400_000.0) / 3_600_000.0);
+    let mut minutes = whole_units((ms % 3_600_000.0) / 60_000.0);
+    let mut seconds = whole_units((ms % 60_000.0) / 1000.0 + 0.5);
 
     if seconds == 60 {
         seconds = 0;
@@ -263,6 +275,7 @@ fn format_compact(number: f64, minimum_fraction_digits: usize) -> String {
 /// `minimumFractionDigits` is 1 only when the number itself is `>= 1000` (the
 /// legacy `shouldUseConsistentDecimals` test, which is false for `-1000`), so
 /// `1000` → `"1.0k"` and `900` → `"900"`.
+#[must_use]
 pub fn format_number(number: f64) -> String {
     let consistent = number >= 1000.0;
     format_compact(number, usize::from(consistent)).to_lowercase()
@@ -271,6 +284,7 @@ pub fn format_number(number: f64) -> String {
 /// `formatTokens` (`src/utils/format.ts:133-135`): [`format_number`] with the
 /// first `.0` removed, so `1000` → `"1k"` and `12345` → `"12.3k"`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_tokens(count: f64) -> String {
     format_number(count).replacen(".0", "", 1)
 }
@@ -409,11 +423,13 @@ fn relative_short(value: i64, unit: &str, numeric: RelativeNumeric) -> String {
 /// `date_ms`/`now_ms` are epoch milliseconds; the difference is truncated
 /// toward zero before the unit is chosen, exactly like `Math.trunc`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_relative_time(date_ms: i64, now_ms: i64) -> String {
     format_relative_time_with(date_ms, now_ms, RelativeTimeOptions::default())
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_relative_time_with(
     date_ms: i64,
     now_ms: i64,
@@ -434,8 +450,9 @@ pub fn format_relative_time_with(
                 // `format.ts:174-175` hard-codes `'long'` for every value that
                 // reaches the interval table — style only selects the
                 // sub-second fallback below.
-                RelativeStyle::Long => relative_long(value, unit, options.numeric),
-                RelativeStyle::Short => relative_long(value, unit, options.numeric),
+                RelativeStyle::Long | RelativeStyle::Short => {
+                    relative_long(value, unit, options.numeric)
+                }
             };
         }
     }
@@ -454,11 +471,13 @@ pub fn format_relative_time_with(
 
 /// `formatRelativeTimeAgo` (`src/utils/format.ts:186-198`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_relative_time_ago(date_ms: i64, now_ms: i64) -> String {
     format_relative_time_ago_with(date_ms, now_ms, RelativeTimeOptions::default())
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_relative_time_ago_with(
     date_ms: i64,
     now_ms: i64,
@@ -490,7 +509,7 @@ pub struct LogMetadata<'a> {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn push_truthy<'a>(parts: &mut Vec<String>, value: Option<&'a str>, prefix: &str) {
+fn push_truthy(parts: &mut Vec<String>, value: Option<&str>, prefix: &str) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         parts.push(format!("{prefix}{value}"));
     }
@@ -501,6 +520,7 @@ fn push_truthy<'a>(parts: &mut Vec<String>, value: Option<&'a str>, prefix: &str
 /// through its hard-coded `'long'` table — so the first field reads
 /// `"5 seconds ago"`, not the log selector's `"5 sec. ago"`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_log_metadata(log: &LogMetadata, now_ms: i64) -> String {
     let size_or_count = match log.file_size {
         Some(size) => format_file_size(size),
@@ -535,13 +555,13 @@ pub fn format_log_metadata(log: &LogMetadata, now_ms: i64) -> String {
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn clock(hour: u32, minute: u32, include_minute: bool) -> String {
+fn clock(hour: u32, minute: u32) -> String {
     let hour_12 = match hour % 12 {
         0 => 12,
         hour => hour,
     };
     let suffix = if hour < 12 { "am" } else { "pm" };
-    if include_minute {
+    if minute != 0 {
         format!("{hour_12}:{minute:02}{suffix}")
     } else {
         format!("{hour_12}{suffix}")
@@ -562,6 +582,7 @@ fn local_timezone_label() -> Option<String> {
 
 /// `formatResetTime` (`src/utils/format.ts:238-289`) with the process clock.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_reset_time(
     timestamp_in_seconds: Option<i64>,
     show_timezone: bool,
@@ -583,6 +604,7 @@ pub fn format_reset_time(
 /// `0` is omitted (`"Nov 13, 9pm"`). Within 24 hours only the time is printed,
 /// and `show_time` is ignored in that branch — legacy behaves the same way.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_reset_time_at<Tz: TimeZone>(
     now: DateTime<Tz>,
     timestamp_in_seconds: Option<i64>,
@@ -595,43 +617,26 @@ pub fn format_reset_time_at<Tz: TimeZone>(
         .timezone()
         .timestamp_opt(timestamp_in_seconds, 0)
         .earliest()?;
-    let hours_until_reset = (date.timestamp_millis() - now.timestamp_millis()) as f64 / 3_600_000.0;
-    let timezone_suffix = if show_timezone {
-        timezone_label
-            .map(|label| format!(" ({label})"))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    if hours_until_reset > 24.0 {
-        let local = date.naive_local();
-        let mut date_string = format!("{} {}", local.format("%b"), local.day());
-        if local.year() != now.year() {
-            date_string.push_str(&format!(", {}", local.year()));
+    let more_than_day_ahead = date.timestamp_millis() - now.timestamp_millis() > 86_400_000;
+    let mut text = String::new();
+    let local = date.naive_local();
+    if more_than_day_ahead {
+        write!(text, "{} {}", local.format("%b"), local.day()).ok()?;
+        let [reset_year, current_year] = [date, now].map(|stamp| stamp.year());
+        if reset_year != current_year {
+            write!(text, ", {reset_year}").ok()?;
         }
         if show_time {
-            let minute = if local.minute() == 0 {
-                None
-            } else {
-                Some(local.minute())
-            };
-            date_string.push_str(", ");
-            date_string.push_str(&clock(local.hour(), minute.unwrap_or(0), minute.is_some()));
+            text.push_str(", ");
         }
-        return Some(format!("{date_string}{timezone_suffix}"));
     }
-
-    let local = date.naive_local();
-    let minute = if local.minute() == 0 {
-        None
-    } else {
-        Some(local.minute())
-    };
-    Some(format!(
-        "{}{timezone_suffix}",
-        clock(local.hour(), minute.unwrap_or(0), minute.is_some())
-    ))
+    if !more_than_day_ahead || show_time {
+        text.push_str(&clock(local.hour(), local.minute()));
+    }
+    if show_timezone && let Some(label) = timezone_label {
+        write!(text, " ({label})").ok()?;
+    }
+    Some(text)
 }
 
 /// `formatResetText` (`src/utils/format.ts:291-298`).
@@ -640,6 +645,7 @@ pub fn format_reset_time_at<Tz: TimeZone>(
 /// falsy check then formats `undefined`, so the literal `"undefined"` is the
 /// parity result rather than an empty string.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_reset_text(resets_at: &str, show_timezone: bool, show_time: bool) -> String {
     let timestamp = parse_local_date(resets_at).map(|date| date.timestamp());
     format_reset_time(timestamp, show_timezone, show_time).unwrap_or_else(|| "undefined".to_owned())
@@ -952,13 +958,8 @@ fn brief_time(hour: u32, minute: u32, clock: BriefClock) -> String {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn format_brief_at<Tz: TimeZone>(
-    date: DateTime<Tz>,
-    now: &DateTime<Tz>,
-    locale: &BriefLocale,
-) -> String {
-    let local = date.naive_local();
-    let days_ago = (now.date_naive() - date.date_naive()).num_days();
+fn format_brief_at(local: NaiveDateTime, today: chrono::NaiveDate, locale: &BriefLocale) -> String {
+    let days_ago = (today - local.date()).num_days();
     let time = brief_time(local.hour(), local.minute(), locale.clock);
     let weekday = locale.weekdays[local.weekday().num_days_from_sunday() as usize];
     if days_ago == 0 {
@@ -988,6 +989,7 @@ fn format_brief_at<Tz: TimeZone>(
 /// `formatBriefTimestamp` (`src/utils/formatBriefTimestamp.ts:16-51`) at the
 /// process's current time, using the POSIX locale env chain.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_brief_timestamp(iso_string: &str) -> String {
     format_brief_timestamp_with_locale(iso_string, Local::now(), brief_locale_from_env().as_deref())
 }
@@ -995,6 +997,7 @@ pub fn format_brief_timestamp(iso_string: &str) -> String {
 /// `formatBriefTimestamp` with an injected `now`; the locale still comes from
 /// the env chain.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_brief_timestamp_at<Tz: TimeZone>(iso_string: &str, now: DateTime<Tz>) -> String {
     format_brief_timestamp_with_locale(iso_string, now, brief_locale_from_env().as_deref())
 }
@@ -1006,6 +1009,7 @@ pub fn format_brief_timestamp_at<Tz: TimeZone>(iso_string: &str, now: DateTime<T
 /// returns `""` (`:21-23`). `None` (an unset/`C`/`POSIX`/unsupported locale)
 /// keeps the en-US shape; see the module note.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_brief_timestamp_with_locale<Tz: TimeZone>(
     iso_string: &str,
     now: DateTime<Tz>,
@@ -1015,462 +1019,78 @@ pub fn format_brief_timestamp_with_locale<Tz: TimeZone>(
         return String::new();
     };
     let normalized = locale.and_then(|tag| brief_locale_tag(Some(tag), None, None));
-    format_brief_at(date, &now, brief_locale_profile(normalized.as_deref()))
+    let [local, today] = [date, now].map(|time| time.naive_local());
+    format_brief_at(
+        local,
+        today.date(),
+        brief_locale_profile(normalized.as_deref()),
+    )
+}
+
+#[cfg(test)]
+mod focused_property_tests {
+    use super::format_file_size;
+
+    fn displayed_bytes(text: &str) -> f64 {
+        let (number, scale) = if let Some(number) = text.strip_suffix("GB") {
+            (number, 1024.0_f64.powi(3))
+        } else if let Some(number) = text.strip_suffix("MB") {
+            (number, 1024.0_f64.powi(2))
+        } else if let Some(number) = text.strip_suffix("KB") {
+            (number, 1024.0)
+        } else if let Some(number) = text.strip_suffix(" bytes") {
+            (number, 1.0)
+        } else {
+            panic!("unexpected file-size unit: {text:?}");
+        };
+        number.parse::<f64>().expect("formatted number") * scale
+    }
+
+    #[test]
+    fn file_size_format_round_trips_within_its_display_precision() {
+        let boundaries = [
+            0.0,
+            1.0,
+            1023.0,
+            1023.999,
+            1024.0,
+            1024.0_f64.powi(2) - 1.0,
+            1024.0_f64.powi(2),
+            1024.0_f64.powi(3) - 1.0,
+            1024.0_f64.powi(3),
+        ];
+        let mut state = 0xA5A5_17C3_u64;
+        let random_cases = (0..2_048).map(|case| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (
+                case + boundaries.len(),
+                (state % 1_000_000_000_000_000) as f64,
+            )
+        });
+
+        for (case, bytes) in boundaries.into_iter().enumerate().chain(random_cases) {
+            let formatted = format_file_size(bytes);
+            let reconstructed = displayed_bytes(&formatted);
+            let scale = if formatted.ends_with("GB") {
+                1024.0_f64.powi(3)
+            } else if formatted.ends_with("MB") {
+                1024.0_f64.powi(2)
+            } else if formatted.ends_with("KB") {
+                1024.0
+            } else {
+                1.0
+            };
+            let tolerance = if scale == 1.0 { 0.5 } else { scale * 0.051 };
+            assert!(
+                (reconstructed - bytes).abs() <= tolerance,
+                "seed 0xA5A517C3 case {case}: {bytes} -> {formatted:?} -> {reconstructed}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -1,4 +1,4 @@
-﻿//! Port of the selection clipboard write in
+//! Port of the selection clipboard write in
 //! `src/ink/termio/osc.ts:62-158` (`getClipboardPath`, `setClipboard`).
 //!
 //! Windows-only paths, in priority order: a tmux paste buffer
@@ -293,206 +293,131 @@ pub fn clipboard_sequence(
     wrap_for_multiplexer(&raw, false, env_get("STY").is_some())
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(values: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'static {
+        let values: HashMap<String, String> = values
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key| values.get(key).cloned()
+    }
+
+    #[test]
+    fn osc52_uses_utf8_base64_and_terminal_specific_terminator() {
+        let cases = [
+            ("Hi", false, "\u{1b}]52;c;SGk=\u{07}"),
+            ("Hi", true, "\u{1b}]52;c;SGk=\u{1b}\\"),
+            ("提示", false, "\u{1b}]52;c;5o+Q56S6\u{07}"),
+            ("", true, "\u{1b}]52;c;\u{1b}\\"),
+        ];
+
+        for (text, kitty, expected) in cases {
+            assert_eq!(osc52_sequence_for_terminal(text, kitty), expected);
+        }
+    }
+
+    #[test]
+    fn multiplexer_wrapping_prefers_tmux_and_doubles_only_tmux_escapes() {
+        let sequence = "\u{1b}]52;c;SGk=\u{07}";
+        let cases = [
+            (false, false, sequence.to_owned()),
+            (false, true, format!("\u{1b}P{sequence}\u{1b}\\")),
+            (
+                true,
+                true,
+                format!("\u{1b}Ptmux;\u{1b}\u{1b}]52;c;SGk=\u{07}\u{1b}\\"),
+            ),
+        ];
+
+        for (in_tmux, in_screen, expected) in cases {
+            assert_eq!(wrap_for_multiplexer(sequence, in_tmux, in_screen), expected);
+        }
+    }
+
+    #[test]
+    fn clipboard_sequence_selects_raw_screen_and_tmux_fallbacks() {
+        let cases = [
+            (
+                "plain terminal",
+                &[("TERM", "xterm-256color")][..],
+                false,
+                "\u{1b}]52;c;SGk=\u{07}".to_owned(),
+            ),
+            (
+                "kitty terminal",
+                &[("TERM", "xterm-kitty")][..],
+                false,
+                "\u{1b}]52;c;SGk=\u{1b}\\".to_owned(),
+            ),
+            (
+                "GNU screen",
+                &[("TERM", "xterm-256color"), ("STY", "123.screen")][..],
+                false,
+                "\u{1b}P\u{1b}]52;c;SGk=\u{07}\u{1b}\\".to_owned(),
+            ),
+            (
+                "failed tmux buffer",
+                &[("TERM", "xterm-256color"), ("TMUX", "socket,1,0")][..],
+                false,
+                "\u{1b}]52;c;SGk=\u{07}".to_owned(),
+            ),
+            (
+                "loaded tmux buffer",
+                &[("TERM", "xterm-kitty"), ("TMUX", "socket,1,0")][..],
+                true,
+                "\u{1b}Ptmux;\u{1b}\u{1b}]52;c;SGk=\u{07}\u{1b}\\".to_owned(),
+            ),
+        ];
+
+        for (case, values, loaded, expected) in cases {
+            assert_eq!(
+                clipboard_sequence("Hi", &env(values), loaded),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_detection_respects_higher_priority_terminal_markers() {
+        let cases: [(&str, &[(&str, &str)], bool); 6] = [
+            ("TERM identifies kitty", &[("TERM", "xterm-kitty")], true),
+            (
+                "kitty window id is fallback",
+                &[("KITTY_WINDOW_ID", "9")],
+                true,
+            ),
+            (
+                "terminal program outranks kitty window id",
+                &[("TERM_PROGRAM", "WezTerm"), ("KITTY_WINDOW_ID", "9")],
+                false,
+            ),
+            (
+                "screen marker outranks kitty window id",
+                &[("STY", "1.screen"), ("KITTY_WINDOW_ID", "9")],
+                false,
+            ),
+            (
+                "cursor marker outranks kitty TERM",
+                &[("CURSOR_TRACE_ID", "trace"), ("TERM", "xterm-kitty")],
+                false,
+            ),
+            (
+                "JetBrains bundle outranks kitty TERM",
+                &[
+                    ("__CFBundleIdentifier", "com.jetbrains.rustrover"),
+                    ("TERM", "xterm-kitty"),
+                ],
+                false,
+            ),
+        ];
+
+        for (case, values, expected) in cases {
+            assert_eq!(terminal_is_kitty(&env(values)), expected, "{case}");
+        }
+    }
+}

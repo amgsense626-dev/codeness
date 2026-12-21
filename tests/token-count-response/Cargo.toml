@@ -1,0 +1,31 @@
+[package]
+name = "codeness-token-count-response-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# Development-only: compile the actual published async response leaf.
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+# Exact versions/checksums are inherited from the existing root lock, not resolved
+# online. Match the root reqwest features; chunk() needs no `stream` feature.
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+# Explicit direct dependency: tests own their runtime; no transitive imports.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time"] }
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = false

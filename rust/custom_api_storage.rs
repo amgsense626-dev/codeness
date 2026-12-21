@@ -68,8 +68,8 @@
 //! ## Recorded divergences (never silently)
 //!
 //! 1. JS-truthy garbage on the config path makes legacy THROW (`name: 123` ->
-//!    `provider.name?.trim` TypeError; `customApiProviders: "nope"` ->
-//!    `.map` TypeError, `:219`); the port treats both as absent/default rather
+//!    `provider.name?.trim` `TypeError`; `customApiProviders: "nope"` ->
+//!    `.map` `TypeError`, `:219`); the port treats both as absent/default rather
 //!    than crashing a config read. No capture (probe would throw, not print);
 //!    stated, not certified.
 //! 2. `customApiEndpoint: "x"` (a primitive) passes legacy's `!entry` and
@@ -79,6 +79,7 @@
 //!    `uuid-N` placeholders are normalized to `X` before comparison.
 
 use serde_json::{Map, Value};
+use std::fmt::Write;
 
 /// Legacy `CUSTOM_API_STORAGE_KEY` (`:32`).
 const CUSTOM_API_STORAGE_KEY: &str = "customApiEndpoint";
@@ -106,16 +107,13 @@ fn js_truthy(value: &Value) -> bool {
 fn normalize_saved_models(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Legacy `new Set(...)` over the trim/`filter(Boolean)` map at `:137` -
@@ -137,14 +135,30 @@ fn default_provider_name(index: usize) -> String {
     format!("{DEFAULT_PROVIDER_NAME_PREFIX} {}", index + 1)
 }
 
+fn provider_name(name: Option<&str>, index: usize) -> String {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| default_provider_name(index), str::to_owned)
+}
+
+fn provider_id(id: Option<&Value>, index: usize) -> String {
+    id.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or_else(
+            || format!("provider-{}-{}", index + 1, new_uuid_v4()),
+            str::to_owned,
+        )
+}
+
 /// Legacy `isCustomApiProvider` (`:92-94`).
 fn is_custom_api_provider(value: Option<&str>) -> bool {
-    matches!(value, Some("openai") | Some("anthropic") | Some("gemini"))
+    matches!(value, Some("openai" | "anthropic" | "gemini"))
 }
 
 /// Legacy `isOpenAICompatMode` (`:96-98`).
 fn is_openai_compat_mode(value: Option<&str>) -> bool {
-    matches!(value, Some("chat_completions") | Some("responses"))
+    matches!(value, Some("chat_completions" | "responses"))
 }
 
 /// RFC-4122 v4 shape for the three id-generation sites (`:120`, `:158`, `:279`).
@@ -154,21 +168,19 @@ fn new_uuid_v4() -> String {
         // Degrade to a time-based value rather than fail a config read.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        bytes.copy_from_slice(&nanos.to_le_bytes()[..16]);
+            .map_or(0, |d| d.as_nanos());
+        bytes = nanos.to_le_bytes();
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = |range: &[u8]| -> String { range.iter().map(|byte| format!("{byte:02x}")).collect() };
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&bytes[0..4]),
-        hex(&bytes[4..6]),
-        hex(&bytes[6..8]),
-        hex(&bytes[8..10]),
-        hex(&bytes[10..16])
-    )
+    let mut uuid = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        write!(uuid, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    uuid
 }
 
 /// One entry of the providers list. `None` fields drop out of serialization
@@ -292,17 +304,8 @@ fn normalize_provider_entry(value: &Value, fallback_index: usize) -> Option<Prov
         })
         .map(str::to_owned)
         .map(Value::String);
-    let id = value
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| Value::String(id.to_owned()))
-        .unwrap_or_else(|| {
-            Value::String(format!("provider-{}-{}", fallback_index + 1, new_uuid_v4()))
-        });
     Some(ProviderEntry {
-        id: Some(id),
+        id: Some(Value::String(provider_id(value.get("id"), fallback_index))),
         name: value
             .get("name")
             .and_then(Value::as_str)
@@ -342,15 +345,7 @@ fn finalize_providers(
         .into_iter()
         .enumerate()
         .map(|(index, mut entry)| {
-            entry.name = Some(
-                entry
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| default_provider_name(index)),
-            );
+            entry.name = Some(provider_name(entry.name.as_deref(), index));
             entry.saved_models = dedupe_keep_order(
                 entry
                     .saved_models
@@ -396,21 +391,18 @@ fn read_providers_object(value: Option<&Value>) -> Option<ProvidersStorageData> 
     let providers = value
         .get("providers")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| normalize_provider_entry(item, index))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, item)| normalize_provider_entry(item, index))
+        .collect();
     let preferred = value.get("currentProviderId").and_then(Value::as_str);
     Some(finalize_providers(providers, preferred))
 }
 
 /// Legacy `===` between two possibly-absent ids: an absent or null id never
 /// matches (`x === null` fails against every generated/normalized string id).
-fn ids_match(a: &Option<Value>, b: &Option<Value>) -> bool {
+fn ids_match(a: Option<&Value>, b: Option<&Value>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a != &Value::Null && a == b,
         _ => false,
@@ -436,7 +428,7 @@ fn merge_provider_sources(
         let secure = secure_providers
             .iter()
             .rev()
-            .find(|entry| ids_match(&entry.id, &provider.id));
+            .find(|entry| ids_match(entry.id.as_ref(), provider.id.as_ref()));
         let ProviderEntry {
             id,
             name,
@@ -481,7 +473,10 @@ fn merge_provider_sources(
         });
     }
     for entry in secure_providers {
-        if !merged.iter().any(|m| ids_match(&m.id, &entry.id)) {
+        if !merged
+            .iter()
+            .any(|m| ids_match(m.id.as_ref(), entry.id.as_ref()))
+        {
             merged.push(entry);
         }
     }
@@ -617,21 +612,15 @@ pub fn read_custom_api_storage(storage_data: &Value) -> Value {
         }
     }
     // `:77-79` - filter strings ONLY: no trim, no drop-blank, no dedupe.
-    let saved: Vec<String> = raw
+    let saved = raw
         .get("savedModels")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    object.insert(
-        "savedModels".to_owned(),
-        Value::Array(saved.into_iter().map(Value::String).collect()),
-    );
+        .into_iter()
+        .flatten()
+        .filter(|item| item.is_string())
+        .cloned()
+        .collect();
+    object.insert("savedModels".to_owned(), Value::Array(saved));
     Value::Object(object)
 }
 
@@ -647,46 +636,7 @@ pub fn read_custom_api_providers_storage(storage_data: &Value, global_config: &V
     // then `finalizeProviders`. Divergence 1: legacy THROWS on a truthy
     // non-array `customApiProviders` (`:219` `.map is not a function`); the
     // port reads it as no config providers.
-    let config_entries: Vec<ProviderEntry> = global_config
-        .get("customApiProviders")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    let mut entry = ProviderEntry {
-                        id: present(item.get("id")),
-                        name: item.get("name").and_then(Value::as_str).map(str::to_owned),
-                        provider: present(item.get("provider")),
-                        openai_compat_mode: present(item.get("openaiCompatMode")),
-                        base_url: present(item.get("baseURL")),
-                        api_key: present(item.get("apiKey")),
-                        model: present(item.get("model")),
-                        saved_models: normalize_saved_models(item.get("savedModels")),
-                        extras: Map::new(),
-                    };
-                    // Preserve unknown spread keys (the `...provider`).
-                    if let Value::Object(map) = item {
-                        for (key, value) in map {
-                            if !matches!(
-                                key.as_str(),
-                                "id" | "name"
-                                    | "provider"
-                                    | "openaiCompatMode"
-                                    | "baseURL"
-                                    | "apiKey"
-                                    | "model"
-                                    | "savedModels"
-                            ) {
-                                entry.extras.insert(key.clone(), value.clone());
-                            }
-                        }
-                    }
-                    entry
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let config_entries = raw_providers(global_config.get("customApiProviders"));
     let config_preferred = global_config
         .get("currentCustomApiProviderId")
         .and_then(Value::as_str);
@@ -715,7 +665,7 @@ pub fn read_custom_api_providers_storage(storage_data: &Value, global_config: &V
         .as_ref()
         .and_then(ProviderEntry::id_str)
         .map(str::to_owned);
-    let providers = provider.map(|p| vec![p]).unwrap_or_default();
+    let providers = provider.into_iter().collect();
     finalize_providers(providers, preferred.as_deref()).to_value()
 }
 
@@ -723,20 +673,8 @@ pub fn read_custom_api_providers_storage(storage_data: &Value, global_config: &V
 /// through with only the trim/default rules and `normalizeSavedModels`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_custom_api_provider_entry(index: usize, overrides: &Value) -> Value {
-    let id = overrides
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("provider-{}-{}", index + 1, new_uuid_v4()));
-    let name = overrides
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_provider_name(index));
+    let id = provider_id(overrides.get("id"), index);
+    let name = provider_name(overrides.get("name").and_then(Value::as_str), index);
     let openai_compat_mode = present(overrides.get("openaiCompatMode")).or_else(|| {
         if overrides.get("provider").and_then(Value::as_str) == Some("openai") {
             Some(Value::String("chat_completions".to_owned()))
@@ -760,6 +698,7 @@ pub fn create_custom_api_provider_entry(index: usize, overrides: &Value) -> Valu
 
 /// Legacy `formatCustomApiProviderType` (`:294-301`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_custom_api_provider_type(provider: Option<&str>) -> &'static str {
     match provider {
         Some("openai") => "OpenAI-compatible",
@@ -771,6 +710,7 @@ pub fn format_custom_api_provider_type(provider: Option<&str>) -> &'static str {
 
 /// Legacy `formatCustomApiProviderIndex` (`:303-305`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+#[must_use]
 pub fn format_custom_api_provider_index(index: usize) -> String {
     format!("#{:03}", index + 1)
 }
@@ -786,6 +726,15 @@ pub struct PersistedProviders {
     pub public_patch: Value,
     /// What goes to the secure store, under `customApiEndpoint` (`:323`).
     pub secure_document: Value,
+}
+
+fn raw_providers(value: Option<&Value>) -> Vec<ProviderEntry> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(entry_from_raw)
+        .collect()
 }
 
 /// `persistCustomApiProviders`'s input is a TYPED `CustomApiProviderEntry[]` on
@@ -851,14 +800,8 @@ fn entry_from_raw(value: &Value) -> ProviderEntry {
 ///   rest. The whole `customApiKeyResponses` object is REPLACED, so any other
 ///   key on it (a hand-added one) is dropped — that is the legacy spread.
 pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> PersistedProviders {
-    let preferred = next.get("currentProviderId").and_then(|v| v.as_str());
-    let finalized = finalize_providers(
-        next.get("providers")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(entry_from_raw).collect::<Vec<_>>())
-            .unwrap_or_default(),
-        preferred,
-    );
+    let preferred = next.get("currentProviderId").and_then(Value::as_str);
+    let finalized = finalize_providers(raw_providers(next.get("providers")), preferred);
     let secure_document = finalized.to_value();
 
     // `:296-301`: the current provider's key, `slice(-20)`.
@@ -945,611 +888,3 @@ pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> Per
         secure_document,
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

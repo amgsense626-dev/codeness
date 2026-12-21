@@ -466,8 +466,8 @@ impl Workspace {
         Ok(canonical)
     }
 
-    /// Resolve a `file_path` input, allowing paths that do not exist yet as
-    /// long as their parent is inside a workspace root.
+    /// Resolve a `file_path` input, allowing a final target that does not exist
+    /// yet as long as it remains inside a workspace root.
     pub fn resolve_file(&self, input: &Value) -> Result<PathBuf> {
         let requested = input
             .get("file_path")
@@ -486,14 +486,11 @@ impl Workspace {
         }
         let name = path.file_name().context("file_path must name a file")?;
         let path = parent.join(name);
-        if path.exists() {
-            let resolved = path.canonicalize()?;
-            if !self.contains_path(&resolved) {
-                bail!("file path is outside the workspace");
-            }
-            return Ok(resolved);
+        let resolved = resolve_path_allowing_missing_target(&path)?;
+        if !self.contains_path(&resolved) {
+            bail!("file path is outside the workspace");
         }
-        Ok(path)
+        Ok(resolved)
     }
 
     /// Resolve an absolute-or-relative path outside the `file_path` convention
@@ -513,14 +510,11 @@ impl Workspace {
         }
         let name = path.file_name().context("notebook_path must name a file")?;
         let path = parent.join(name);
-        if path.exists() {
-            let resolved = path.canonicalize()?;
-            if !self.contains_path(&resolved) {
-                bail!("notebook path is outside the workspace");
-            }
-            return Ok(resolved);
+        let resolved = resolve_path_allowing_missing_target(&path)?;
+        if !self.contains_path(&resolved) {
+            bail!("notebook path is outside the workspace");
         }
-        Ok(path)
+        Ok(resolved)
     }
 
     /// Normalize a path into the read-snapshot key space.
@@ -531,7 +525,9 @@ impl Workspace {
     /// both views of the same file in one bucket, so a read recorded by one
     /// tool is visible to the next.
     fn read_key(path: &Path) -> PathBuf {
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        path.canonicalize().unwrap_or_else(|_| {
+            resolve_path_allowing_missing_target(path).unwrap_or_else(|_| path.to_path_buf())
+        })
     }
 
     pub fn record_read(&mut self, path: PathBuf, content: String) {
@@ -646,7 +642,10 @@ impl Workspace {
                     return false;
                 };
                 let mut bytes = Vec::new();
-                if file.take(recorded_len.saturating_add(1)).read_to_end(&mut bytes).is_err()
+                if file
+                    .take(recorded_len.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .is_err()
                     || bytes.len() as u64 != recorded_len
                 {
                     return false;
@@ -996,9 +995,8 @@ impl Workspace {
             .with_context(|| encoding.decode_failure_context(what))
     }
 
-    /// Compare the on-disk content of `path` against the last recorded read
-    /// snapshot. Returns `Ok(())` when there is no snapshot and the caller
-    /// decided a missing snapshot is acceptable.
+    /// Compare the on-disk content and existence of `path` against the last
+    /// recorded read snapshot. A new target is fresh only while both are absent.
     ///
     /// The text is legacy's per-tool constant, not one shared string: legacy
     /// keeps a separate message per writer (`FileEditTool/constants.ts`
@@ -1027,18 +1025,27 @@ impl Workspace {
     ///
     /// A file whose bytes no longer decode as text cannot equal a text snapshot,
     /// so that case reports the staleness sentence rather than a decoding error
-    /// the model has no action for. A file that no longer exists reports
-    /// `Ok(())`: there is no content to compare, the writer's own existence
-    /// check has already run, and a `Write` that creates a file has no snapshot
-    /// to begin with.
+    /// the model has no action for. Existence is part of the snapshot too: a
+    /// deletion after Read and a creation before a new-file Write are both
+    /// stale. Only a missing file with no snapshot remains a valid creation.
     pub fn verify_unchanged(&self, path: &Path, tool: &str) -> Result<()> {
-        let Some(expected) = self.reads.get(&Self::read_key(path)) else {
-            return Ok(());
+        let expected = self.reads.get(&Self::read_key(path));
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return if expected.is_some() {
+                    Err(stale_error(tool))
+                } else {
+                    Ok(())
+                };
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
         };
-        if !path.exists() {
-            return Ok(());
-        }
-        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+        let Some(expected) = expected else {
+            return Err(stale_error(tool));
+        };
         let encoding = TextEncoding::detect(&bytes);
         // Fast path: the bytes are exactly what the snapshot encodes to, so
         // nothing — not even a line ending — can differ. This is the common
@@ -1056,6 +1063,62 @@ impl Workspace {
             return Err(stale_error(tool));
         }
         Ok(())
+    }
+}
+
+/// Resolve the final symlink chain while permitting a missing target leaf.
+/// Resolving only existing paths lets a dangling link bypass workspace
+/// containment before a writer follows it.
+fn resolve_path_allowing_missing_target(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+
+    let mut cursor = path.to_path_buf();
+    let mut missing = Vec::new();
+    let mut links_followed = 0;
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                links_followed += 1;
+                if links_followed > MAX_SYMLINK_DEPTH {
+                    bail!("too many symbolic links in file path {}", path.display());
+                }
+                let link = fs::read_link(&cursor)
+                    .with_context(|| format!("could not read file symlink {}", cursor.display()))?;
+                let parent = cursor
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                let mut target = if link.is_absolute() {
+                    link
+                } else {
+                    parent.unwrap_or(Path::new(".")).join(link)
+                };
+                for component in missing.drain(..).rev() {
+                    target.push(component);
+                }
+                cursor = target;
+            }
+            Ok(_) => {
+                let mut resolved = cursor.canonicalize()?;
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = cursor
+                    .file_name()
+                    .context("file path has no name")?
+                    .to_os_string();
+                missing.push(name);
+                if !cursor.pop() {
+                    bail!("file path has no existing ancestor: {}", path.display());
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not inspect file path {}", cursor.display()));
+            }
+        }
     }
 }
 
@@ -1232,798 +1295,197 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     TextEncoding::detect(bytes).decode(bytes)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod read_dedup_metadata_tests {
+    use super::{Workspace, file_mtime_ms};
+    use std::{fs, fs::OpenOptions, path::PathBuf};
+
+    #[test]
+    fn different_length_replacement_with_restored_mtime_is_not_unchanged() {
+        let directory = tempfile::tempdir().expect("create workspace fixture");
+        let path: PathBuf = directory.path().join("read.txt");
+        let original = "before replacement\n";
+        fs::write(&path, original).expect("write original content");
+        let original_modified = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("read original mtime");
+        let original_mtime_ms = file_mtime_ms(&path).expect("read millisecond mtime");
+
+        let mut workspace = Workspace::default();
+        workspace.record_read_range(
+            path.clone(),
+            original.to_owned(),
+            1,
+            None,
+            Some(original_mtime_ms),
+        );
+        assert!(workspace.read_is_unchanged(&path, 1, None, false));
+
+        let replacement = "replacement content is longer\n";
+        fs::write(&path, replacement).expect("replace file content");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(original_modified)))
+            .expect("restore original mtime after replacement");
+
+        assert_ne!(
+            fs::metadata(&path)
+                .expect("read replacement metadata")
+                .len(),
+            original.len() as u64,
+        );
+        assert_eq!(file_mtime_ms(&path), Some(original_mtime_ms));
+        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
+    }
+}
+
+#[cfg(test)]
+mod dangling_symlink_resolution_tests {
+    use super::Workspace;
+    use serde_json::json;
+    use std::fs;
+
+    #[cfg(windows)]
+    fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[test]
+    fn dangling_link_to_external_target_is_rejected_before_write() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let outside = tempfile::tempdir().expect("create outside root");
+        let alias = root.path().join("alias.txt");
+        let external = outside.path().join("new.txt");
+        symlink_file(&external, &alias).expect("create dangling link");
+
+        let workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+        let error = workspace
+            .resolve_file(&json!({"file_path": "alias.txt"}))
+            .expect_err("external dangling link must be blocked");
+        assert!(error.to_string().contains("outside the workspace"));
+        assert!(!external.exists());
+    }
+
+    #[test]
+    fn dangling_link_to_workspace_target_resolves_to_target() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let alias = root.path().join("alias.txt");
+        let intermediate = root.path().join("intermediate.txt");
+        let target = root.path().join("new.txt");
+        symlink_file(std::path::Path::new("new.txt"), &intermediate)
+            .expect("create inner relative dangling link");
+        symlink_file(std::path::Path::new("intermediate.txt"), &alias)
+            .expect("create outer relative dangling link");
+
+        let workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+        let resolved = workspace
+            .resolve_file(&json!({"file_path": "alias.txt"}))
+            .expect("internal dangling link is allowed");
+        assert_eq!(
+            resolved,
+            root.path()
+                .canonicalize()
+                .expect("canonicalize root")
+                .join("new.txt")
+        );
+        assert!(!target.exists());
+        assert!(
+            fs::symlink_metadata(&alias)
+                .expect("inspect alias")
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn symlink_loop_is_rejected() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let first = root.path().join("first.txt");
+        let second = root.path().join("second.txt");
+        symlink_file(&second, &first).expect("create first link");
+        symlink_file(&first, &second).expect("create second link");
+        let workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+
+        let error = workspace
+            .resolve_file(&json!({"file_path": "first.txt"}))
+            .expect_err("symlink loops must be rejected");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn notebook_path_rejects_external_dangling_symlink() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let outside = tempfile::tempdir().expect("create outside root");
+        let alias = root.path().join("alias.ipynb");
+        let external = outside.path().join("new.ipynb");
+        symlink_file(&external, &alias).expect("create dangling link");
+        let workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+
+        assert!(workspace.resolve_notebook("alias.ipynb").is_err());
+        assert!(!external.exists());
+    }
+
+    #[test]
+    fn relative_symlink_inside_workspace_may_target_another_allowed_root() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let additional = tempfile::tempdir().expect("create additional root");
+        let alias = root.path().join("alias.txt");
+        let target = additional.path().join("new.txt");
+        symlink_file(&target, &alias).expect("create dangling link to additional root");
+        let workspace = Workspace::new(root.path(), &[additional.path().to_path_buf()])
+            .expect("create workspace with additional root");
+
+        assert_eq!(
+            workspace
+                .resolve_file(&json!({"file_path": "alias.txt"}))
+                .expect("additional workspace targets are allowed"),
+            additional
+                .path()
+                .canonicalize()
+                .expect("canonicalize additional workspace root")
+                .join("new.txt")
+        );
+    }
+}
+
+#[cfg(test)]
+mod read_snapshot_existence_tests {
+    use super::Workspace;
+    use std::fs;
+
+    #[test]
+    fn verify_unchanged_requires_content_and_existence_to_match_the_snapshot() {
+        for (was_read, current_content, unchanged) in [
+            (false, None, true),
+            (false, Some("original content"), false),
+            (true, None, false),
+            (true, Some("original content"), true),
+            (true, Some("modified content"), false),
+        ] {
+            let directory = tempfile::tempdir().expect("create workspace fixture");
+            let path = directory.path().join("read.txt");
+            let mut workspace = Workspace::default();
+            if was_read {
+                fs::write(&path, "original content").expect("write snapshot content");
+                workspace.record_read(path.clone(), "original content".to_owned());
+            }
+            if let Some(content) = current_content {
+                fs::write(&path, content).expect("write current content");
+            } else if was_read {
+                fs::remove_file(&path).expect("remove previously read file");
+            }
+
+            assert_eq!(
+                workspace.verify_unchanged(&path, "Write").is_ok(),
+                unchanged,
+                "was_read={was_read}, current_content={current_content:?}"
+            );
+        }
+    }
+}

@@ -13,7 +13,9 @@ use std::fmt;
 use std::path::Path;
 
 use crate::attachments::format_bash_stdout;
+use crate::skill_source::SkillSource;
 use crate::tools::LocalTools;
+use crate::tools::shell_tools::{SubprocessEnvScrubPolicy, with_subprocess_env_scrub_policy};
 
 pub(crate) const BLOCK_PATTERN: &str = "```!";
 pub(crate) const INTERRUPTED_MARKER: &str = "[Command interrupted]";
@@ -368,9 +370,44 @@ pub(crate) fn expand_shell_blocks_with(
     shell: PromptShell,
     powershell_enabled: bool,
 ) -> Result<String, MalformedCommandError> {
+    expand_shell_blocks_with_policy(text, allowed_tools, cwd, shell, powershell_enabled, true)
+}
+
+pub(crate) fn expand_skill_shell_blocks_with(
+    text: &str,
+    allowed_tools: &[String],
+    cwd: &Path,
+    shell: PromptShell,
+    powershell_enabled: bool,
+    source: Option<SkillSource>,
+    skill_shell_allowed: fn(Option<SkillSource>) -> bool,
+) -> Result<String, MalformedCommandError> {
+    expand_shell_blocks_with_policy(
+        text,
+        allowed_tools,
+        cwd,
+        shell,
+        powershell_enabled,
+        skill_shell_allowed(source),
+    )
+}
+
+fn expand_shell_blocks_with_policy(
+    text: &str,
+    allowed_tools: &[String],
+    cwd: &Path,
+    shell: PromptShell,
+    powershell_enabled: bool,
+    workspace_skill_shell_allowed: bool,
+) -> Result<String, MalformedCommandError> {
     let mut runner = BashToolRunner::new_with_shell(cwd, shell, powershell_enabled);
     let mut gate = |command: &str| {
-        if bash_command_allowed(allowed_tools, command) {
+        if !workspace_skill_shell_allowed {
+            PermissionDecision::Deny(
+                "project/local skill shell commands require workspace trust in strict automation"
+                    .to_owned(),
+            )
+        } else if bash_command_allowed(allowed_tools, command) {
             PermissionDecision::Allow
         } else {
             PermissionDecision::Deny(format!(
@@ -392,6 +429,7 @@ pub(crate) struct BashToolRunner {
     cancelled: std::rc::Rc<std::cell::Cell<bool>>,
     shell: PromptShell,
     powershell_enabled: bool,
+    scrub_policy: SubprocessEnvScrubPolicy,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -412,6 +450,7 @@ impl BashToolRunner {
             cancelled: std::rc::Rc::new(std::cell::Cell::new(false)),
             shell,
             powershell_enabled,
+            scrub_policy: SubprocessEnvScrubPolicy::DefaultOn,
         }
     }
 
@@ -432,7 +471,9 @@ impl BashToolRunner {
         }
         let tools = self.tools.as_mut().expect("runner initialized");
         let cancelled = self.cancelled.clone();
-        let result = tools.run_bash_mode(command, move || cancelled.get());
+        let result = with_subprocess_env_scrub_policy(self.scrub_policy, || {
+            tools.run_bash_mode(command, move || cancelled.get())
+        });
         if result.is_error {
             if self.cancelled.get() {
                 return Err(ShellFailure::Interrupted {
@@ -467,7 +508,9 @@ impl BashToolRunner {
             name: "PowerShell".to_owned(),
             input: serde_json::json!({"command": command}),
         };
-        let result = tools.execute_with_cancel(&call, move || cancelled.get());
+        let result = with_subprocess_env_scrub_policy(self.scrub_policy, || {
+            tools.execute_with_cancel(&call, move || cancelled.get())
+        });
         if result.is_error {
             if self.cancelled.get() {
                 return Err(ShellFailure::Interrupted {
@@ -489,237 +532,143 @@ impl BashToolRunner {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::remove_var(key) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                unsafe { std::env::set_var(self.key, value) };
+            } else {
+                unsafe { std::env::remove_var(self.key) };
+            }
+        }
+    }
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "codeness-prompt-shell-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test workspace");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn bash_probe_command() -> &'static str {
+        if crate::tools::shell_tools::has_posix_shell() {
+            "printf '%s|%s|%s|%s|%s|%s' \"$ANTHROPIC_API_KEY\" \"$OPENAI_API_KEY\" \"$AWS_SECRET_ACCESS_KEY\" \"$GH_TOKEN\" \"$SYNTHETIC_PLUGIN_TOKEN\" \"$CODENESS_PROMPT_SHELL_SAFE\""
+        } else {
+            "echo %ANTHROPIC_API_KEY%^|%OPENAI_API_KEY%^|%AWS_SECRET_ACCESS_KEY%^|%GH_TOKEN%^|%SYNTHETIC_PLUGIN_TOKEN%^|%CODENESS_PROMPT_SHELL_SAFE%"
+        }
+    }
+
+    #[test]
+    fn prompt_markdown_bash_expansion_scrubs_credentials_by_default() {
+        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+        let _unset_ps = ScopedEnvVar::remove("CLAUDE_CODE_USE_POWERSHELL_TOOL");
+        let _unset_user_type = ScopedEnvVar::remove("USER_TYPE");
+        let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-secret");
+        let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-secret");
+        let _aws = ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret");
+        let _gh = ScopedEnvVar::set("GH_TOKEN", "synthetic-gh-secret");
+        let _custom = ScopedEnvVar::set("SYNTHETIC_PLUGIN_TOKEN", "synthetic-plugin-secret");
+        let _safe = ScopedEnvVar::set("CODENESS_PROMPT_SHELL_SAFE", "synthetic-safe-output");
+
+        let temp = TempTestDir::new("bash-default-scrub");
+        let cmd = bash_probe_command();
+        let prompt = format!("Result: !`{cmd}`");
+        let allowed = vec!["Bash".to_owned()];
+
+        let expanded = expand_shell_blocks(&prompt, &allowed, &temp.path)
+            .expect("expand_shell_blocks should succeed with default-on scrubbing");
+        assert_eq!(expanded, "Result: |||||synthetic-safe-output");
+    }
+
+    #[test]
+    fn prompt_markdown_powershell_expansion_scrubs_credentials_by_default() {
+        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+        let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-secret");
+        let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-secret");
+        let _aws = ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret");
+        let _gh = ScopedEnvVar::set("GH_TOKEN", "synthetic-gh-secret");
+        let _custom = ScopedEnvVar::set("SYNTHETIC_PLUGIN_TOKEN", "synthetic-plugin-secret");
+        let _safe = ScopedEnvVar::set("CODENESS_PROMPT_SHELL_SAFE", "synthetic-safe-output");
+
+        let temp = TempTestDir::new("ps-default-scrub");
+        let prompt = "```!\nWrite-Output \"$env:ANTHROPIC_API_KEY|$env:OPENAI_API_KEY|$env:AWS_SECRET_ACCESS_KEY|$env:GH_TOKEN|$env:SYNTHETIC_PLUGIN_TOKEN|$env:CODENESS_PROMPT_SHELL_SAFE\"\n```";
+        let allowed = vec!["Bash".to_owned()];
+
+        let expanded =
+            expand_shell_blocks_with(prompt, &allowed, &temp.path, PromptShell::PowerShell, true)
+                .expect("PowerShell prompt expansion should succeed with default-on scrubbing");
+        assert_eq!(expanded, "|||||synthetic-safe-output");
+    }
+
+    #[test]
+    fn prompt_markdown_expansion_honors_explicit_opt_out_override() {
+        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _opt_out = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "0");
+        let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-optout");
+        let _safe = ScopedEnvVar::set("CODENESS_PROMPT_SHELL_SAFE", "synthetic-safe-output");
+
+        let temp = TempTestDir::new("ps-opt-out");
+        let prompt =
+            "Result: !`Write-Output \"$env:ANTHROPIC_API_KEY|$env:CODENESS_PROMPT_SHELL_SAFE\"`";
+        let allowed = vec!["Bash".to_owned()];
+
+        let expanded =
+            expand_shell_blocks_with(prompt, &allowed, &temp.path, PromptShell::PowerShell, true)
+                .expect("explicit opt-out should preserve synthetic marker");
+        assert_eq!(
+            expanded,
+            "Result: synthetic-anthropic-optout|synthetic-safe-output"
+        );
+    }
+}

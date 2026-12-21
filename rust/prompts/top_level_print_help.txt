@@ -49,6 +49,7 @@ Options:
   --setting-sources <sources>                       Comma-separated list of setting sources to load (user, project, local).
   --settings <file-or-json>                         Path to a settings JSON file or a JSON string to load additional settings from
   --strict-mcp-config                               Only use MCP servers from --mcp-config, ignoring all other MCP configurations
+  --strict-headless                                  Disable project-controlled executable extensions in headless/CI sessions
   --system-prompt <prompt>                          System prompt to use for the session
   --tmux                                            Create a tmux session for the worktree (requires --worktree). Uses iTerm2 native panes when available; use --tmux=classic for traditional tmux.
   --tools <tools...>                                Specify the list of available tools from the built-in set. Use "" to disable all tools, "default" to use all tools, or specify tool names (e.g. "Bash,Edit,Read").

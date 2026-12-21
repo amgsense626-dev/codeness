@@ -1,4 +1,4 @@
-﻿//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
+//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
 //! CONNECT-over-WebSocket relay `src/upstreamproxy/relay.ts` (455 lines).
 //!
 //! What legacy does, and therefore what this ports:
@@ -52,7 +52,7 @@
 //! # Deliberate divergences, measured
 //!
 //! * **Threads, not an event loop.** Legacy's relay is callback-driven over
-//!   Node/Bun sockets (`relay.ts:155-289`) and adds no latency. This port has
+//!   Node/Bun sockets (`relay.ts:155-289`). This port has
 //!   no async runtime in the call path, and the async WS client that would
 //!   pair with `tokio` is `tokio-tungstenite`, a new dependency — forbidden
 //!   here. So the relay is one thread per accepted connection doing a polled
@@ -646,12 +646,25 @@ fn read_token(path: &Path) -> Option<String> {
     }
 }
 
+const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
+
 /// `downloadCaBundle` (`upstreamproxy.ts:254-285`): fetch the CCR CA, append it
 /// to the system bundle, write the result. `false` on any failure, which
 /// disables the proxy (fail open).
 fn download_ca_bundle(base_url: &str, system_ca_path: &Path, out_path: &Path) -> bool {
+    download_ca_bundle_with_timeout(base_url, system_ca_path, out_path, CA_FETCH_TIMEOUT)
+}
+
+fn download_ca_bundle_with_timeout(
+    base_url: &str,
+    system_ca_path: &Path,
+    out_path: &Path,
+    timeout: Duration,
+) -> bool {
     let client = match reqwest::blocking::Client::builder()
-        .timeout(CA_FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
         .build()
     {
         Ok(client) => client,
@@ -662,7 +675,10 @@ fn download_ca_bundle(base_url: &str, system_ca_path: &Path, out_path: &Path) ->
             return false;
         }
     };
-    let response = match client.get(ca_cert_url(base_url)).send() {
+    let response = match crate::transport_deadline::send_with_response_deadline(
+        client.get(ca_cert_url(base_url)),
+        crate::transport_deadline::BlockingResponseDeadline::Aggregate(timeout),
+    ) {
         Ok(response) => response,
         Err(error) => {
             warn(&format!(
@@ -678,13 +694,42 @@ fn download_ca_bundle(base_url: &str, system_ca_path: &Path, out_path: &Path) ->
         ));
         return false;
     }
-    let ccr_ca = match response.text() {
-        Ok(text) => text,
-        Err(error) => {
+    let ccr_ca = {
+        use std::io::Read as _;
+
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_CA_CERT_BYTES as u64)
+        {
+            warn(&format!(
+                "[upstreamproxy] ca-cert exceeds {MAX_CA_CERT_BYTES} bytes; proxy disabled"
+            ));
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = response
+            .take(MAX_CA_CERT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+        {
             warn(&format!(
                 "[upstreamproxy] ca-cert download failed: {error}; proxy disabled"
             ));
             return false;
+        }
+        if bytes.len() > MAX_CA_CERT_BYTES {
+            warn(&format!(
+                "[upstreamproxy] ca-cert exceeds {MAX_CA_CERT_BYTES} bytes; proxy disabled"
+            ));
+            return false;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                warn(&format!(
+                    "[upstreamproxy] ca-cert download failed: {error}; proxy disabled"
+                ));
+                return false;
+            }
         }
     };
     let system_ca = std::fs::read_to_string(system_ca_path).ok();
@@ -1019,8 +1064,12 @@ fn dial_websocket(ws_url: &str, ws_authorization: &str) -> Result<WsSocket, Stri
     let request = ClientRequestBuilder::new(uri)
         .with_header("Content-Type", "application/proto")
         .with_header("Authorization", ws_authorization);
-    let (mut socket, _response) =
-        tungstenite::connect(request).map_err(|error| error.to_string())?;
+    let (mut socket, _response) = tungstenite::client::connect_with_config(
+        request,
+        Some(crate::remote_transport::bounded_ws_config()),
+        crate::remote_transport::WS_MAX_REDIRECTS,
+    )
+    .map_err(|error| error.to_string())?;
     set_read_timeout(&mut socket, TUNNEL_TICK);
     Ok(socket)
 }
@@ -1051,697 +1100,6 @@ fn is_ws_poll_timeout(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(error) if is_poll_timeout(error))
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+#[path = "../tests/upstream_proxy_deadline_regressions.rs"]
+mod tests;

@@ -1,4 +1,4 @@
-﻿//! `src/utils/markdownConfigLoader.ts` — the shared Markdown configuration
+//! `src/utils/markdownConfigLoader.ts` — the shared Markdown configuration
 //! loader: which `.claude` generations exist, how a project's ancestor
 //! directories are walked, how frontmatter tool lists are normalised, and how
 //! a description is recovered from a Markdown body.
@@ -1009,66 +1009,3 @@ fn is_inside(path: &Path, ancestor: &Path) -> bool {
     path.strip_prefix(&ancestor)
         .is_some_and(|rest| rest.starts_with('\\'))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{cli_args::Options, config_transaction};
 use crate::i18n::Locale;
+use crate::{cli_args::Options, config_transaction};
 
 // Re-export so callers can use crate::config::{ApiFormat, ProviderKind}.
 // The canonical definitions live in `provider_types` (api ↔ config cycle break).
@@ -131,33 +131,6 @@ struct ProviderProfile {
 pub(crate) const MAX_OAUTH_FILE_BYTES: u64 = 64 * 1024;
 pub(crate) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct OAuthFile {
-    access_token: Option<String>,
-    refresh_token: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_expires_at")]
-    expires_at: Option<u64>,
-    scopes: Vec<String>,
-}
-
-impl std::fmt::Debug for OAuthFile {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redacted = |value: &Option<String>| match value {
-            None => "<absent>",
-            Some(value) if value.is_empty() => "<empty>",
-            Some(_) => "<redacted>",
-        };
-        formatter
-            .debug_struct("OAuthFile")
-            .field("access_token", &redacted(&self.access_token))
-            .field("refresh_token", &redacted(&self.refresh_token))
-            .field("expires_at", &self.expires_at)
-            .field("scopes", &self.scopes)
-            .finish()
-    }
-}
-
 /// Resolved runtime configuration.
 ///
 /// Combines settings from CLI arguments, environment variables, config files,
@@ -226,18 +199,6 @@ pub struct Settings {
     pub data_dir: PathBuf,
 }
 
-impl Settings {
-    /// The root OAuth refresh, file-history snapshots and plan files write to.
-    ///
-    /// `config_dir` is the settings DOCUMENT root and may be `/tmp` or the cwd
-    /// for a `--settings` run; `state_dir` is the canonical codeness home. This
-    /// accessor names the WRITE half explicitly so a call site that persists
-    /// cannot accidentally pick up the document root.
-    pub fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
-}
-
 /// Public metadata shared by provider commands and model selection. Never
 /// carry stored credentials or credential environment names across this DTO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,7 +250,9 @@ impl ProviderCatalog {
                 .or_else(|| home_dir().map(|home| normalize_path_nfc(&home.join(".codeness"))))?,
         };
         match self.backend {
-            ProviderCatalogBackend::Native => codeness_config::read_native_stored_api_key(&root, id),
+            ProviderCatalogBackend::Native => {
+                codeness_config::read_native_stored_api_key(&root, id)
+            }
             ProviderCatalogBackend::Codeness => codeness_config::read_stored_api_key(&root, id),
         }
     }
@@ -478,8 +441,8 @@ impl<'a> SettingsResolver<'a> {
         // Both default roots now name ~/.codeness; do not read settings twice.
         let legacy_settings_model = (settings_gates_allow
             && settings_paths.legacy_user_settings_file() != settings_paths.user_settings_file())
-            .then(|| read_model(&settings_paths.legacy_user_settings_file()))
-            .flatten();
+        .then(|| read_model(&settings_paths.legacy_user_settings_file()))
+        .flatten();
         // `settings.model` as legacy reads it: ONE value off the MERGED chain
         // (`getSettings_DEPRECATED()`, `model.ts:85-86`). The two reads above are
         // this port's compatibility ladder INSIDE the user source, and they are
@@ -604,7 +567,7 @@ impl<'a> SettingsResolver<'a> {
         let api_format = if explicit_selection {
             profile
                 .map(|entry| entry.api_format)
-                .or_else(|| codeness.as_ref().map(|entry| entry.api_format()))
+                .or_else(|| codeness.as_ref().map(codeness_config::Provider::api_format))
                 .context("selected provider has no API format")?
         } else if let Some(value) = self.options.api_format {
             value
@@ -616,12 +579,14 @@ impl<'a> SettingsResolver<'a> {
             env::var("CODENESS_API_FORMAT")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
-                .map(|value| parse_format(&value))
-                .unwrap_or_else(|| {
-                    Ok(codeness
-                        .as_ref()
-                        .map_or(ApiFormat::default(), |entry| entry.api_format()))
-                })?
+                .map_or_else(
+                    || {
+                        Ok(codeness
+                            .as_ref()
+                            .map_or(ApiFormat::default(), codeness_config::Provider::api_format))
+                    },
+                    |value| parse_format(&value),
+                )?
         };
         let provider = if explicit_selection {
             profile
@@ -634,7 +599,11 @@ impl<'a> SettingsResolver<'a> {
                     )
                 })
                 .transpose()?
-                .or_else(|| codeness.as_ref().and_then(|entry| entry.wire_override()))
+                .or_else(|| {
+                    codeness
+                        .as_ref()
+                        .and_then(codeness_config::Provider::wire_override)
+                })
         } else if let Some(raw) = self.options.provider.as_deref() {
             Some(
                 ProviderKind::from_name(raw)
@@ -669,7 +638,7 @@ impl<'a> SettingsResolver<'a> {
                 ),
                 _ => codeness
                     .as_ref()
-                    .and_then(|entry| entry.wire_override())
+                    .and_then(codeness_config::Provider::wire_override)
                     // `ApiFormat` cannot name Gemini, so a compatible endpoint
                     // the global put on the Gemini wire is carried here — the
                     // same channel a Codeness row with `provider: "gemini"` uses.
@@ -751,7 +720,8 @@ impl<'a> SettingsResolver<'a> {
             })
             .or(provider_base_url.filter(|_| !explicit_selection))
             .or_else(|| {
-                codeness.as_ref()
+                codeness
+                    .as_ref()
                     .and_then(|entry| entry.base_url.clone())
                     .filter(|value| !value.is_empty())
             })
@@ -782,7 +752,8 @@ impl<'a> SettingsResolver<'a> {
         let provider_model = profile
             .and_then(|entry| entry.model.clone())
             .or_else(|| {
-                codeness.as_ref()
+                codeness
+                    .as_ref()
                     .and_then(|entry| entry.model.clone())
                     .filter(|value| !value.is_empty())
             })
@@ -799,7 +770,9 @@ impl<'a> SettingsResolver<'a> {
             })
             .or(provider_model)
             .or(chain_model)
-            .or(file.model.filter(|_| !explicit_selection || !using_codeness))
+            .or(file
+                .model
+                .filter(|_| !explicit_selection || !using_codeness))
             .or_else(|| {
                 (!explicit_selection)
                     .then(|| model_from_env("CODENESS_MODEL"))
@@ -832,9 +805,9 @@ impl<'a> SettingsResolver<'a> {
         let model = match model {
             Some(model) if model.trim().is_empty() => bail!("model cannot be empty"),
             Some(model) => model,
-            None if Settings::has_native_model_defaults(kind, &base_url) => {
-                crate::model_runtime::default_model_for(kind, &settings_chain_document, &config_dir)
-            }
+            // Every provider needs an explicit deployment or configured tier.
+            // The empty-resolution path below handles headless validation and
+            // lets interactive sessions reach the configuration repair UI.
             None => String::new(),
         };
         // Explicit sources only. Without one the request uses legacy's per-model
@@ -915,7 +888,8 @@ impl<'a> SettingsResolver<'a> {
             // suddenly told their endpoint is unauthenticated.
             let from_env =
                 |name: &str| env::var(name).ok().filter(|value| !value.trim().is_empty());
-            codeness.as_ref()
+            codeness
+                .as_ref()
                 .and_then(|entry| entry.api_key.clone())
                 .filter(|value| !value.trim().is_empty())
                 // An imported native profile's own stored key is its
@@ -939,7 +913,8 @@ impl<'a> SettingsResolver<'a> {
                     }
                 })?
         } else if explicit_selection && codeness.is_some() {
-            codeness.as_ref()
+            codeness
+                .as_ref()
                 .and_then(|entry| entry.api_key.clone())
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| {
@@ -1097,17 +1072,19 @@ impl<'a> SettingsResolver<'a> {
                 helper_bearer = Some(value.clone());
                 value
             } else {
-                let value = anthropic_oauth_credential(&base_url, || crate::auth::config_dir().ok())
-                    .context(
-                        "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
-                    )
-                    .or_else(|error| {
-                        if allow_missing_credentials {
-                            Ok(String::new())
-                        } else {
-                            Err(error)
-                        }
-                    })?;
+                let value = anthropic_oauth_credential(&base_url, || {
+                    crate::auth::config_dir().ok()
+                })
+                .context(
+                    "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
+                )
+                .or_else(|error| {
+                    if allow_missing_credentials {
+                        Ok(String::new())
+                    } else {
+                        Err(error)
+                    }
+                })?;
                 // `allow_missing_credentials` above may have produced an empty
                 // value when no token exists at all (an unauthenticated
                 // session). An empty token is not an OAuth credential: treating
@@ -1269,7 +1246,11 @@ impl<'a> SettingsResolver<'a> {
             .transpose()
     }
 
-    fn codeness_root(&self, source: &SettingsSource, file: &SettingsFile) -> Result<Option<PathBuf>> {
+    fn codeness_root(
+        &self,
+        source: &SettingsSource,
+        file: &SettingsFile,
+    ) -> Result<Option<PathBuf>> {
         // A persisted credential belongs to its route. Never combine it with a
         // route selected by explicit Rust settings, CLI, or environment.
         if !matches!(source, SettingsSource::DefaultDir(_))
@@ -1422,7 +1403,9 @@ impl<'a> SettingsResolver<'a> {
                     .is_some_and(|key| !key.trim().is_empty())
                     || stored_key_root
                         .as_deref()
-                        .and_then(|root| codeness_config::read_native_stored_api_key(root, &entry.id))
+                        .and_then(|root| {
+                            codeness_config::read_native_stored_api_key(root, &entry.id)
+                        })
                         .is_some(),
             });
         }
@@ -1488,7 +1471,6 @@ impl<'a> SettingsResolver<'a> {
             }
         }
     }
-
 }
 
 /// Reconcile a native profile's `provider` family with its `api_format` mode.
@@ -1553,28 +1535,12 @@ fn codeness_api_key(provider: Option<&codeness_config::Provider>) -> Option<Stri
         .filter(|value| !value.trim().is_empty())
 }
 
-fn read_oauth_file(config_dir: &Path) -> Result<OAuthFile> {
-    let path = config_dir.join("oauth.json");
-    let contents = crate::auth::read_private_credential_file(
-        &path,
-        MAX_OAUTH_FILE_BYTES,
-        "OAuth credentials",
-        "run `codeness auth login` to replace the file",
-    )?;
-    serde_json::from_slice(&contents).with_context(|| {
-        format!(
-            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
-            path.display()
-        )
-    })
-}
-
 #[cfg(test)]
 mod oauth_file_limit_tests {
     use super::*;
 
     fn json_document_with_size(size: usize) -> Vec<u8> {
-        const PREFIX: &[u8] = br#"{"padding":""#;
+        const PREFIX: &[u8] = br#"{"access_token":"synthetic-token","padding":""#;
         const SUFFIX: &[u8] = b"\"}";
         assert!(size >= PREFIX.len() + SUFFIX.len());
         let mut contents = Vec::with_capacity(size);
@@ -1591,7 +1557,10 @@ mod oauth_file_limit_tests {
         let contents = json_document_with_size(MAX_OAUTH_FILE_BYTES as usize);
         fs::write(path, contents).unwrap();
 
-        assert!(read_oauth_file(directory.path()).is_ok());
+        assert_eq!(
+            crate::auth::native_oauth_token(directory.path()).as_deref(),
+            Some("synthetic-token")
+        );
     }
 
     #[test]
@@ -1601,16 +1570,8 @@ mod oauth_file_limit_tests {
         let contents = json_document_with_size(MAX_OAUTH_FILE_BYTES as usize + 1);
         fs::write(path, contents).unwrap();
 
-        assert!(read_oauth_file(directory.path()).is_err());
+        assert!(crate::auth::native_oauth_token(directory.path()).is_none());
     }
-}
-
-fn oauth_expired(expires_at: Option<u64>) -> bool {
-    expires_at.is_some_and(|expires_at| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .is_ok_and(|now| now.as_secs() >= expires_at)
-    })
 }
 
 /// Resolve the OAuth credential exactly as the Anthropic request path does.
@@ -1632,16 +1593,11 @@ pub(crate) fn anthropic_oauth_credential(
             // Claude Code's home is the fallback, matching the request path's
             // existing account choice.
             let dir = config_dir()?;
-            read_oauth_file(&dir)
-                .ok()
-                .filter(|oauth| !oauth_expired(oauth.expires_at))
-                .and_then(|oauth| oauth.access_token)
-                .filter(|value| !value.trim().is_empty())
-                .or_else(|| {
-                    upstream_oauth_base_url_is_allowed(base_url)
-                        .then(|| crate::auth::upstream_oauth_token(&dir))
-                        .flatten()
-                })
+            crate::auth::native_oauth_token(&dir).or_else(|| {
+                upstream_oauth_base_url_is_allowed(base_url)
+                    .then(|| crate::auth::upstream_oauth_token(&dir))
+                    .flatten()
+            })
         })
 }
 
@@ -1877,7 +1833,7 @@ fn parse_custom_headers(raw: &str) -> Result<BTreeMap<String, String>> {
     let mut headers = BTreeMap::new();
     for line in raw.lines().filter(|line| !line.trim().is_empty()) {
         let (name, value) = line
-            .split_once(":")
+            .split_once(':')
             .with_context(|| "invalid ANTHROPIC_CUSTOM_HEADERS entry (expected Name: Value)")?;
         headers.insert(name.trim().to_owned(), value.trim().to_owned());
     }
@@ -2123,7 +2079,9 @@ fn reported_config_corruptions() -> &'static Mutex<HashSet<String>> {
 ///
 /// Returns the notices to print and the backup path when one was created. A file
 /// whose bytes already sit in `<backup_dir>/<name>.corrupted.<ts>` is reported as
-/// already backed up rather than duplicated.
+/// already backed up rather than duplicated. Recovery backups use the same
+/// redaction as pre-write backups; a document that cannot be handled safely is
+/// never copied verbatim.
 fn note_corrupted_config_file(
     file: &Path,
     contents: &str,
@@ -2140,25 +2098,40 @@ fn note_corrupted_config_file(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".to_owned());
     let mut backup_created = None;
-    if fs::create_dir_all(backup_dir).is_ok() {
-        let already_backed_up = directory_names(backup_dir)
-            .iter()
-            .filter(|name| name.starts_with(&format!("{file_base}.corrupted.")))
-            .any(|name| {
-                fs::read_to_string(backup_dir.join(name)).is_ok_and(|content| content == contents)
-            });
-        if already_backed_up {
-            messages.push("The corrupted file has already been backed up.".to_owned());
-        } else {
-            let path = backup_dir.join(format!("{file_base}.corrupted.{now_ms}"));
-            if fs::copy(file, &path).is_ok() {
-                messages.push(format!(
-                    "The corrupted file has been backed up to: {}",
-                    path.display()
-                ));
-                backup_created = Some(path);
+    match crate::auth::redact_config_backup(contents.as_bytes()) {
+        Err(error) => messages.push(format!(
+            "The corrupted file was not backed up because it could not be safely redacted: {error}"
+        )),
+        Ok(redacted) => match fs::create_dir_all(backup_dir) {
+            Err(error) => messages.push(format!(
+                "The corrupted file was not backed up because the backup directory could not be created: {error}"
+            )),
+            Ok(()) => {
+                let already_backed_up = directory_names(backup_dir)
+                    .iter()
+                    .filter(|name| name.starts_with(&format!("{file_base}.corrupted.")))
+                    .any(|name| {
+                        fs::read(backup_dir.join(name)).is_ok_and(|content| content == redacted)
+                    });
+                if already_backed_up {
+                    messages.push("The corrupted file has already been backed up.".to_owned());
+                } else {
+                    let path = backup_dir.join(format!("{file_base}.corrupted.{now_ms}"));
+                    match write_text_atomically(&path, &redacted) {
+                        Ok(()) => {
+                            messages.push(format!(
+                                "The corrupted file has been backed up to: {}",
+                                path.display()
+                            ));
+                            backup_created = Some(path);
+                        }
+                        Err(error) => messages.push(format!(
+                            "The corrupted file was not backed up because it could not be written: {error}"
+                        )),
+                    }
+                }
             }
-        }
+        },
     }
     if let Some(backup) = find_most_recent_backup(backup_dir, file) {
         messages.push(format!(
@@ -3053,21 +3026,27 @@ impl SettingsEnvFilters {
             return out;
         };
         for (name, raw) in entries {
+            // Apply the same Windows name equivalence before filtering as at
+            // merge/apply time; case aliases must not bypass host-owned keys.
+            let name = if cfg!(windows) {
+                name.to_ascii_uppercase()
+            } else {
+                name.clone()
+            };
             let value = js_to_string(raw);
             if self.ssh_tunnel_auth && SSH_TUNNEL_PROTECTED_VARS.contains(&name.as_str()) {
                 continue;
             }
-            if self.host_managed_provider && is_provider_managed_env_var(name) {
+            if self.host_managed_provider && is_provider_managed_env_var(&name) {
                 continue;
             }
-            if self
-                .spawn_env_keys
-                .as_ref()
-                .is_some_and(|keys| keys.contains(name))
-            {
+            if self.spawn_env_keys.as_ref().is_some_and(|keys| {
+                keys.contains(&name)
+                    || (cfg!(windows) && keys.iter().any(|key| key.eq_ignore_ascii_case(&name)))
+            }) {
                 continue;
             }
-            out.insert(name.clone(), value);
+            out.insert(name, value);
         }
         out
     }
@@ -4425,6 +4404,32 @@ pub fn merge_settings(target: &mut serde_json::Value, source: &serde_json::Value
     match (target, source) {
         (serde_json::Value::Object(target_map), serde_json::Value::Object(source_map)) => {
             for (key, value) in source_map {
+                // Windows environment names are case-insensitive. Collapse
+                // aliases while source precedence is still known, before the
+                // env BTreeMap orders differently-cased spellings for apply.
+                // Otherwise a lower-priority `codeness_api_key` could overwrite
+                // a trusted flag's `CODENESS_API_KEY` at process-environment time.
+                if cfg!(windows) && key == "env" {
+                    if let (Some(target_env), Some(source_env)) = (
+                        target_map
+                            .get_mut(key)
+                            .and_then(serde_json::Value::as_object_mut),
+                        value.as_object(),
+                    ) {
+                        for (name, value) in source_env {
+                            target_env.retain(|existing, _| {
+                                existing == name || !existing.eq_ignore_ascii_case(name)
+                            });
+                            match target_env.get_mut(name) {
+                                Some(existing) => merge_settings(existing, value),
+                                None => {
+                                    target_env.insert(name.clone(), value.clone());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 match target_map.get_mut(key) {
                     Some(existing) => merge_settings(existing, value),
                     None => {
@@ -4908,6 +4913,10 @@ pub enum FieldKind {
     NonNegativeInteger,
     StringArray,
     Object,
+    /// The legacy validator accepts an object, boolean, or array container.
+    /// Kept separate from [`FieldKind::Object`] so generated schemas preserve
+    /// the same top-level type contract.
+    ObjectBooleanOrArray,
     StringRecord,
     Enum(&'static [&'static str]),
 }
@@ -4968,26 +4977,26 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("awsCredentialExport", FieldKind::String),
     ("awsAuthRefresh", FieldKind::String),
     ("gcpAuthRefresh", FieldKind::String),
-    ("fileSuggestion", FieldKind::Object),
+    ("fileSuggestion", FieldKind::ObjectBooleanOrArray),
     ("respectGitignore", FieldKind::Bool),
     ("cleanupPeriodDays", FieldKind::NonNegativeInteger),
     ("env", FieldKind::StringRecord),
-    ("attribution", FieldKind::Object),
+    ("attribution", FieldKind::ObjectBooleanOrArray),
     ("includeCoAuthoredBy", FieldKind::Bool),
     ("includeGitInstructions", FieldKind::Bool),
     ("permissions", FieldKind::Object),
     ("model", FieldKind::String),
-    ("modelSelection", FieldKind::Object),
-    ("modelAliases", FieldKind::Object),
+    ("modelSelection", FieldKind::ObjectBooleanOrArray),
+    ("modelAliases", FieldKind::ObjectBooleanOrArray),
     ("availableModels", FieldKind::StringArray),
     ("modelOverrides", FieldKind::StringRecord),
     ("enableAllProjectMcpServers", FieldKind::Bool),
     ("enabledMcpjsonServers", FieldKind::StringArray),
     ("disabledMcpjsonServers", FieldKind::StringArray),
-    ("allowedMcpServers", FieldKind::Object),
-    ("deniedMcpServers", FieldKind::Object),
+    ("allowedMcpServers", FieldKind::ObjectBooleanOrArray),
+    ("deniedMcpServers", FieldKind::ObjectBooleanOrArray),
     ("hooks", FieldKind::Object),
-    ("worktree", FieldKind::Object),
+    ("worktree", FieldKind::ObjectBooleanOrArray),
     ("disableAllHooks", FieldKind::Bool),
     ("defaultShell", FieldKind::Enum(&["bash", "powershell"])),
     ("allowManagedHooksOnly", FieldKind::Bool),
@@ -4995,12 +5004,15 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("httpHookAllowedEnvVars", FieldKind::StringArray),
     ("allowManagedPermissionRulesOnly", FieldKind::Bool),
     ("allowManagedMcpServersOnly", FieldKind::Bool),
-    ("strictPluginOnlyCustomization", FieldKind::Object),
-    ("statusLine", FieldKind::Object),
-    ("enabledPlugins", FieldKind::Object),
-    ("extraKnownMarketplaces", FieldKind::Object),
-    ("strictKnownMarketplaces", FieldKind::Object),
-    ("blockedMarketplaces", FieldKind::Object),
+    (
+        "strictPluginOnlyCustomization",
+        FieldKind::ObjectBooleanOrArray,
+    ),
+    ("statusLine", FieldKind::ObjectBooleanOrArray),
+    ("enabledPlugins", FieldKind::ObjectBooleanOrArray),
+    ("extraKnownMarketplaces", FieldKind::ObjectBooleanOrArray),
+    ("strictKnownMarketplaces", FieldKind::ObjectBooleanOrArray),
+    ("blockedMarketplaces", FieldKind::ObjectBooleanOrArray),
     (
         "forceLoginMethod",
         FieldKind::Enum(&["claudeai", "console"]),
@@ -5011,11 +5023,11 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("language", FieldKind::String),
     ("uiLanguage", FieldKind::String),
     ("skipWebFetchPreflight", FieldKind::Bool),
-    ("sandbox", FieldKind::Object),
+    ("sandbox", FieldKind::ObjectBooleanOrArray),
     ("feedbackSurveyRate", FieldKind::Number),
     ("spinnerTipsEnabled", FieldKind::Bool),
-    ("spinnerVerbs", FieldKind::Object),
-    ("spinnerTipsOverride", FieldKind::Object),
+    ("spinnerVerbs", FieldKind::ObjectBooleanOrArray),
+    ("spinnerTipsOverride", FieldKind::ObjectBooleanOrArray),
     ("syntaxHighlightingDisabled", FieldKind::Bool),
     ("terminalTitleFromRename", FieldKind::Bool),
     ("alwaysThinkingEnabled", FieldKind::Bool),
@@ -5035,13 +5047,13 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("showClearContextOnPlanAccept", FieldKind::Bool),
     ("agent", FieldKind::String),
     ("companyAnnouncements", FieldKind::StringArray),
-    ("pluginConfigs", FieldKind::Object),
-    ("remote", FieldKind::Object),
+    ("pluginConfigs", FieldKind::ObjectBooleanOrArray),
+    ("remote", FieldKind::ObjectBooleanOrArray),
     ("autoUpdatesChannel", FieldKind::Enum(&["latest", "stable"])),
     ("minimumVersion", FieldKind::String),
     ("plansDirectory", FieldKind::String),
     ("channelsEnabled", FieldKind::Bool),
-    ("allowedChannelPlugins", FieldKind::Object),
+    ("allowedChannelPlugins", FieldKind::ObjectBooleanOrArray),
     ("prefersReducedMotion", FieldKind::Bool),
     ("autoMemoryEnabled", FieldKind::Bool),
     ("autoMemoryDirectory", FieldKind::String),
@@ -5050,9 +5062,9 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("skipDangerousModePermissionPrompt", FieldKind::Bool),
     ("skipAutoPermissionPrompt", FieldKind::Bool),
     ("useAutoModeDuringPlan", FieldKind::Bool),
-    ("autoMode", FieldKind::Object),
+    ("autoMode", FieldKind::ObjectBooleanOrArray),
     ("disableAutoMode", FieldKind::Enum(&["disable"])),
-    ("sshConfigs", FieldKind::Object),
+    ("sshConfigs", FieldKind::ObjectBooleanOrArray),
     ("claudeMdExcludes", FieldKind::StringArray),
     ("pluginTrustMessage", FieldKind::String),
 ];
@@ -5088,7 +5100,7 @@ pub fn validate_settings_for(
         };
         validate_field(key, field, kind, &mut errors);
     }
-    if let Some(permissions) = object.get("permissions") {
+    if let Some(permissions) = object.get("permissions").filter(|value| value.is_object()) {
         validate_permissions(permissions, &mut errors);
     }
     // `env` has NO per-entry type check on purpose. `EnvironmentVariablesSchema`
@@ -5110,13 +5122,11 @@ pub fn validate_settings_for(
     // `settings: None`: a `{"env":{"HOSTS":["a","b"]}}` cost the user the WHOLE
     // file — `model`, `permissions`, `hooks` — where legacy kept all of it and
     // set `HOSTS="a,b"` (`.tmp-probe/s/legacywhole.ts`).
-    if let Some(hooks) = object.get("hooks") {
+    if let Some(hooks) = object.get("hooks").filter(|value| value.is_object()) {
         validate_hooks(hooks, &mut errors);
     }
     if let Some(cleanup) = object.get("cleanupPeriodDays") {
-        if let Some(number) = cleanup.as_i64()
-            && number < 0
-        {
+        if cleanup.as_f64().is_some_and(|number| number < 0.0) {
             errors.push(too_small(None, "cleanupPeriodDays", 0, cleanup));
         }
     }
@@ -5156,18 +5166,28 @@ fn validate_field(
     kind: FieldKind,
     errors: &mut Vec<ValidationError>,
 ) {
+    if kind == FieldKind::NonNegativeInteger
+        && value
+            .as_f64()
+            .is_some_and(|number| number >= 0.0 && number.fract() != 0.0)
+    {
+        errors.push(invalid_type(None, key, "integer", value));
+        return;
+    }
     let valid = match kind {
         FieldKind::Bool => value.is_boolean(),
         FieldKind::String => value.is_string(),
         FieldKind::Number => value.is_number(),
-        // The type check is "is a number"; the range/integer constraint is
-        // reported separately as `too_small`, matching zod's single-issue
-        // reporting for `.nonnegative().int()`.
+        // The number type check is separate from integer/minimum rules, as in
+        // Zod's `.nonnegative().int()` chain.
         FieldKind::NonNegativeInteger => value.is_number(),
         FieldKind::StringArray => value
             .as_array()
             .is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
-        FieldKind::Object => value.is_object() || value.is_boolean() || value.is_array(),
+        FieldKind::Object => value.is_object(),
+        FieldKind::ObjectBooleanOrArray => {
+            value.is_object() || value.is_boolean() || value.is_array()
+        }
         // The container is the only thing checked here; `env`'s per-entry
         // coercion is validated separately so each bad key gets its own path.
         FieldKind::StringRecord => value.is_object(),
@@ -5184,7 +5204,7 @@ fn validate_field(
             errors.push(invalid_type(None, key, "number", value))
         }
         FieldKind::StringArray => errors.push(invalid_type(None, key, "array", value)),
-        FieldKind::Object | FieldKind::StringRecord => {
+        FieldKind::Object | FieldKind::ObjectBooleanOrArray | FieldKind::StringRecord => {
             errors.push(invalid_type(None, key, "object", value))
         }
     }
@@ -5352,6 +5372,9 @@ pub fn settings_json_schema() -> serde_json::Value {
                 serde_json::json!({ "type": "array", "items": { "type": "string" } })
             }
             FieldKind::Object => serde_json::json!({ "type": "object" }),
+            FieldKind::ObjectBooleanOrArray => {
+                serde_json::json!({ "type": ["object", "boolean", "array"] })
+            }
             FieldKind::StringRecord => serde_json::json!({
                 "type": "object",
                 "additionalProperties": { "type": "string" }
@@ -6878,6 +6901,18 @@ pub fn update_settings_for_source(
     source: SettingSource,
     update: &serde_json::Value,
 ) -> Result<()> {
+    edit_settings_for_source(paths, source, |current| {
+        apply_settings_update(current, update);
+        Ok(())
+    })
+}
+
+/// Edit a settings document while holding its resolved target's lock.
+pub(crate) fn edit_settings_for_source(
+    paths: &SettingsPaths,
+    source: SettingSource,
+    edit: impl FnOnce(&mut serde_json::Value) -> Result<()>,
+) -> Result<()> {
     if !source.is_editable() {
         return Ok(());
     }
@@ -6887,16 +6922,20 @@ pub fn update_settings_for_source(
             .project_settings_file(other)
             .context("settings source has no file path")?,
     };
-    config_transaction::run(&file, || {
-        let mut current = if file.is_file() {
-            let contents = fs::read_to_string(&file)
-                .with_context(|| format!("Failed to read raw settings from {}", file.display()))?;
+    config_transaction::run_resolved_target(&file, |target| {
+        let mut current = if target.is_file() {
+            let contents = fs::read_to_string(target).with_context(|| {
+                format!("Failed to read raw settings from {}", target.display())
+            })?;
             if contents.trim().is_empty() {
                 serde_json::Value::Object(serde_json::Map::new())
             } else {
                 match serde_json::from_str::<serde_json::Value>(&contents) {
                     Ok(value) => value,
-                    Err(_) => bail!("Invalid JSON syntax in settings file at {}", file.display()),
+                    Err(_) => bail!(
+                        "Invalid JSON syntax in settings file at {}",
+                        target.display()
+                    ),
                 }
             }
         } else {
@@ -6905,9 +6944,9 @@ pub fn update_settings_for_source(
         if !current.is_object() {
             current = serde_json::Value::Object(serde_json::Map::new());
         }
-        apply_settings_update(&mut current, update);
+        edit(&mut current)?;
         mark_internal_write(&file);
-        if let Some(parent) = file.parent() {
+        if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
@@ -6916,7 +6955,11 @@ pub fn update_settings_for_source(
         // Legacy calls the writer without a mode (`settings.ts:500-503`); a
         // brand-new file gets the helper's private temp default, and an existing
         // settings file's read-only flag is preserved. See [`write_text_atomically`].
-        write_text_atomically(&file, contents.as_bytes())?;
+        crate::fs_atomic::write_atomic(
+            target,
+            contents.as_bytes(),
+            &crate::fs_atomic::WriteOptions::default(),
+        )?;
         Ok(())
     })?;
     reset_settings_cache();
@@ -7172,44 +7215,6 @@ mod registry_read {
             .unwrap_or(units.len());
         String::from_utf16(&units[..end]).ok()
     }
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
 }
 
 /// The policy sources this machine exposes, in legacy's first-source-wins
@@ -7638,7 +7643,7 @@ pub fn current_project_config(config: &serde_json::Value, project_path: &str) ->
 /// and returning it unchanged skips the write — legacy's reference-equality
 /// skip (`config.ts:1679-1684`) as a value comparison, which also keeps a
 /// no-op call from rewriting the file. Other projects and every other global
-/// key are preserved; the write goes through [`save_global_config_with_backup_dir`]
+/// key are preserved; the write goes through [`update_global_config`]
 /// so the usual pre-write backup applies.
 pub fn save_current_project_config(
     paths: &SettingsPaths,
@@ -7688,9 +7693,7 @@ pub fn migrate_config_fields(config: &mut serde_json::Value) {
         Some("migrated") => ("local", auto_updates),
         Some("installed") => ("native", auto_updates),
         Some("disabled") => ("unknown", false),
-        Some("enabled") | Some("no_permissions") | Some("not_configured") => {
-            ("global", auto_updates)
-        }
+        Some("enabled" | "no_permissions" | "not_configured") => ("global", auto_updates),
         _ => ("unknown", auto_updates),
     };
     object.insert(
@@ -7877,7 +7880,8 @@ pub fn backup_config_file(
         .unwrap_or(0);
     let created = if most_recent == 0 || now_ms.saturating_sub(most_recent) >= min_interval_ms {
         let path = backup_dir.join(format!("{file_base}.backup.{now_ms}"));
-        let bytes = fs::read(file).with_context(|| format!("could not read {} for backup", file.display()))?;
+        let bytes = fs::read(file)
+            .with_context(|| format!("could not read {} for backup", file.display()))?;
         let bytes = crate::auth::redact_config_backup(&bytes)?;
         write_text_atomically(&path, &bytes)
             .with_context(|| format!("could not back up {}", file.display()))?;
@@ -7975,39 +7979,9 @@ pub fn load_global_config(
 pub const MIN_BACKUP_INTERVAL_MS: u64 = 60_000;
 pub const MAX_BACKUPS: usize = 5;
 
-pub fn save_global_config(
-    file: &Path,
-    config: &serde_json::Value,
-    defaults: &serde_json::Value,
-) -> Result<()> {
-    let backup_dir = codeness_home().map(|home| home.join("backups"));
-    save_global_config_with_backup_dir(file, config, defaults, backup_dir.as_deref())
-}
-
-/// [`save_global_config`] with the backup destination supplied by the caller.
-///
-/// The global-config writer used to derive the backup directory from
-/// [`codeness_home`] internally, which made a test with an injected
-/// [`SettingsPaths`] write its pre-write backup into the host home. Auth's
-/// `primaryApiKey` write has the path set in hand, so it passes the matching
-/// `codeness_home/backups` explicitly and tests stay inside their temp dirs.
-pub fn save_global_config_with_backup_dir(
-    file: &Path,
-    config: &serde_json::Value,
-    defaults: &serde_json::Value,
-    backup_dir: Option<&Path>,
-) -> Result<()> {
-    config_transaction::run(file, || {
-        save_global_config_unlocked(file, config, defaults, backup_dir)
-    })
-}
-
 /// Coordinate a non-global document's full read/edit/commit lifecycle with
 /// the same stable sibling locks. Do not call a locking writer recursively.
-pub(crate) fn with_document_lock<T>(
-    file: &Path,
-    action: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+pub(crate) fn with_document_lock<T>(file: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
     config_transaction::run(file, action)
 }
 
@@ -8019,9 +7993,15 @@ pub fn update_global_config<T>(
     backup_dir: Option<&Path>,
     update: impl FnOnce(&mut serde_json::Value) -> Result<T>,
 ) -> Result<T> {
+    // Lock-ordering invariant: recover any pending Codeness provider transaction
+    // BEFORE acquiring `.claude.json.lock`, so recovery always locks in strict
+    // private (`.credentials.json.lock`) -> public (`.claude.json.lock`) order
+    // and can never AB-BA deadlock with a concurrent provider update.
+    codeness_config::recover_pending_provider_transaction_if_present(file)?;
     config_transaction::update(
         file,
         |target| {
+            codeness_config::ensure_no_pending_provider_transaction_under_public_lock(target)?;
             let mut config = defaults.clone();
             if let Some(stored) = config_transaction::read_object(target)? {
                 merge_settings(&mut config, &stored);
@@ -8033,6 +8013,7 @@ pub fn update_global_config<T>(
     )
 }
 
+/// `file` is the resolved target whose document lock is held by the caller.
 fn save_global_config_unlocked(
     file: &Path,
     config: &serde_json::Value,
@@ -8066,7 +8047,11 @@ fn save_global_config_unlocked(
     // Legacy's `saveConfig` asks for `0o600` (`config.ts:1171-1178`), which is
     // not expressible on Windows; the writer preserves an existing file's
     // read-only flag instead.
-    write_text_atomically(file, contents.as_bytes())?;
+    crate::fs_atomic::write_atomic(
+        file,
+        contents.as_bytes(),
+        &crate::fs_atomic::WriteOptions::default(),
+    )?;
     Ok(())
 }
 
@@ -8098,7 +8083,7 @@ pub struct MigrationRun {
     /// The `migrationVersion !== CURRENT_MIGRATION_VERSION` gate was open
     /// (`src/main.tsx:327`).
     pub ran: bool,
-    /// The file was rewritten through [`save_global_config`].
+    /// The file was rewritten through the locked global-config writer.
     pub changed: bool,
     /// The version stamped this run, when the full set is ported.
     pub stamp_version: Option<u64>,
@@ -8449,7 +8434,7 @@ fn js_spread_sequence(value: &serde_json::Value) -> Result<Vec<serde_json::Value
             .chars()
             .map(|character| serde_json::Value::String(character.to_string()))
             .collect()),
-        other => bail!("{} is not iterable", other),
+        other => bail!("{other} is not iterable"),
     }
 }
 
@@ -8722,8 +8707,8 @@ pub fn run_startup_migrations_with_pending(
             ..MigrationRun::default()
         });
     }
-    config_transaction::run(&file, || {
-        if !file.is_file() {
+    config_transaction::run_resolved_target(&file, |target| {
+        if !target.is_file() {
             return Ok(MigrationRun {
                 pending,
                 ..MigrationRun::default()
@@ -8731,7 +8716,7 @@ pub fn run_startup_migrations_with_pending(
         }
         let now_ms = now_millis();
         let mut config = defaults.clone();
-        if let Some(stored) = config_transaction::read_object(&file)? {
+        if let Some(stored) = config_transaction::read_object(target)? {
             merge_settings(&mut config, &stored);
         }
         // `getGlobalConfig` -> `migrateConfigFields` (`config.ts:1108-1113`). Legacy
@@ -8831,7 +8816,7 @@ pub fn run_startup_migrations_with_pending(
             changed = true;
         }
         if changed {
-            save_global_config_unlocked(&file, &config, &defaults, Some(&backup))?;
+            save_global_config_unlocked(target, &config, &defaults, Some(&backup))?;
         }
         Ok(MigrationRun {
             config_present: true,
@@ -9156,8 +9141,14 @@ fn initialize_startup_global_config_at(
     let file = paths.codeness_home.join(".claude.json");
     let defaults = default_global_config();
     let backup_dir = paths.backup_dir();
-    config_transaction::run(&file, || {
-        let loaded = load_global_config(&file, &defaults, &backup_dir, now_ms);
+    // Lock-ordering invariant: recover any pending Codeness provider transaction
+    // BEFORE acquiring `.claude.json.lock`, so recovery always locks in strict
+    // private (`.credentials.json.lock`) -> public (`.claude.json.lock`) order
+    // and can never AB-BA deadlock with a concurrent provider update.
+    codeness_config::recover_pending_provider_transaction_if_present(&file)?;
+    config_transaction::run_resolved_target(&file, |target| {
+        codeness_config::ensure_no_pending_provider_transaction_under_public_lock(target)?;
+        let loaded = load_global_config(target, &defaults, &backup_dir, now_ms);
         for message in &loaded.messages {
             eprintln!("codeness: {message}");
         }
@@ -9166,21 +9157,21 @@ fn initialize_startup_global_config_at(
         // never use its defaults as the source for overwriting an existing
         // document. The strict reader distinguishes missing from malformed,
         // non-object and unreadable files while this same document lock is held.
-        let was_present = config_transaction::read_object(&file)?.is_some();
+        let was_present = config_transaction::read_object(target)?.is_some();
         if was_present && config.get("firstStartTime").is_some() {
             return Ok(false);
         }
         record_first_start_time(&mut config, now_iso);
         if was_present {
             backup_config_file(
-                &file,
+                target,
                 &backup_dir,
                 now_ms,
                 MIN_BACKUP_INTERVAL_MS,
                 MAX_BACKUPS,
             )?;
         }
-        save_global_config_unlocked(&file, &config, &defaults, None)?;
+        save_global_config_unlocked(target, &config, &defaults, None)?;
         Ok(true)
     })
 }
@@ -9258,6 +9249,158 @@ mod startup_global_config_tests {
         let loaded = load_global_config(&file, &default_global_config(), &paths.backup_dir(), 124);
         assert_eq!(loaded.config["theme"], "dark");
     }
+
+    fn seed_two_provider_documents(root: &Path) -> (serde_json::Value, serde_json::Value) {
+        let public = serde_json::json!({
+            "customApiProviders": [
+                {"id": "one", "name": "One", "provider": "openai"},
+                {"id": "two", "name": "Two", "provider": "anthropic"}
+            ],
+            "currentCustomApiProviderId": "one"
+        });
+        let private = serde_json::json!({
+            "customApiEndpoint": {
+                "providers": [
+                    {"id": "one", "apiKey": "synthetic-key-one"},
+                    {"id": "two", "apiKey": "synthetic-key-two"}
+                ],
+                "currentProviderId": "one"
+            }
+        });
+        write_provider_json(&root.join(".claude.json"), &public, false).unwrap();
+        write_provider_json(&root.join(".credentials.json"), &private, true).unwrap();
+        (public, private)
+    }
+
+    #[test]
+    fn provider_first_write_failure_aborts_prepared_journal_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seed_two_provider_documents(root);
+        let journal_path = root.join(".codeness-provider-transaction.json");
+
+        let err =
+            codeness_config::select_provider_with_writer(root, "two", |_path, _val, secure| {
+                if !secure {
+                    bail!("synthetic first-write failure");
+                }
+                panic!("second document write must not execute after first write failure");
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("synthetic first-write failure"));
+        assert!(
+            !journal_path.exists(),
+            "orphan Prepared journal must be removed after first-write failure"
+        );
+
+        // A subsequent provider selection succeeds without any recovery wedge.
+        codeness_config::select_provider(root, "two").unwrap();
+        assert!(!journal_path.exists());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(stored["currentCustomApiProviderId"], "two");
+    }
+
+    #[test]
+    fn update_global_config_recovers_pending_prepared_provider_journal_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut public_after, mut private_after) = seed_two_provider_documents(root);
+        let public_path = root.join(".claude.json");
+        let private_path = root.join(".credentials.json");
+        let journal_path = root.join(".codeness-provider-transaction.json");
+
+        let public_before = fs::read(&public_path).unwrap();
+        let private_before = crate::auth::read_private_credential_file_zeroizing(
+            &private_path,
+            1024 * 1024,
+            "provider credentials",
+            "synthetic",
+        )
+        .unwrap();
+        public_after["currentCustomApiProviderId"] = serde_json::json!("two");
+        private_after["customApiEndpoint"]["currentProviderId"] = serde_json::json!("two");
+
+        // Simulate a crash after writing Prepared journal + public_after, before private_after.
+        codeness_config::write_prepared_provider_transaction_for_test(
+            root,
+            Some(&public_before),
+            &public_after,
+            Some(private_before.as_ref()),
+            &private_after,
+        )
+        .unwrap();
+        write_provider_json(&public_path, &public_after, false).unwrap();
+        assert!(journal_path.exists());
+
+        // A non-provider global config update must recover the Prepared journal first
+        // so `.claude.json` is restored to `one` and never wedges provider recovery.
+        let defaults = default_global_config();
+        let backup_dir = root.join("backups");
+        update_global_config(&public_path, &defaults, Some(&backup_dir), |cfg| {
+            cfg["unrelatedField"] = serde_json::json!("preserved");
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(!journal_path.exists());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&public_path).unwrap()).unwrap();
+        assert_eq!(stored["currentCustomApiProviderId"], "one");
+        assert_eq!(stored["unrelatedField"], "preserved");
+
+        // Subsequent provider update succeeds cleanly.
+        codeness_config::select_provider(root, "two").unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&public_path).unwrap()).unwrap();
+        assert_eq!(after["currentCustomApiProviderId"], "two");
+        assert_eq!(after["unrelatedField"], "preserved");
+    }
+
+    #[test]
+    fn startup_global_config_recovers_pending_prepared_provider_journal_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = isolated_paths(root);
+        let (mut public_after, mut private_after) = seed_two_provider_documents(root);
+        let public_path = root.join(".claude.json");
+        let private_path = root.join(".credentials.json");
+        let journal_path = root.join(".codeness-provider-transaction.json");
+
+        let public_before = fs::read(&public_path).unwrap();
+        let private_before = crate::auth::read_private_credential_file_zeroizing(
+            &private_path,
+            1024 * 1024,
+            "provider credentials",
+            "synthetic",
+        )
+        .unwrap();
+        public_after["currentCustomApiProviderId"] = serde_json::json!("two");
+        private_after["customApiEndpoint"]["currentProviderId"] = serde_json::json!("two");
+
+        codeness_config::write_prepared_provider_transaction_for_test(
+            root,
+            Some(&public_before),
+            &public_after,
+            Some(private_before.as_ref()),
+            &private_after,
+        )
+        .unwrap();
+        write_provider_json(&public_path, &public_after, false).unwrap();
+        assert!(journal_path.exists());
+
+        assert!(initialize_startup_global_config_at(&paths, 123, "synthetic-time").unwrap());
+        assert!(!journal_path.exists());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&public_path).unwrap()).unwrap();
+        assert_eq!(stored["currentCustomApiProviderId"], "one");
+        assert_eq!(stored["firstStartTime"], "synthetic-time");
+
+        codeness_config::select_provider(root, "two").unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&public_path).unwrap()).unwrap();
+        assert_eq!(after["currentCustomApiProviderId"], "two");
+    }
 }
 
 /// `recordFirstStartTime` — writes the ISO timestamp exactly once.
@@ -9285,8104 +9428,6 @@ pub fn settings_agent_name(
         .string("agent")
         .map(str::to_owned)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 // ---------------------------------------------------------------------------
 // githubRepoPathMapping.ts — MRU of local clones per GitHub repo
@@ -17473,307 +9518,6 @@ pub fn update_github_repo_path_mapping(
     })
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// Root of Codeness's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.codeness`.
 ///
 /// `CODENESS_CONFIG_DIR` does not retarget this explicit read/CRUD root. Preserve
@@ -17803,6 +9547,7 @@ pub fn save_custom_compatible_provider(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn write_provider_json(path: &Path, value: &serde_json::Value, secure: bool) -> Result<()> {
     codeness_config::write_json_atomic(path, value, secure)
 }
@@ -17882,88 +9627,153 @@ pub(crate) fn codeness_provider_update_model(
     codeness_config::try_update_saved_model(&root, target, model, add, create)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+#[path = "../tests/corrupted_config_backup_regressions.rs"]
+mod corrupted_config_backup_regressions;
+
+#[cfg(test)]
+mod readme_provider_example_tests {
+    use super::{ApiFormat, SettingsFile, validate_provider_profiles};
+
+    #[test]
+    fn readme_openai_provider_example_deserializes_through_settings_schema() {
+        let section = include_str!("../README.md")
+            .split_once("### 将服务配置与凭据来源绑定")
+            .expect("README provider configuration heading is present")
+            .1;
+        let example = section
+            .split_once("```json")
+            .expect("README provider JSON fence is present")
+            .1
+            .split_once("```")
+            .expect("README provider JSON fence is closed")
+            .0;
+        let settings: SettingsFile = serde_json::from_str(example.trim())
+            .expect("README provider example matches the settings schema");
+        let document: serde_json::Value = serde_json::from_str(example.trim()).unwrap();
+
+        assert_eq!(settings.current_provider_id.as_deref(), Some("my-openai"));
+        let [profile] = settings.providers.as_slice() else {
+            panic!("README example must contain one provider profile");
+        };
+        assert_eq!(profile.id, "my-openai");
+        assert_eq!(profile.provider.as_deref(), Some("openai"));
+        assert_eq!(profile.api_format, ApiFormat::Openai);
+        assert_eq!(profile.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        assert!(document["providers"][0].get("api_key").is_none());
+        assert!(validate_provider_profiles(&settings).is_ok());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_environment_merge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn flag_gateway_credentials_replace_lower_priority_case_aliases() {
+        let mut settings = json!({
+            "env": {
+                "codeness_api_key": "synthetic-native-key",
+                "anthropic_model": "old-model",
+                "anthropic_custom_headers": "Authorization: synthetic-old-bearer",
+                "KEEP": "unchanged"
+            },
+            "providers": [{"id": "native"}],
+            "other": {"a": true}
+        });
+        merge_settings(
+            &mut settings,
+            &json!({
+                "env": {
+                    "CODENESS_API_KEY": "synthetic-gateway-key",
+                    "ANTHROPIC_MODEL": "fixture/model-one",
+                    "ANTHROPIC_CUSTOM_HEADERS": ""
+                },
+                "other": {"b": true}
+            }),
+        );
+        let env = settings["env"].as_object().unwrap();
+        assert!(!env.contains_key("codeness_api_key"));
+        assert!(!env.contains_key("anthropic_model"));
+        assert!(!env.contains_key("anthropic_custom_headers"));
+        assert_eq!(env["CODENESS_API_KEY"], "synthetic-gateway-key");
+        assert_eq!(env["ANTHROPIC_MODEL"], "fixture/model-one");
+        assert_eq!(env["ANTHROPIC_CUSTOM_HEADERS"], "");
+        assert_eq!(env["KEEP"], "unchanged");
+        assert_eq!(settings["providers"], json!([{"id": "native"}]));
+        assert_eq!(settings["other"], json!({"a": true, "b": true}));
+    }
+
+    #[test]
+    fn higher_priority_policy_keeps_precedence_in_both_case_directions() {
+        let mut settings = json!({"env": {"CODENESS_MODEL": "flag-model"}});
+        merge_settings(
+            &mut settings,
+            &json!({"env": {"codeness_model": "policy-model"}}),
+        );
+        assert_eq!(settings["env"], json!({"codeness_model": "policy-model"}));
+        merge_settings(
+            &mut settings,
+            &json!({"env": {"CODENESS_MODEL": "later-model"}}),
+        );
+        assert_eq!(settings["env"], json!({"CODENESS_MODEL": "later-model"}));
+    }
+
+    #[test]
+    fn full_environment_plan_keeps_only_one_case_of_flag_gateway_key() {
+        let user = json!({"env": {"codeness_api_key": "synthetic-native-key", "KEEP": "yes"}});
+        let flag = json!({"env": {"CODENESS_API_KEY": "synthetic-gateway-key"}});
+        let mut merged = user.clone();
+        merge_settings(&mut merged, &flag);
+        let sources = ConfigEnvironmentSources {
+            user,
+            flag,
+            merged,
+            ..Default::default()
+        };
+        let assignments = plan_full_config_environment(&sources, &SettingsEnvFilters::default());
+        let keys: Vec<_> = assignments
+            .iter()
+            .filter(|(key, value)| key.eq_ignore_ascii_case("CODENESS_API_KEY") && value.is_some())
+            .collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].1.as_deref(), Some("synthetic-gateway-key"));
+    }
+
+    #[test]
+    fn case_aliases_cannot_bypass_host_or_ssh_environment_filters() {
+        let settings = json!({"env": {
+            "anthropic_base_url": "http://127.0.0.1:3425",
+            "anthropic_auth_token": "synthetic-key",
+            "codeness_api_key": "synthetic-key",
+            "Safe_Custom_Variable": "retained"
+        }});
+        let host = SettingsEnvFilters {
+            host_managed_provider: true,
+            ..Default::default()
+        };
+        let ssh = SettingsEnvFilters {
+            ssh_tunnel_auth: true,
+            ..Default::default()
+        };
+        for filters in [host, ssh] {
+            let values = filters.apply(&settings);
+            assert!(!values.contains_key("ANTHROPIC_BASE_URL"));
+            assert!(!values.contains_key("ANTHROPIC_AUTH_TOKEN"));
+            assert!(!values.contains_key("CODENESS_API_KEY"));
+            assert_eq!(
+                values.get("SAFE_CUSTOM_VARIABLE").map(String::as_str),
+                Some("retained")
+            );
+        }
+    }
+
+    #[test]
+    fn case_aliases_cannot_override_desktop_spawn_environment() {
+        let filters = SettingsEnvFilters::default()
+            .with_ccd_spawn_env_keys(Some(["CoDeNeSs_ApI_KeY".to_owned()].into_iter().collect()));
+        let values = filters.apply(&json!({"env": {"codeness_api_key": "synthetic-key"}}));
+        assert!(values.is_empty());
+    }
+}

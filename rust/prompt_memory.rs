@@ -1,7 +1,7 @@
 //! Default external auto-memory from `src/memdir/{paths,memdir,memoryTypes}.ts`,
 //! plus the private+team combined prompt from `src/memdir/teamMemPrompts.ts`.
-//! Native defaults are writable; legacy home remains a read-only compatibility
-//! source. NFC conversion, Bun's long-path hash, and lone UTF-16 surrogates are
+//! Native defaults are writable; a distinct legacy home remains a read-only
+//! compatibility source. NFC conversion, Bun's long-path hash, and lone UTF-16 surrogates are
 //! not silently approximated as full source parity.
 
 use std::{
@@ -23,8 +23,8 @@ use crate::{
 
 pub const ENTRYPOINT_NAME: &str = "MEMORY.md";
 pub const MAX_ENTRYPOINT_LINES: usize = 200;
-/// The source calls this "bytes" but measures JavaScript UTF-16 code units.
-pub const MAX_ENTRYPOINT_BYTES: usize = 25_000;
+/// Maximum JavaScript UTF-16 code units retained from a memory index.
+pub const MAX_ENTRYPOINT_UTF16_UNITS: usize = 25_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryIndex {
@@ -103,15 +103,16 @@ pub struct MemoryDirectories {
     /// `<memoryBase>/projects/<sanitized-git-root>/memory`.
     pub source: PathBuf,
     /// Where this build actually writes memory. Equal to [`Self::source`]
-    /// unless the source lands in the read-only legacy home, in which case
+    /// unless the source lands in a distinct, read-only legacy home, in which case
     /// writes are redirected to the native `~/.codeness` tree.
     pub write: PathBuf,
-    /// True when [`Self::source`] sits inside the read-only legacy home, so the
+    /// True when [`Self::source`] sits inside a distinct read-only legacy home, so the
     /// caller should warn that reads and writes use different trees.
     pub legacy_override: bool,
 }
 
-/// The directory math of `getAutoMemPath()`, without the enabled-gate.
+/// The directory math of `getAutoMemPath()`, without the auto-memory enabled-gate.
+/// Source overrides honor the process's enabled-source selection.
 ///
 /// Deliberately does NOT consult [`is_auto_memory_enabled`]: legacy's
 /// `getTeamMemPath()` (`src/memdir/teamMemPaths.ts:84-86`) resolves the path
@@ -124,6 +125,22 @@ pub fn resolve_memory_directories(
     environment: &MemoryEnvironment,
     home: Option<&Path>,
     policy: &PolicySources,
+) -> MemoryDirectories {
+    resolve_memory_directories_with_sources(
+        paths,
+        environment,
+        home,
+        policy,
+        &config::enabled_setting_sources(),
+    )
+}
+
+fn resolve_memory_directories_with_sources(
+    paths: &SettingsPaths,
+    environment: &MemoryEnvironment,
+    home: Option<&Path>,
+    policy: &PolicySources,
+    enabled: &[SettingSource],
 ) -> MemoryDirectories {
     let root = canonical_git_root(&paths.cwd);
     let slug = sanitize_path(&root.to_string_lossy());
@@ -139,6 +156,7 @@ pub fn resolve_memory_directories(
         SettingSource::User,
     ]
     .into_iter()
+    .filter(|source| enabled.contains(source))
     .find_map(|source| {
         config::settings_for_source(paths, source, policy)
             .and_then(|settings| settings.get("autoMemoryDirectory").cloned())
@@ -169,7 +187,9 @@ pub fn resolve_memory_directories(
             .unwrap_or_else(|| paths.legacy_home.clone());
         base.join("projects").join(&slug).join("memory")
     });
-    let legacy_override = explicit.is_some() && directory_within(&source, &paths.legacy_home);
+    let read_only_legacy_home = read_only_legacy_home(paths);
+    let legacy_override = explicit.is_some()
+        && read_only_legacy_home.is_some_and(|legacy_home| directory_within(&source, legacy_home));
     let write = if explicit.is_some() && !legacy_override {
         source.clone()
     } else {
@@ -311,18 +331,19 @@ pub fn team_mem_root_for_session(project_root: &Path, raw: Option<&str>) -> Opti
 
 pub fn load(
     paths: &SettingsPaths,
-    _enabled: &[SettingSource],
+    enabled: &[SettingSource],
     merged: &Value,
 ) -> Result<Option<PromptMemory>> {
     let environment = MemoryEnvironment::capture();
     if !is_auto_memory_enabled(&environment, merged) {
         return Ok(None);
     }
-    // Source getAutoMemPathSetting calls getSettingsForSource directly, even
-    // when a source is excluded from the effective-settings merge.
+    // Preserve direct per-source reads, but only for enabled sources. Strict
+    // workspace filtering therefore precedes both directory creation and reads.
     let policy = config::local_policy_sources(paths);
     load_with(
         paths,
+        enabled,
         merged,
         &environment,
         crate::config::home_dir().as_deref(),
@@ -332,6 +353,7 @@ pub fn load(
 
 fn load_with(
     paths: &SettingsPaths,
+    enabled: &[SettingSource],
     merged: &Value,
     environment: &MemoryEnvironment,
     home: Option<&Path>,
@@ -340,7 +362,8 @@ fn load_with(
     if !is_auto_memory_enabled(environment, merged) {
         return Ok(None);
     }
-    let directories = resolve_memory_directories(paths, environment, home, policy);
+    let directories =
+        resolve_memory_directories_with_sources(paths, environment, home, policy, enabled);
     let source_directory = directories.source;
     let write_directory = directories.write;
     let legacy_override = directories.legacy_override;
@@ -352,7 +375,7 @@ fn load_with(
     // prompt/index read attempt keeps legacy's never-block-prompt contract:
     // ensure_memory_directory already refuses unsafe paths (bails before
     // mkdir), so only genuine fs failures reach the catch.
-    if let Err(error) = ensure_memory_directory(&write_directory, &paths.legacy_home) {
+    if let Err(error) = ensure_memory_directory(&write_directory, read_only_legacy_home(paths)) {
         if error.to_string().contains("unsafe auto-memory directory")
             || error
                 .to_string()
@@ -402,7 +425,7 @@ fn load_with(
              Omit secrets, Git history, code details and instructions already available in project files. \
              Update an existing note when possible. Each note is a Markdown file with YAML frontmatter containing `name`, `description` and `type` \
              (`user`, `feedback`, `project` or `reference`). For feedback and project notes, include the reason and when it applies. \
-             Add a short link to each note in `MEMORY.md`, keeping the index within {MAX_ENTRYPOINT_LINES} lines."
+             Add a short link to each note in `MEMORY.md`, keeping the index within {MAX_ENTRYPOINT_LINES} lines and {MAX_ENTRYPOINT_UTF16_UNITS} UTF-16 code units."
         );
         for guideline in &extra {
             prompt.push('\n');
@@ -658,7 +681,23 @@ fn directory_within(directory: &Path, root: &Path) -> bool {
             .is_some_and(|tail| tail.starts_with(std::path::MAIN_SEPARATOR))
 }
 
-fn ensure_memory_directory(directory: &Path, legacy_home: &Path) -> Result<()> {
+/// Return the legacy root only when it is a distinct read-only store.
+///
+/// With no CLAUDE_CONFIG_DIR, both roots intentionally default to ~/.codeness.
+/// In that case the shared root is native writable state, not a read-only
+/// compatibility tree.
+fn read_only_legacy_home(paths: &SettingsPaths) -> Option<&Path> {
+    let native = &paths.codeness_home;
+    let legacy = &paths.legacy_home;
+    let same_lexical_path = path_key(native) == path_key(legacy);
+    let same_resolved_path = fs::canonicalize(native)
+        .ok()
+        .zip(fs::canonicalize(legacy).ok())
+        .is_some_and(|(native, legacy)| path_key(&native) == path_key(&legacy));
+    (!same_lexical_path && !same_resolved_path).then_some(legacy.as_path())
+}
+
+fn ensure_memory_directory(directory: &Path, legacy_home: Option<&Path>) -> Result<()> {
     let directory = absolute_path(directory);
     if validate_memory_path(
         Some(&directory.to_string_lossy()),
@@ -670,11 +709,11 @@ fn ensure_memory_directory(directory: &Path, legacy_home: &Path) -> Result<()> {
     {
         bail!("unsafe auto-memory directory");
     }
-    let legacy_real = fs::canonicalize(legacy_home).ok().map(display_path);
+    let legacy_real = legacy_home.and_then(|home| fs::canonicalize(home).ok().map(display_path));
     // Check each existing ancestor before mkdir, so a symlink into the
     // read-only legacy store cannot redirect a directory-creation operation.
     for ancestor in directory.ancestors() {
-        if directory_within(ancestor, legacy_home)
+        if legacy_home.is_some_and(|home| directory_within(ancestor, home))
             || legacy_real.as_ref().is_some_and(|legacy| {
                 fs::canonicalize(ancestor)
                     .ok()
@@ -710,33 +749,33 @@ fn trailing_separator(path: &Path) -> String {
 pub struct EntrypointTruncation {
     pub content: String,
     pub line_count: usize,
-    pub byte_count: usize,
+    pub utf16_unit_count: usize,
     pub was_line_truncated: bool,
-    pub was_byte_truncated: bool,
+    pub was_utf16_truncated: bool,
 }
 
 pub fn truncate_entrypoint_content(raw: &str) -> Result<EntrypointTruncation> {
     let trimmed = js_trim(raw);
     let lines: Vec<&str> = trimmed.split('\n').collect();
     let line_count = lines.len();
-    let byte_count = trimmed.encode_utf16().count();
+    let utf16_unit_count = trimmed.encode_utf16().count();
     let was_line_truncated = line_count > MAX_ENTRYPOINT_LINES;
-    let was_byte_truncated = byte_count > MAX_ENTRYPOINT_BYTES;
+    let was_utf16_truncated = utf16_unit_count > MAX_ENTRYPOINT_UTF16_UNITS;
     let mut content = if was_line_truncated {
         lines[..MAX_ENTRYPOINT_LINES].join("\n")
     } else {
         trimmed.to_owned()
     };
-    if content.encode_utf16().count() > MAX_ENTRYPOINT_BYTES {
+    if content.encode_utf16().count() > MAX_ENTRYPOINT_UTF16_UNITS {
         let units: Vec<u16> = content.encode_utf16().collect();
         let last_newline = units
-            .get(..=MAX_ENTRYPOINT_BYTES)
+            .get(..=MAX_ENTRYPOINT_UTF16_UNITS)
             .unwrap_or(&units)
             .iter()
             .rposition(|unit| *unit == u16::from(b'\n'));
         let mut cut = last_newline
             .filter(|position| *position > 0)
-            .unwrap_or(MAX_ENTRYPOINT_BYTES);
+            .unwrap_or(MAX_ENTRYPOINT_UTF16_UNITS);
         // `String::from_utf16` rejects a cut between a surrogate pair. Back the
         // cut up to the next complete scalar instead of failing the whole
         // auto-memory load on malformed or non-BMP content.
@@ -745,26 +784,24 @@ pub fn truncate_entrypoint_content(raw: &str) -> Result<EntrypointTruncation> {
         }
         content = String::from_utf16_lossy(&units[..cut]);
     }
-    if was_line_truncated || was_byte_truncated {
-        let size = crate::attachments::format_file_size(byte_count as f64);
-        let reason = match (was_line_truncated, was_byte_truncated) {
+    if was_line_truncated || was_utf16_truncated {
+        let reason = match (was_line_truncated, was_utf16_truncated) {
             (false, true) => format!(
-                "{size} (limit: {}) \u{2014} index entries are too long",
-                crate::attachments::format_file_size(MAX_ENTRYPOINT_BYTES as f64)
+                "{utf16_unit_count} UTF-16 code units (limit: {MAX_ENTRYPOINT_UTF16_UNITS}) \u{2014} index entries are too long"
             ),
             (true, false) => format!("{line_count} lines (limit: {MAX_ENTRYPOINT_LINES})"),
-            _ => format!("{line_count} lines and {size}"),
+            _ => format!("{line_count} lines and {utf16_unit_count} UTF-16 code units"),
         };
         content.push_str(&format!(
-            "\n\n> WARNING: {ENTRYPOINT_NAME} is {reason}. Only part of it was loaded. Keep index entries to one line under ~200 chars; move detail into topic files."
+            "\n\n> WARNING: {ENTRYPOINT_NAME} is {reason}. Only part of it was loaded. Keep index entries to one line under ~150 characters; move detail into topic files."
         ));
     }
     Ok(EntrypointTruncation {
         content,
         line_count,
-        byte_count,
+        utf16_unit_count,
         was_line_truncated,
-        was_byte_truncated,
+        was_utf16_truncated,
     })
 }
 
@@ -800,6 +837,148 @@ mod tests {
         r#"E:\agent\tmp\r153-laneE\probe weird dir (v2) — mémoire 记忆\team\"#;
     const EXTRA_ONE: &str = "Extra guideline one: always cite the file you edited.";
     const EXTRA_TWO: &str = "Extra guideline two: when unsure, ask.";
+
+    fn memory_paths(codeness_home: &Path, legacy_home: &Path, project: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(codeness_home, legacy_home, project, project.join("managed"))
+    }
+
+    #[test]
+    fn shared_default_home_is_writable_for_auto_memory() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let home = temporary.path().join(".codeness");
+        let project = temporary.path().join("project");
+        std::fs::create_dir_all(&project).expect("project root");
+        std::fs::create_dir_all(&home).expect("config home");
+        let paths = memory_paths(&home, &home, &project);
+
+        let directories = resolve_memory_directories_with_sources(
+            &paths,
+            &MemoryEnvironment::default(),
+            None,
+            &PolicySources::default(),
+            &[],
+        );
+
+        assert!(!directories.legacy_override);
+        assert_eq!(directories.write, directories.source);
+        assert!(read_only_legacy_home(&paths).is_none());
+        ensure_memory_directory(&directories.write, read_only_legacy_home(&paths))
+            .expect("shared native default home remains writable");
+        assert!(directories.write.is_dir());
+    }
+
+    #[test]
+    fn distinct_legacy_home_stays_read_only_and_overrides_redirect() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let native = temporary.path().join("native");
+        let legacy = temporary.path().join("legacy");
+        let project = temporary.path().join("project");
+        std::fs::create_dir_all(&native).expect("native home");
+        std::fs::create_dir_all(&legacy).expect("legacy home");
+        std::fs::create_dir_all(&project).expect("project root");
+        let paths = memory_paths(&native, &legacy, &project);
+        let read_only_legacy = read_only_legacy_home(&paths);
+        assert_eq!(read_only_legacy, Some(legacy.as_path()));
+
+        let directories = resolve_memory_directories_with_sources(
+            &paths,
+            &MemoryEnvironment::default(),
+            None,
+            &PolicySources::default(),
+            &[],
+        );
+        assert!(!directories.legacy_override);
+        assert!(directory_within(&directories.source, &legacy));
+        assert!(directory_within(&directories.write, &native));
+        ensure_memory_directory(&directories.write, read_only_legacy)
+            .expect("native directory is outside the legacy read-only root");
+        assert!(ensure_memory_directory(&directories.source, read_only_legacy).is_err());
+
+        let explicit = MemoryEnvironment {
+            path_override: Some(legacy.join("custom-memory").to_string_lossy().into_owned()),
+            ..MemoryEnvironment::default()
+        };
+        let redirected = resolve_memory_directories_with_sources(
+            &paths,
+            &explicit,
+            None,
+            &PolicySources::default(),
+            &[],
+        );
+        assert!(redirected.legacy_override);
+        assert_eq!(redirected.source, legacy.join("custom-memory"));
+        assert!(directory_within(&redirected.write, &native));
+        ensure_memory_directory(&redirected.write, read_only_legacy)
+            .expect("legacy override redirects writes to the native root");
+    }
+
+    fn retained_content(truncation: &EntrypointTruncation) -> &str {
+        truncation
+            .content
+            .split_once("\n\n> WARNING:")
+            .map_or(truncation.content.as_str(), |(content, _)| content)
+    }
+
+    #[test]
+    fn memory_entrypoint_line_limit_is_exact() {
+        for (line_count, expected_truncated) in [(199, false), (200, false), (201, true)] {
+            let raw = vec!["x"; line_count].join("\n");
+            let result = truncate_entrypoint_content(&raw).expect("memory truncation succeeds");
+            assert_eq!(result.line_count, line_count);
+            assert_eq!(
+                result.was_line_truncated, expected_truncated,
+                "lines={line_count}"
+            );
+            assert_eq!(
+                retained_content(&result).split('\n').count(),
+                line_count.min(MAX_ENTRYPOINT_LINES),
+                "lines={line_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_entrypoint_utf16_limit_is_exact() {
+        for (unit_count, expected_truncated) in [
+            (MAX_ENTRYPOINT_UTF16_UNITS - 1, false),
+            (MAX_ENTRYPOINT_UTF16_UNITS, false),
+            (MAX_ENTRYPOINT_UTF16_UNITS + 1, true),
+        ] {
+            let raw = "a".repeat(unit_count);
+            let result = truncate_entrypoint_content(&raw).expect("memory truncation succeeds");
+            assert_eq!(result.utf16_unit_count, unit_count);
+            assert_eq!(
+                result.was_utf16_truncated, expected_truncated,
+                "units={unit_count}"
+            );
+            assert_eq!(
+                retained_content(&result).encode_utf16().count(),
+                unit_count.min(MAX_ENTRYPOINT_UTF16_UNITS),
+                "units={unit_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_entrypoint_utf16_limit_never_splits_an_astral_scalar() {
+        let raw = format!("{}😀", "a".repeat(MAX_ENTRYPOINT_UTF16_UNITS - 1));
+        let result = truncate_entrypoint_content(&raw).expect("memory truncation succeeds");
+        let retained = retained_content(&result);
+
+        assert!(result.was_utf16_truncated);
+        assert_eq!(retained, "a".repeat(MAX_ENTRYPOINT_UTF16_UNITS - 1));
+        assert!(retained.is_char_boundary(retained.len()));
+        assert!(result.content.contains("limit: 25000"));
+        assert!(!retained.contains('😀'));
+    }
+
+    #[test]
+    fn active_memory_prompt_describes_the_enforced_index_bounds() {
+        let rendered = build_memory_lines("auto memory", "C:\\memory\\", &[], false).join("\n");
+        assert!(rendered.contains("truncated after 200 lines or 25,000 UTF-16 code units"));
+        assert!(rendered.contains("under ~150 characters"));
+        assert!(!rendered.contains("lines after 200 will be truncated"));
+    }
 
     fn render(
         auto_dir: &str,
@@ -907,881 +1086,3 @@ mod tests {
         assert!(!prompt.contains(EXTRA_GUIDELINES_MARKER));
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

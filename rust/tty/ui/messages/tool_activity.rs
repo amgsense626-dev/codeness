@@ -5,14 +5,16 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use super::super::design::{self, MessageRole};
+use super::super::design;
 use super::{MessageRows, Prefix, Wrap, into_lines};
 use crate::tty::{
-    TranscriptEntry, TranscriptKind, band_width, copy_layout::MessageRow, display_multiline_text,
-    markdown, theme::Theme, truncate_to_width,
+    TranscriptEntry, band_width, copy_layout::MessageRow, display_multiline_text, markdown,
+    theme::Theme, truncate_to_width,
 };
 
-const PREVIEW_LINES: usize = 10;
+/// The answer owns the screen; successful output is a preview, not a log dump.
+/// Ctrl+O / Ctrl+E still expose the complete stored result.
+const PREVIEW_LINES: usize = 1;
 
 #[derive(Clone, Debug)]
 pub(in crate::tty) struct Call {
@@ -22,39 +24,20 @@ pub(in crate::tty) struct Call {
 
 impl Call {
     pub(in crate::tty) fn new(entry: &TranscriptEntry) -> Self {
-        let name = entry.tool.as_deref().unwrap_or("Tool");
-        let raw = matches!(name, "Bash" | "PowerShell")
-            .then(|| entry.input.as_ref()?.get("command")?.as_str())
-            .flatten()
-            .unwrap_or(&entry.text);
-        let clean = display_multiline_text(raw);
-        let mut argument = String::new();
-        let mut remaining = 160usize;
-        'preview: for (index, line) in clean.lines().enumerate() {
-            if index == 2 {
-                argument.push('…');
-                break;
-            }
-            if index > 0 {
-                argument.push('\n');
-            }
-            for glyph in Span::raw(line).styled_graphemes(Style::default()) {
-                let Some(left) = remaining.checked_sub(glyph.symbol.chars().count()) else {
-                    argument.push('…');
-                    break 'preview;
-                };
-                argument.push_str(glyph.symbol);
-                remaining = left;
-            }
-        }
+        let display_name = entry.tool.as_deref().unwrap_or("Tool");
+        let argument = call_argument(entry);
         Self {
-            name: display_multiline_text(name)
+            name: display_multiline_text(display_name)
                 .lines()
                 .next()
                 .unwrap_or("Tool")
                 .to_owned(),
             argument,
         }
+    }
+
+    pub(in crate::tty) fn running_summary(&self) -> &str {
+        &self.argument
     }
 
     pub(in crate::tty) fn rows(
@@ -67,25 +50,26 @@ impl Call {
         self.rows_in_room(usize::from(width), theme, level, failed)
     }
 
-    /// Preserve the existing two-line argument preview independently of the
-    /// viewport. Unlike an unbounded room, its natural width does not create a
-    /// terminal-sized run of padding before the status chip.
-    pub(in crate::tty) fn session_rows(
+    pub(in crate::tty) fn copy_rows(
         &self,
+        width: u16,
         theme: &Theme,
-        level: i8,
         failed: Option<bool>,
-    ) -> Vec<Line<'static>> {
-        let argument = self.argument.split('\n').map(band_width).max().unwrap_or(0);
-        let status = design::tool_status(theme, failed.map(|failed| !failed))
-            .map_or(0, |(text, _)| band_width(&text).saturating_add(3));
-        let room = band_width(TranscriptKind::ToolUse.marker())
-            .saturating_add(band_width(&self.name))
-            .saturating_add(argument)
-            .saturating_add(2)
-            .saturating_add(status)
-            .max(56);
-        self.rows_in_room(room, theme, level, failed)
+    ) -> Vec<MessageRow> {
+        self.rows(width, theme, 0, failed)
+            .into_iter()
+            .map(|line| {
+                let prefix = line.spans.first().map_or(0, Span::width);
+                MessageRow {
+                    line,
+                    copy: crate::tty::copy_layout::CopyLayout {
+                        prefix,
+                        suffix: 0,
+                        before: crate::tty::copy_layout::RowBreak::Hard,
+                    },
+                }
+            })
+            .collect()
     }
 
     fn rows_in_room(
@@ -95,83 +79,184 @@ impl Call {
         _level: i8,
         failed: Option<bool>,
     ) -> Vec<Line<'static>> {
-        let marker = TranscriptKind::ToolUse.marker_for_width(room);
-        let status = if room >= 56 {
-            design::tool_status(theme, failed.map(|failed| !failed))
-        } else if failed == Some(true) && room >= 20 {
-            // The full chip is dropped on narrow rows to protect the command
-            // text. Keep a one-cell failure mark: colour alone disappears on
-            // monochrome terminals, leaving a failed call indistinguishable
-            // from a completed one.
-            Some((
-                "\u{2717}".to_owned(),
-                theme.style("error").unwrap_or_default(),
-            ))
-        } else {
-            None
-        };
-        // Keep status attached to the call instead of stretching it to the
-        // terminal edge. A full-width, right-aligned chip made every tool
-        // invocation look like a fixed card and pushed the transcript away
-        // from its natural timeline. The separator is part of the reserved
-        // width so clipping never leaves a dangling dot.
-        let status_width = status
-            .as_ref()
-            .map_or(0, |(text, _)| band_width(text).saturating_add(3));
-        let mut label_style = theme
-            .style(match failed {
-                Some(true) => "error",
-                Some(false) => "success",
-                None => "inactive",
-            })
-            .unwrap_or_default();
-        if failed.is_none() {
-            label_style = design::message_marker(theme, MessageRole::Tool);
-        }
-        let name_style = theme
-            .style("text")
-            .unwrap_or_default()
-            .add_modifier(Modifier::BOLD);
-        let mut lines = self.argument.splitn(2, '\n');
-        let head = lines.next().unwrap_or_default();
-        let tail = lines.next();
-        let text = format!(
-            "{}({head}{}",
-            self.name,
-            if tail.is_some() { "" } else { ")" }
-        );
-        let body_room = room.saturating_sub(band_width(marker) + status_width);
-        let clipped = truncate_to_width(&text, body_room.max(1));
-        let mut spans = vec![Span::styled(marker, label_style)];
-        if let Some(body) = clipped.strip_prefix(&self.name) {
-            spans.push(Span::styled(self.name.clone(), name_style));
-            spans.push(Span::raw(body.to_owned()));
-        } else {
-            spans.push(Span::styled(clipped, name_style));
-        }
-        let used: usize = spans.iter().map(Span::width).sum();
-        if status_width > 0
-            && let Some((text, style)) = status
-            && used.saturating_add(status_width) <= room
-        {
+        let room = design::conversation_width(room);
+        let (marker, status_style) = call_marker(room, theme, failed);
+        let body_room = room.saturating_sub(band_width(&marker));
+        let name = truncate_to_width(&self.name, body_room);
+        let separator = if self.argument.is_empty() { "" } else { "  " };
+        let argument_room = body_room
+            .saturating_sub(Span::raw(name.as_str()).width() + Span::raw(separator).width());
+        let argument = ArgumentCell::new(&self.argument, argument_room);
+        let mut spans = vec![
+            Span::styled(marker, status_style),
+            Span::styled(
+                name,
+                design::primary_text(theme).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !argument.is_empty() {
+            spans.push(Span::raw(separator));
             spans.push(Span::styled(
-                " · ",
-                theme.style("inactive").unwrap_or_default(),
+                argument.into_string(),
+                design::secondary_text(theme),
             ));
-            spans.push(Span::styled(text, style));
         }
-        let mut rows = vec![Line::from(spans)];
-        if let Some(tail) = tail {
-            let indent =
-                (band_width(marker) + band_width(&self.name) + 1).min(room.saturating_sub(3));
-            rows.push(Line::from(format!(
-                "{}{}",
-                " ".repeat(indent),
-                truncate_to_width(&format!("{tail})"), room - indent)
-            )));
-        }
-        rows
+        vec![Line::from(spans)]
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ArgumentCell(String);
+
+impl ArgumentCell {
+    pub(super) fn new(text: &str, width: usize) -> Self {
+        Self(if width == 0 {
+            String::new()
+        } else {
+            truncate_to_width(text, width)
+        })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn into_string(self) -> String {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn call_argument(entry: &TranscriptEntry) -> String {
+    let input = entry.input.as_ref();
+    let tool_name = entry
+        .tool_name
+        .as_deref()
+        .or(entry.tool.as_deref())
+        .unwrap_or_default();
+    let field = |name: &str| {
+        input
+            .and_then(|value| value.get(name))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let raw = match tool_name {
+        "Read" | "Edit" | "Write" | "NotebookEdit" | "Update" | "Create" => field("file_path"),
+        "Bash" | "PowerShell" => field("description").or_else(|| field("command")),
+        "Glob" | "Grep" | "Search" => field("pattern"),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
+        "Task" | "Agent" => field("description").or_else(|| field("prompt")),
+        _ => [
+            "file_path",
+            "path",
+            "url",
+            "command",
+            "description",
+            "query",
+            "pattern",
+            "prompt",
+        ]
+        .into_iter()
+        .find_map(field),
+    }
+    .unwrap_or(entry.text.as_str());
+    let clean = display_multiline_text(raw);
+    let more = clean.lines().nth(1).is_some();
+    let first = clean
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let mut argument = truncate_to_width(first, if more { 119 } else { 120 });
+    if more {
+        let first = argument.trim_end_matches('…');
+        argument = format!("{first}…");
+    }
+    argument
+}
+
+fn call_marker(room: usize, theme: &Theme, failed: Option<bool>) -> (&'static str, Style) {
+    let style = match failed {
+        Some(true) => theme.style("error").unwrap_or_default(),
+        Some(false) => theme.style("success").unwrap_or_default(),
+        None => design::secondary_text(theme),
+    };
+    let marker = match (failed, room) {
+        (Some(true), 8..) => "  ✗ ",
+        (Some(false), 8..) => "  ✓ ",
+        (None, 8..) => "  ◌ ",
+        (Some(true), 4..=7) => "✗ ",
+        (Some(false), 4..=7) => "✓ ",
+        (None, 4..=7) => "◌ ",
+        _ => "",
+    };
+    (marker, style)
+}
+
+/// Expanded transcript rows expose the full raw tool input; compact previews
+/// remain summaries and never replace the stored arguments.
+pub(in crate::tty) fn expanded_call_rows(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &Theme,
+    failed: Option<bool>,
+) -> Vec<MessageRow> {
+    let room = design::conversation_width(usize::from(width));
+    let (marker, style) = call_marker(room, theme, failed);
+    let mut rows = MessageRows::new(room, marker, style);
+    let name = display_multiline_text(entry.tool.as_deref().unwrap_or("Tool"));
+    let api_name = entry
+        .tool_name
+        .as_deref()
+        .or(entry.tool.as_deref())
+        .unwrap_or_default();
+    let text = if let Some(input) = &entry.input {
+        if matches!(api_name, "Bash" | "PowerShell")
+            && let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
+        {
+            let mut additional = input.clone();
+            if let Some(object) = additional.as_object_mut() {
+                object.remove("command");
+            }
+            let command = display_multiline_text(command);
+            if additional
+                .as_object()
+                .is_some_and(|object| !object.is_empty())
+            {
+                let additional = serde_json::to_string_pretty(&additional)
+                    .unwrap_or_else(|_| additional.to_string());
+                format!(
+                    "{}  {}\nAdditional input:\n{}",
+                    name.replace('\n', " "),
+                    command,
+                    additional
+                )
+            } else {
+                format!("{}  {}", name.replace('\n', " "), command)
+            }
+        } else {
+            let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
+            format!("{}\n{}", name.replace('\n', " "), input)
+        }
+    } else {
+        format!(
+            "{}  {}",
+            name.replace('\n', " "),
+            display_multiline_text(&entry.text)
+        )
+    };
+    for line in text.split('\n') {
+        rows.push(
+            vec![Span::styled(line.to_owned(), style)],
+            None,
+            Wrap::Literal,
+        );
+    }
+    rows.lines
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,19 +283,57 @@ pub(in crate::tty) fn result_rows(
     into_lines(result_copy_rows(entry, width, theme, expanded))
 }
 
-/// Keep the existing result preview's source-line limit, but leave viewport
-/// wrapping and clipping to the session renderer.
 pub(in crate::tty) fn session_result_rows(
     entry: &TranscriptEntry,
+    width: u16,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    into_lines(result_copy_rows_with_layout(
-        entry,
-        usize::MAX,
-        theme,
-        false,
-        true,
-    ))
+    let room = design::conversation_width(usize::from(width.max(1)));
+    let marker = if entry.error { "  ! " } else { "  ⎿  " };
+    let marker_style = if entry.error {
+        entry.body_style(theme)
+    } else {
+        design::secondary_text(theme)
+    };
+    let body_style = if entry.error {
+        entry.body_style(theme)
+    } else {
+        design::primary_text(theme)
+    };
+    let content = if let Some(file) = entry.created_file.as_ref() {
+        let count = file.content.lines().count();
+        format!(
+            "Wrote {count} {} to {}",
+            if count == 1 { "line" } else { "lines" },
+            file.path
+        )
+    } else {
+        display_multiline_text(&entry.text).into_owned()
+    };
+    let mut lines = content.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    let has_more = lines.next().is_some();
+    let suffix = " · Ctrl+O";
+    let suffix_width = if has_more { band_width(suffix) } else { 0 };
+    let body_room = room
+        .saturating_sub(band_width(marker))
+        .saturating_sub(suffix_width);
+    let mut spans = vec![
+        Span::styled(marker, marker_style),
+        Span::styled(truncate_to_width(first, body_room), body_style),
+    ];
+    if has_more {
+        let suffix_room = room
+            .saturating_sub(band_width(marker))
+            .saturating_sub(Span::raw(first).width().min(body_room));
+        spans.push(Span::styled(
+            truncate_to_width(suffix, suffix_room),
+            theme.style("inactive").unwrap_or_default(),
+        ));
+    }
+    vec![Line::from(spans)]
 }
 
 pub(in crate::tty) fn result_copy_rows(
@@ -230,17 +353,19 @@ fn result_copy_rows_with_layout(
     expanded: bool,
     logical: bool,
 ) -> Vec<MessageRow> {
+    let room = design::conversation_width(room);
     let dim = theme.style("inactive").unwrap_or_default();
     let body = if entry.error {
         entry.body_style(theme)
     } else {
-        dim
+        design::primary_text(theme)
     };
     let content = display_multiline_text(&entry.text);
     if content.trim().is_empty() && entry.created_file.is_none() {
         return Vec::new();
     }
-    let mut rows = MessageRows::new(room, TranscriptKind::ToolResult.marker_for_width(room), dim);
+    let marker = if entry.error { "  ! " } else { "  ⎿  " };
+    let mut rows = MessageRows::new(room, marker, if entry.error { body } else { dim });
     rows.logical = logical;
     if let Some(file) = &entry.created_file {
         let count = file.content.lines().count();
@@ -297,7 +422,10 @@ fn result_copy_rows_with_layout(
         if !expanded && count > PREVIEW_LINES {
             rows.push(
                 vec![Span::styled(
-                    format!("… +{} lines (ctrl+o to expand)", count - PREVIEW_LINES),
+                    format!(
+                        "… +{} lines (ctrl+o, ctrl+e to expand)",
+                        count - PREVIEW_LINES
+                    ),
                     dim,
                 )],
                 None,
@@ -331,246 +459,3 @@ fn result_copy_rows_with_layout(
     }
     rows.lines
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

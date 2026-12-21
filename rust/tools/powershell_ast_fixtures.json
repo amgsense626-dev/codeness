@@ -1,0 +1,30 @@
+{
+  "provenance": "Recorded stdout of POWERSHELL_PARSE_SCRIPT (as shipped in rust/tools/powershell_ast.rs) run via: powershell.exe -NoProfile -NonInteractive -NoLogo -EncodedCommand <base64 UTF-16LE of \"$EncodedCommand = <b64(command)>\" + script> on Windows 11 Pro 10.0.26100, Windows PowerShell 5.1.26100.1882, no pwsh 7 installed. Captured 2026-10-16 by re-extracting the script bytes from the Rust source. Each stdout string is the single last non-empty line the host printed, byte-for-byte; no field was hand-edited, so ConvertTo-Json escapes such as \\u0026 are preserved.",
+  "host": {
+    "powershell": "5.1.26100.1882",
+    "pwsh7": false,
+    "os": "Windows 11 Pro 10.0.26100"
+  },
+  "cases": [
+    {
+      "command": "Get-ChildItem",
+      "stdout": "{\"valid\":true,\"errors\":[],\"statements\":[{\"statementType\":\"PipelineAst\",\"commands\":[{\"name\":\"Get-ChildItem\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[],\"text\":\"Get-ChildItem\",\"elementTypes\":[\"StringConstant\"],\"children\":[],\"redirections\":[]}],\"redirections\":[],\"text\":\"Get-ChildItem\"}],\"variables\":[],\"hasStopParsing\":false,\"originalCommand\":\"Get-ChildItem\",\"typeLiterals\":[],\"hasUsingStatements\":false,\"hasScriptRequirements\":false}"
+    },
+    {
+      "command": "Get-Process | ForEach-Object { Remove-Item x }",
+      "stdout": "{\"valid\":true,\"errors\":[],\"statements\":[{\"statementType\":\"PipelineAst\",\"commands\":[{\"name\":\"Get-Process\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[],\"text\":\"Get-Process\",\"elementTypes\":[\"StringConstant\"],\"children\":[],\"redirections\":[]},{\"name\":\"ForEach-Object\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[\"{ Remove-Item x }\"],\"text\":\"ForEach-Object { Remove-Item x }\",\"elementTypes\":[\"StringConstant\",\"ScriptBlock\"],\"children\":[null],\"redirections\":[]}],\"redirections\":[],\"text\":\"Get-Process | ForEach-Object { Remove-Item x }\",\"nestedCommands\":[{\"name\":\"Remove-Item\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[\"x\"],\"text\":\"Remove-Item x\",\"elementTypes\":[\"StringConstant\",\"StringConstant\"],\"children\":[null],\"redirections\":[]}],\"securityPatterns\":{\"hasScriptBlocks\":true}}],\"variables\":[],\"hasStopParsing\":false,\"originalCommand\":\"Get-Process | ForEach-Object { Remove-Item x }\",\"typeLiterals\":[],\"hasUsingStatements\":false,\"hasScriptRequirements\":false}"
+    },
+    {
+      "command": "Get-Process -Name:(Get-Date)",
+      "stdout": "{\"valid\":true,\"errors\":[],\"statements\":[{\"statementType\":\"PipelineAst\",\"commands\":[{\"name\":\"Get-Process\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[\"-Name:(Get-Date)\"],\"text\":\"Get-Process -Name:(Get-Date)\",\"elementTypes\":[\"StringConstant\",\"Parameter\"],\"children\":[[{\"text\":\"(Get-Date)\",\"type\":\"SubExpression\"}]],\"redirections\":[]}],\"redirections\":[],\"text\":\"Get-Process -Name:(Get-Date)\",\"nestedCommands\":[{\"name\":\"Get-Date\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[],\"text\":\"Get-Date\",\"elementTypes\":[\"StringConstant\"],\"children\":[],\"redirections\":[]}],\"securityPatterns\":{\"hasSubExpressions\":true}}],\"variables\":[],\"hasStopParsing\":false,\"originalCommand\":\"Get-Process -Name:(Get-Date)\",\"typeLiterals\":[],\"hasUsingStatements\":false,\"hasScriptRequirements\":false}"
+    },
+    {
+      "command": "Get-Process foo -Name:(Get-Date)",
+      "stdout": "{\"valid\":true,\"errors\":[],\"statements\":[{\"statementType\":\"PipelineAst\",\"commands\":[{\"name\":\"Get-Process\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[\"foo\",\"-Name:(Get-Date)\"],\"text\":\"Get-Process foo -Name:(Get-Date)\",\"elementTypes\":[\"StringConstant\",\"StringConstant\",\"Parameter\"],\"children\":[null,[{\"text\":\"(Get-Date)\",\"type\":\"SubExpression\"}]],\"redirections\":[]}],\"redirections\":[],\"text\":\"Get-Process foo -Name:(Get-Date)\",\"nestedCommands\":[{\"name\":\"Get-Date\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[],\"text\":\"Get-Date\",\"elementTypes\":[\"StringConstant\"],\"children\":[],\"redirections\":[]}],\"securityPatterns\":{\"hasSubExpressions\":true}}],\"variables\":[],\"hasStopParsing\":false,\"originalCommand\":\"Get-Process foo -Name:(Get-Date)\",\"typeLiterals\":[],\"hasUsingStatements\":false,\"hasScriptRequirements\":false}"
+    },
+    {
+      "command": "& 'Invoke-Expression' 'x'",
+      "stdout": "{\"valid\":true,\"errors\":[],\"statements\":[{\"statementType\":\"PipelineAst\",\"commands\":[{\"name\":\"Invoke-Expression\",\"nameType\":\"cmdlet\",\"elementType\":\"CommandAst\",\"args\":[\"x\"],\"text\":\"\\u0026 \\u0027Invoke-Expression\\u0027 \\u0027x\\u0027\",\"elementTypes\":[\"StringConstant\",\"StringConstant\"],\"children\":[null],\"redirections\":[]}],\"redirections\":[],\"text\":\"\\u0026 \\u0027Invoke-Expression\\u0027 \\u0027x\\u0027\"}],\"variables\":[],\"hasStopParsing\":false,\"originalCommand\":\"\\u0026 \\u0027Invoke-Expression\\u0027 \\u0027x\\u0027\",\"typeLiterals\":[],\"hasUsingStatements\":false,\"hasScriptRequirements\":false}"
+    }
+  ]
+}

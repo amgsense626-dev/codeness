@@ -122,7 +122,6 @@ For example:
 SEVERITY GUIDELINES:
 - **HIGH**: Directly exploitable vulnerabilities leading to RCE, data breach, or authentication bypass
 - **MEDIUM**: Vulnerabilities requiring specific conditions but with significant impact
-- **LOW**: Defense-in-depth issues or lower-impact vulnerabilities
 
 CONFIDENCE SCORING:
 - 0.9-1.0: Certain exploit path identified, tested if possible
@@ -132,7 +131,7 @@ CONFIDENCE SCORING:
 - REPORTING THRESHOLD: Report only findings where confidence >= 0.8 (equivalently, confidence >= 8/10).
 
 FINAL REMINDER:
-Focus on HIGH and MEDIUM findings only. Better to miss some theoretical issues than flood the report with false positives. Each finding should be something a security engineer would confidently raise in a PR review.
+Report only HIGH and MEDIUM findings. Do not report LOW findings. Better to miss some theoretical issues than flood the report with false positives. Each finding should be something a security engineer would confidently raise in a PR review.
 
 FALSE POSITIVE FILTERING:
 
@@ -148,14 +147,14 @@ FALSE POSITIVE FILTERING:
 > 7. A lack of hardening measures. Code is not expected to implement all security best practices, only flag concrete vulnerabilities.
 > 8. Race conditions or timing attacks that are theoretical rather than practical issues. Only report a race condition if it is concretely problematic.
 > 9. Vulnerabilities related to outdated third-party libraries. These are managed separately and should not be reported here.
-> 11. Files that are only unit tests or only used as part of running tests.
-> 12. Log spoofing concerns. Outputting un-sanitized user input to logs is not a vulnerability.
-> 13. SSRF vulnerabilities that only control the path. SSRF is only a concern if it can control the host or protocol.
-> 14. Including user-controlled content in AI system prompts is not a vulnerability.
-> 15. Regex injection. Injecting untrusted content into a regex is not a vulnerability.
-> 16. Regex DOS concerns.
-> 17. Insecure documentation. Do not report any findings in documentation files such as markdown files.
-> 18. A lack of audit logs is not a vulnerability.
+> 10. Files that are only unit tests or only used as part of running tests.
+> 11. Log spoofing concerns. Outputting un-sanitized user input to logs is not a vulnerability.
+> 12. SSRF vulnerabilities that only control the path. SSRF is only a concern if it can control the host or protocol.
+> 13. Including user-controlled content in AI system prompts is not a vulnerability.
+> 14. Regex injection. Injecting untrusted content into a regex is not a vulnerability.
+> 15. Regex DOS concerns.
+> 16. Insecure documentation. Do not report any findings in documentation files such as markdown files.
+> 17. A lack of audit logs is not a vulnerability.
 >
 > PRECEDENTS -
 > 1. Logging high value secrets in plaintext is a vulnerability. Logging URLs is assumed to be safe.

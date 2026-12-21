@@ -1,0 +1,30 @@
+[package]
+name = "codeness-persistence-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+subtle = "2.6"
+tempfile = "3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[profile.dev]
+debug = 1
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = 1
+[profile.test.package."*"]
+debug = false

@@ -63,6 +63,8 @@ pub struct SkillDefinition {
     pub allowed_tools: Vec<String>,
     /// The skill's `shell:` frontmatter: which tool the `!` blocks use.
     pub shell: Option<crate::hooks::HookShell>,
+    /// Discovery-root provenance used by the prompt-shell trust gate.
+    pub source: Option<crate::skills::SkillSource>,
     pub argument_names: Vec<String>,
     pub model: Option<String>,
     pub when_to_use: Option<String>,
@@ -181,6 +183,7 @@ impl SkillForkContext<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct SkillSources {
     dirs: Vec<PathBuf>,
+    sources: Vec<Option<crate::skills::SkillSource>>,
     session_id: Option<String>,
     loaded: Option<Vec<SkillDefinition>>,
     /// The `clearSkillCaches()` half of legacy's skill reload. Legacy watches
@@ -197,6 +200,7 @@ impl SkillSources {
     pub fn new(dirs: Vec<PathBuf>) -> Self {
         Self {
             detector: crate::skills::SkillChangeDetector::new(dirs.clone()),
+            sources: vec![None; dirs.len()],
             dirs,
             session_id: None,
             loaded: None,
@@ -204,14 +208,21 @@ impl SkillSources {
     }
 
     /// Default discovery roots — delegated to
-    /// [`crate::skills::skill_roots`] so the `Skill` tool, `/` dispatch and the
+    /// [`crate::skills::skill_roots_tagged`] so the `Skill` tool, `/` dispatch and the
     /// command catalog cannot disagree about which directory a skill lives in.
     /// Order matters: [`SkillSources::discover`] keeps the first match per name,
     /// which is legacy's first-wins over
     /// `[managed, user, ...project, ...additional]`
     /// (`src/skills/loadSkillsDir.ts:717-723`, `src/commands.ts:700`).
     pub fn default_for(root: &Path) -> Self {
-        Self::new(crate::skills::skill_roots(root))
+        let roots = crate::skills::skill_roots_tagged(root);
+        let dirs: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+        let mut sources = Self::new(dirs);
+        sources.sources = roots
+            .iter()
+            .map(|root| root.provenance.map(|provenance| provenance.source))
+            .collect();
+        sources
     }
 
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -220,9 +231,18 @@ impl SkillSources {
     }
 
     pub fn add_dir(&mut self, dir: PathBuf) {
+        self.add_dir_with_source(dir, None);
+    }
+
+    pub(crate) fn add_plugin_dir(&mut self, dir: PathBuf) {
+        self.add_dir_with_source(dir, Some(crate::skills::SkillSource::Plugin));
+    }
+
+    fn add_dir_with_source(&mut self, dir: PathBuf, source: Option<crate::skills::SkillSource>) {
         if !self.dirs.contains(&dir) {
             self.detector.add_root(dir.clone());
             self.dirs.push(dir);
+            self.sources.push(source);
             self.loaded = None;
         }
     }
@@ -237,6 +257,8 @@ impl SkillSources {
 
     /// Scan the configured directories. Directories that do not exist are
     /// skipped; a malformed `SKILL.md` is skipped rather than aborting the scan.
+    /// Canonical containment, the regular-file/exact-name checks and the 1 MiB
+    /// ceiling match [`crate::skills::discover_tagged`].
     ///
     /// Before serving the memoized list, poll the skill-change detector and
     /// take a settled reload batch. A change on disk drops the cache, so a
@@ -264,10 +286,13 @@ impl SkillSources {
         }
         if self.loaded.is_none() {
             let mut found: Vec<SkillDefinition> = Vec::new();
-            for dir in &self.dirs {
+            for (index, dir) in self.dirs.iter().enumerate() {
                 if !dir.is_dir() {
                     continue;
                 }
+                let Ok(canonical_root) = dir.canonicalize() else {
+                    continue;
+                };
                 let entries = fs::read_dir(dir).with_context(|| {
                     format!("could not read skills directory {}", dir.display())
                 })?;
@@ -280,9 +305,27 @@ impl SkillSources {
                     if !manifest.is_file() {
                         continue;
                     }
-                    let Ok(content) = fs::read_to_string(&manifest) else {
+                    let Ok(canonical) = manifest.canonicalize() else {
                         continue;
                     };
+                    if !canonical.starts_with(&canonical_root)
+                        || !canonical.is_file()
+                        || canonical.file_name().and_then(|name| name.to_str()) != Some("SKILL.md")
+                    {
+                        continue;
+                    }
+                    let Ok(metadata) = fs::metadata(&canonical) else {
+                        continue;
+                    };
+                    if metadata.len() > 1024 * 1024 {
+                        continue;
+                    }
+                    let Ok(content) = fs::read_to_string(&canonical) else {
+                        continue;
+                    };
+                    if content.len() > 1024 * 1024 {
+                        continue;
+                    }
                     let Ok(definition) = parse_skill(&manifest, &content) else {
                         continue;
                     };
@@ -290,6 +333,8 @@ impl SkillSources {
                         .iter()
                         .any(|existing| existing.name == definition.name)
                     {
+                        let mut definition = definition;
+                        definition.source = self.sources.get(index).copied().flatten();
                         found.push(definition);
                     }
                 }
@@ -538,6 +583,7 @@ pub fn parse_skill(manifest: &Path, document: &str) -> Result<SkillDefinition> {
         shell: frontmatter_str(&entries, "shell")
             .as_deref()
             .and_then(crate::skills::parse_shell_frontmatter),
+        source: None,
         model: frontmatter_str(&entries, "model"),
         when_to_use: frontmatter_str(&entries, "when_to_use"),
         disable_model_invocation: frontmatter_bool(&entries, "disable-model-invocation")
@@ -779,12 +825,14 @@ pub fn execute_with_fork(
         Some(crate::hooks::HookShell::PowerShell) => crate::prompt_shell::PromptShell::PowerShell,
         _ => crate::prompt_shell::PromptShell::Bash,
     };
-    let prompt = crate::prompt_shell::expand_shell_blocks_with(
+    let prompt = crate::prompt_shell::expand_skill_shell_blocks_with(
         &prompt,
         &skill.allowed_tools,
         &fork.cwd,
         shell,
         crate::tools::powershell_tool_enabled_from_process(),
+        skill.source,
+        crate::skills::skill_shell_allowed,
     )
     .map_err(|error| anyhow::anyhow!(error.message))?;
     if skill.context == SkillContext::Fork {
@@ -907,709 +955,249 @@ pub(crate) fn definition() -> super::ToolDefinition {
     )
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const MAX_SKILL_BYTES: usize = 1024 * 1024;
+
+    fn skill_document(name: &str, body: &str) -> String {
+        format!("---\nname: {name}\ndescription: Description for {name}\n---\n{body}\n")
+    }
+
+    fn write_skill(root: &Path, name: &str, document: &str) -> PathBuf {
+        let directory = root.join(name);
+        fs::create_dir_all(&directory).unwrap();
+        let manifest = directory.join("SKILL.md");
+        fs::write(&manifest, document).unwrap();
+        manifest
+    }
+
+    fn skill_file_bytes(body_size: usize) -> Vec<u8> {
+        let header = b"---\nname: boundary\ndescription: size boundary\n---\n";
+        let mut bytes = header.to_vec();
+        bytes.resize(header.len() + body_size, b'x');
+        bytes
+    }
+
+    #[test]
+    fn document_loader_accepts_exact_size_limit_and_rejects_one_byte_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("boundary");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let manifest = skill_dir.join("SKILL.md");
+        let header = b"---\nname: boundary\ndescription: size boundary\n---\n";
+
+        fs::write(&manifest, skill_file_bytes(MAX_SKILL_BYTES - header.len())).unwrap();
+        let loaded = crate::skills::load_document_with_provenance(&manifest, None).unwrap();
+        assert_eq!(loaded.prompt.len(), MAX_SKILL_BYTES - header.len());
+
+        fs::write(
+            &manifest,
+            skill_file_bytes(MAX_SKILL_BYTES + 1 - header.len()),
+        )
+        .unwrap();
+        let error = crate::skills::load_document_with_provenance(&manifest, None).unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+    }
+
+    #[test]
+    fn document_loader_rejects_non_utf8_content_and_non_skill_filename() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("invalid");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let header = b"---\nname: invalid\ndescription: invalid bytes\n---\n";
+        let manifest = skill_dir.join("SKILL.md");
+        let mut invalid_utf8 = header.to_vec();
+        invalid_utf8.push(0xff);
+        fs::write(&manifest, invalid_utf8).unwrap();
+        let error = crate::skills::load_document_with_provenance(&manifest, None).unwrap_err();
+        assert!(error.to_string().contains("must be UTF-8 text"));
+
+        let other_file = skill_dir.join("README.md");
+        fs::write(&other_file, header).unwrap();
+        let error = crate::skills::load_document_with_provenance(&other_file, None).unwrap_err();
+        assert!(error.to_string().contains("must point to SKILL.md"));
+    }
+
+    #[test]
+    fn frontmatter_identity_and_expansion_follow_skill_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("triage");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let manifest = skill_dir.join("SKILL.md");
+        let document = concat!(
+            "\u{feff}---\r\n",
+            "name: Support Triage\r\n",
+            "description: Triage one support issue\r\n",
+            "allowed-tools: [Read, Grep]\r\n",
+            "arguments: [issue, severity, 2]\r\n",
+            "context: fork\r\n",
+            "agent: plan\r\n",
+            "model: haiku\r\n",
+            "disable-model-invocation: true\r\n",
+            "user-invocable: false\r\n",
+            "---\r\n",
+            "Triage $issue at severity $1; raw=$ARGUMENTS; files=${CLAUDE_SKILL_DIR}; session=${CLAUDE_SESSION_ID}\r\n",
+        );
+        let skill = parse_skill(&manifest, document).unwrap();
+
+        assert_eq!(skill.name, "triage");
+        assert_eq!(skill.display_name.as_deref(), Some("Support Triage"));
+        assert_eq!(skill.description, "Triage one support issue");
+        assert_eq!(skill.allowed_tools, ["Read", "Grep"]);
+        assert_eq!(skill.argument_names, ["issue", "severity"]);
+        assert_eq!(skill.context, SkillContext::Fork);
+        assert_eq!(skill.agent.as_deref(), Some("plan"));
+        assert_eq!(skill.model.as_deref(), Some("haiku"));
+        assert!(skill.disable_model_invocation);
+        assert!(!skill.user_invocable);
+
+        let mut sources = SkillSources::new(vec![]);
+        sources.set_session_id(Some("session-17".to_owned()));
+        let prompt = sources.expand(&skill, Some("network high"));
+        assert!(prompt.contains("Triage network at severity high"));
+        assert!(prompt.contains("raw=network high"));
+        let skill_dir = if cfg!(windows) {
+            skill_dir.to_string_lossy().replace('\\', "/")
+        } else {
+            skill_dir.to_string_lossy().into_owned()
+        };
+        assert!(prompt.contains(&format!("files={skill_dir}")));
+        assert!(prompt.contains("session=session-17"));
+    }
+
+    #[test]
+    fn discovery_skips_malformed_skills_and_keeps_first_root_for_duplicate_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_root = temp.path().join("managed");
+        let second_root = temp.path().join("user");
+        fs::create_dir_all(&first_root).unwrap();
+        fs::create_dir_all(&second_root).unwrap();
+        write_skill(
+            &first_root,
+            "shared",
+            &skill_document("Managed label", "Managed body"),
+        );
+        write_skill(
+            &second_root,
+            "shared",
+            &skill_document("User label", "User body"),
+        );
+        let broken_dir = second_root.join("broken");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(
+            broken_dir.join("SKILL.md"),
+            b"---\nname: invalid utf8\n---\n\xff",
+        )
+        .unwrap();
+        write_skill(
+            &second_root,
+            "unique",
+            &skill_document("Unique", "Unique body"),
+        );
+
+        let mut sources = SkillSources::new(vec![first_root.clone(), second_root]);
+        let start = Instant::now();
+        let discovered = sources.discover_at(start).unwrap();
+
+        assert_eq!(
+            discovered
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["shared", "unique"]
+        );
+        let shared = sources.resolve("/plugin:shared").unwrap().unwrap();
+        assert_eq!(shared.base_dir, first_root.join("shared"));
+        assert_eq!(shared.display_name.as_deref(), Some("Managed label"));
+        assert_eq!(shared.content, "Managed body\n");
+    }
+
+    #[test]
+    fn a_settled_manifest_change_invalidates_the_discovery_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = write_skill(&root, "refreshable", &skill_document("First", "Before"));
+
+        let mut sources = SkillSources::new(vec![root]);
+        sources
+            .detector
+            .reset_for_testing(Some(crate::skills::SkillWatchTimings {
+                poll_interval: Duration::ZERO,
+                reload_debounce: Duration::ZERO,
+            }));
+        let start = Instant::now();
+        let initial = sources.discover_at(start).unwrap();
+        assert_eq!(initial[0].content, "Before\n");
+
+        fs::write(&manifest, skill_document("Updated", "After a longer edit")).unwrap();
+        let refreshed = sources
+            .discover_at(start + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].display_name.as_deref(), Some("Updated"));
+        assert_eq!(refreshed[0].content, "After a longer edit\n");
+    }
+
+    #[test]
+    fn tagged_discovery_rejects_skill_directory_symlinks_outside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let external_root = temp.path().join("external");
+        fs::create_dir_all(&root).unwrap();
+        let external_skill = write_skill(
+            &external_root,
+            "escaped",
+            &skill_document("Escaped", "This skill is outside the configured root."),
+        )
+        .parent()
+        .unwrap()
+        .to_path_buf();
+        let link = root.join("escaped");
+        let link_result = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&external_skill, &link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&external_skill, &link)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "directory symlinks are unsupported on this platform",
+                ))
+            }
+        };
+        if let Err(error) = link_result {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314)
+            {
+                return;
+            }
+            panic!("could not create test skill directory symlink: {error}");
+        }
+
+        let roots = [crate::skills::SkillRoot {
+            path: root,
+            provenance: Some(crate::skills::SkillProvenance {
+                loaded_from: crate::skills::SkillLoadedFrom::Skills,
+                source: crate::skills::SkillSource::UserSettings,
+            }),
+        }];
+        let discovered = crate::skills::discover_tagged(&roots);
+
+        assert!(
+            discovered
+                .iter()
+                .all(|skill| skill.metadata.name != "escaped"),
+            "tagged discovery must not follow a skill directory symlink outside its root"
+        );
+    }
+}

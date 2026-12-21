@@ -1,4 +1,4 @@
-﻿use crate::i18n::Locale;
+use crate::i18n::Locale;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -62,36 +62,3 @@ impl Default for I18nConfig {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

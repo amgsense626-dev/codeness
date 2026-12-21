@@ -29,8 +29,17 @@ pub(super) fn run_resolved_target<T>(
     path: &Path,
     action: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
+    run_resolved_target_with_observer(path, action, |_| {})
+}
+
+fn run_resolved_target_with_observer<T>(
+    path: &Path,
+    action: impl FnOnce(&Path) -> Result<T>,
+    observer: impl FnOnce(&Path),
+) -> Result<T> {
     create_path_parent(path)?;
     let target = canonical_target(path)?;
+    observer(&target);
     let _guard = acquire_target(&target, LOCK_WAIT)?;
 
     // The alias may have changed while this caller waited for the target lock.

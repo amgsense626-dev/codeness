@@ -1,4 +1,4 @@
-﻿//! Session identity display: model, auth status, effort level.
+//! Session identity display: model, auth status, effort level.
 
 use std::path::Path;
 
@@ -41,6 +41,7 @@ impl CredentialStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub model: String,
+    pub model_id: String,
     pub(crate) usage: Option<Value>,
     pub wire: crate::api::ProviderKind,
     pub profile: Option<String>,
@@ -263,12 +264,12 @@ impl Identity {
 
     pub(super) fn apply_client(&mut self, client: ClientIdentity) {
         let footer = self.footer.get_or_insert_with(|| {
-            super::request_footer::RequestFooter::new(&client.model, client.wire)
+            super::request_footer::RequestFooter::new(&client.model_id, client.wire)
         });
-        footer.set_model(&client.model, client.wire);
+        footer.set_model(&client.model_id, client.wire);
         footer.usage.restore(client.usage.as_ref(), client.wire);
         self.model = crate::model_tiers::render_capability_label(&client.model);
-        self.model_id = Some(client.model.clone());
+        self.model_id = Some(client.model_id);
         self.credential_status = client.credential;
         self.can_authenticate = client.credential.available();
         self.wire_provider = Some(client.wire);
@@ -399,6 +400,7 @@ pub(super) fn effort_badge(effort: &EffortReport) -> &'static str {
 
 fn effort_symbol(effort: &EffortReport) -> &'static str {
     match effort {
+        EffortReport::Adjusted { request, .. } => effort_symbol(request),
         EffortReport::Off => "⚠",
         other => match other.requested_level() {
             Some("low") => "○",
@@ -416,6 +418,9 @@ fn effort_symbol(effort: &EffortReport) -> &'static str {
 /// `custom request`, …). Keeping the label's first word means the compact
 /// chip still distinguishes "no effort sent" from "effort refused".
 fn effort_level(effort: &EffortReport) -> String {
+    if matches!(effort, EffortReport::Adjusted { .. }) {
+        return effort.compact_label();
+    }
     effort
         .label()
         .split([' ', '·'])
@@ -429,6 +434,7 @@ fn effort_suffix(effort: &EffortReport) -> String {
         EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
             format!(" ({level} effort requested)")
         }
+        EffortReport::Adjusted { .. } => format!(" ({} effort request)", effort.compact_label()),
         EffortReport::Off => " (thinking off)".to_owned(),
         // A downgrade must be visible where the user looks. Reporting only
         // `Requested`/`Off` left `switch_only` (a gateway refused the level)
@@ -439,6 +445,60 @@ fn effort_suffix(effort: &EffortReport) -> String {
         EffortReport::CustomBody => " (custom effort body)".to_owned(),
         EffortReport::Budget(tokens) => format!(" ({tokens} token budget)"),
         EffortReport::Auto => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod effort_display_tests {
+    use super::*;
+
+    #[test]
+    fn client_identity_uses_gateway_model_id_for_footer_capacity_lookup() {
+        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+        ]);
+        let model_id = format!("provider/connected-model-{}", std::process::id());
+        crate::deployment_limits::register(
+            "gateway-identity-test",
+            &model_id,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        let mut identity = Identity::default();
+        identity.apply_client(ClientIdentity {
+            model: "Gateway display label".into(),
+            model_id: model_id.clone(),
+            usage: None,
+            wire: crate::api::ProviderKind::Anthropic,
+            profile: None,
+            credential: CredentialStatus::ApiKey,
+            account_route: false,
+            effort: EffortReport::Auto,
+        });
+
+        let footer = identity.request_footer();
+        assert_eq!(footer.model(), model_id);
+        assert_eq!(identity.concrete_model(), model_id);
+        assert_eq!(footer.capacity, "1000000");
+    }
+
+    #[test]
+    fn compact_and_full_identity_keep_the_selected_to_request_mapping() {
+        let report = EffortReport::Requested("high".into()).with_selection(Some("max"));
+        assert_eq!(effort_level(&report), "max→high");
+        assert!(effort_compact(&report).contains("max→high"));
+        assert!(effort_line(&report).contains("max → high"));
+        assert!(effort_suffix(&report).contains("max→high"));
+        let report = EffortReport::SwitchOnly.with_selection(Some("max"));
+        assert!(effort_compact(&report).contains("max→provider-set"));
+        let report = EffortReport::Budget(8192).with_selection(Some("high"));
+        assert_eq!(effort_badge(&report), "●");
+        let report = EffortReport::Off.with_selection(Some("high"));
+        assert_eq!(effort_badge(&report), "⚠");
     }
 }
 
@@ -497,182 +557,3 @@ fn stored_account_identity_at(dir: &Path) -> Option<String> {
         .or_else(|| field(&["organizationName", "organization_name"]))
         .or_else(|| field(&["displayName", "display_name"]))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

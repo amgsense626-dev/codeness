@@ -70,7 +70,7 @@ impl PreviewBody {
         } else {
             added = self.push_line(format!(
                 "{}{}",
-                kind.marker(),
+                preview_marker(kind),
                 text.trim().replace('\n', " ")
             ));
         }
@@ -127,6 +127,14 @@ impl PreviewBody {
 
     pub(super) fn mark_truncated(&mut self) {
         self.truncated = true;
+    }
+}
+
+fn preview_marker(kind: TranscriptKind) -> &'static str {
+    match kind {
+        TranscriptKind::User => super::ui::design::USER_MARKER,
+        TranscriptKind::Assistant => super::ui::design::ASSISTANT_MARKER,
+        _ => kind.marker(),
     }
 }
 
@@ -198,227 +206,59 @@ fn legacy_prompt_text(entry: &session_jsonl::TranscriptEntry) -> String {
     session_jsonl::visible_prompt_blocks(parts).concat()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PREVIEW_LINE_CHARS, MAX_PREVIEW_MESSAGES, PreviewBody};
+    use crate::tty::TranscriptEntry;
+
+    #[test]
+    fn preview_uses_current_user_and_assistant_markers_for_cjk_text() {
+        let mut preview = PreviewBody::default();
+        preview.push(&TranscriptEntry::user("你好，世界"));
+        preview.push(&TranscriptEntry::assistant("回答你好"));
+
+        assert_eq!(preview.lines, vec!["❯ 你好，世界", "✦ 回答你好"]);
+        assert!(preview.lines.iter().all(|line| !line.contains("You")));
+        assert!(preview.lines.iter().all(|line| !line.contains("CodeNess")));
+    }
+
+    #[test]
+    fn live_user_preview_uses_the_same_marker() {
+        let mut preview = PreviewBody::default();
+        preview.push_live(&TranscriptEntry::user("你好"));
+
+        assert_eq!(preview.lines, vec!["❯ 你好"]);
+    }
+
+    #[test]
+    fn tool_result_marker_and_continuation_layout_are_unchanged() {
+        let mut preview = PreviewBody::default();
+        preview.push(&TranscriptEntry::tool_result(format!(
+            "first{}第二",
+            char::from(10)
+        )));
+
+        assert_eq!(preview.lines, vec!["  ⎿  first", "     第二"]);
+    }
+
+    #[test]
+    fn preview_keeps_history_and_cjk_truncation_limits() {
+        let mut history = PreviewBody::default();
+        for index in 0..MAX_PREVIEW_MESSAGES {
+            history.push(&TranscriptEntry::assistant(format!("历史 {index}")));
+        }
+        assert_eq!(history.messages, MAX_PREVIEW_MESSAGES);
+        history.push(&TranscriptEntry::assistant("不应加入"));
+        assert!(history.truncated);
+        assert_eq!(history.lines.len(), MAX_PREVIEW_MESSAGES);
+
+        let mut long_line = PreviewBody::default();
+        long_line.push(&TranscriptEntry::user("界".repeat(MAX_PREVIEW_LINE_CHARS)));
+        assert!(long_line.truncated);
+        assert_eq!(
+            long_line.lines[0].chars().count(),
+            MAX_PREVIEW_LINE_CHARS + 1
+        );
+        assert!(long_line.lines[0].ends_with('…'));
+    }
+}

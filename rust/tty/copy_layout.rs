@@ -10,6 +10,7 @@ pub(crate) enum RowBreak {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CopyLayout {
     pub prefix: usize,
+    pub suffix: usize,
     pub before: RowBreak,
 }
 

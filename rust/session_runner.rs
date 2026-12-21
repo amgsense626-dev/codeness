@@ -1,4 +1,4 @@
-﻿//! Port of `src/bridge/sessionRunner.ts` (550 lines) and
+//! Port of `src/bridge/sessionRunner.ts` (550 lines) and
 //! `src/bridge/createSession.ts` (384 lines).
 //!
 //! This module is intentionally self-contained: it imports only `std` and
@@ -11,10 +11,6 @@
 //!
 //! The production Remote Control host uses this spawner for argv/environment
 //! construction, child I/O pumping, cancellation, and exit observation.
-
-
-
-          
 
 #[cfg(test)]
 #[path = "session_runner/tests.rs"]
@@ -115,7 +111,7 @@ impl std::fmt::Debug for SessionSpawnOpts {
     }
 }
 
-/// A control_request emitted by the child CLI when it needs permission for a
+/// A `control_request` emitted by the child CLI when it needs permission for a
 /// **specific** tool invocation (`sessionRunner.ts:33-43`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
@@ -196,7 +192,7 @@ fn js_truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(true),
+        Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0 && !f.is_nan()),
         Value::String(s) => !s.is_empty(),
         Value::Array(_) | Value::Object(_) => true,
     }
@@ -315,8 +311,7 @@ fn tool_verb(name: &str) -> String {
     tool_verbs()
         .iter()
         .find(|(k, _)| *k == name)
-        .map(|(_, v)| (*v).to_owned())
-        .unwrap_or_else(|| name.to_owned())
+        .map_or_else(|| name.to_owned(), |(_, v)| (*v).to_owned())
 }
 
 /// First non-nullish property among `keys` (`??` semantics: a present empty
@@ -324,10 +319,10 @@ fn tool_verb(name: &str) -> String {
 fn first_non_nullish<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     let obj = input.as_object()?;
     for key in keys {
-        if let Some(v) = obj.get(*key) {
-            if !matches!(v, Value::Null) {
-                return Some(v);
-            }
+        if let Some(v) = obj.get(*key)
+            && !matches!(v, Value::Null)
+        {
+            return Some(v);
         }
     }
     None
@@ -367,7 +362,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
 }
 
 /// Build a short preview of tool input for debug logging
-/// (`sessionRunner.ts:236-246`). Property order is serde_json's default
+/// (`sessionRunner.ts:236-246`). Property order is `serde_json`'s default
 /// `BTreeMap` order (alphabetical), not the child's JSON insertion order —
 /// the one debug-string divergence, documented in LANE-NOTE.
 pub fn input_preview(input: &Value) -> String {
@@ -488,11 +483,10 @@ pub fn extract_activities(
                     timestamp: now_ms,
                 });
                 on_debug(&format!(
-                    "[bridge:activity] sessionId={} result subtype=success",
-                    session_id
+                    "[bridge:activity] sessionId={session_id} result subtype=success"
                 ));
             } else if js_truthy_opt(subtype) {
-                let subtype_string = subtype.map(js_value_string).unwrap_or_default();
+                let subtype_string = subtype.map_or_default(js_value_string);
                 let errors = msg.get("errors");
                 let first_error = errors
                     .and_then(|v| v.as_array())
@@ -507,8 +501,7 @@ pub fn extract_activities(
                     timestamp: now_ms,
                 });
                 on_debug(&format!(
-                    "[bridge:activity] sessionId={} result subtype={} error=\"{}\"",
-                    session_id, subtype_string, error_summary
+                    "[bridge:activity] sessionId={session_id} result subtype={subtype_string} error=\"{error_summary}\""
                 ));
             } else {
                 // Legacy interpolates `subtype=undefined` when the property is
@@ -518,8 +511,7 @@ pub fn extract_activities(
                     Some(v) => js_value_string(v),
                 };
                 on_debug(&format!(
-                    "[bridge:activity] sessionId={} result subtype={}",
-                    session_id, rendered
+                    "[bridge:activity] sessionId={session_id} result subtype={rendered}"
                 ));
             }
         }
@@ -644,6 +636,9 @@ impl ProcessSpawn for StdProcessSpawn {
             // still wins, matching the spread-then-override order.
             .envs(crate::upstream_proxy::get_upstream_proxy_env())
             .envs(&spec.env)
+            // The overlay omits this token, so clear the inherited value after
+            // applying every explicit environment source.
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -822,121 +817,6 @@ impl ChildProcess for StdChildProcess {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 // ─── Done latch (stand-in for the `done` Promise) ───────────────────────────
 
 /// Legacy's `done` promise resolves exactly once. Rust callers get a latch:
@@ -956,7 +836,10 @@ impl DoneLatch {
 
     /// Returns true when this call resolved the latch (Promise semantics).
     pub fn resolve(&self, status: SessionDoneStatus) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(status);
             self.cv.notify_all();
@@ -968,11 +851,17 @@ impl DoneLatch {
 
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn status(&self) -> Option<SessionDoneStatus> {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn wait_timeout(&self, timeout: Duration) -> Option<SessionDoneStatus> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self
             .cv
             .wait_timeout_while(guard, timeout, |state| state.is_none())
@@ -1197,7 +1086,7 @@ impl SessionMachine {
         self.transcript = None;
 
         let status = match signal.as_deref() {
-            Some("SIGTERM") | Some("SIGINT") => {
+            Some("SIGTERM" | "SIGINT") => {
                 let signal = signal.as_deref().unwrap_or_default();
                 let on_debug = Arc::clone(&self.on_debug);
                 on_debug(&format!(
@@ -1294,8 +1183,7 @@ pub fn resolve_debug_file(deps: &SessionSpawnerDeps, safe_id: &str) -> Option<St
         let tmp = deps
             .tmp_dir
             .clone()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         Some(
             tmp.join("claude")
                 .join(format!("bridge-session-{safe_id}.log"))
@@ -1390,8 +1278,7 @@ pub fn build_child_env(
         env.insert(
             "CLAUDE_CODE_WORKER_EPOCH".to_owned(),
             opts.worker_epoch
-                .map(|epoch| epoch.to_string())
-                .unwrap_or_else(|| "undefined".to_owned()),
+                .map_or_else(|| "undefined".to_owned(), |epoch| epoch.to_string()),
         );
     }
     env
@@ -1425,7 +1312,9 @@ pub trait SessionSpawner: Send + Sync {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn pid_text(pid: Option<u32>) -> String {
@@ -2028,22 +1917,40 @@ pub trait HttpClient: Send + Sync {
     fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
 }
 
+/// Maximum response body bytes read by [`ReqwestHttpClient`].
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Default request timeout for [`ReqwestHttpClient`] when [`HttpRequest::timeout_ms`] is unset.
+const DEFAULT_REQWEST_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Production [`HttpClient`] over reqwest (blocking). Any received response
-/// (4xx/5xx included) is `Ok`; only transport failure or a set abort signal
-/// is `Err`, matching the trait contract. The abort signal is checked
-/// before the request; a reqwest timeout bounds the wait itself (legacy's
-/// axios abort cannot be ported onto a blocking call without a helper
-/// thread, and the timeout is the documented bound).
+/// (4xx/5xx included) is `Ok`; only transport failure, an exceeded response
+/// body cap, or a set abort signal is `Err`, matching the trait contract. The
+/// abort signal is checked before the request; a reqwest timeout bounds the
+/// wait itself (legacy's axios abort cannot be ported onto a blocking call
+/// without a helper thread, and the timeout is the documented bound).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestHttpClient {
     client: reqwest::blocking::Client,
+    max_response_bytes: usize,
 }
 
 impl ReqwestHttpClient {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
+        Self::with_max_response_bytes(MAX_HTTP_RESPONSE_BYTES)
+    }
+
+    fn with_max_response_bytes(max_response_bytes: usize) -> Self {
+        let client = reqwest::blocking::Client::builder()
+            // Bridge session requests carry OAuth bearer tokens; never follow
+            // redirects that could replay credentials to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DEFAULT_REQWEST_TIMEOUT)
+            .build()
+            .expect("reqwest blocking client builder with static config should succeed");
         Self {
-            client: reqwest::blocking::Client::new(),
+            client,
+            max_response_bytes,
         }
     }
 }
@@ -2056,6 +1963,8 @@ impl Default for ReqwestHttpClient {
 
 impl HttpClient for ReqwestHttpClient {
     fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        use std::io::Read as _;
+
         if request
             .abort_signal
             .as_ref()
@@ -2071,8 +1980,8 @@ impl HttpClient for ReqwestHttpClient {
             })?;
         let timeout = request
             .timeout_ms
-            .map(std::time::Duration::from_millis)
-            .unwrap_or(std::time::Duration::from_secs(15));
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_REQWEST_TIMEOUT);
         let mut builder = self.client.request(method, &request.url).timeout(timeout);
         for (name, value) in &request.headers {
             builder = builder.header(name, value);
@@ -2084,9 +1993,28 @@ impl HttpClient for ReqwestHttpClient {
             message: error.to_string(),
         })?;
         let status = response.status().as_u16();
-        let body = response.text().map_err(|error| HttpError {
-            message: error.to_string(),
-        })?;
+        let limit = self.max_response_bytes;
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(HttpError {
+                message: format!("response body exceeds {limit} bytes"),
+            });
+        }
+        let mut bytes = Vec::new();
+        response
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| HttpError {
+                message: error.to_string(),
+            })?;
+        if bytes.len() > limit {
+            return Err(HttpError {
+                message: format!("response body exceeds {limit} bytes"),
+            });
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         Ok(HttpResponse { status, body })
     }
 }
@@ -2731,4 +2659,158 @@ pub fn update_bridge_session_title(
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct TitleBody<'a> {
     title: &'a str,
+}
+
+#[cfg(test)]
+mod reqwest_http_client_tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    fn read_http_request_head(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = [0u8; 4096];
+        let mut received = Vec::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    received.extend_from_slice(&buf[..n]);
+                    if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&received).into_owned()
+    }
+
+    #[test]
+    fn reqwest_http_client_refuses_redirects_without_following() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let leaked_target_hits = Arc::new(AtomicUsize::new(0));
+
+        let hits_server = Arc::clone(&hits);
+        let leaked_server = Arc::clone(&leaked_target_hits);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let req = read_http_request_head(&mut stream);
+            hits_server.fetch_add(1, Ordering::SeqCst);
+            if req.starts_with("GET /leaked ") {
+                leaked_server.fetch_add(1, Ordering::SeqCst);
+            }
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/leaked\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect"
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .expect("write redirect response");
+            let _ = stream.flush();
+        });
+
+        let client = ReqwestHttpClient::new();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer synthetic-bridge-token".to_owned(),
+        );
+        let response = client
+            .request(HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/start"),
+                headers,
+                body: None,
+                timeout_ms: Some(5_000),
+                abort_signal: None,
+            })
+            .expect("302 response should be returned without following redirect");
+
+        server.join().expect("server thread join");
+        assert_eq!(response.status, 302);
+        assert_eq!(response.body, "redirect");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leaked_target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reqwest_http_client_enforces_response_size_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener local addr");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let req = read_http_request_head(&mut stream);
+                let reply = if req.starts_with("GET /exact ") {
+                    let body = "a".repeat(64);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{body}"
+                    )
+                } else if req.starts_with("GET /over-streaming ") {
+                    // Omit Content-Length so the streaming `take(limit + 1)` bound is exercised.
+                    let body = "b".repeat(65);
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
+                } else {
+                    let body = "c".repeat(128);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{body}"
+                    )
+                };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = ReqwestHttpClient::with_max_response_bytes(64);
+
+        let exact = client
+            .request(HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/exact"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(5_000),
+                abort_signal: None,
+            })
+            .expect("body exactly at cap should succeed");
+        assert_eq!(exact.status, 200);
+        assert_eq!(exact.body.len(), 64);
+
+        let over_streaming = client
+            .request(HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/over-streaming"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(5_000),
+                abort_signal: None,
+            })
+            .expect_err("streaming body exceeding cap must fail");
+        assert!(
+            over_streaming.message.contains("exceeds 64 bytes"),
+            "unexpected error: {}",
+            over_streaming.message
+        );
+
+        let over_header = client
+            .request(HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/over-header"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(5_000),
+                abort_signal: None,
+            })
+            .expect_err("Content-Length exceeding cap must fail");
+        assert!(
+            over_header.message.contains("exceeds 64 bytes"),
+            "unexpected error: {}",
+            over_header.message
+        );
+
+        server.join().expect("server thread join");
+    }
 }

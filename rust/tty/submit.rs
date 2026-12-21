@@ -32,12 +32,11 @@
 //!   legacy's `processUserInput` does it. The contract owns the *dispatch*, not
 //!   the attachment reads.
 
-
-                      
-
 use super::prompt_editor::{self, PastedContents};
 use super::trailing_backslashes;
 use crate::attachments;
+
+use super::local_slash_command_starts_turn;
 
 /// The handler an arm is handed to. Tests assert this directly; the live TUI
 /// maps `Slash` and `Prompt` onto the same [`super::InteractiveOutcome::Submit`]
@@ -102,6 +101,7 @@ pub(crate) struct PromptSubmit<'a> {
     pub pasted_contents: &'a PastedContents,
     /// `queryGuard.isActive || isExternalLoading` in legacy (`:314`).
     pub busy: bool,
+    pub project: &'a std::path::Path,
 }
 
 /// The contract's result. The three non-dispatch arms are legacy's silent
@@ -142,15 +142,24 @@ pub(crate) fn handle_prompt_submit(request: PromptSubmit<'_>) -> SubmitDecision 
 
     let text = prompt_editor::expand_pasted_text(trimmed, request.pasted_contents);
     let slash = slash_invocation(&text);
+    let local_panel = slash.as_ref().is_some_and(|invocation| {
+        invocation.args.is_empty()
+            && matches!(invocation.name.as_str(), "model" | "effort" | "status")
+    });
     let mentions = match slash {
         Some(_) => Vec::new(),
         None => attachments::extract_at_mentioned_files(&text),
     };
-    // Legacy's order: an immediate local-jsx command may run while the guard is
-    // active, and every other active submit is queued (`:248-351`). The TUI has
-    // no immediate-command arm on this keystroke path, so busy always wins —
-    // the same result the live `submit` produced before this seam.
-    let handler = if request.busy {
+    // Local slash commands belong to the still-mounted prompt, not the prompt
+    // queue. Model-backed commands remain ordinary submissions so the host can
+    // queue their expanded prompt instead of starting a nested turn.
+    let handler = if request.busy && local_panel {
+        SubmitHandler::Slash
+    } else if request.busy
+        && !slash.as_ref().as_ref().is_some_and(|invocation| {
+            !local_slash_command_starts_turn(request.project, &invocation.name)
+        })
+    {
         SubmitHandler::Queue
     } else if slash.is_some() {
         SubmitHandler::Slash
@@ -225,362 +234,3 @@ fn retained_image_count(text: &str, pasted: &PastedContents) -> usize {
         })
         .count()
 }
-
-
-
-
-
-
-
- 
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

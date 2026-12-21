@@ -8,19 +8,22 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 
+use super::theme::Theme;
 use super::{
     CONTINUATION_PREFIX, ExitKey, InputMode, InteractiveState, MAX_TRANSCRIPT_SOURCE_ENTRIES,
     Screen, SuggestionKind, TranscriptEntry, TranscriptKind, input_line_budget, input_mode,
     input_prefix, transcript_body_rows, transcript_footer, transcript_frame_height,
     transcript_has_chrome, truncate_to_width,
 };
+#[cfg(test)]
+#[path = "../../tests/tui-layout/transcript.rs"]
+mod conversation_layout_tests;
 pub(in crate::tty) mod design;
 mod find_bar;
 mod messages;
 mod transcript_cache;
 use super::copy_layout::{CopyLayout, MessageRow, RowBreak};
 
-                                                                        
 pub(super) use messages::{
     assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows,
     session_canonical_assistant, session_canonical_prompt, tool_activity,
@@ -62,7 +65,9 @@ impl Hyperlink {
 pub struct Rendered {
     pub buffer: Buffer,
     pub caret: Option<(u16, u16)>,
+    pub status_rows: usize,
     pub(super) focus_row: Option<usize>,
+    pub(super) panel: bool,
 }
 
 impl Rendered {
@@ -70,12 +75,24 @@ impl Rendered {
         Self {
             buffer,
             caret,
+            status_rows: 0,
             focus_row: None,
+            panel: false,
         }
     }
 
     pub(super) fn with_focus(mut self, focus_row: impl Into<Option<usize>>) -> Self {
         self.focus_row = focus_row.into();
+        self
+    }
+
+    pub(super) fn as_panel(mut self) -> Self {
+        self.panel = true;
+        self
+    }
+
+    fn with_panel(mut self, panel: bool) -> Self {
+        self.panel = panel;
         self
     }
 
@@ -175,6 +192,7 @@ impl TranscriptRow {
             linkable,
             copy: CopyLayout {
                 prefix,
+                suffix: 0,
                 before: RowBreak::Hard,
             },
         }
@@ -241,13 +259,75 @@ pub(super) fn render_with_transcript_rows(
         };
     }
     let layout = prompt_layout(state, width, now);
+    let status_rows = layout.status_rows;
     let area = Rect::new(0, 0, width, layout.lines.len() as u16);
     let mut buffer = Buffer::empty(area);
     Paragraph::new(layout.lines).render(area, &mut buffer);
-    Rendered::new(buffer, layout.caret)
+    Rendered {
+        status_rows,
+        ..Rendered::new(buffer, layout.caret)
+    }
+}
+
+fn center_rendered(rendered: Rendered, width: u16) -> Rendered {
+    let source_width = rendered.buffer.area.width;
+    if source_width >= width {
+        return rendered;
+    }
+    let inset = (width - source_width) / 2;
+    let height = rendered.buffer.area.height;
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
+    for y in 0..height {
+        for x in 0..source_width {
+            if let Some(cell) = rendered.buffer.cell(Position::new(x, y))
+                && let Some(target) = buffer.cell_mut(Position::new(x + inset, y))
+            {
+                *target = cell.clone();
+            }
+        }
+    }
+    let panel = rendered.panel;
+    Rendered::new(buffer, rendered.caret.map(|(x, y)| (x + inset, y)))
+        .with_focus(rendered.focus_row)
+        .with_panel(panel)
+}
+
+#[cfg(test)]
+mod centered_dialog_tests {
+    use super::{Buffer, Paragraph, Rect, Rendered, Widget, center_rendered};
+
+    #[test]
+    fn centers_narrow_picker_content_and_keeps_focus_geometry() {
+        let area = Rect::new(0, 0, 4, 2);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new("pick").render(area, &mut buffer);
+        let rendered = Rendered::new(buffer, Some((2, 1)))
+            .with_focus(Some(1))
+            .as_panel();
+
+        let centered = center_rendered(rendered, 12);
+
+        assert_eq!(centered.buffer.area.width, 12);
+        assert_eq!(centered.caret, Some((6, 1)));
+        assert_eq!(centered.focus(), Some(1));
+        assert!(centered.panel);
+        assert_eq!(centered.buffer.cell((4, 0)).unwrap().symbol(), "p");
+    }
 }
 
 fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
+    let width = width.max(1);
+    let model_surface = state.model_picker.is_some() || state.model_tier.is_some();
+    if model_surface {
+        return render_dialog_content(state, width).map(Rendered::as_panel);
+    }
+    let outer_width = design::model_surface_width(width).min(width);
+    let inner_width = outer_width.saturating_sub(5).max(1);
+    let body = render_dialog_content(state, inner_width)?;
+    Some(design::model_surface_shell(width, |_| body).as_panel())
+}
+
+fn render_dialog_content(state: &InteractiveState, width: u16) -> Option<Rendered> {
     let width = width.max(1);
     let limit = LayoutPlan::for_state(state).limit;
     let dialog_height = state.size.1.min((limit + 1) as u16);
@@ -256,9 +336,11 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     // row plus rule codeness's `Pane` adds above a dialog.
     let rule = (limit >= 4).then_some(dim_style(state));
     if let Some(picker) = &state.effort_picker {
-        return Some(design::modal_shell(width, indent, rule, |inner| {
+        let dialog_width = width.min(120);
+        let rendered = design::modal_shell(dialog_width, indent, rule, |inner| {
             picker.render(inner, &state.theme)
-        }));
+        });
+        return Some(center_rendered(rendered, width));
     }
     // Every modal is painted through the shared shell. `inset == 0`/`rule ==
     // None` leaves dialogs that own their header (pickers, search, the plugin
@@ -456,22 +538,26 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             "Esc",
             &state.bindings,
         );
-        return Some(design::modal_shell(width, 0, None, |inner| {
-            picker.render_with_theme(
-                inner,
-                if state.exit.pending {
-                    state.status.as_deref().unwrap_or(&shortcut)
-                } else {
-                    &shortcut
-                },
-                &state.theme,
-            )
-        }));
+        return Some(
+            design::model_surface_shell(width, |inner| {
+                picker.render_with_theme(
+                    inner,
+                    if state.exit.pending {
+                        state.status.as_deref().unwrap_or(&shortcut)
+                    } else {
+                        &shortcut
+                    },
+                    &state.theme,
+                )
+            })
+            .as_panel(),
+        );
     }
     if let Some(picker) = &state.model_tier {
-        return Some(design::modal_shell(width, 0, None, |inner| {
-            picker.render(inner, &state.theme)
-        }));
+        return Some(
+            design::model_surface_shell(width, |inner| picker.render(inner, &state.theme))
+                .as_panel(),
+        );
     }
     if let Some(dialog) = &state.global_search {
         return Some(design::modal_shell(width, 0, None, |inner| {
@@ -481,8 +567,54 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     None
 }
 
+pub(in crate::tty) fn is_dialog_frame(state: &InteractiveState) -> bool {
+    state.model_picker.is_some()
+        || state.effort_picker.is_some()
+        || state.model_tier.is_some()
+        || state.plugin_manager.is_some()
+        || state.feedback_dialog.is_some()
+        || state.diff_dialog.is_some()
+        || state.stats_dialog.is_some()
+        || state.log_picker.is_some()
+        || state.add_dir.is_some()
+        || state.memory_dialog.is_some()
+        || state.skills_dialog.is_some()
+        || state.doctor_dialog.is_some()
+        || state.export_dialog.is_some()
+        || state.permissions_dialog.is_some()
+        || state.hooks_dialog.is_some()
+        || state.mcp_dialog.is_some()
+        || state.provider_manager.is_some()
+        || state.help_dialog.is_some()
+        || state.settings_dialog.is_some()
+        || state.config_editor.is_some()
+        || state.theme_editor.is_some()
+        || state.permissions_editor.is_some()
+        || state.hooks_menu.is_some()
+        || state.agents_menu.is_some()
+        || state.mcp_menu.is_some()
+        || state.teleport_picker.is_some()
+        || state.tasks_picker.is_some()
+        || state.setup_dialog.is_some()
+        || state.ide_picker.is_some()
+        || state.session_picker.is_some()
+        || state.rewind_picker.is_some()
+        || state.global_search.is_some()
+}
+
 pub(super) fn inline_row_limit(terminal_height: u16) -> usize {
     usize::from(terminal_height.saturating_sub(1).max(1))
+}
+
+pub(in crate::tty) fn composer_input_prefix(width: u16, chrome: bool) -> String {
+    input_prefix(width, chrome).to_owned()
+}
+
+pub(in crate::tty) fn composer_continuation_prefix(width: u16, chrome: bool) -> String {
+    if !chrome {
+        return CONTINUATION_PREFIX.to_owned();
+    }
+    " ".repeat(Span::raw(composer_input_prefix(width, chrome).as_str()).width())
 }
 
 fn surface_row_limit(state: &InteractiveState) -> usize {
@@ -490,7 +622,18 @@ fn surface_row_limit(state: &InteractiveState) -> usize {
     // `prompt_layout`, so the component that owns the rows also enforces the
     // cap. Keeping a second "reserve six rows for scrollback" subtraction here
     // charged the same rows twice and shrank the composer on every busy turn.
-    inline_row_limit(state.size.1)
+    surface_row_limit_for(
+        state.size.1,
+        state.chrome && super::session_viewport::diagnostics().owned,
+    )
+}
+
+fn surface_row_limit_for(terminal_height: u16, owned_session: bool) -> usize {
+    if owned_session {
+        usize::from(terminal_height.max(1))
+    } else {
+        inline_row_limit(terminal_height)
+    }
 }
 
 /// Below this many content rows, a collapsed request footer is less useful
@@ -519,6 +662,7 @@ struct LayoutPlan {
 struct PromptLayout {
     lines: Vec<Line<'static>>,
     caret: Option<(u16, u16)>,
+    status_rows: usize,
     /// The welcome header's rows inside `lines`, used by the submit path to
     /// commit the banner after the viewport has been erased.
     header: Range<usize>,
@@ -564,7 +708,14 @@ pub(super) fn dialog_frame_with_text_caret_at(
     source_focus: usize,
     caret_column: usize,
 ) -> Rendered {
-    dialog_frame_inner(lines, width, Some(source_focus), true, false, Some(caret_column))
+    dialog_frame_inner(
+        lines,
+        width,
+        Some(source_focus),
+        true,
+        false,
+        Some(caret_column),
+    )
 }
 
 fn dialog_frame_inner(
@@ -576,17 +727,23 @@ fn dialog_frame_inner(
     caret_column: Option<usize>,
 ) -> Rendered {
     let width = width.max(1);
-    let source_focus = if auto_focus { source_focus.or_else(|| {
-        lines.iter().position(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.trim_start())
-                .find(|text| !text.is_empty())
-                .is_some_and(|text| {
-                    matches!(text, "❯" | ">") || text.starts_with("❯ ") || text.starts_with("> ")
-                })
+    let source_focus = if auto_focus {
+        source_focus.or_else(|| {
+            lines.iter().position(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.trim_start())
+                    .find(|text| !text.is_empty())
+                    .is_some_and(|text| {
+                        matches!(text, "❯" | ">")
+                            || text.starts_with("❯ ")
+                            || text.starts_with("> ")
+                    })
+            })
         })
-    }) } else { source_focus };
+    } else {
+        source_focus
+    };
     let mut focus = None;
     let mut caret = None;
     let mut rows = Vec::with_capacity(lines.len());
@@ -670,11 +827,15 @@ pub(super) fn wrap_dialog_lines_indented(
 fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLayout {
     let plan = LayoutPlan::for_state(state);
     let limit = plan.limit;
+    let owned_session = state.chrome && super::session_viewport::diagnostics().owned;
     let layout = state.input.visual_layout_for(width, state.chrome);
     let desired_input_rows = layout.rows.len().min(plan.input_rows);
     let progress = progress_lines(state, now, width);
     let panel = panel_lines(state).unwrap_or_default();
     let suggestions = state.chrome && !state.multiline.active() && suggestion_menu_active(state);
+    let frame_candidate = state.chrome && design::show_editor_frame(width) && limit >= 4;
+    let frame_rows = usize::from(frame_candidate) * 2;
+    let content_limit = limit.saturating_sub(frame_rows);
     let minimum_footer = if state.help_open {
         2 // Dismiss hint and one actual shortcut.
     } else if suggestions {
@@ -683,16 +844,16 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         1
     };
     let minimum_progress = usize::from(!progress.is_empty());
-    let input_budget = limit
+    let input_budget = content_limit
         .saturating_sub(minimum_footer + minimum_progress)
         .max(1);
     let input_rows = desired_input_rows.min(input_budget);
     let window = window_start(layout.rows.len(), layout.caret_row, input_rows);
-    let remaining = limit - input_rows;
+    let remaining = content_limit - input_rows;
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
     let available_footer = remaining - progress_rows;
     let welcome_identity_floor =
-        if state.chrome && state.show_welcome && limit <= TINY_WELCOME_LIMIT {
+        if state.chrome && !owned_session && state.show_welcome && limit <= TINY_WELCOME_LIMIT {
             limit.saturating_sub(input_rows + minimum_footer).min(2)
         } else {
             0
@@ -701,19 +862,32 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     // model (`Balance`) and empty usage, which competes with the one actionable
     // startup prompt. It returns as soon as the session can authenticate.
     let credential_missing = credential_warning(state).is_some();
+    let request_footer = state.identity.request_footer();
+    let metric_footer_budget = available_footer;
     let mut metrics = if state.chrome
         && !credential_missing
         && !state.help_open
         && !suggestions
         && !state.multiline.active()
     {
-        state.identity.request_footer().rows(
-            &state.identity.effort,
-            now,
-            width,
-            available_footer.saturating_sub(1 + welcome_identity_floor),
-            &state.theme,
-        )
+        if owned_session {
+            if metric_footer_budget > 0 {
+                request_footer
+                    .compact_line(&state.identity.effort, now, width, &state.theme)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            state.identity.request_footer().rows(
+                &state.identity.effort,
+                now,
+                width,
+                available_footer.saturating_sub(1 + welcome_identity_floor),
+                &state.theme,
+            )
+        }
     } else {
         Vec::new()
     };
@@ -724,25 +898,78 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     } else if suggestions {
         (suggestion_menu_lines(state, width, footer_budget), 0)
     } else {
-        let status_budget = if state.chrome && state.show_welcome && footer_budget > 0 {
-            footer_budget.saturating_sub(2).max(1)
-        } else {
-            footer_budget
-        };
+        let status_budget =
+            if state.chrome && !owned_session && state.show_welcome && footer_budget > 0 {
+                footer_budget.saturating_sub(2).max(1)
+            } else {
+                footer_budget
+            };
         status_rows(state, width, status_budget, &input)
     };
+    if owned_session {
+        for status in &mut footer {
+            let text = status.to_string();
+            if text.starts_with("  ◷ ")
+                || text.starts_with("  ⚡ ")
+                || text.starts_with("  ✎ ")
+                || text.starts_with("  ⊘ ")
+            {
+                status.spans.drain(..1);
+            }
+        }
+    }
+    let empty_owned_prompt = owned_session
+        && state.status.is_none()
+        && state.search.is_none()
+        && !state.busy
+        && state.input.is_empty()
+        && !state.multiline.active()
+        && !state.help_open
+        && !suggestions
+        && state.suggestions.is_empty()
+        && state.selected_suggestion.is_none()
+        && !state.pending_file_suggestions
+        && state.stash.is_none()
+        && state.exit.key_name.is_none()
+        && !state.vim.enabled
+        && state.permission_mode == crate::permissions::PermissionMode::Default
+        && toggle_hint(state).is_none();
+    if empty_owned_prompt {
+        footer.clear();
+    }
+    let busy_status = if owned_session && state.busy_footer_active() && !suggestions {
+        footer.first().cloned()
+    } else {
+        None
+    };
+    if busy_status.is_some() {
+        footer.remove(0);
+    }
+    if owned_session && state.busy && metrics.len() == 1 {
+        let controls = permission_mode_segment(state).unwrap_or_default();
+        if let Some(joined) = join_owned_footer_status(controls, &metrics[0], width) {
+            footer.push(joined);
+            metrics.clear();
+        }
+    }
+    if owned_session && design::is_compact_width(width) {
+        footer.clear();
+    }
     if state.status.is_none()
         && state.permission_mode == crate::permissions::PermissionMode::BypassPermissions
         && footer.first().is_some_and(|status| {
-            status.to_string().trim_start().starts_with("⏵⏵")
-                && bypass_needs_separate_row(status, &metrics, width)
+            let text = status.to_string();
+            (text.trim_start().starts_with("⏵⏵") || text.contains("Bypass"))
+                && bypass_needs_separate_row(status, &metrics, width, owned_session)
         })
     {
         footer.remove(0);
     }
     if metrics.len() == 1
         && let Some(status) = footer.first_mut()
-        && let Some(joined) = if state.status.is_none() {
+        && let Some(joined) = if owned_session {
+            join_owned_footer_status(status.clone(), &metrics[0], width)
+        } else if state.status.is_none() {
             join_compact_footer_status(status.clone(), &metrics[0], width)
         } else {
             join_footer_status(status.clone(), &metrics[0], width)
@@ -751,16 +978,29 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         *status = joined;
         metrics.clear();
     }
+    if owned_session && !metrics.is_empty() {
+        for line in &mut metrics {
+            align_metadata_right(line, width, &state.theme);
+        }
+    }
+    if owned_session && !footer.is_empty() && metrics.len() == 1 {
+        let controls = permission_mode_segment(state).unwrap_or_default();
+        if let Some(joined) = join_owned_footer_status(controls, &metrics[0], width) {
+            *footer.first_mut().expect("footer checked above") = joined;
+            metrics.clear();
+        }
+    }
     let mut spare = footer_budget - footer.len();
     // A single-line status row must not hand the row it saved to the welcome
     // header: keep the header's budget exactly where the wrapped layout left
     // it.
-    if state.chrome && state.show_welcome {
+    if state.chrome && !owned_session && state.show_welcome {
         spare = spare.saturating_sub(wrapped_status_rows);
     }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
     let preview_budget = if state.chrome
+        && !owned_session
         && !state.show_welcome
         && !state.transcript.is_empty()
         && !state.multiline.active()
@@ -778,20 +1018,19 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         Vec::new()
     };
     spare = spare.saturating_sub(preview.len());
-    let header = if state.chrome && state.show_welcome && spare > 0 {
+    let header = if state.chrome && !owned_session && state.show_welcome && spare > 0 {
         chrome_header(state, width, spare)
     } else {
         Vec::new()
     };
     spare = spare.saturating_sub(header.len());
-    let top_rule = state.chrome && design::show_editor_frame(width) && spare > 0;
-    spare -= usize::from(top_rule);
+    let top_rule = frame_candidate;
     let sections = design::PromptSections {
         preview: preview.len(),
         progress: progress_rows,
         panel: panel_rows,
         header: header.len(),
-        editor: input_rows + usize::from(top_rule),
+        editor: input_rows + usize::from(top_rule) * 2,
         footer: footer.len() + metrics.len(),
     }
     .compact_to(limit);
@@ -808,11 +1047,15 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     lines.extend(preview);
     lines.extend(progress.into_iter().take(sections.progress));
     lines.extend(panel.into_iter().take(sections.panel));
+    let status_rows = usize::from(busy_status.is_some());
+    if let Some(status) = busy_status {
+        lines.push(status);
+    }
     if top_rule {
         lines.push(chrome_rule(state, width));
     }
     let caret_y_offset = lines.len();
-    let prompt_prefix = input_prefix(width, state.chrome);
+    let prompt_prefix = composer_input_prefix(width, state.chrome);
     let mode = if state.multiline.active() {
         InputMode::Prompt
     } else {
@@ -823,13 +1066,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     } else {
         None
     };
-    let continuation_prefix = if prompt_prefix.is_empty() {
-        ""
-    } else if state.chrome {
-        "  "
-    } else {
-        CONTINUATION_PREFIX
-    };
+    let continuation_prefix = composer_continuation_prefix(width, state.chrome);
     let mut caret = None;
     for offset in 0..input_rows {
         let row_index = window + offset;
@@ -841,34 +1078,46 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         // only the first line of the prompt carries the `>` marker.
         let marker = if row.logical_row == 0 && mode == InputMode::Bash && !prompt_prefix.is_empty()
         {
-            "! "
+            if state.chrome {
+                format!("{}! ", " ".repeat(design::content_inset(width)))
+            } else {
+                "! ".to_owned()
+            }
         } else if row.logical_row == 0 {
-            prompt_prefix
+            prompt_prefix.clone()
         } else {
-            continuation_prefix
+            continuation_prefix.clone()
         };
-        let prefix_width = Span::raw(marker).width();
-        let overflow = if state.chrome && prefix_width == 2 && row_index != 0 {
+        let prefix_width = Span::raw(marker.as_str()).width();
+        let overflow = if state.chrome && prefix_width >= 2 && row_index != 0 {
             match (
                 offset == 0 && window > 0,
                 offset + 1 == input_rows && row_index + 1 < layout.rows.len(),
             ) {
-                (true, true) => Some("↕ "),
-                (true, false) => Some("↑ "),
-                (false, true) => Some("↓ "),
+                (true, true) => Some("↕"),
+                (true, false) => Some("↑"),
+                (false, true) => Some("↓"),
                 _ => None,
             }
         } else {
             None
         };
         let prefix = if let Some(arrow) = overflow {
-            arrow.to_owned()
+            format!(
+                "{}{arrow}{}",
+                " ".repeat(design::content_inset(width)),
+                " ".repeat(
+                    prefix_width
+                        .saturating_sub(design::content_inset(width))
+                        .saturating_sub(Span::raw(arrow).width())
+                )
+            )
         } else if row.first_in_logical_row {
             marker.to_owned()
         } else {
             " ".repeat(prefix_width)
         };
-        let should_strip_bash = row.first_in_logical_row && marker == "! ";
+        let should_strip_bash = row.first_in_logical_row && marker.ends_with("! ");
         let prompt_style = if overflow.is_some() {
             dim_style(state)
         } else if should_strip_bash {
@@ -896,7 +1145,8 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
                     .caret_column
                     .saturating_sub(usize::from(should_strip_bash));
             caret = Some((
-                width_before.min(usize::from(width - 1)) as u16,
+                (width_before + design::composer_frame_offset(width)).min(usize::from(width - 1))
+                    as u16,
                 (caret_y_offset + offset) as u16,
             ));
         }
@@ -909,7 +1159,24 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         if let (Some(hint), true) = (argument_hint, row_index + 1 == layout.rows.len()) {
             prompt_spans.push(Span::styled(format!("  {hint}"), dim_style(state)));
         }
-        lines.push(Line::from(prompt_spans));
+        let row = Line::from(prompt_spans);
+        lines.push(if top_rule {
+            composer_frame_input(
+                trim_line_with_style(
+                    &row,
+                    design::composer_right_edge(width)
+                        .saturating_sub(design::composer_frame_offset(width)),
+                    ellipsis_style_for(&state.theme),
+                ),
+                width,
+                &state.theme,
+            )
+        } else {
+            row
+        });
+    }
+    if top_rule {
+        lines.push(composer_bottom_rule(width, &state.theme));
     }
     if spare > 0
         && !state.help_open
@@ -930,6 +1197,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     PromptLayout {
         lines,
         caret,
+        status_rows,
         header,
     }
 }
@@ -974,8 +1242,8 @@ fn transcript_preview_rows(
 }
 
 /// The newest transcript rows without turning the prompt into the full reader.
-/// Tool results are kept even in the collapsed view so a read/shell command does
-/// not appear to have produced nothing; thinking is clipped to its first line.
+/// Successful tool output is summarized on one row; thinking uses one clipped
+/// line. Full details remain available in the expanded transcript.
 fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
     let room = usize::from(width.max(1));
@@ -991,24 +1259,9 @@ fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<T
     for entry in &entries[after_scrollback..] {
         let mut text = entry.display_text();
         if entry.kind == TranscriptKind::Thinking {
-            text = text.lines().next().unwrap_or_default().to_owned();
-        }
-        if entry.kind == TranscriptKind::ToolResult && !entry.error {
-            for line in text.lines().take(2) {
-                let clipped = truncate_to_width(line, room.saturating_sub(5).max(1));
-                rows.push(TranscriptRow::hard(
-                    Line::from(vec![
-                        Span::styled(
-                            TranscriptKind::ToolResult.marker_for_width(room),
-                            dim_style(state),
-                        ),
-                        Span::styled(clipped, dim_style(state)),
-                    ]),
-                    false,
-                    0,
-                ));
-            }
-            continue;
+            let marker = entry.kind.marker_for_width(room);
+            let body_room = room.saturating_sub(Span::raw(marker).width());
+            text = collapsed_reasoning_summary(&text, body_room);
         }
         let styled = styled_markdown_rows(state, entry, &text, width);
         rows.extend(styled.into_iter().map(|row| {
@@ -1022,6 +1275,21 @@ fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<T
         }));
     }
     rows
+}
+
+fn collapsed_reasoning_summary(text: &str, room: usize) -> String {
+    let Some(first) = text.lines().next() else {
+        return String::new();
+    };
+    if text.lines().nth(1).is_none() {
+        return truncate_to_width(first, room);
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let clipped = truncate_to_width(first, room.saturating_sub(1));
+    let clipped = clipped.strip_suffix('…').unwrap_or(&clipped);
+    format!("{clipped}…")
 }
 
 /// Running tools are part of the shared design system; see
@@ -1081,11 +1349,62 @@ pub(super) fn join_footer_status(
 /// the caller keeps the metadata on its own row so a long deployment id is not
 /// shortened just to save a footer row.
 pub(super) fn join_compact_footer_status(
-    left: Line<'static>,
+    mut left: Line<'static>,
     right: &Line<'static>,
     width: u16,
 ) -> Option<Line<'static>> {
-    join_footer_status(left, right, width)
+    if let Some(joined) = join_footer_status(left.clone(), right, width) {
+        return Some(joined);
+    }
+    let metadata = right.to_string();
+    let metadata = metadata.trim();
+    if metadata.is_empty() {
+        return None;
+    }
+    let room = usize::from(width);
+    if left.width() + 1 + Span::raw(metadata).width() > room {
+        return None;
+    }
+    left.spans.push(Span::raw(" "));
+    left.spans.extend(right.spans.clone());
+    Some(left)
+}
+
+pub(super) fn join_owned_footer_status(
+    mut left: Line<'static>,
+    right: &Line<'static>,
+    width: u16,
+) -> Option<Line<'static>> {
+    let metadata = right.to_string().trim().to_owned();
+    let right_edge = design::composer_right_edge(width);
+    let left_width = left.width() + design::composer_outer_inset(width);
+    let metadata_width = Span::raw(&metadata).width();
+    if metadata.is_empty()
+        || left_width.saturating_add(metadata_width).saturating_add(2) > right_edge
+    {
+        return None;
+    }
+    left.spans.insert(
+        0,
+        Span::raw(" ".repeat(design::composer_outer_inset(width))),
+    );
+    left.spans.push(Span::raw(
+        " ".repeat(right_edge - left_width - metadata_width),
+    ));
+    left.spans.extend(right.spans.clone());
+    Some(left)
+}
+
+pub(in crate::tty) fn align_metadata_right(line: &mut Line<'static>, width: u16, theme: &Theme) {
+    let right_edge = design::composer_right_edge(width);
+    let room = right_edge.saturating_sub(design::composer_outer_inset(width)) + 1;
+    let clipped = trim_line_with_style(line, room, ellipsis_style_for(theme));
+    line.spans = clipped.spans;
+    let right_padding = room.saturating_sub(line.width());
+    line.spans.insert(
+        0,
+        Span::raw(" ".repeat(design::composer_outer_inset(width) + right_padding)),
+    );
 }
 
 /// Hide the optional bypass badge when it would need a row of its own beside
@@ -1094,10 +1413,15 @@ pub(super) fn bypass_needs_separate_row(
     controls: &Line<'static>,
     metrics: &[Line<'static>],
     width: u16,
+    owned_session: bool,
 ) -> bool {
     !metrics.is_empty()
         && (metrics.len() != 1
-            || join_compact_footer_status(controls.clone(), &metrics[0], width).is_none())
+            || if owned_session {
+                join_owned_footer_status(controls.clone(), &metrics[0], width).is_none()
+            } else {
+                join_compact_footer_status(controls.clone(), &metrics[0], width).is_none()
+            })
 }
 
 /// The status area is one fixed row: leading label, hint, and the optional
@@ -1119,7 +1443,7 @@ fn status_rows(
     }
     let room = usize::from(width);
     let padding = if state.chrome {
-        design::content_inset(width)
+        design::composer_outer_inset(width)
     } else {
         0
     };
@@ -1184,7 +1508,7 @@ fn status_rows(
 
 /// The transcript screen (`screen === 'transcript'` in `REPL.tsx`): the
 /// prompt is replaced by a reading view with a footer, and there is no
-/// caret — the ScrollBox owns navigation there.
+/// `caret` — the ScrollBox owns navigation there.
 ///
 /// Legacy's transcript is a full-height `ScrollBox`
 /// (`src/components/FullscreenLayout.tsx:361`, `flexGrow={1}`, with the
@@ -1253,13 +1577,18 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     // `trim_line_with_style` has already run, so a span that survived it is exactly
     // what is on screen.
     let body_row = usize::from(chrome);
-    let mut links: Vec<Hyperlink> = Vec::new();
+    let mut hyperlinks: Vec<Hyperlink> = Vec::new();
     let mut layouts = vec![CopyLayout::default(); usize::from(height)];
     for (index, row) in window.iter().enumerate() {
         layouts[body_row + index] = row.copy;
         if let Some(bg) = row.line.style.bg {
             buffer.set_style(
-                Rect::new(0, (body_row + index) as u16, width, 1),
+                Rect::new(
+                    0,
+                    (body_row + index) as u16,
+                    width.min(design::CONVERSATION_COLUMNS as u16),
+                    1,
+                ),
                 Style::default().bg(bg),
             );
         }
@@ -1267,7 +1596,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
             continue;
         }
         for (start_col, end_col, url) in hyperlink_runs(&row.line) {
-            links.push(Hyperlink {
+            hyperlinks.push(Hyperlink {
                 row: u16::try_from(body_row + index).unwrap_or(u16::MAX),
                 start: start_col,
                 end: end_col,
@@ -1275,7 +1604,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
             });
         }
     }
-    state.set_frame_links(links);
+    state.set_frame_links(hyperlinks);
     let find_available =
         !state.transcript.is_empty() && super::transcript_find::has_bar((width, state.size.1));
     let marks = if find_available
@@ -1483,15 +1812,6 @@ fn attach_right_metadata(rows: &mut [TranscriptRow], metadata: &str, room: usize
         .push(Span::styled(metadata.to_owned(), dim));
 }
 
-fn format_timestamp(epoch_ms: i64) -> Option<String> {
-    let utc = chrono::DateTime::from_timestamp_millis(epoch_ms)?;
-    Some(
-        utc.with_timezone(&chrono::Local)
-            .format("%I:%M %p")
-            .to_string(),
-    )
-}
-
 /// The entries the transcript screen shows, oldest first.
 ///
 /// When the host has reported conversation turns ([`InteractiveState::
@@ -1563,6 +1883,9 @@ fn styled_markdown_rows(
     text: &str,
     width: u16,
 ) -> Vec<MessageRow> {
+    if entry.kind == TranscriptKind::User {
+        return messages::plain_copy_rows(entry, &state.theme, usize::from(width), false);
+    }
     let (marker, body) = if entry.kind == TranscriptKind::Assistant {
         (
             design::message_marker(&state.theme, design::MessageRole::Assistant),
@@ -1712,9 +2035,6 @@ fn layout_transcript(
     show_all: bool,
     mut entry_start: impl FnMut(usize),
 ) -> Vec<TranscriptRow> {
-    
-                                                                                   
-
     if state.screen == Screen::Transcript {
         state
             .transcript_cache
@@ -1751,13 +2071,10 @@ fn layout_transcript(
         entry_start(rows.len());
         if entry.kind == TranscriptKind::ToolResult && entry.created_file.is_some() {
             rows.extend(
-                tool_activity::result_copy_rows(entry, width, &state.theme, true)
+                tool_activity::result_copy_rows(entry, width, &state.theme, show_all)
                     .into_iter()
                     .map(|row| TranscriptRow::message(row, false)),
             );
-            continue;
-        }
-        if !show_all && entry.kind == TranscriptKind::ToolResult && !entry.error {
             continue;
         }
         if state.chrome
@@ -1780,18 +2097,7 @@ fn layout_transcript(
         // spending a row above every reply. If the row cannot hold it the
         // metadata is dropped, not wrapped.
         let metadata = if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
-            let parts = [
-                entry.timestamp.and_then(format_timestamp),
-                entry.model.clone(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-            let current = if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(" "))
-            };
+            let current = entry.model.clone().filter(|model| !model.trim().is_empty());
             let changed = !seen_assistant || current != last_metadata;
             last_metadata = current.clone();
             seen_assistant = true;
@@ -1828,14 +2134,18 @@ fn layout_transcript(
             }
             continue;
         }
+        let mut reasoning_text = entry.text.clone();
+        if entry.kind == TranscriptKind::Thinking && !show_all {
+            let marker = entry.kind.marker_for_width(room);
+            reasoning_text = collapsed_reasoning_summary(
+                &reasoning_text,
+                room.saturating_sub(Span::raw(marker).width()),
+            );
+        }
         let message = match entry.kind {
             TranscriptKind::Assistant => Some(entry.text.as_str()),
-            TranscriptKind::Thinking if markdown::has_markdown_syntax(&entry.text) => {
-                Some(if show_all || state.chrome {
-                    entry.text.as_str()
-                } else {
-                    entry.text.lines().next().unwrap_or_default()
-                })
+            TranscriptKind::Thinking if markdown::has_markdown_syntax(&reasoning_text) => {
+                Some(reasoning_text.as_str())
             }
             _ => None,
         };
@@ -1845,9 +2155,56 @@ fn layout_transcript(
                 .map(|row| TranscriptRow::message(row, linkable))
                 .collect();
             if let Some(metadata) = metadata {
-                attach_right_metadata(&mut body, &metadata, room, dim_style(state));
+                attach_right_metadata(
+                    &mut body,
+                    &metadata,
+                    design::conversation_width(room),
+                    dim_style(state),
+                );
             }
             rows.extend(body);
+            continue;
+        }
+        if entry.kind == TranscriptKind::ToolUse {
+            let call = tool_activity::Call::new(entry);
+            let failed = entry
+                .id
+                .as_deref()
+                .and_then(|id| tool_results.get(id).map(|success| !success))
+                .or_else(|| entry.error.then_some(true));
+            let call_rows = if show_all {
+                tool_activity::expanded_call_rows(entry, width, &state.theme, failed)
+            } else {
+                call.copy_rows(width, &state.theme, failed)
+            };
+            rows.extend(
+                call_rows
+                    .into_iter()
+                    .map(|row| TranscriptRow::message(row, false)),
+            );
+            let indent = if room >= 8 { 4 } else { 0 };
+            let body_room = design::conversation_width(room)
+                .saturating_sub(indent)
+                .max(1);
+            if let Some(diff_rows) = entry.edit_diff_styled(body_room, &state.theme) {
+                for diff in diff_rows {
+                    let mut spans = vec![Span::raw(" ".repeat(indent))];
+                    spans.extend(diff.spans);
+                    rows.push(TranscriptRow::hard(
+                        Line::from(spans).style(diff.style),
+                        false,
+                        indent,
+                    ));
+                }
+            }
+            continue;
+        }
+        if entry.kind == TranscriptKind::ToolResult {
+            rows.extend(
+                tool_activity::result_copy_rows(entry, width, &state.theme, show_all)
+                    .into_iter()
+                    .map(|row| TranscriptRow::message(row, false)),
+            );
             continue;
         }
         if entry.kind == TranscriptKind::User {
@@ -1863,15 +2220,6 @@ fn layout_transcript(
             continue;
         }
         let mut text = entry.display_text();
-        if !show_all && entry.kind == TranscriptKind::ToolResult && entry.error {
-            text = super::compact_tool_error(
-                &text,
-                &shortcut(state, "transcript:toggleShowAll", "Transcript", "ctrl+e"),
-            );
-        }
-        if !show_all && !state.chrome && entry.kind == TranscriptKind::Thinking {
-            text = text.lines().next().unwrap_or_default().to_owned();
-        }
         // A blank row is dropped for every kind except a system notice,
         // which may be an intentional spacer — matching `push_transcript`,
         // which stores exactly those and nothing else blank.
@@ -1882,6 +2230,9 @@ fn layout_transcript(
         let marker_width = Span::raw(marker).width();
         let pad = " ".repeat(marker_width);
         let body_room = room.saturating_sub(marker_width).max(1);
+        if !show_all && entry.kind == TranscriptKind::Thinking {
+            text = collapsed_reasoning_summary(&text, body_room);
+        }
         let marker_style = match entry.kind {
             TranscriptKind::Assistant => {
                 design::message_marker(&state.theme, design::MessageRole::Assistant)
@@ -1946,6 +2297,7 @@ fn layout_transcript(
                     linkable,
                     copy: CopyLayout {
                         prefix: marker_width,
+                        suffix: 0,
                         before,
                     },
                 });
@@ -2671,16 +3023,14 @@ pub fn suggestion_footer_text(state: &InteractiveState) -> Option<String> {
 /// Whether the footer is currently the legacy multi-row autocomplete menu
 /// (`PromptInputFooterSuggestions.tsx:224`) rather than the one-line hint.
 ///
-/// Legacy shows the list only when the prompt is idle: a host status
-/// message, a reverse search, the double-press exit hint and a running
-/// turn all take the row (they are the early returns in [`status_line`]).
+/// The composer remains mounted during a turn, so its command completion does
+/// too. A modal, reverse search or exit hint still owns the footer.
 fn suggestion_menu_active(state: &InteractiveState) -> bool {
     !state.suggestions.is_empty()
         && state.search.is_none()
         && state.status.is_none()
         && state.exit.key_name.is_none()
         && state.stash.is_none()
-        && !state.busy
 }
 
 /// The command's `argumentHint` for the prompt row (`PromptInput`'s gray
@@ -2711,45 +3061,6 @@ fn prompt_argument_hint(
         .flatten()
         .filter(|hint| !hint.is_empty())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// Window around the selected autocomplete row. Narrow frames keep the
 /// focus marker and name; descriptions use the second column when it fits.
@@ -2844,108 +3155,6 @@ fn suggestion_menu_lines(
         .collect()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// One chrome row: `left` padded to the full terminal width, with the
 /// optional right-hand segments right-aligned inside it.
 fn chrome_row(width: u16, left: Line<'static>, segments: &[(String, Style)]) -> Line<'static> {
@@ -2966,7 +3175,7 @@ fn chrome_row(width: u16, left: Line<'static>, segments: &[(String, Style)]) -> 
     }
     let segments_fit = !segments.is_empty()
         && segment_width > 0
-        && used + 1 <= right_edge.saturating_sub(segment_width);
+        && used < right_edge.saturating_sub(segment_width);
     if segments_fit {
         spans.push(Span::raw(" ".repeat(right_edge - used - segment_width)));
         for (index, (text, style)) in segments.iter().enumerate() {
@@ -3001,8 +3210,6 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         budget
     };
     if super::session_viewport::diagnostics().owned {
-        // Keep the brand and deployment on separate rows. They must retain
-        // their own contrast when the welcome frame becomes session history.
         let room = width.saturating_sub(4).min(104).max(1);
         let dim = state.theme.style("inactive").unwrap_or_default();
         let primary = state.theme.style("text").unwrap_or_default();
@@ -3011,66 +3218,33 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         } else {
             super::request_footer::footer_model_label(state.identity.concrete_model())
         };
-        let title = super::main_header::title(env!("CARGO_PKG_VERSION"));
         let brand = state
             .theme
             .style("claude")
             .unwrap_or_default()
             .add_modifier(Modifier::BOLD);
-        if budget == 1 {
-            let title = "CodeNess · ";
-            let model_room = usize::from(room).saturating_sub(Span::raw(title).width());
-            return vec![if model_room > 0 {
-                Line::from(vec![
-                    Span::styled(title, brand),
-                    Span::styled(
-                        super::main_header::elide_middle(&model, model_room),
-                        primary,
-                    ),
-                ])
-            } else {
-                Line::styled(truncate_to_width("CodeNess", usize::from(room)), brand)
-            }];
-        }
-        let labelled = room >= 32;
-        let label = if labelled { "Model   " } else { "" };
-        let model_budget = budget - 1 - usize::from(budget >= 3);
-        let model_room = usize::from(room) * model_budget - label.len();
-        let model = super::main_header::elide_middle(&model, model_room);
-        let mut rows = vec![Line::styled(
-            truncate_to_width(&title, usize::from(room)),
-            brand,
-        )];
-        rows.extend(wrap_dialog_lines(
-            Line::from(vec![
-                Span::styled(label, dim),
-                Span::styled(model, primary.add_modifier(Modifier::BOLD)),
-            ]),
-            room,
-        ));
+        let title = format!(
+            "{} · ",
+            super::main_header::title(env!("CARGO_PKG_VERSION"))
+        );
+        let title = truncate_to_width(&title, usize::from(room));
+        let model_room = usize::from(room).saturating_sub(Span::raw(title.as_str()).width());
+        let first = Line::from(vec![
+            Span::styled(title, brand),
+            Span::styled(
+                super::main_header::elide_middle(&model, model_room),
+                primary.add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let mut rows = vec![first];
         if rows.len() < budget {
-            let label = if labelled { "Project " } else { "" };
             let cwd = super::clean_multiline_text(&state.project).replace(['\n', '\t'], " ");
+            let label = if room >= 24 { "in " } else { "" };
+            let path_room = usize::from(room).saturating_sub(Span::raw(label).width());
             rows.push(Line::from(vec![
                 Span::styled(label, dim),
-                Span::styled(
-                    super::main_header::truncate_path(&cwd, usize::from(room) - label.len()),
-                    primary,
-                ),
+                Span::styled(super::main_header::truncate_path(&cwd, path_room), primary),
             ]));
-        }
-        if rows.len() < budget
-            && !editing_overlay
-            && !credential_missing
-            && let Some(tip) = state.welcome_tips.iter().find(|tip| {
-                !tip.trim_start().starts_with('/')
-                    || !crate::commands::slash_disable_slash_commands()
-            })
-        {
-            rows.push(Line::styled(
-                truncate_to_width(tip, usize::from(room)),
-                dim,
-            ));
         }
         return rows;
     }
@@ -3123,6 +3297,22 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
     super::logo_full::rows(&data, width, budget, &state.theme)
 }
 
+pub(super) fn session_header_rows(state: &InteractiveState, width: u16) -> Vec<Line<'static>> {
+    let mut rows = super::main_header::session_header_rows(
+        env!("CARGO_PKG_VERSION"),
+        "",
+        None,
+        &state.project,
+        width,
+        &state.theme,
+    );
+    if let (Some(branch), Some(project)) = (state.git_branch.as_deref(), rows.get_mut(1)) {
+        let badge = super::main_header::git_badge(branch, state.git_modified_count);
+        *project = chrome_row(width, project.clone(), &[(badge, dim_style(state))]);
+    }
+    rows
+}
+
 /// Retain the startup header's styles when committing it after the first submit.
 pub(super) fn header_rows(state: &InteractiveState, now: Instant) -> Vec<Line<'static>> {
     let width = state.size.0.max(1);
@@ -3135,29 +3325,30 @@ pub(super) fn header_rows(state: &InteractiveState, now: Instant) -> Vec<Line<'s
         .collect()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// A quiet upper separator for the composer.
 fn chrome_rule(state: &InteractiveState, width: u16) -> Line<'static> {
     composer_separator(width, &state.theme)
 }
 
 pub(in crate::tty) fn composer_separator(width: u16, theme: &super::theme::Theme) -> Line<'static> {
-    let inset = usize::from(width >= 40) * 2;
+    if width >= 40 {
+        let style = theme
+            .style("promptBorder")
+            .unwrap_or_default()
+            .add_modifier(Modifier::DIM);
+        return Line::from(vec![
+            Span::raw(" ".repeat(design::composer_outer_inset(width))),
+            Span::styled("╭", style),
+            Span::styled(
+                "─".repeat(
+                    usize::from(width).saturating_sub(2 * design::composer_outer_inset(width) + 2),
+                ),
+                style,
+            ),
+            Span::styled("╮", style),
+        ]);
+    }
+    let inset = design::content_inset(width);
     Line::from(Span::styled(
         format!(
             "{}{}",
@@ -3169,6 +3360,55 @@ pub(in crate::tty) fn composer_separator(width: u16, theme: &super::theme::Theme
             .unwrap_or_default()
             .add_modifier(Modifier::DIM),
     ))
+}
+
+pub(in crate::tty) fn composer_bottom_rule(
+    width: u16,
+    theme: &super::theme::Theme,
+) -> Line<'static> {
+    if width < 40 {
+        return composer_separator(width, theme);
+    }
+    let border = theme
+        .style("promptBorder")
+        .unwrap_or_default()
+        .add_modifier(Modifier::DIM);
+    let rule_width = usize::from(width).saturating_sub(2 * design::composer_outer_inset(width) + 2);
+    let mut spans = vec![
+        Span::raw(" ".repeat(design::composer_outer_inset(width))),
+        Span::styled("╰", border),
+        Span::styled("─".repeat(rule_width), border),
+    ];
+    spans.push(Span::styled("╯", border));
+    Line::from(spans)
+}
+
+pub(in crate::tty) fn composer_frame_input(
+    mut line: Line<'static>,
+    width: u16,
+    theme: &super::theme::Theme,
+) -> Line<'static> {
+    let border = theme
+        .style("promptBorder")
+        .unwrap_or_default()
+        .add_modifier(Modifier::DIM);
+    line.spans.insert(
+        0,
+        Span::raw(" ".repeat(design::composer_outer_inset(width))),
+    );
+    line.spans.insert(1, Span::styled("│", border));
+    let right_edge = design::composer_right_edge(width);
+    line = trim_line_with_style(
+        &line,
+        right_edge.saturating_add(2),
+        ellipsis_style_for(theme),
+    );
+    let padding = right_edge.saturating_sub(line.width());
+    if padding > 0 {
+        line.spans.push(Span::raw(" ".repeat(padding)));
+    }
+    line.spans.push(Span::styled("│", border));
+    line
 }
 
 /// The MCP list footer is one column left of the pane body in codeness's
@@ -3499,7 +3739,7 @@ fn status_line_with_hint(
         && state.permission_mode == crate::permissions::PermissionMode::Default
     {
         let tag = if input.trim().is_empty() {
-            "Ready"
+            ""
         } else if input_mode(input) == InputMode::Bash {
             "Shell"
         } else if input.trim_start().starts_with('/') {
@@ -3513,7 +3753,7 @@ fn status_line_with_hint(
             room
         };
         let separator = if base.width() == 0 { "" } else { " · " };
-        if tag.len() + Span::raw(separator).width() + base.width() <= available {
+        if !tag.is_empty() && tag.len() + Span::raw(separator).width() + base.width() <= available {
             base.spans
                 .insert(0, Span::styled(separator, dim_style(state)));
             base.spans.insert(
@@ -3547,6 +3787,17 @@ fn status_line_with_hint(
 /// map to the ansi theme's magenta / cyan / red
 /// (`src/utils/theme.ts:198-206`).
 pub(super) fn permission_mode_segment(state: &InteractiveState) -> Option<Line<'static>> {
+    if let Some(mode) = super::busy_turn::current_mode() {
+        let line = mode_segment(
+            mode,
+            &shortcut(state, "chat:cycleMode", "Chat", "shift+tab"),
+            &state.theme,
+        )?;
+        return Some(compact_permission_segment(line));
+    }
+    if state.permission_mode == crate::permissions::PermissionMode::Default {
+        return None;
+    }
     let line = mode_segment(
         state.permission_mode,
         &shortcut(state, "chat:cycleMode", "Chat", "shift+tab"),
@@ -3562,18 +3813,53 @@ pub(super) fn permission_mode_segment(state: &InteractiveState) -> Option<Line<'
 /// The session footer needs the current mode; the help menu owns its shortcut.
 pub(super) fn compact_permission_segment(line: Line<'static>) -> Line<'static> {
     let text = line.to_string();
-    let label = text.split(" on (").next().unwrap_or(&text);
-    let label = match label {
-        "⏵⏵ bypass permissions" => "⏵⏵ bypass",
-        "⏵⏵ accept edits" => "⏵⏵ edits",
-        "⏸ plan mode" => "⏸ plan",
-        other => other,
+    let label = text.split(" on (").next().unwrap_or(&text).trim();
+    let (icon, label) = match label {
+        "⏵⏵ bypass permissions" => ("⚡", "Bypass"),
+        "⏵⏵ accept edits" => ("✎", "Edits"),
+        "⏸ plan mode" => ("◷", "Plan"),
+        "⏵⏵ don't ask" => ("⊘", "Don't ask"),
+        // `permission_mode_segment` already compacts owned-session rows.
+        // Keep this function idempotent because the busy footer may run the
+        // same line through the width-aware compactor a second time.
+        "⚡ Bypass" => ("⚡", "Bypass"),
+        "✎ Edits" => ("✎", "Edits"),
+        "◷ Plan" => ("◷", "Plan"),
+        "⊘ Don't ask" => ("⊘", "Don't ask"),
+        other if other == "" => ("◉", "Auto"),
+        other => ("⚙", other),
     };
     let style = line
         .spans
         .first()
         .map_or(line.style, |span| line.style.patch(span.style));
-    Line::styled(label.to_owned(), style)
+    Line::from(vec![
+        Span::styled(format!("{icon} "), style.add_modifier(Modifier::BOLD)),
+        Span::styled(label.to_owned(), style.add_modifier(Modifier::BOLD)),
+    ])
+}
+
+pub(super) fn compact_permission_segment_for_width(
+    line: Line<'static>,
+    width: usize,
+) -> Line<'static> {
+    let badge = compact_permission_segment(line);
+    if badge.width() <= width {
+        return badge;
+    }
+    let text = badge.to_string();
+    let label = match text.as_str() {
+        "⊘ Don't ask" => "⊘ No ask",
+        "⚡ Bypass" => "⚡ Byp",
+        "✎ Edits" => "✎ Edit",
+        "◷ Plan" => "◷ Plan",
+        _ => text.as_str(),
+    };
+    let style = badge
+        .spans
+        .first()
+        .map_or(badge.style, |span| badge.style.patch(span.style));
+    Line::styled(truncate_to_width(label, width), style)
 }
 
 pub(super) fn mode_segment(
@@ -3992,1367 +4278,3 @@ fn copy_buffer_row(source: &Buffer, target: &mut Buffer, source_y: u16, target_y
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

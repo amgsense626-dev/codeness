@@ -16,6 +16,9 @@ pub enum ProviderManagerField {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderManagerAction {
     Add,
+    Use {
+        provider_id: String,
+    },
     Edit {
         provider_id: String,
         field: ProviderManagerField,
@@ -58,6 +61,7 @@ pub struct ProviderManagerState {
     screen: ProviderManagerScreen,
     focus: usize,
     input: MultiLineInput,
+    notice: Option<String>,
 }
 
 impl ProviderManagerState {
@@ -67,6 +71,7 @@ impl ProviderManagerState {
             screen: ProviderManagerScreen::List,
             focus: 0,
             input: MultiLineInput::new(),
+            notice: None,
         }
     }
 
@@ -94,10 +99,21 @@ impl ProviderManagerState {
         }
     }
 
+    pub fn show_detail_for_edit(&mut self, provider_id: &str) {
+        if self.catalog.provider(provider_id).is_some() {
+            self.screen = ProviderManagerScreen::Detail(provider_id.to_owned());
+            self.focus = 1;
+        }
+    }
+
+    pub fn show_notice(&mut self, notice: impl Into<String>) {
+        self.notice = Some(notice.into());
+    }
+
     fn move_focus(&mut self, delta: isize) {
         let len = match &self.screen {
             ProviderManagerScreen::List => self.catalog.providers.len() + 1,
-            ProviderManagerScreen::Detail(_) => 6,
+            ProviderManagerScreen::Detail(_) => 7,
             ProviderManagerScreen::EditType(_) => 4,
             ProviderManagerScreen::EditText { .. } => return,
             ProviderManagerScreen::ConfirmDelete(_) => 2,
@@ -223,6 +239,14 @@ impl ProviderManagerState {
                 if matches!(self.screen, ProviderManagerScreen::EditText { .. }) {
                     self.input.move_right();
                     ProviderManagerOutcome::Redraw
+                } else if matches!(self.screen, ProviderManagerScreen::List) {
+                    if let Some(entry) = self.catalog.providers.get(self.focus) {
+                        self.screen = ProviderManagerScreen::Detail(entry.id.clone());
+                        self.focus = 0;
+                        ProviderManagerOutcome::Redraw
+                    } else {
+                        ProviderManagerOutcome::Ignore
+                    }
                 } else {
                     ProviderManagerOutcome::Ignore
                 }
@@ -236,28 +260,35 @@ impl ProviderManagerState {
         match &self.screen {
             ProviderManagerScreen::List => {
                 if let Some(entry) = self.catalog.providers.get(self.focus) {
-                    let id = entry.id.clone();
-                    self.screen = ProviderManagerScreen::Detail(id);
-                    self.focus = 0;
-                    ProviderManagerOutcome::Redraw
+                    ProviderManagerOutcome::Action(ProviderManagerAction::Use {
+                        provider_id: entry.id.clone(),
+                    })
                 } else {
                     ProviderManagerOutcome::Action(ProviderManagerAction::Add)
                 }
             }
             ProviderManagerScreen::Detail(_) => {
                 match self.focus {
-                    0 => self.edit_text(ProviderManagerField::Name),
-                    1 => {
+                    0 => {
+                        let ProviderManagerScreen::Detail(id) = &self.screen else {
+                            return ProviderManagerOutcome::Ignore;
+                        };
+                        return ProviderManagerOutcome::Action(ProviderManagerAction::Use {
+                            provider_id: id.clone(),
+                        });
+                    }
+                    1 => self.edit_text(ProviderManagerField::Name),
+                    2 => {
                         let ProviderManagerScreen::Detail(id) = &self.screen else {
                             return ProviderManagerOutcome::Ignore;
                         };
                         self.screen = ProviderManagerScreen::EditType(id.clone());
                         self.focus = 0;
                     }
-                    2 => self.edit_text(ProviderManagerField::BaseUrl),
-                    3 => self.edit_text(ProviderManagerField::ApiKey),
-                    4 => self.edit_text(ProviderManagerField::Model),
-                    5 => {
+                    3 => self.edit_text(ProviderManagerField::BaseUrl),
+                    4 => self.edit_text(ProviderManagerField::ApiKey),
+                    5 => self.edit_text(ProviderManagerField::Model),
+                    6 => {
                         let ProviderManagerScreen::Detail(id) = &self.screen else {
                             return ProviderManagerOutcome::Ignore;
                         };
@@ -332,7 +363,7 @@ impl ProviderManagerState {
             ProviderManagerScreen::ConfirmDelete(_) => "Delete provider".to_owned(),
         };
         let subtitle = match &self.screen {
-            ProviderManagerScreen::List => "Enter to view and edit a provider.".to_owned(),
+            ProviderManagerScreen::List => "Enter to use · Right to edit".to_owned(),
             ProviderManagerScreen::Detail(_) => "Enter to edit a field. Esc to go back.".to_owned(),
             ProviderManagerScreen::EditType(_) => "Select the provider API type.".to_owned(),
             ProviderManagerScreen::EditText { .. } => "Enter to save. Esc to cancel.".to_owned(),
@@ -358,6 +389,12 @@ impl ProviderManagerState {
             Span::raw("  "),
             Span::styled(subtitle, subtle),
         ]));
+        if let Some(notice) = self.notice.as_deref() {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(notice.to_owned(), subtle),
+            ]));
+        }
         lines.push(Line::default());
         match &self.screen {
             ProviderManagerScreen::List => {
@@ -384,6 +421,16 @@ impl ProviderManagerState {
             ProviderManagerScreen::Detail(_) => {
                 if let Some(entry) = self.current_provider() {
                     let rows = [
+                        format!(
+                            "{}",
+                            if self.catalog.current_provider_id.as_deref()
+                                == Some(entry.id.as_str())
+                            {
+                                "Current provider"
+                            } else {
+                                "Use this provider"
+                            }
+                        ),
                         format!("Name: {}", entry.name),
                         format!("API format: {}", provider_format(entry)),
                         format!(
@@ -405,6 +452,7 @@ impl ProviderManagerState {
                         "Delete provider".to_owned(),
                     ];
                     let descriptions = [
+                        "Make this the active provider",
                         "Rename provider",
                         "Change API type",
                         "Edit endpoint URL",
@@ -502,12 +550,12 @@ impl ProviderManagerState {
             // selectable-row marker heuristic used by picker_frame.
             let input_width = usize::from(width.max(1)).saturating_sub(7).max(1);
             let layout = self.input.visual_layout_for(input_width as u16, false);
-            ui::dialog_frame_with_text_caret_at(
+            return ui::dialog_frame_with_text_caret_at(
                 lines,
                 width,
                 6 + layout.caret_row,
                 4 + layout.caret_column,
-            )
+            );
         } else {
             picker_frame(lines, width)
         }
@@ -610,285 +658,133 @@ fn provider_format(entry: &ProviderCatalogEntry) -> String {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProviderCatalogBackend;
+
+    fn catalog(current_provider_id: Option<&str>) -> ProviderCatalog {
+        let entry = |id: &str, name: &str| ProviderCatalogEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            api_format: ApiFormat::Anthropic,
+            provider: Some(ProviderKind::Anthropic),
+            base_url: Some(format!("https://{id}.example/v1")),
+            model: Some(format!("{id}-model")),
+            saved_models: Vec::new(),
+            has_api_key: true,
+        };
+        ProviderCatalog {
+            backend: ProviderCatalogBackend::Codeness,
+            current_provider_id: current_provider_id.map(str::to_owned),
+            providers: vec![entry("one", "First"), entry("two", "Second")],
+        }
+    }
+
+    fn empty_catalog() -> ProviderCatalog {
+        ProviderCatalog {
+            backend: ProviderCatalogBackend::Codeness,
+            current_provider_id: None,
+            providers: Vec::new(),
+        }
+    }
+
+    fn catalog_with_provider(id: &str, current: Option<&str>) -> ProviderCatalog {
+        ProviderCatalog {
+            backend: ProviderCatalogBackend::Codeness,
+            current_provider_id: current.map(str::to_owned),
+            providers: vec![ProviderCatalogEntry {
+                id: id.to_owned(),
+                name: "Provider 1".to_owned(),
+                api_format: ApiFormat::Anthropic,
+                provider: Some(ProviderKind::Anthropic),
+                base_url: None,
+                model: None,
+                saved_models: Vec::new(),
+                has_api_key: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn enter_on_add_provider_emits_add_action_and_added_provider_opens_editable_detail() {
+        let mut state = ProviderManagerState::new(empty_catalog());
+        assert_eq!(
+            state.apply(OverlayKey::Submit),
+            ProviderManagerOutcome::Action(ProviderManagerAction::Add)
+        );
+
+        state.reload(catalog_with_provider("new-provider", None));
+        state.show_detail_for_edit("new-provider");
+        state.show_notice("Provider added. Set its endpoint and model to use it.");
+        assert_eq!(state.focus, 1);
+        assert_eq!(
+            state.apply(OverlayKey::Submit),
+            ProviderManagerOutcome::Redraw
+        );
+        assert!(matches!(
+            state.screen,
+            ProviderManagerScreen::EditText {
+                field: ProviderManagerField::Name,
+                ..
+            }
+        ));
+        let rendered = state.render(100, &crate::tty::theme::Theme::default());
+        assert!(
+            ui::plain_rows(&rendered.buffer)
+                .join("\n")
+                .contains("Provider added")
+        );
+    }
+
+    #[test]
+    fn enter_selects_provider_and_reloaded_catalog_marks_it_current() {
+        let mut state = ProviderManagerState::new(catalog(Some("one")));
+
+        let first_selection = state.apply(OverlayKey::Submit);
+        assert_eq!(
+            first_selection,
+            ProviderManagerOutcome::Action(ProviderManagerAction::Use {
+                provider_id: "one".to_owned(),
+            })
+        );
+
+        state.reload(catalog(Some("one")));
+        state.show_detail("one");
+        let rendered = state.render(100, &crate::tty::theme::Theme::default());
+        let rows = ui::plain_rows(&rendered.buffer).join("\n");
+        assert!(rows.contains("Current provider"), "{rows:?}");
+
+        state = ProviderManagerState::new(catalog(Some("one")));
+        state.apply(OverlayKey::Down);
+        let second_selection = state.apply(OverlayKey::Submit);
+        assert_eq!(
+            second_selection,
+            ProviderManagerOutcome::Action(ProviderManagerAction::Use {
+                provider_id: "two".to_owned(),
+            })
+        );
+
+        state.reload(catalog(Some("two")));
+        state.show_detail("two");
+        let rendered = state.render(100, &crate::tty::theme::Theme::default());
+        let rows = ui::plain_rows(&rendered.buffer).join("\n");
+        assert!(rows.contains("Current provider"), "{rows:?}");
+    }
+
+    #[test]
+    fn right_opens_provider_details_without_changing_the_selection() {
+        let mut state = ProviderManagerState::new(catalog(Some("one")));
+        assert_eq!(
+            state.apply(OverlayKey::Right),
+            ProviderManagerOutcome::Redraw
+        );
+        assert!(matches!(state.screen, ProviderManagerScreen::Detail(_)));
+        assert_eq!(
+            state.apply(OverlayKey::Submit),
+            ProviderManagerOutcome::Action(ProviderManagerAction::Use {
+                provider_id: "one".to_owned(),
+            })
+        );
+    }
+}

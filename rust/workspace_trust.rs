@@ -48,6 +48,8 @@
 //! exactly the case the loose one allows. Choosing the loose rule at a spawn
 //! site is therefore a visible, reviewable decision rather than a default.
 
+use std::path::Path;
+
 use crate::config::{self, SettingSource, TrustOutcome, TrustSkipReason};
 
 /// The trust question as a value, with legacy's third case made explicit.
@@ -361,6 +363,27 @@ const fn deny_reason(trust: WorkspaceTrust) -> TrustDenyReason {
     }
 }
 
+/// Fold a global-config read into trust. Any read diagnostic means the current
+/// trust record could not be established, including a missing primary file that
+/// still has a backup. Compatible callers can keep their legacy recovery
+/// behavior; strict automation must fail closed.
+pub fn trust_from_config_load(
+    global: &serde_json::Value,
+    messages: &[String],
+    corrupted: bool,
+    cwd: &Path,
+    project_path: &str,
+) -> WorkspaceTrust {
+    if corrupted || !messages.is_empty() {
+        return WorkspaceTrust::Unknown;
+    }
+    if config::check_has_trust_dialog_accepted(global, cwd, project_path) {
+        WorkspaceTrust::Trusted
+    } else {
+        WorkspaceTrust::Untrusted
+    }
+}
+
 /// The live persisted-trust lookup, mirroring `main.rs`'s
 /// `persisted_trust_for_cwd` (`main.rs:11744-11761`) so a wiring site has a
 /// seam with an implementation rather than a predicate it must re-derive.
@@ -382,323 +405,17 @@ pub fn persisted_trust_for_cwd() -> WorkspaceTrust {
     };
     let file = paths.codeness_home.join("config.json");
     let backup = paths.codeness_home.join("backups");
-    let global =
-        config::load_global_config(&file, &config::default_global_config(), &backup, 0).config;
+    let loaded = config::load_global_config(&file, &config::default_global_config(), &backup, 0);
     let Ok(cwd) = std::env::current_dir() else {
         return WorkspaceTrust::Unknown;
     };
     let git_root = crate::prompt_memory::canonical_git_root(&cwd);
-    let accepted = config::check_has_trust_dialog_accepted(
-        &global,
+    let project_path = config::project_path_for_config(&cwd, Some(&git_root));
+    trust_from_config_load(
+        &loaded.config,
+        &loaded.messages,
+        loaded.corrupted,
         &cwd,
-        &config::project_path_for_config(&cwd, Some(&git_root)),
-    );
-    if accepted {
-        WorkspaceTrust::Trusted
-    } else {
-        // The lookup ran and found nothing, and no session acceptance exists,
-        // so the honest answer is "not accepted" — legacy's own false.
-        WorkspaceTrust::Untrusted
-    }
+        &project_path,
+    )
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

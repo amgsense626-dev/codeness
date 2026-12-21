@@ -8,6 +8,7 @@
 
 use crate::api::{ContentBlock, RichMessage};
 use crate::tools::ToolResult;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// `SYNTHETIC_TOOL_RESULT_PLACEHOLDER` (`src/utils/messages.ts:246-247`).
@@ -140,12 +141,102 @@ fn synthetic_result(id: &str) -> ContentBlock {
     })
 }
 
+/// Read-only fast-path check for [`ensure_tool_result_pairing`].
+///
+/// Returns `true` iff `ensure_tool_result_pairing` would leave `messages`
+/// completely unchanged with `PairingRepair::default()`. Borrows `&str` ids
+/// directly from `messages` to avoid per-turn `String`/`Vec`/`HashSet`
+/// allocations on clean histories.
+pub fn is_tool_result_pairing_valid(messages: &[RichMessage]) -> bool {
+    let mut seen_tool_use_ids: HashSet<&str> = HashSet::new();
+    let mut per_message: Vec<&str> = Vec::new();
+    let mut per_message_set: HashSet<&str> = HashSet::new();
+    let mut seen_results: HashSet<&str> = HashSet::new();
+    let mut last_was_assistant = false;
+
+    for (index, message) in messages.iter().enumerate() {
+        if !is_assistant(message) {
+            if is_user(message) && has_tool_results(message) && !last_was_assistant {
+                return false;
+            }
+            last_was_assistant = false;
+            continue;
+        }
+
+        per_message.clear();
+        for block in &message.content {
+            if let ContentBlock::ToolUse(call) = block {
+                let id = call.id.as_str();
+                if !seen_tool_use_ids.insert(id) {
+                    return false;
+                }
+                per_message.push(id);
+            }
+        }
+        last_was_assistant = true;
+
+        let next_user = messages.get(index + 1).filter(|next| is_user(next));
+        match next_user {
+            None => {
+                if !per_message.is_empty() {
+                    return false;
+                }
+            }
+            Some(next_message) => {
+                if per_message.len() <= 64 {
+                    let mut matched_mask: u64 = 0;
+                    for block in &next_message.content {
+                        if let Some(id) = answered_tool_use_id(block) {
+                            let Some(pos) = per_message.iter().position(|&expected| expected == id)
+                            else {
+                                return false;
+                            };
+                            let bit = 1u64 << pos;
+                            if (matched_mask & bit) != 0 {
+                                return false;
+                            }
+                            matched_mask |= bit;
+                        }
+                    }
+                    let expected_mask = if per_message.len() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << per_message.len()) - 1
+                    };
+                    if matched_mask != expected_mask {
+                        return false;
+                    }
+                } else {
+                    per_message_set.clear();
+                    per_message_set.extend(per_message.iter().copied());
+                    seen_results.clear();
+                    for block in &next_message.content {
+                        if let Some(id) = answered_tool_use_id(block) {
+                            if !per_message_set.contains(id) || !seen_results.insert(id) {
+                                return false;
+                            }
+                        }
+                    }
+                    if seen_results.len() != per_message_set.len() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
 /// Port of `ensureToolResultPairing` for this port's message shape.
 ///
 /// Returns the repaired history plus what was repaired. Consumes the
 /// owned history and never shortens below one message, so an empty
 /// request stays an empty request.
 pub fn ensure_tool_result_pairing(messages: Vec<RichMessage>) -> (Vec<RichMessage>, PairingRepair) {
+    if is_tool_result_pairing_valid(&messages) {
+        return (messages, PairingRepair::default());
+    }
     let mut repair = PairingRepair::default();
     let mut result: Vec<RichMessage> = Vec::with_capacity(messages.len());
     // Cross-message, not per-message: legacy's comment is explicit that a
@@ -365,399 +456,183 @@ pub fn repair_history(messages: Vec<RichMessage>) -> Vec<RichMessage> {
     ensure_tool_result_pairing(messages).0
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+/// Borrowing fast-path variant of [`repair_history`]: returns `messages`
+/// untouched (keeping `Cow::Borrowed` with zero clones) when
+/// [`is_tool_result_pairing_valid`] holds.
+pub fn repair_history_cow<'a>(messages: Cow<'a, [RichMessage]>) -> Cow<'a, [RichMessage]> {
+    if is_tool_result_pairing_valid(&messages) {
+        return messages;
+    }
+    Cow::Owned(repair_history(messages.into_owned()))
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::tools::ToolCall;
+
+    fn tool_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse(ToolCall {
+            id: id.into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "/tmp/a.rs"}),
+        })
+    }
+
+    fn tool_result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult(ToolResult::success(id, "ok"))
+    }
+
+    #[test]
+    fn valid_pairing_borrows_and_skips_repair() {
+        let history = vec![
+            RichMessage::user("start"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![tool_use("a"), tool_use("b")],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![
+                    tool_result("b"),
+                    ContentBlock::ToolReferences {
+                        id: "a".into(),
+                        names: vec!["Read".into()],
+                    },
+                ],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("done".into())],
+                is_meta: None,
+            },
+        ];
+        assert!(is_tool_result_pairing_valid(&history));
+        let cow = repair_history_cow(Cow::Borrowed(&history));
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        let (repaired, stats) = ensure_tool_result_pairing(history.clone());
+        assert_eq!(stats, PairingRepair::default());
+        assert_eq!(
+            serde_json::to_vec(&repaired).unwrap(),
+            serde_json::to_vec(&history).unwrap()
+        );
+    }
+
+    #[test]
+    fn valid_pairing_over_64_parallel_tools() {
+        let uses: Vec<_> = (0..70).map(|i| tool_use(&format!("id_{i}"))).collect();
+        let results: Vec<_> = (0..70)
+            .rev()
+            .map(|i| tool_result(&format!("id_{i}")))
+            .collect();
+        let history = vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: uses,
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: results,
+                is_meta: None,
+            },
+        ];
+        assert!(is_tool_result_pairing_valid(&history));
+        assert!(matches!(
+            repair_history_cow(Cow::Borrowed(&history)),
+            Cow::Borrowed(_)
+        ));
+
+        let mut missing_one = history.clone();
+        missing_one[1].content.pop();
+        assert!(!is_tool_result_pairing_valid(&missing_one));
+        let (_, stats) = ensure_tool_result_pairing(missing_one);
+        assert_eq!(stats.synthesized_results, 1);
+    }
+
+    #[test]
+    fn invalid_cases_detected_by_predicate() {
+        // Leading orphan tool_result
+        let leading_orphan = vec![RichMessage {
+            role: "user".into(),
+            content: vec![tool_result("orphan")],
+            is_meta: None,
+        }];
+        assert!(!is_tool_result_pairing_valid(&leading_orphan));
+        assert!(ensure_tool_result_pairing(leading_orphan).1.any());
+
+        // Duplicate tool_use across assistant turns
+        let dup_use = vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![tool_use("dup")],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![tool_result("dup")],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![tool_use("dup")],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![tool_result("dup")],
+                is_meta: None,
+            },
+        ];
+        assert!(!is_tool_result_pairing_valid(&dup_use));
+        assert!(ensure_tool_result_pairing(dup_use).1.any());
+
+        // Duplicate tool_result in same user turn
+        let dup_result = vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![tool_use("x")],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![tool_result("x"), tool_result("x")],
+                is_meta: None,
+            },
+        ];
+        assert!(!is_tool_result_pairing_valid(&dup_result));
+        assert!(ensure_tool_result_pairing(dup_result).1.any());
+
+        // Unanswered tool_use at tail
+        let unanswered = vec![RichMessage {
+            role: "assistant".into(),
+            content: vec![tool_use("tail")],
+            is_meta: None,
+        }];
+        assert!(!is_tool_result_pairing_valid(&unanswered));
+        assert!(ensure_tool_result_pairing(unanswered).1.any());
+
+        // System message breaking assistant->user adjacency
+        let system_break = vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("hi".into())],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "system".into(),
+                content: vec![ContentBlock::Text("note".into())],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![tool_result("orphan")],
+                is_meta: None,
+            },
+        ];
+        assert!(!is_tool_result_pairing_valid(&system_break));
+        assert!(ensure_tool_result_pairing(system_break).1.any());
+    }
+}

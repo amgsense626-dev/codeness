@@ -1,0 +1,4 @@
+{"query":"select:mcp__one__fixture_echo","data":{"matches":["mcp__one__fixture_echo"],"query":"select:mcp__one__fixture_echo","total_deferred_tools":1},"wire":{"type":"tool_result","tool_use_id":"s1","content":[{"type":"tool_reference","tool_name":"mcp__one__fixture_echo"}]}}
+{"query":"select:Read,missing","data":{"matches":["Read"],"query":"select:Read,missing","total_deferred_tools":1},"wire":{"type":"tool_result","tool_use_id":"s1","content":[{"type":"tool_reference","tool_name":"Read"}]}}
+{"query":"select:missing","data":{"matches":[],"query":"select:missing","total_deferred_tools":1},"wire":{"type":"tool_result","tool_use_id":"s1","content":"No matching deferred tools found"}}
+{"query":"echo","data":{"matches":["mcp__one__fixture_echo"],"query":"echo","total_deferred_tools":1},"wire":{"type":"tool_result","tool_use_id":"s1","content":[{"type":"tool_reference","tool_name":"mcp__one__fixture_echo"}]}}

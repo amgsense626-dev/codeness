@@ -17,7 +17,7 @@ use super::readonly_validation::{
     ExtractedRedirections, OutputRedirection, RedirectionOperator, extract_output_redirections,
 };
 use regex::Regex;
-use std::sync::OnceLock;
+use std::{fs, io::Read, path::Path, sync::OnceLock};
 
 // ============================================================================
 // Types and tables.
@@ -212,10 +212,12 @@ fn parse_pattern_command(
     args: &[String],
     flags_with_args: &[&str],
     defaults: &[&str],
-) -> Vec<String> {
+    grep_exclude_from: bool,
+) -> (Vec<String>, bool) {
     let mut paths: Vec<String> = Vec::new();
     let mut pattern_found = false;
     let mut after_double_dash = false;
+    let mut complete = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -227,15 +229,71 @@ fn parse_pattern_command(
             continue;
         }
 
-        if !after_double_dash && arg.starts_with('-') {
-            let flag = arg.split('=').next().unwrap_or("");
-            // Pattern flags mark that we've found the pattern.
-            if ["-e", "--regexp", "-f", "--file"].contains(&flag) {
+        if !after_double_dash && arg.starts_with("--") {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+            let is_pattern_file = flag == "--file";
+            if is_pattern_file || (grep_exclude_from && flag == "--exclude-from") {
+                let value = if let Some(value) = inline {
+                    Some(value)
+                } else {
+                    i += 1;
+                    args.get(i).map(String::as_str)
+                };
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    paths.push(value.to_owned());
+                    pattern_found |= is_pattern_file;
+                } else {
+                    complete = false;
+                }
+                i += 1;
+                continue;
+            }
+            if ["--regexp"].contains(&flag) {
                 pattern_found = true;
             }
-            // Skip next arg if the flag needs it.
-            if flags_with_args.contains(&flag) && !arg.contains('=') {
+            if flags_with_args.contains(&flag) && inline.is_none() {
                 i += 1;
+                if i >= args.len() {
+                    complete = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+            let short = &arg[1..];
+            for (offset, option) in short.char_indices() {
+                let flag = format!("-{option}");
+                let attached = &short[offset + option.len_utf8()..];
+                if option == 'f' {
+                    pattern_found = true;
+                    if attached.is_empty() {
+                        i += 1;
+                        if let Some(value) = args.get(i).filter(|value| !value.is_empty()) {
+                            paths.push(value.clone());
+                        } else {
+                            complete = false;
+                        }
+                    } else {
+                        paths.push(attached.to_owned());
+                    }
+                    break;
+                }
+                if flags_with_args.contains(&flag.as_str()) {
+                    if option == 'e' {
+                        pattern_found = true;
+                    }
+                    if attached.is_empty() {
+                        i += 1;
+                        if i >= args.len() {
+                            complete = false;
+                        }
+                    }
+                    break;
+                }
             }
             i += 1;
             continue;
@@ -251,11 +309,297 @@ fn parse_pattern_command(
         i += 1;
     }
 
-    if paths.is_empty() {
+    let paths = if paths.is_empty() {
         defaults.iter().map(|s| s.to_string()).collect()
     } else {
         paths
+    };
+    (paths, complete)
+}
+
+fn parse_grep_command(args: &[String]) -> (Vec<String>, bool) {
+    const FLAGS: &[&str] = &[
+        "-e",
+        "--regexp",
+        "-f",
+        "--file",
+        "--exclude",
+        "--include",
+        "--exclude-dir",
+        "--include-dir",
+        "-m",
+        "--max-count",
+        "-A",
+        "--after-context",
+        "-B",
+        "--before-context",
+        "-C",
+        "--context",
+    ];
+    parse_pattern_command(args, FLAGS, &[], true)
+}
+
+fn parse_rg_command(args: &[String]) -> (Vec<String>, bool) {
+    const FLAGS: &[&str] = &[
+        "-e",
+        "--regexp",
+        "-f",
+        "--file",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+        "-g",
+        "--glob",
+        "-m",
+        "--max-count",
+        "--max-depth",
+        "-r",
+        "--replace",
+        "-A",
+        "--after-context",
+        "-B",
+        "--before-context",
+        "-C",
+        "--context",
+    ];
+    parse_pattern_command(args, FLAGS, &["."], false)
+}
+
+fn parse_find_command(args: &[String]) -> (Vec<String>, bool) {
+    const PATH_FLAGS: &[&str] = &[
+        "-newer",
+        "-anewer",
+        "-cnewer",
+        "-mnewer",
+        "-samefile",
+        "-path",
+        "-wholename",
+        "-ilname",
+        "-lname",
+        "-ipath",
+        "-iwholename",
+        "-files0-from",
+    ];
+    let newer_pattern = Regex::new(r"^-newer[acmBt][acmtB]$").ok();
+    let mut paths: Vec<String> = Vec::new();
+    let mut found_non_global_flag = false;
+    let mut after_double_dash = false;
+    let mut complete = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if after_double_dash {
+            paths.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+
+        if arg.starts_with("-files0-from=") {
+            complete = false;
+            found_non_global_flag = true;
+            i += 1;
+            continue;
+        }
+
+        if arg.starts_with('-') {
+            if ["-H", "-L", "-P"].contains(&arg.as_str()) {
+                i += 1;
+                continue;
+            }
+
+            found_non_global_flag = true;
+            let is_newer = newer_pattern
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(arg));
+            if PATH_FLAGS.contains(&arg.as_str()) || is_newer {
+                if let Some(next_arg) = args.get(i + 1).filter(|value| !value.is_empty()) {
+                    paths.push(next_arg.clone());
+                    i += 1;
+                } else if arg == "-files0-from" {
+                    complete = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if !found_non_global_flag {
+            paths.push(arg.clone());
+        }
+        i += 1;
     }
+    let paths = if paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        paths
+    };
+    (paths, complete)
+}
+
+fn parse_jq_command(args: &[String]) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut filter_found = false;
+    let mut after_double_dash = false;
+    let mut complete = true;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+
+        if !after_double_dash && arg.starts_with("--") {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+            if flag == "--from-file" {
+                let value = if let Some(value) = inline {
+                    Some(value)
+                } else {
+                    args.get(index + 1).map(String::as_str)
+                };
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    paths.push(value.to_owned());
+                    filter_found = true;
+                    index += usize::from(inline.is_none()) + 1;
+                } else {
+                    complete = false;
+                    break;
+                }
+                continue;
+            }
+            if matches!(flag, "--rawfile" | "--slurpfile" | "--argfile") {
+                if inline.is_some() {
+                    complete = false;
+                    break;
+                }
+                let name = args.get(index + 1).filter(|value| !value.is_empty());
+                let file = args.get(index + 2).filter(|value| !value.is_empty());
+                if let (Some(_), Some(file)) = (name, file) {
+                    paths.push(file.clone());
+                    index += 3;
+                } else {
+                    complete = false;
+                    break;
+                }
+                continue;
+            }
+            if matches!(flag, "--arg" | "--argjson") {
+                if inline.is_some() || index + 2 >= args.len() {
+                    complete = false;
+                    break;
+                }
+                index += 3;
+                continue;
+            }
+            if flag == "--expression" {
+                if inline.is_some() {
+                    filter_found = true;
+                    index += 1;
+                } else if index + 1 < args.len() {
+                    filter_found = true;
+                    index += 2;
+                } else {
+                    complete = false;
+                    break;
+                }
+                continue;
+            }
+            if matches!(flag, "--indent" | "--library-path") {
+                if inline.is_some() {
+                    index += 1;
+                } else if index + 1 < args.len() {
+                    index += 2;
+                } else {
+                    complete = false;
+                    break;
+                }
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+
+        if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+            let short = &arg[1..];
+            for (offset, option) in short.char_indices() {
+                let attached = &short[offset + option.len_utf8()..];
+                if option == 'f' {
+                    filter_found = true;
+                    if attached.is_empty() {
+                        if let Some(value) = args.get(index + 1).filter(|value| !value.is_empty()) {
+                            paths.push(value.clone());
+                            index += 1;
+                        } else {
+                            complete = false;
+                        }
+                    } else {
+                        paths.push(attached.to_owned());
+                    }
+                    break;
+                }
+                if option == 'L' {
+                    if attached.is_empty() {
+                        if index + 1 < args.len() {
+                            index += 1;
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    break;
+                }
+                if !matches!(
+                    option,
+                    's' | 'r'
+                        | 'j'
+                        | 'c'
+                        | 'C'
+                        | 'M'
+                        | 'a'
+                        | 'S'
+                        | 'R'
+                        | 'n'
+                        | 'e'
+                        | 'b'
+                        | 'h'
+                        | 'V'
+                ) {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                break;
+            }
+            index += 1;
+            continue;
+        }
+
+        if !filter_found {
+            filter_found = true;
+        } else {
+            paths.push(arg.clone());
+        }
+        index += 1;
+    }
+
+    (paths, complete)
 }
 
 /// `PATH_EXTRACTORS[command](args)`.
@@ -283,82 +627,7 @@ pub fn path_extract(command: PathCommand, args: &[String], homedir: &str) -> Vec
 
         // find: collect paths until hitting a real flag, also check
         // path-taking flags.
-        Find => {
-            const PATH_FLAGS: &[&str] = &[
-                "-newer",
-                "-anewer",
-                "-cnewer",
-                "-mnewer",
-                "-samefile",
-                "-path",
-                "-wholename",
-                "-ilname",
-                "-lname",
-                "-ipath",
-                "-iwholename",
-            ];
-            let newer_pattern = Regex::new(r"^-newer[acmBt][acmtB]$").ok();
-            let mut paths: Vec<String> = Vec::new();
-            let mut found_non_global_flag = false;
-            let mut after_double_dash = false;
-
-            let mut i = 0;
-            while i < args.len() {
-                let arg = &args[i];
-                if arg.is_empty() {
-                    i += 1;
-                    continue;
-                }
-
-                if after_double_dash {
-                    paths.push(arg.clone());
-                    i += 1;
-                    continue;
-                }
-
-                if arg == "--" {
-                    after_double_dash = true;
-                    i += 1;
-                    continue;
-                }
-
-                // Handle flags
-                if arg.starts_with('-') {
-                    // Global options don't stop collection.
-                    if ["-H", "-L", "-P"].contains(&arg.as_str()) {
-                        i += 1;
-                        continue;
-                    }
-
-                    found_non_global_flag = true;
-
-                    // Check if this flag takes a path argument.
-                    let is_newer = newer_pattern
-                        .as_ref()
-                        .is_some_and(|regex| regex.is_match(arg));
-                    if PATH_FLAGS.contains(&arg.as_str()) || is_newer {
-                        if let Some(next_arg) = args.get(i + 1) {
-                            paths.push(next_arg.clone());
-                            i += 1; // Skip the path we just processed
-                        }
-                    }
-                    i += 1;
-                    continue;
-                }
-
-                // Only collect non-flag arguments before the first non-global
-                // flag.
-                if !found_non_global_flag {
-                    paths.push(arg.clone());
-                }
-                i += 1;
-            }
-            if paths.is_empty() {
-                vec![".".to_string()]
-            } else {
-                paths
-            }
-        }
+        Find => parse_find_command(args).0,
 
         // All simple commands: just filter out flags.
         Mkdir | Touch | Rm | Rmdir | Mv | Cp | Cat | Head | Tail | Sort | Uniq | Wc | Cut
@@ -377,25 +646,7 @@ pub fn path_extract(command: PathCommand, args: &[String], homedir: &str) -> Vec
 
         // grep: pattern then paths, defaults to stdin.
         Grep => {
-            const FLAGS: &[&str] = &[
-                "-e",
-                "--regexp",
-                "-f",
-                "--file",
-                "--exclude",
-                "--include",
-                "--exclude-dir",
-                "--include-dir",
-                "-m",
-                "--max-count",
-                "-A",
-                "--after-context",
-                "-B",
-                "--before-context",
-                "-C",
-                "--context",
-            ];
-            let paths = parse_pattern_command(args, FLAGS, &[]);
+            let paths = parse_grep_command(args).0;
             // Special: if -r/-R flag present and no paths, use current dir.
             if paths.is_empty()
                 && args
@@ -408,32 +659,7 @@ pub fn path_extract(command: PathCommand, args: &[String], homedir: &str) -> Vec
         }
 
         // rg: pattern then paths, defaults to current dir.
-        Rg => {
-            const FLAGS: &[&str] = &[
-                "-e",
-                "--regexp",
-                "-f",
-                "--file",
-                "-t",
-                "--type",
-                "-T",
-                "--type-not",
-                "-g",
-                "--glob",
-                "-m",
-                "--max-count",
-                "--max-depth",
-                "-r",
-                "--replace",
-                "-A",
-                "--after-context",
-                "-B",
-                "--before-context",
-                "-C",
-                "--context",
-            ];
-            parse_pattern_command(args, FLAGS, &["."])
-        }
+        Rg => parse_rg_command(args).0,
 
         // sed: processes files in-place or reads from stdin.
         Sed => {
@@ -501,64 +727,7 @@ pub fn path_extract(command: PathCommand, args: &[String], homedir: &str) -> Vec
         }
 
         // jq: filter then file paths (similar to grep).
-        Jq => {
-            const FLAGS_WITH_ARGS: &[&str] = &[
-                "-e",
-                "--expression",
-                "-f",
-                "--from-file",
-                "--arg",
-                "--argjson",
-                "--slurpfile",
-                "--rawfile",
-                "--args",
-                "--jsonargs",
-                "-L",
-                "--library-path",
-                "--indent",
-                "--tab",
-            ];
-            let mut paths: Vec<String> = Vec::new();
-            let mut filter_found = false;
-            let mut after_double_dash = false;
-
-            let mut i = 0;
-            while i < args.len() {
-                let arg = &args[i];
-
-                if !after_double_dash && arg == "--" {
-                    after_double_dash = true;
-                    i += 1;
-                    continue;
-                }
-
-                if !after_double_dash && arg.starts_with('-') {
-                    let flag = arg.split('=').next().unwrap_or("");
-                    // Pattern flags mark that we've found the filter.
-                    if ["-e", "--expression"].contains(&flag) {
-                        filter_found = true;
-                    }
-                    // Skip next arg if the flag needs it.
-                    if FLAGS_WITH_ARGS.contains(&flag) && !arg.contains('=') {
-                        i += 1;
-                    }
-                    i += 1;
-                    continue;
-                }
-
-                // First non-flag is filter, rest are file paths.
-                if !filter_found {
-                    filter_found = true;
-                    i += 1;
-                    continue;
-                }
-                paths.push(arg.clone());
-                i += 1;
-            }
-
-            // If no file paths, jq reads from stdin (no paths to validate).
-            paths
-        }
+        Jq => parse_jq_command(args).0,
 
         // git: handle subcommands that access arbitrary files outside the repo.
         Git => {
@@ -1022,7 +1191,7 @@ fn match_env_var_prefix(command: &str) -> Option<(String, usize)> {
     if i == value_start {
         return None;
     }
-    if !matches!(bytes.get(i), Some(' ') | Some('\t')) {
+    if !matches!(bytes.get(i), Some(' ' | '\t')) {
         return None;
     }
     // The pattern consumes the value plus one whitespace character.
@@ -1080,11 +1249,11 @@ fn strip_timeout_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += "timeout".chars().count();
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
     i += 1;
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
 
@@ -1096,10 +1265,10 @@ fn strip_timeout_prefix(command: &str) -> String {
         i = next;
         if consumed {
             // Consume the horizontal whitespace after the flag.
-            if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+            if !matches!(chars.get(i), Some(' ' | '\t')) {
                 return command.to_string();
             }
-            while matches!(chars.get(i), Some(' ') | Some('\t')) {
+            while matches!(chars.get(i), Some(' ' | '\t')) {
                 i += 1;
             }
         }
@@ -1108,10 +1277,10 @@ fn strip_timeout_prefix(command: &str) -> String {
     // Optional `--`.
     if chars.get(i) == Some(&'-') && chars.get(i + 1) == Some(&'-') {
         let mut j = i + 2;
-        if !matches!(chars.get(j), Some(' ') | Some('\t')) {
+        if !matches!(chars.get(j), Some(' ' | '\t')) {
             return command.to_string();
         }
-        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+        while matches!(chars.get(j), Some(' ' | '\t')) {
             j += 1;
         }
         i = j;
@@ -1140,10 +1309,10 @@ fn strip_timeout_prefix(command: &str) -> String {
     {
         i += 1;
     }
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     chars[i..].iter().collect()
@@ -1155,13 +1324,10 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     let rest: String = chars[index..].iter().collect();
     for flag in ["--foreground", "--preserve-status", "--verbose"] {
         if rest.starts_with(flag)
-            && matches!(
-                chars.get(index + flag.chars().count()),
-                Some(' ') | Some('\t')
-            )
+            && matches!(chars.get(index + flag.chars().count()), Some(' ' | '\t'))
         {
             let mut i = index + flag.chars().count();
-            while matches!(chars.get(i), Some(' ') | Some('\t')) {
+            while matches!(chars.get(i), Some(' ' | '\t')) {
                 i += 1;
             }
             return Some((i, false));
@@ -1175,8 +1341,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                 .count();
             if value_len > 0 {
                 let mut i = index + flag.chars().count() + value_len;
-                if matches!(chars.get(i), Some(' ') | Some('\t')) {
-                    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if matches!(chars.get(i), Some(' ' | '\t')) {
+                    while matches!(chars.get(i), Some(' ' | '\t')) {
                         i += 1;
                     }
                     return Some((i, false));
@@ -1187,9 +1353,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     for flag in ["--kill-after", "--signal"] {
         if rest.starts_with(flag) {
             let after = index + flag.chars().count();
-            if matches!(chars.get(after), Some(' ') | Some('\t')) {
+            if matches!(chars.get(after), Some(' ' | '\t')) {
                 let mut i = after;
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 let value_len = chars[i..]
@@ -1198,8 +1364,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                     .count();
                 if value_len > 0 {
                     let mut j = i + value_len;
-                    if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                    if matches!(chars.get(j), Some(' ' | '\t')) {
+                        while matches!(chars.get(j), Some(' ' | '\t')) {
                             j += 1;
                         }
                         return Some((j, false));
@@ -1208,9 +1374,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
             }
         }
     }
-    if rest.starts_with("-v") && matches!(chars.get(index + 2), Some(' ') | Some('\t')) {
+    if rest.starts_with("-v") && matches!(chars.get(index + 2), Some(' ' | '\t')) {
         let mut i = index + 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
         return Some((i, false));
@@ -1218,9 +1384,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     for flag in ["-k", "-s"] {
         if rest.starts_with(flag) {
             let after = index + 2;
-            if matches!(chars.get(after), Some(' ') | Some('\t')) {
+            if matches!(chars.get(after), Some(' ' | '\t')) {
                 let mut i = after;
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 let value_len = chars[i..]
@@ -1229,8 +1395,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                     .count();
                 if value_len > 0 {
                     let mut j = i + value_len;
-                    if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                    if matches!(chars.get(j), Some(' ' | '\t')) {
+                        while matches!(chars.get(j), Some(' ' | '\t')) {
                             j += 1;
                         }
                         return Some((j, false));
@@ -1244,8 +1410,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                 .count();
             if value_len > 0 {
                 let mut j = index + 2 + value_len;
-                if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                    while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                if matches!(chars.get(j), Some(' ' | '\t')) {
+                    while matches!(chars.get(j), Some(' ' | '\t')) {
                         j += 1;
                     }
                     return Some((j, false));
@@ -1264,18 +1430,18 @@ fn strip_time_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 4;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1290,18 +1456,18 @@ fn strip_nice_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 4;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
     // Optional adjustment.
     let mut j = i;
-    while matches!(chars.get(j), Some(' ') | Some('\t')) {
+    while matches!(chars.get(j), Some(' ' | '\t')) {
         j += 1;
     }
     if starts_with_at(&chars, j, "-n") {
         let mut k = j + 2;
-        if matches!(chars.get(k), Some(' ') | Some('\t')) {
-            while matches!(chars.get(k), Some(' ') | Some('\t')) {
+        if matches!(chars.get(k), Some(' ' | '\t')) {
+            while matches!(chars.get(k), Some(' ' | '\t')) {
                 k += 1;
             }
             if chars.get(k) == Some(&'-') {
@@ -1311,7 +1477,7 @@ fn strip_nice_prefix(command: &str) -> String {
             while chars.get(k).is_some_and(|c| c.is_ascii_digit()) {
                 k += 1;
             }
-            if k > digit_start && matches!(chars.get(k), Some(' ') | Some('\t')) {
+            if k > digit_start && matches!(chars.get(k), Some(' ' | '\t')) {
                 i = k;
             }
         }
@@ -1321,22 +1487,22 @@ fn strip_nice_prefix(command: &str) -> String {
         while chars.get(k).is_some_and(|c| c.is_ascii_digit()) {
             k += 1;
         }
-        if k > digit_start && matches!(chars.get(k), Some(' ') | Some('\t')) {
+        if k > digit_start && matches!(chars.get(k), Some(' ' | '\t')) {
             i = k;
         }
     }
     if i == 4 {
         // No adjustment consumed: `nice cmd`.
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1353,16 +1519,14 @@ fn strip_stdbuf_prefix(command: &str) -> String {
     i += 6;
     let mut matched_any = false;
     loop {
-        if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+        if !matches!(chars.get(i), Some(' ' | '\t')) {
             break;
         }
         let mut j = i;
-        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+        while matches!(chars.get(j), Some(' ' | '\t')) {
             j += 1;
         }
-        if chars.get(j) != Some(&'-')
-            || !matches!(chars.get(j + 1), Some('i') | Some('o') | Some('e'))
-        {
+        if chars.get(j) != Some(&'-') || !matches!(chars.get(j + 1), Some('i' | 'o' | 'e')) {
             break;
         }
         let mut k = j + 2;
@@ -1382,18 +1546,18 @@ fn strip_stdbuf_prefix(command: &str) -> String {
     if !matched_any {
         return command.to_string();
     }
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1408,18 +1572,18 @@ fn strip_nohup_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 5;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1435,10 +1599,10 @@ fn strip_env_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 3;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
 
@@ -1468,11 +1632,11 @@ fn strip_env_prefix(command: &str) -> String {
                     i += 1;
                 }
                 // Must be followed by whitespace
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     // Not a valid env pattern, return original
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
@@ -1485,22 +1649,22 @@ fn strip_env_prefix(command: &str) -> String {
 
         // Check for flags: -i, -0, -v
         if chars.get(i) == Some(&'-') {
-            if matches!(chars.get(i + 1), Some('i') | Some('0') | Some('v')) {
+            if matches!(chars.get(i + 1), Some('i' | '0' | 'v')) {
                 i += 2;
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
             } else if chars.get(i + 1) == Some(&'u') {
                 // -u FLAG requires an argument
                 i += 2;
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 // Skip the variable name
@@ -1517,10 +1681,10 @@ fn strip_env_prefix(command: &str) -> String {
                 {
                     i += 1;
                 }
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
@@ -1694,11 +1858,70 @@ fn remember_path_ask(first_ask: &mut Option<PermissionResult>, result: Permissio
                 result.decision_reason,
                 Some(PermissionDecisionReason::SafetyCheck { .. })
             ) && !matches!(
-                first_ask.as_ref().and_then(|ask| ask.decision_reason.as_ref()),
+                first_ask
+                    .as_ref()
+                    .and_then(|ask| ask.decision_reason.as_ref()),
                 Some(PermissionDecisionReason::SafetyCheck { .. })
             )))
     {
         *first_ask = Some(result);
+    }
+}
+
+fn find_files0_from_operands(args: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut after_double_dash = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" && !after_double_dash {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "-files0-from" {
+            if let Some(value) = args.get(index + 1) {
+                files.push(value.clone());
+            }
+            index += 1;
+        }
+        index += 1;
+    }
+    files
+}
+
+fn read_find_files0_list(path: &Path) -> Result<Vec<String>, String> {
+    const MAX_LIST_BYTES: u64 = 1024 * 1024;
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_LIST_BYTES {
+        return Err(format!("list exceeds {MAX_LIST_BYTES} bytes"));
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let trailing_nul = text.ends_with('\0');
+    let mut entries: Vec<&str> = text.split('\0').collect();
+    if trailing_nul {
+        entries.pop();
+    }
+    if entries.iter().any(|entry| entry.is_empty()) {
+        return Err("list contains an empty path".to_owned());
+    }
+    Ok(entries.into_iter().map(str::to_owned).collect())
+}
+
+fn file_option_operands_complete(command: PathCommand, args: &[String]) -> bool {
+    match command {
+        PathCommand::Grep => parse_grep_command(args).1,
+        PathCommand::Rg => parse_rg_command(args).1,
+        PathCommand::Find => parse_find_command(args).1,
+        PathCommand::Jq => parse_jq_command(args).1,
+        _ => true,
     }
 }
 
@@ -1739,6 +1962,24 @@ fn validate_command_paths(
         );
     }
 
+    if !file_option_operands_complete(command, args) {
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(format!(
+                    "{name} has a file option with a missing operand; manual approval is required to ensure path safety."
+                )),
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: format!("{name} file option is missing its required operand"),
+                }),
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            },
+        );
+    }
+
     // SECURITY: Block write operations in compound commands containing 'cd'.
     if compound_command_has_cd == Some(true) && operation_type != FileOperationType::Read {
         remember_path_ask(
@@ -1761,50 +2002,90 @@ fn validate_command_paths(
         );
     }
 
+    let find_list_files = if command == PathCommand::Find {
+        find_files0_from_operands(args)
+    } else {
+        Vec::new()
+    };
+    let mut readable_find_lists = Vec::new();
+    let mut handle_result = |result: ResolvedPathCheckResult| -> Option<PermissionResult> {
+        if result.allowed {
+            return None;
+        }
+        let working_dirs = all_working_directories(context);
+        let dir_list_str = format_directory_list(&working_dirs);
+        let message = match &result.decision_reason {
+            Some(PermissionDecisionReason::Other { reason })
+            | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
+            _ => format!(
+                "{name} in '{}' was blocked. For security, Claude Code may only {} the allowed working directories for this session: {dir_list_str}.",
+                result.resolved_path,
+                action_verb(command)
+            ),
+        };
+
+        if matches!(
+            result.decision_reason,
+            Some(PermissionDecisionReason::Rule { .. })
+        ) {
+            return Some(PermissionResult {
+                behavior: PermissionBehavior::Deny,
+                message: Some(message),
+                decision_reason: result.decision_reason,
+                suggestions: None,
+                updated_input: None,
+                blocked_path: None,
+            });
+        }
+
+        remember_path_ask(
+            &mut first_ask,
+            PermissionResult {
+                behavior: PermissionBehavior::Ask,
+                message: Some(message),
+                decision_reason: result.decision_reason,
+                suggestions: None,
+                updated_input: None,
+                blocked_path: Some(result.resolved_path),
+            },
+        );
+        None
+    };
+
     for path in paths {
         let result = (deps.validate_path)(&path, cwd, context, operation_type);
+        if find_list_files.contains(&path) && result.allowed {
+            readable_find_lists.push(result.resolved_path.clone());
+        }
+        if let Some(result) = handle_result(result) {
+            return result;
+        }
+    }
 
-        if !result.allowed {
-            let working_dirs = all_working_directories(context);
-            let dir_list_str = format_directory_list(&working_dirs);
-
-            // Use the security check's custom reason if available.
-            let message = match &result.decision_reason {
-                Some(PermissionDecisionReason::Other { reason })
-                | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
-                _ => format!(
-                    "{name} in '{}' was blocked. For security, Claude Code may only {} the allowed working directories for this session: {dir_list_str}.",
-                    result.resolved_path,
-                    action_verb(command)
-                ),
-            };
-
-            if matches!(
-                result.decision_reason,
-                Some(PermissionDecisionReason::Rule { .. })
-            ) {
-                return PermissionResult {
-                    behavior: PermissionBehavior::Deny,
-                    message: Some(message),
-                    decision_reason: result.decision_reason,
-                    suggestions: None,
-                    updated_input: None,
-                    blocked_path: None,
-                };
+    for list in readable_find_lists {
+        match read_find_files0_list(Path::new(&list)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let result = (deps.validate_path)(&entry, cwd, context, operation_type);
+                    if let Some(result) = handle_result(result) {
+                        return result;
+                    }
+                }
             }
-
-            // An outside-root ask must not mask a denied operand later in argv.
-            remember_path_ask(
-                &mut first_ask,
-                PermissionResult {
-                    behavior: PermissionBehavior::Ask,
-                    message: Some(message),
-                    decision_reason: result.decision_reason,
-                    suggestions: None,
-                    updated_input: None,
-                    blocked_path: Some(result.resolved_path),
-                },
-            );
+            Err(reason) => {
+                let result = ResolvedPathCheckResult {
+                    allowed: false,
+                    resolved_path: list.clone(),
+                    decision_reason: Some(PermissionDecisionReason::Other {
+                        reason: format!(
+                            "find -files0-from list '{list}' cannot be fully validated: {reason}"
+                        ),
+                    }),
+                };
+                if let Some(result) = handle_result(result) {
+                    return result;
+                }
+            }
         }
     }
 
@@ -2047,8 +2328,10 @@ fn validate_output_redirections(
             let dir_list_str = format_directory_list(&working_dirs);
 
             let message = match &result.decision_reason {
-                Some(PermissionDecisionReason::Other { reason })
-                | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
+                Some(
+                    PermissionDecisionReason::Other { reason }
+                    | PermissionDecisionReason::SafetyCheck { reason, .. },
+                ) => reason.clone(),
                 Some(PermissionDecisionReason::Rule { .. }) => format!(
                     "Output redirection to '{}' was blocked by a deny rule.",
                     result.resolved_path
@@ -2185,7 +2468,9 @@ pub fn check_path_constraints(
             &mut first_ask,
             PermissionResult {
                 behavior: PermissionBehavior::Ask,
-                message: Some("Shell expansion syntax in paths requires manual approval".to_string()),
+                message: Some(
+                    "Shell expansion syntax in paths requires manual approval".to_string(),
+                ),
                 decision_reason: Some(PermissionDecisionReason::Other {
                     reason: "Shell expansion syntax in paths requires manual approval".to_string(),
                 }),
@@ -2375,7 +2660,7 @@ pub fn strip_wrappers_from_argv(argv: &[String]) -> Vec<String> {
     loop {
         let first = a.first().map(String::as_str);
         match first {
-            Some("time") | Some("nohup") => {
+            Some("time" | "nohup") => {
                 let skip = if a.get(1).map(String::as_str) == Some("--") {
                     2
                 } else {
@@ -2470,502 +2755,3 @@ fn is_timeout_duration(text: &str) -> bool {
     }
     i == chars.len()
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

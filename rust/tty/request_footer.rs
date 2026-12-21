@@ -3,7 +3,7 @@ use std::{
     time::Instant,
 };
 
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use super::{band_width, theme::Theme, truncate_to_width};
@@ -157,629 +157,6 @@ impl RequestUsage {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 #[derive(Clone, Debug)]
 pub(super) struct RequestFooter {
     model: String,
@@ -853,6 +230,7 @@ impl RequestFooter {
     pub(super) fn set_model(&mut self, model: &str, wire: ProviderKind) {
         if self.model != model || self.wire != wire {
             let mut next = Self::new(model, wire);
+            next.capacity = Self::capacity_for_model(model);
             next.usage = self.usage.clone();
             next.usage.begin_request(Instant::now());
             next.usage.restore(None, wire);
@@ -877,6 +255,116 @@ impl RequestFooter {
         &self.model
     }
 
+    /// Build the optional single-line metadata fragment for a shared status
+    /// dock. The caller owns placement/alignment; this line is bounded by
+    /// `width` and never contains a readiness label or provider name.
+    pub(super) fn compact_line(
+        &self,
+        effort: &EffortReport,
+        now: Instant,
+        width: u16,
+        theme: &Theme,
+    ) -> Option<Line<'static>> {
+        let room = usize::from(width);
+        if room == 0 {
+            return None;
+        }
+
+        let model = footer_model_label(&self.model);
+        let effort = match effort {
+            EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
+                level.clone()
+            }
+            EffortReport::Budget(tokens) => {
+                format!("{} tokens", compact_capacity(&tokens.to_string()))
+            }
+            EffortReport::SwitchOnly => "on".into(),
+            EffortReport::CustomBody => "custom".into(),
+            other => other.label(),
+        };
+        let effort: String = effort.chars().filter(|c| !c.is_control()).collect();
+        let max_effort = effort.eq_ignore_ascii_case("max");
+        let effort_width = band_width(&effort);
+        let context = self
+            .context_text(now)
+            .filter(|_| !super::ui::design::is_compact_width(width));
+        let context_width = context.as_ref().map_or(0, |text| band_width(text) + 2);
+        let (shown_model, shown_effort) = if effort_width >= room.saturating_sub(context_width) {
+            (String::new(), truncate_to_width(&effort, room))
+        } else {
+            let model_room = room.saturating_sub(context_width + effort_width + 1);
+            (truncate_to_width(&model, model_room), effort)
+        };
+        let context = context.filter(|_| {
+            band_width(&shown_model) + context_width + band_width(&shown_effort) + 1 <= room
+        });
+        let effort_style = if max_effort {
+            super::ui::design::max_effort_style(theme)
+        } else {
+            theme.style("inactive").unwrap_or_default()
+        };
+        let mut spans = Vec::with_capacity(6);
+        if let Some(context) = context {
+            spans.push(Span::styled(
+                context,
+                theme.style("inactive").unwrap_or_default(),
+            ));
+            spans.push(Span::raw("  "));
+        }
+        if !shown_model.is_empty() {
+            spans.push(Span::styled(
+                shown_model,
+                theme.style("text").unwrap_or_default(),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(shown_effort, effort_style));
+        Some(Line::from(spans))
+    }
+
+    fn context_text(&self, now: Instant) -> Option<String> {
+        let (used, _) = self.usage.snapshot(now);
+        let used = used.filter(|used| *used > 0)?;
+        let capacity = self.capacity.trim_start_matches('~').parse::<u64>().ok()?;
+        if capacity == 0 {
+            return None;
+        }
+        let percentage = (u128::from(used) * 100 + u128::from(capacity) / 2) / u128::from(capacity);
+        Some(format!(
+            "{}% {}",
+            if used == 0 { 0 } else { percentage.max(1) },
+            compact_capacity(&self.capacity),
+        ))
+    }
+
+    pub(super) fn context_line(
+        &self,
+        now: Instant,
+        width: u16,
+        inset: usize,
+        theme: &Theme,
+    ) -> Option<Line<'static>> {
+        let Some(text) = self.context_text(now) else {
+            return None;
+        };
+        if width == 0 {
+            return None;
+        }
+        let terminal_width = usize::from(width);
+        let right_edge = terminal_width.saturating_sub(inset);
+        let room = right_edge.saturating_sub(inset);
+        if band_width(&text) > room {
+            return None;
+        }
+        let text = truncate_to_width(&text, room);
+        let padding = room.saturating_sub(band_width(&text));
+        Some(Line::from(vec![
+            Span::raw(" ".repeat(inset + padding)),
+            Span::styled(text, theme.style("inactive").unwrap_or_default()),
+            Span::raw(" ".repeat(inset)),
+        ]))
+    }
+
     pub(super) fn rows(
         &self,
         effort: &EffortReport,
@@ -885,12 +373,35 @@ impl RequestFooter {
         budget: usize,
         theme: &Theme,
     ) -> Vec<Line<'static>> {
+        self.rows_with_context(effort, now, width, budget, theme, true)
+    }
+
+    pub(super) fn rows_without_context(
+        &self,
+        effort: &EffortReport,
+        now: Instant,
+        width: u16,
+        budget: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        self.rows_with_context(effort, now, width, budget, theme, false)
+    }
+
+    fn rows_with_context(
+        &self,
+        effort: &EffortReport,
+        now: Instant,
+        width: u16,
+        budget: usize,
+        theme: &Theme,
+        include_context: bool,
+    ) -> Vec<Line<'static>> {
         if budget == 0 || width == 0 {
             return Vec::new();
         }
         let inset = super::ui::design::content_inset(width);
         let indent = " ".repeat(inset);
-        let room = usize::from(width).saturating_sub(inset);
+        let room = usize::from(width).saturating_sub(inset.saturating_mul(2));
         let (used, _) = self.usage.snapshot(now);
         let model = footer_model_label(&self.model);
         let capacity = compact_capacity(&self.capacity);
@@ -928,8 +439,9 @@ impl RequestFooter {
         };
         let right_aligned = |text: String| {
             format!(
-                "{}{text}",
-                " ".repeat(room.saturating_sub(band_width(&text)))
+                "{}{text}{}",
+                " ".repeat(room.saturating_sub(band_width(&text))),
+                " ".repeat(inset)
             )
         };
         let full_identity = format!("{model} {effort}");
@@ -938,7 +450,9 @@ impl RequestFooter {
         // not a control, so it is hidden here rather than given a row of its
         // own — that row used to push the composer down on the narrowest window
         // a user can actually work in.
-        let hide_context = super::ui::design::is_compact_width(width);
+        let hide_context = !include_context
+            || super::ui::design::is_compact_width(width)
+            || used.is_none_or(|value| value == 0);
         // The cells the context group occupies ahead of the identity. Zero when
         // it is hidden, so every width below resolves through the same rules
         // with the identity alone.
@@ -1027,11 +541,260 @@ impl RequestFooter {
         };
         rows.into_iter()
             .map(|text| {
-                Line::styled(
-                    format!("{indent}{text}"),
+                let visible = text.trim_end();
+                let mut spans = vec![Span::styled(
+                    indent.clone(),
                     theme.style("inactive").unwrap_or_default(),
-                )
+                )];
+                let mut rest = visible.trim_start();
+                if !hide_context && let Some((context, identity)) = rest.split_once("  ") {
+                    spans.push(Span::styled(
+                        context.to_owned(),
+                        theme.style("inactive").unwrap_or_default(),
+                    ));
+                    spans.push(Span::raw("  "));
+                    rest = identity;
+                }
+                if rest == "max" || rest.ends_with(" max") {
+                    let split = rest.len() - " max".len();
+                    if rest == "max" {
+                        spans.push(Span::styled(
+                            "max",
+                            super::ui::design::max_effort_style(theme),
+                        ));
+                        return Line::from(spans);
+                    }
+                    spans.push(Span::styled(
+                        rest[..split].to_owned(),
+                        theme.style("text").unwrap_or_default(),
+                    ));
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(
+                        "max",
+                        super::ui::design::max_effort_style(theme),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        rest.to_owned(),
+                        theme.style("text").unwrap_or_default(),
+                    ));
+                }
+                let used = spans.iter().map(Span::width).sum::<usize>();
+                let padding = usize::from(width).saturating_sub(used);
+                if padding > 0 {
+                    spans.push(Span::raw(" ".repeat(padding)));
+                }
+                Line::from(spans)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod compact_line_tests {
+    use super::*;
+
+    fn footer(model: &str) -> RequestFooter {
+        RequestFooter::new(model, ProviderKind::Anthropic)
+    }
+
+    #[test]
+    fn compact_line_keeps_only_identity_at_sixty_columns() {
+        let footer = footer("provider/model-x");
+        let line = footer
+            .compact_line(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                60,
+                &Theme::from_name("dark"),
+            )
+            .unwrap();
+
+        assert_eq!(line.to_string(), "provider/model-x max");
+    }
+
+    #[test]
+    fn compact_line_keeps_context_beside_the_model_identity() {
+        let footer = footer("provider/model-x");
+        footer.usage.observe(
+            &serde_json::json!({"input_tokens": 3, "output_tokens": 12}),
+            ProviderKind::Anthropic,
+            Instant::now(),
+        );
+        let line = footer
+            .compact_line(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                80,
+                &Theme::from_name("dark"),
+            )
+            .unwrap();
+        let text = line.to_string();
+
+        assert!(text.contains("provider/model-x max"), "{text:?}");
+        assert!(text.contains("1% ~200k"), "{text:?}");
+        assert!(!text.starts_with("  "));
+        assert!(line.width() <= 80);
+        assert_eq!(text.matches("provider/").count(), 1);
+    }
+
+    #[test]
+    fn compact_line_hides_context_until_usage_exists() {
+        let footer = footer("provider/model-x");
+        let line = footer
+            .compact_line(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                80,
+                &Theme::from_name("dark"),
+            )
+            .unwrap();
+        let text = line.to_string();
+        assert_eq!(text, "provider/model-x max");
+        assert!(!text.contains("—%"));
+        assert!(!text.contains("200k"));
+    }
+
+    #[test]
+    fn context_line_hides_without_usage_and_right_aligns_after_usage() {
+        let theme = Theme::from_name("dark");
+        let footer = footer("provider/model-x");
+        assert!(footer.context_line(Instant::now(), 80, 2, &theme).is_none());
+
+        footer.usage.observe(
+            &serde_json::json!({"input_tokens": 1200, "output_tokens": 800}),
+            ProviderKind::Anthropic,
+            Instant::now(),
+        );
+        let line = footer.context_line(Instant::now(), 80, 2, &theme).unwrap();
+        assert_eq!(line.to_string().trim(), "1% ~200k");
+        assert_eq!(line.width(), 80);
+        assert!(line.to_string().ends_with("  "));
+    }
+
+    #[test]
+    fn rows_hide_context_until_usage_exists() {
+        let footer = footer("provider/model-x");
+        let rows = footer.rows(
+            &EffortReport::Requested("max".into()),
+            Instant::now(),
+            80,
+            2,
+            &Theme::from_name("dark"),
+        );
+        let text = rows
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("—%"), "{text:?}");
+        assert!(!text.contains("922k"), "{text:?}");
+        assert!(text.contains("provider/model-x max"), "{text:?}");
+    }
+
+    #[test]
+    fn rows_style_only_the_max_effort_label_blue() {
+        let theme = Theme::from_name("dark");
+        let footer = footer("provider/model-x");
+        let row = footer
+            .rows(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                80,
+                1,
+                &theme,
+            )
+            .remove(0);
+        let max = row
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "max")
+            .expect("max effort span");
+        let model = row
+            .spans
+            .iter()
+            .find(|span| span.content.contains("provider/model-x"))
+            .expect("model span");
+        assert_eq!(
+            max.style.fg,
+            super::super::ui::design::max_effort_style(&theme).fg
+        );
+        assert_ne!(model.style.fg, max.style.fg);
+    }
+
+    #[test]
+    fn rows_keep_max_blue_when_only_the_label_fits() {
+        let theme = Theme::from_name("dark");
+        let footer = footer("provider/model-x");
+        let row = footer
+            .rows(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                5,
+                1,
+                &theme,
+            )
+            .remove(0);
+        let max = row
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "max")
+            .expect("max effort label");
+        assert_eq!(
+            max.style.fg,
+            crate::tty::ui::design::max_effort_style(&theme).fg
+        );
+        assert_eq!(row.width(), 5);
+    }
+
+    #[test]
+    fn compact_line_truncates_model_before_effort() {
+        let footer = footer("provider/very-long-model-name");
+        let line = footer
+            .compact_line(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                12,
+                &Theme::from_name("dark"),
+            )
+            .unwrap();
+
+        assert!(line.to_string().ends_with(" max"));
+        assert!(line.width() <= 12);
+    }
+
+    #[test]
+    fn compact_line_never_exceeds_terminal_width_at_narrow_breakpoints() {
+        let theme = Theme::from_name("dark");
+        for model in [
+            "provider/a-very-long-router-qualified-model-id",
+            "提供方/超长模型名称",
+        ] {
+            let footer = footer(model);
+            footer.usage.observe(
+                &serde_json::json!({"input_tokens": 12, "output_tokens": 34}),
+                ProviderKind::Anthropic,
+                Instant::now(),
+            );
+            for width in 1..=96 {
+                let line = footer
+                    .compact_line(
+                        &EffortReport::Requested("max".into()),
+                        Instant::now(),
+                        width,
+                        &theme,
+                    )
+                    .expect("nonzero width has a compact footer");
+                assert!(
+                    line.width() <= usize::from(width),
+                    "model={model:?} width={width} line={:?} rendered_width={}",
+                    line.to_string(),
+                    line.width()
+                );
+                if width >= 3 {
+                    assert!(line.to_string().ends_with("max"));
+                }
+            }
+        }
     }
 }

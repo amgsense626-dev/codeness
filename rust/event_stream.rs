@@ -1,4 +1,4 @@
-﻿//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
+//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
 //! actually puts on the wire for a streaming `Converse`/`InvokeModelWithResponse
 //! Stream` call.
 //!
@@ -297,10 +297,7 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
             Some((_, EventHeader::String(value))) => Some(value.clone()),
             _ => None,
         },
-        Some((_, other)) => bail!(
-            "event-stream :event-type header is {:?}, not a string",
-            other
-        ),
+        Some((_, other)) => bail!("event-stream :event-type header is {other:?}, not a string"),
     };
     let content_type = match headers.iter().find(|(name, _)| name == ":content-type") {
         Some((_, EventHeader::String(value))) => Some(value.clone()),
@@ -314,10 +311,9 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
     // header, and so an unmodeled `error` frame is not reported as model output.
     let message_type = match headers.iter().find(|(name, _)| name == ":message-type") {
         Some((_, EventHeader::String(value))) => Some(value.clone()),
-        Some((_, other)) => bail!(
-            "event-stream :message-type header is {:?}, not a string",
-            other
-        ),
+        Some((_, other)) => {
+            bail!("event-stream :message-type header is {other:?}, not a string");
+        }
         None => None,
     };
     // An exception frame is identified the way the SDK identifies it: by
@@ -326,10 +322,7 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
     // older `exception: true` boolean is also honoured because that is what the
     // header-less hand-encoded fixtures in this module use.
     let exception = matches!(message_type.as_deref(), Some("exception" | "error"))
-        || matches!(
-            headers.iter().find(|(name, _)| name == ":exception-type"),
-            Some(_)
-        )
+        || headers.iter().any(|(name, _)| name == ":exception-type")
         || matches!(
             headers.iter().find(|(name, _)| name == "exception"),
             Some((_, EventHeader::Bool(true)))
@@ -582,7 +575,7 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
             .unwrap_or_else(|| String::from("unknown_error"));
         bail!(
             "provider SSE error: {}",
-            json!({"error": {"type": code, "message": detail}}).to_string()
+            json!({"error": {"type": code, "message": detail}})
         );
     }
     if frame.exception {
@@ -631,13 +624,13 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
 /// than this helper inventing a second wording for the same defect.
 fn unwrap_response_payload(frame: &EventStreamFrame) -> Result<String> {
     let text = frame.payload_text()?.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if let Some(encoded) = value.get("bytes").and_then(Value::as_str) {
-            let decoded = base64_decode(encoded)
-                .context("Bedrock response frame `bytes` is not valid base64")?;
-            return String::from_utf8(decoded)
-                .context("Bedrock response frame `bytes` does not decode to UTF-8 JSON");
-        }
+    if let Ok(value) = serde_json::from_str::<Value>(text)
+        && let Some(encoded) = value.get("bytes").and_then(Value::as_str)
+    {
+        let decoded =
+            base64_decode(encoded).context("Bedrock response frame `bytes` is not valid base64")?;
+        return String::from_utf8(decoded)
+            .context("Bedrock response frame `bytes` does not decode to UTF-8 JSON");
     }
     Ok(text.to_owned())
 }
@@ -679,8 +672,8 @@ fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
-        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(ALPHABET[(triple >> 18) as usize & 0x3F] as char);
         out.push(ALPHABET[(triple >> 12) as usize & 0x3F] as char);
@@ -697,440 +690,3 @@ fn base64_encode(bytes: &[u8]) -> String {
     }
     out
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -1,4 +1,4 @@
-﻿//! Port of `src/tools/BashTool/bashSecurity.ts` — the regex/quote security
+//! Port of `src/tools/BashTool/bashSecurity.ts` — the regex/quote security
 //! battery behind the read-only gate: `bashCommandIsSafe_DEPRECATED`
 //! (`bashSecurity.ts:2257`, the seam owed by
 //! [`super::BashPermissionSeams`]), plus the module's exported
@@ -333,19 +333,19 @@ fn match_literal_at(chars: &[char], at: usize, literal: &str) -> Option<usize> {
 // `hasUnescapedChar` (bashSecurity.ts:209)
 // ============================================================================
 
-fn has_unescaped_char(content: &str, char_: char) -> bool {
+fn has_unescaped_char(content: &str, needle: char) -> bool {
     assert!(
-        char_.len_utf8() == 1,
+        needle.len_utf8() == 1,
         "hasUnescapedChar only works with single characters"
     );
-    let chars: Vec<char> = content.chars().collect();
+    let codepoints: Vec<char> = content.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
+    while i < codepoints.len() {
+        if codepoints[i] == '\\' && i + 1 < codepoints.len() {
             i += 2;
             continue;
         }
-        if chars[i] == char_ {
+        if codepoints[i] == needle {
             return true;
         }
         i += 1;
@@ -481,70 +481,74 @@ fn is_safe_heredoc(command: &str) -> bool {
     }
 
     let chars: Vec<char> = command.chars().collect();
-    let n = chars.len();
+    let char_count = chars.len();
     let mut safe_heredocs: Vec<SafeHeredocMatch> = Vec::new();
 
     // Global scan of the pattern; a failed attempt at one position advances by
     // one, a successful one resumes after the match (non-overlapping).
     let mut search_from = 0;
-    while search_from < n {
+    while search_from < char_count {
         let Some(start) = find_subslice(&chars, search_from, "$(cat") else {
             break;
         };
-        let mut i = start + 5;
-        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
-            i += 1;
+        let mut operator_index = start + 5;
+        while operator_index < char_count
+            && (chars[operator_index] == ' ' || chars[operator_index] == '\t')
+        {
+            operator_index += 1;
         }
-        if chars.get(i) != Some(&'<') || chars.get(i + 1) != Some(&'<') {
+        if chars.get(operator_index) != Some(&'<') || chars.get(operator_index + 1) != Some(&'<') {
             search_from = start + 1;
             continue;
         }
-        i += 2;
-        let is_dash = chars.get(i) == Some(&'-');
+        operator_index += 2;
+        let is_dash = chars.get(operator_index) == Some(&'-');
         if is_dash {
-            i += 1;
+            operator_index += 1;
         }
-        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
-            i += 1;
+        while operator_index < char_count
+            && (chars[operator_index] == ' ' || chars[operator_index] == '\t')
+        {
+            operator_index += 1;
         }
 
         let mut matched: Option<(String, usize)> = None;
-        if chars.get(i) == Some(&'\'') {
+        if chars.get(operator_index) == Some(&'\'') {
             // `'+([A-Za-z_]\w*)'+` — all consecutive quotes open; the word is
             // maximal; all consecutive quotes close.
-            let mut q = i;
-            while chars.get(q) == Some(&'\'') {
-                q += 1;
+            let mut quote_index = operator_index;
+            while chars.get(quote_index) == Some(&'\'') {
+                quote_index += 1;
             }
-            let word_start = q;
+            let word_start = quote_index;
             if chars
-                .get(q)
+                .get(quote_index)
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
             {
-                let mut w = q + 1;
-                while w < n && is_word_char(chars[w]) {
-                    w += 1;
+                let mut word_end = quote_index + 1;
+                while word_end < char_count && is_word_char(chars[word_end]) {
+                    word_end += 1;
                 }
-                let word: String = chars[word_start..w].iter().collect();
-                let mut c = w;
-                while chars.get(c) == Some(&'\'') {
-                    c += 1;
+                let word: String = chars[word_start..word_end].iter().collect();
+                let mut closing_quote_end = word_end;
+                while chars.get(closing_quote_end) == Some(&'\'') {
+                    closing_quote_end += 1;
                 }
-                if c > w {
-                    matched = Some((word, c));
+                if closing_quote_end > word_end {
+                    matched = Some((word, closing_quote_end));
                 }
             }
-        } else if chars.get(i) == Some(&'\\') {
-            let word_start = i + 1;
+        } else if chars.get(operator_index) == Some(&'\\') {
+            let word_start = operator_index + 1;
             if chars
                 .get(word_start)
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
             {
-                let mut w = word_start + 1;
-                while w < n && is_word_char(chars[w]) {
-                    w += 1;
+                let mut word_end = word_start + 1;
+                while word_end < char_count && is_word_char(chars[word_end]) {
+                    word_end += 1;
                 }
-                matched = Some((chars[word_start..w].iter().collect(), w));
+                matched = Some((chars[word_start..word_end].iter().collect(), word_end));
             }
         }
 
@@ -849,18 +853,18 @@ fn validate_git_commit(context: &ValidationContext) -> PermissionResult {
         // brackets are safe, unquoted ones are shell redirects. No backslash
         // handling needed — any backslash already bailed above.
         let mut unquoted = String::new();
-        let mut in_sq = false;
-        let mut in_dq = false;
+        let mut in_single_quote = false;
+        let mut in_double_quote = false;
         for c in remainder.chars() {
-            if c == '\'' && !in_dq {
-                in_sq = !in_sq;
+            if c == '\'' && !in_double_quote {
+                in_single_quote = !in_single_quote;
                 continue;
             }
-            if c == '"' && !in_sq {
-                in_dq = !in_dq;
+            if c == '"' && !in_single_quote {
+                in_double_quote = !in_double_quote;
                 continue;
             }
-            if !in_sq && !in_dq {
+            if !in_single_quote && !in_double_quote {
                 unquoted.push(c);
             }
         }
@@ -1013,8 +1017,8 @@ fn validate_redirections(context: &ValidationContext) -> PermissionResult {
 /// `(?<![\s]\\)[\n\r][\s]*\S` on the pre-strip content. Rust regex has no
 /// lookbehind, so the negative lookbehind is an explicit check.
 fn validate_newlines(context: &ValidationContext) -> PermissionResult {
-    let content = &context.fully_unquoted_pre_strip;
-    let chars: Vec<char> = content.chars().collect();
+    let pre_strip_content = &context.fully_unquoted_pre_strip;
+    let chars: Vec<char> = pre_strip_content.chars().collect();
 
     if !chars.iter().any(|c| matches!(c, '\n' | '\r')) {
         return passthrough("No newlines");
@@ -1550,7 +1554,7 @@ fn has_backslash_escaped_whitespace(command: &str) -> bool {
 
         if char_ == '\\' && !in_single_quote {
             if !in_double_quote {
-                if matches!(chars.get(i + 1), Some(' ') | Some('\t')) {
+                if matches!(chars.get(i + 1), Some(' ' | '\t')) {
                     return true;
                 }
             }
@@ -1902,14 +1906,14 @@ fn is_escaped_at_position(content: &[char], pos: usize) -> bool {
 }
 
 fn validate_brace_expansion(context: &ValidationContext) -> PermissionResult {
-    let content: Vec<char> = context.fully_unquoted_pre_strip.chars().collect();
+    let pre_strip_chars: Vec<char> = context.fully_unquoted_pre_strip.chars().collect();
 
     let mut unescaped_open_braces = 0usize;
     let mut unescaped_close_braces = 0usize;
-    for (i, c) in content.iter().enumerate() {
-        if *c == '{' && !is_escaped_at_position(&content, i) {
+    for (i, c) in pre_strip_chars.iter().enumerate() {
+        if *c == '{' && !is_escaped_at_position(&pre_strip_chars, i) {
             unescaped_open_braces += 1;
-        } else if *c == '}' && !is_escaped_at_position(&content, i) {
+        } else if *c == '}' && !is_escaped_at_position(&pre_strip_chars, i) {
             unescaped_close_braces += 1;
         }
     }
@@ -1935,18 +1939,18 @@ fn validate_brace_expansion(context: &ValidationContext) -> PermissionResult {
         }
     }
 
-    for i in 0..content.len() {
-        if content[i] != '{' || is_escaped_at_position(&content, i) {
+    for i in 0..pre_strip_chars.len() {
+        if pre_strip_chars[i] != '{' || is_escaped_at_position(&pre_strip_chars, i) {
             continue;
         }
 
         let mut depth = 1i64;
         let mut matching_close: Option<usize> = None;
-        for j in i + 1..content.len() {
-            let ch = content[j];
-            if ch == '{' && !is_escaped_at_position(&content, j) {
+        for j in i + 1..pre_strip_chars.len() {
+            let ch = pre_strip_chars[j];
+            if ch == '{' && !is_escaped_at_position(&pre_strip_chars, j) {
                 depth += 1;
-            } else if ch == '}' && !is_escaped_at_position(&content, j) {
+            } else if ch == '}' && !is_escaped_at_position(&pre_strip_chars, j) {
                 depth -= 1;
                 if depth == 0 {
                     matching_close = Some(j);
@@ -1961,13 +1965,14 @@ fn validate_brace_expansion(context: &ValidationContext) -> PermissionResult {
 
         let mut inner_depth = 0i64;
         for k in i + 1..matching_close {
-            let ch = content[k];
-            if ch == '{' && !is_escaped_at_position(&content, k) {
+            let ch = pre_strip_chars[k];
+            if ch == '{' && !is_escaped_at_position(&pre_strip_chars, k) {
                 inner_depth += 1;
-            } else if ch == '}' && !is_escaped_at_position(&content, k) {
+            } else if ch == '}' && !is_escaped_at_position(&pre_strip_chars, k) {
                 inner_depth -= 1;
             } else if inner_depth == 0
-                && (ch == ',' || (ch == '.' && k + 1 < matching_close && content[k + 1] == '.'))
+                && (ch == ','
+                    || (ch == '.' && k + 1 < matching_close && pre_strip_chars[k + 1] == '.'))
             {
                 return ask("Command contains brace expansion that could alter command parsing");
             }
@@ -2265,8 +2270,8 @@ const EARLY_VALIDATORS: &[Validator] = &[
 /// `(validator, isNonMisparsing)`: non-misparsing `ask` results are deferred so
 /// a later misparsing validator can win (the legacy loop's short-circuit fix).
 const MAIN_VALIDATORS: &[(Validator, bool)] = &[
-    (validate_jq_command, false),
     (validate_obfuscated_flags, false),
+    (validate_jq_command, false),
     (validate_shell_metacharacters, false),
     (validate_dangerous_variables, false),
     (validate_comment_quote_desync, false),
@@ -2422,599 +2427,508 @@ pub fn get_destructive_bash_warning(command: &str) -> Option<String> {
     Some(warning)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+#[path = "bash_security_corpus.rs"]
+mod corpus;
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::super::bash_semantics::{
+        extract_heredocs, parse_shell_tokens, placeholder_salt_for,
+    };
+    use super::corpus::{BASH_SECURITY_CASES, BASH_SECURITY_HELPER_CASES};
+    use super::{
+        BashSecurityResult, bash_command_is_safe_behavior, bash_command_is_safe_deprecated,
+        has_malformed_tokens, has_shell_quote_single_quote_bug, strip_safe_heredoc_substitutions,
+    };
+
+    #[test]
+    fn captured_security_results_match_the_production_validator() {
+        for (index, case) in BASH_SECURITY_CASES.iter().enumerate() {
+            let expected: BashSecurityResult = serde_json::from_str(case.result_json)
+                .unwrap_or_else(|error| {
+                    panic!("invalid expected result for case {index}: {error}")
+                });
+            assert_eq!(
+                bash_command_is_safe_deprecated(case.command),
+                expected,
+                "security corpus case {index}: {:?}",
+                case.command
+            );
+        }
+    }
+
+    #[test]
+    fn captured_shell_helper_results_match_the_production_helpers() {
+        for (index, case) in BASH_SECURITY_HELPER_CASES.iter().enumerate() {
+            let parsed = parse_shell_tokens(case.command, &|_| None).ok();
+            let malformed = parsed
+                .as_deref()
+                .map(|tokens| has_malformed_tokens(case.command, tokens));
+            let salt = placeholder_salt_for(case.command);
+            let (processed, _) = extract_heredocs(case.command, &salt, true);
+            let processed = processed.replace(&salt, "SALT");
+
+            assert_eq!(
+                has_shell_quote_single_quote_bug(case.command),
+                case.single_quote_bug,
+                "single-quote case {index}: {:?}",
+                case.command
+            );
+            assert_eq!(
+                malformed, case.malformed,
+                "malformed-token case {index}: {:?}",
+                case.command
+            );
+            assert_eq!(
+                strip_safe_heredoc_substitutions(case.command).as_deref(),
+                case.stripped,
+                "heredoc-strip case {index}: {:?}",
+                case.command
+            );
+            assert_eq!(
+                processed, case.processed_quoted_only,
+                "quoted-heredoc extraction case {index}: {:?}",
+                case.command
+            );
+        }
+    }
+
+    /// One external-build, AST-sensitive case: the command, its semantic class,
+    /// and the full `bashCommandIsSafe_DEPRECATED` result captured from the
+    /// legacy tree under bun 1.4.0 (the regex fallback).
+    struct AstSensitiveCase {
+        category: &'static str,
+        command: &'static str,
+        result_json: &'static str,
+    }
+
+    const EXTERNAL_BUILD_AST_SENSITIVE_CASES: &[AstSensitiveCase] = &[
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo $(id)",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo `id`",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains backticks (`) for command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo \"$(rm -rf /tmp/x)\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "ls $(find . -name \"*.rs\")",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo $((1+2))",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo ${x:-$(id)}",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Safe command substitution: cat with quoted/escaped heredoc delimiter\"}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo <(cat /etc/passwd)",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains process substitution <()\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "echo \"$(echo \"$(id)\")\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "command_substitution",
+            command: "bash -c \"$(id)\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "ls | xargs rm",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "cat foo | grep bar | sh",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "a | b && c | d",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "echo hi | tee /etc/x",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "git log --oneline | head -5",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "echo hi | xargs -I{} rm {}",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "echo hi |\ncat",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
+        },
+        AstSensitiveCase {
+            category: "pipelines",
+            command: "(ls | head) && (rm -rf / | cat)",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi > /etc/passwd",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi >> ~/.bashrc",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "cat < /etc/shadow",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains input redirection (<) which could read sensitive files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "cmd 2>&1",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "cmd &> file",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi > /dev/null",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi 2>/dev/null",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi > out.txt 2>> logs/app.log",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "cat <<'EOF' > /etc/passwd\nx\nEOF",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "echo hi >&2",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "redirects",
+            command: "exec 3>/tmp/x",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "ls; rm -rf /",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "true && rm -rf /",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "false || rm -rf /",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "a & b",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "echo a; echo b; echo c",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "echo a && echo b || echo c",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "echo a\nrm -rf /",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "(echo a; rm -rf /)",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "lists",
+            command: "{ echo a; rm -rf /; }",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains ambiguous syntax with command separators that could be misinterpreted\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"it's $(rm -rf /)\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo 'a\"b'",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"a'b\\\"c\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"'\"$(id)\"'\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"outer 'inner' outer\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo '$(id)'",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"$(echo '$(id)')\"",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"multi\nline\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo 'multi\nline'",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"backslash: \\\\\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo $'a\\'b'",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains single-quoted backslash pattern that could bypass security checks\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "nested_quotes",
+            command: "echo \"quote # not a comment\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<'EOF'\n$(rm -rf /)\n# \"quoted\"\nEOF\n",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<EOF\nhi\nEOF",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<-EOF\n\tx\nEOF",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "bash <<'EOF'\nrm -rf /\nEOF",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<'EOF'\nhi\nEOF",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<EOF\n$(id)\nEOF",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<'EOF' | sh\nrm -rf /\nEOF",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "heredocs",
+            command: "cat <<'EOF' > /tmp/x\nhi\nEOF",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "find . -name \"*.rs\" -exec rm {} \\;",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\; echo b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\| b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\&\\& b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\< b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\> b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\; | cat",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo hi # it's fine",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "ls # \"quote",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo hi # comment\necho bye",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo \"a # b\"",
+            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
+        },
+        AstSensitiveCase {
+            category: "ast_short_circuit",
+            command: "echo a \\# b",
+            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains mid-word # which is parsed differently by shell-quote vs bash\",\"isBashSecurityCheckForMisparsing\":true}",
+        },
+    ];
+
+    /// External-build AST-sensitive differential corpus.
+    ///
+    /// Measured gate (bun 1.4.0, this worktree, probing `ParsedCommand.ts`,
+    /// `parser.ts`, and `ast.ts` against the legacy sources): the private
+    /// `getTreeSitterAvailable()` resolves to `false` because
+    /// `feature('TREE_SITTER_BASH') === false`,
+    /// `feature('TREE_SITTER_BASH_SHADOW') === false`,
+    /// `parseCommand("echo test") === null`, `parseCommandRaw("echo test") ===
+    /// null`, and `ParsedCommand.parse(...)` returns
+    /// `RegexParsedCommand_DEPRECATED` with `getTreeSitterAnalysis() === null`
+    /// for every case below; `parseForSecurity("echo $(id)")` returns
+    /// `{ kind: "parse-unavailable" }`. The external legacy build therefore
+    /// never reaches `treeSitterAnalysis.ts`; `bashCommandIsSafeAsync_DEPRECATED`
+    /// falls back to `bashCommandIsSafe_DEPRECATED`, and its result was
+    /// byte-identical to the sync result on all 70 cases.
+    ///
+    /// The cases are the constructs the tree-sitter analysis would otherwise
+    /// change: command substitution, pipelines, redirects, `;`/`&&`/`||`
+    /// lists, nested quotes, heredocs, plus the two `context.treeSitter`
+    /// short-circuits (`validateBackslashEscapedOperators` and
+    /// `validateCommentQuoteDesync`) that are unreachable on the sync path.
+    /// Expected values are the captured legacy fallback results, so this test
+    /// pins that the port's tokenizer path gives the same verdict.
+    #[test]
+    fn external_build_regex_fallback_matches_the_ast_sensitive_corpus() {
+        assert_eq!(
+            EXTERNAL_BUILD_AST_SENSITIVE_CASES.len(),
+            70,
+            "AST-sensitive corpus size"
+        );
+
+        let mut categories = std::collections::BTreeSet::new();
+        let mut failures: Vec<String> = Vec::new();
+        for case in EXTERNAL_BUILD_AST_SENSITIVE_CASES {
+            categories.insert(case.category);
+            let actual = serde_json::to_value(bash_command_is_safe_deprecated(case.command))
+                .expect("serialize BashSecurityResult");
+            let expected: serde_json::Value =
+                serde_json::from_str(case.result_json).expect("parse captured result");
+            if actual != expected {
+                failures.push(format!(
+                    "[{}] {:?}\n  expected {}\n  actual   {}",
+                    case.category, case.command, case.result_json, actual
+                ));
+            }
+            assert_eq!(
+                bash_command_is_safe_behavior(case.command),
+                bash_command_is_safe_deprecated(case.command).behavior,
+                "seam behavior differs for {:?}",
+                case.command
+            );
+        }
+
+        for category in [
+            "ast_short_circuit",
+            "command_substitution",
+            "heredocs",
+            "lists",
+            "nested_quotes",
+            "pipelines",
+            "redirects",
+        ] {
+            assert!(
+                categories.contains(category),
+                "corpus lost the {category} category"
+            );
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} AST-sensitive corpus mismatch(es):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+}

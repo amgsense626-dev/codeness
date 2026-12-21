@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::{
-    ContentBlock, InvalidProviderToolArguments, Message, ProviderTurn, RichEvent, RichMessage, RichOptions, SseFrame,
-    SseFrameAction, TurnStatus, provider_sse_error, update_usage,
+    ContentBlock, InvalidProviderToolArguments, Message, ProviderTurn, RichEvent, RichMessage,
+    RichOptions, SseFrame, SseFrameAction, TurnStatus, provider_sse_error, update_usage,
 };
 use crate::{
     provider_types::ApiFormat,
@@ -46,7 +46,7 @@ pub struct SigningRequest<'a> {
 }
 
 /// Signing/authorization interface for providers whose credentials are not a
-/// static API key (Bedrock SigV4, Vertex OAuth). The transport owns the HTTP
+/// static API key (Bedrock `SigV4`, Vertex OAuth). The transport owns the HTTP
 /// request; a signer supplies only the `authorization` header value.
 pub trait RequestSigner: Sync + Send {
     /// Short name used in errors, e.g. `bearer-token`.
@@ -171,12 +171,6 @@ static VERTEX: Vertex = Vertex;
 const BEDROCK_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 
-
-
-
-
-  
-
 /// Gemini content-block indices are offset above every real block index so a
 /// stream that mixes text, tool calls and thoughts never collides.
 const GEMINI_TOOL_INDEX_BASE: usize = 1_000_000;
@@ -245,9 +239,11 @@ fn choice(options: &RichOptions, kind: ProviderKind) -> Result<Option<Value>> {
         }
         (kind, "required") if kind.is_anthropic_messages() => json!({"type":"any"}),
         (kind, name) if kind.is_anthropic_messages() => json!({"type":"tool","name":name}),
-        (ProviderKind::OpenAiChat, "auto" | "none" | "required") => json!(value),
+        (
+            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses,
+            "auto" | "none" | "required",
+        ) => json!(value),
         (ProviderKind::OpenAiChat, name) => json!({"type":"function","function":{"name":name}}),
-        (ProviderKind::OpenAiResponses, "auto" | "none" | "required") => json!(value),
         (ProviderKind::OpenAiResponses, name) => json!({"type":"function","name":name}),
         (kind, _) => bail!("unsupported tool_choice for provider {}", kind.as_str()),
     };
@@ -399,10 +395,10 @@ fn responses_tool_result(result: &crate::tools::ToolResult) -> Value {
     }
 }
 
-/// The Gemini rule, which is NOT the OpenAI rule: `src/services/api/geminiCompat.ts
+/// The Gemini rule, which is NOT the `OpenAI` rule: `src/services/api/geminiCompat.ts
 /// :221-225` writes
 /// `content: typeof block.content === 'string' ? block.content : block.content ?? ''`
-/// — the array is passed through UNstringified as the `functionResponse.response
+/// — the array is passed through `UNstringified` as the `functionResponse.response
 /// .content` value. So this arm hands on whatever the wire content was, and only
 /// falls back for a missing value.
 ///
@@ -449,7 +445,9 @@ fn anthropic_blocks(message: &RichMessage) -> Result<Vec<Value>> {
                 let block = result.anthropic_block();
                 if block.get("is_error").and_then(Value::as_bool) == Some(true) {
                     if let Some(content) = block.get("content").and_then(Value::as_array) {
-                        if !content.iter().all(|c| c.get("type").and_then(Value::as_str) == Some("text")) {
+                        if content.iter().all(|c| c.get("type").and_then(Value::as_str) == Some("text")) {
+                            block
+                        } else {
                             let texts: Vec<String> = content.iter()
                                 .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
                                 .filter_map(|c| c.get("text").and_then(Value::as_str).map(str::to_owned))
@@ -460,8 +458,6 @@ fn anthropic_blocks(message: &RichMessage) -> Result<Vec<Value>> {
                             } else {
                                 json!([{"type":"text","text":texts.join("\n\n")}])
                             };
-                            block
-                        } else {
                             block
                         }
                     } else {
@@ -533,7 +529,7 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
             ContentBlock::Document { .. } if message.role == "user" => {}
             ContentBlock::ToolUse(call) if message.role == "assistant" => calls.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":tool_arguments_text(&call.input)}})),
             ContentBlock::ToolResult(result) if message.role == "user" => {
-                results.push(json!({"role":"tool","tool_call_id":result.id,"content":chat_tool_result(result, &mut content)}))
+                results.push(json!({"role":"tool","tool_call_id":result.id,"content":chat_tool_result(result, &mut content)}));
             }
             ContentBlock::ToolReferences { id, names } if message.role == "user" => results.push(json!({"role":"tool","tool_call_id":id,"content":reference_json_text(names)?})),
             ContentBlock::Reasoning(text) if message.role == "assistant" => {
@@ -599,9 +595,15 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
 fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
     let mut content = Vec::new();
     let mut items = Vec::new();
-    let ordered_native = message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)));
+    let ordered_native = message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)));
     for block in &message.content {
-        if ordered_native && !matches!(block, ContentBlock::Text(_) | ContentBlock::Image(_)) && !content.is_empty() {
+        if ordered_native
+            && !matches!(block, ContentBlock::Text(_) | ContentBlock::Image(_))
+            && !content.is_empty()
+        {
             items.push(json!({"type":"message","role":message.role,"content":std::mem::take(&mut content)}));
         }
         match block {
@@ -674,7 +676,7 @@ fn set_response_id(turn: &mut ProviderTurn, response: &Value) {
 /// ## Why it lives here
 ///
 /// This is the single funnel where a provider's `tool_use` becomes a
-/// [`ToolCall`]: [`push_call`] for the non-streaming path (Anthropic, OpenAI
+/// [`ToolCall`]: [`push_call`] for the non-streaming path (Anthropic, `OpenAI`
 /// chat, Responses and Gemini all route through it) and the streamed assembler
 /// in [`RichStream::finish`] for the SSE path. Preprocessing anywhere lower
 /// would be re-applied per edit by the executor, and anywhere higher would miss
@@ -867,7 +869,7 @@ fn has_only_keys(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool
 /// expansion and without a multiline flag — `"a.md\n"` is not markdown, which
 /// `ends_with` reproduces and a `lines()`-style scan would not.
 fn is_markdown_path(file_path: &str) -> bool {
-    let lower = file_path.to_lowercase();
+    let lower = file_path.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".mdx")
 }
 
@@ -1039,7 +1041,9 @@ fn require_tool_object(arguments: &Value) -> Result<()> {
 }
 
 fn tool_identity_field(field: &Value) -> Result<&str> {
-    field.as_str().filter(|text| !text.trim().is_empty())
+    field
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| InvalidProviderToolArguments::invalid_identity().into())
 }
 
@@ -1067,8 +1071,13 @@ fn validate_responses_tool_identities(output: &[Value]) -> Result<()> {
 fn validate_cut_tool_arguments(raw: &str) -> Result<()> {
     match tool_arguments(raw) {
         Ok(_) => Ok(()),
-        Err(error) if error.downcast_ref::<InvalidProviderToolArguments>()
-            .is_some_and(InvalidProviderToolArguments::is_incomplete_json) => Ok(()),
+        Err(error)
+            if error
+                .downcast_ref::<InvalidProviderToolArguments>()
+                .is_some_and(InvalidProviderToolArguments::is_incomplete_json) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -1119,7 +1128,7 @@ fn chat_delta_string<'a>(field: &'a Value, label: &str) -> Result<Option<&'a str
 
 /// The reasoning spellings an OpenAI-compatible gateway puts on the Chat wire.
 ///
-/// `reasoning_content` is the canonical one (DeepSeek, vLLM, Qwen); `reasoning`
+/// `reasoning_content` is the canonical one (`DeepSeek`, vLLM, Qwen); `reasoning`
 /// and `thinking` are emitted by gateways that grew out of other ecosystems.
 /// They are the same hidden channel, never visible text. The first non-empty
 /// string wins so a gateway that repeats the same text under two names cannot
@@ -1144,7 +1153,8 @@ fn chat_tool_batch<'a>(
     // a malformed identity or non-EOF JSON sibling would disappear as a cut.
     let parts: Vec<_> = parts.collect::<Result<_>>()?;
     for (index, id, name, raw) in parts {
-        if (!id.is_empty() && id.trim().is_empty()) || (!name.is_empty() && name.trim().is_empty()) {
+        if (!id.is_empty() && id.trim().is_empty()) || (!name.is_empty() && name.trim().is_empty())
+        {
             return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
         let partial_identity = id.is_empty() || name.is_empty();
@@ -1166,7 +1176,9 @@ fn chat_tool_batch<'a>(
             Err(err) => return Err(InvalidProviderToolArguments::invalid_json(&err).into()),
         };
         require_tool_object(&args)?;
-        if partial_identity { continue; }
+        if partial_identity {
+            continue;
+        }
         calls.push((
             index,
             ToolCall {
@@ -1212,7 +1224,6 @@ fn parse_capability_matrix(raw: &str) -> Vec<(String, Vec<String>)> {
 
 #[derive(Default)]
 struct ThinkingGates {
-    always_effort: bool,
     disable_thinking: bool,
     disable_adaptive: bool,
     max_thinking_tokens: Option<i64>,
@@ -1226,7 +1237,6 @@ impl ThinkingGates {
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let truthy = |name: &str| lookup(name).is_some_and(|v| crate::config::is_env_truthy(&v));
         let mut gates = Self {
-            always_effort: truthy("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"),
             disable_thinking: truthy("CLAUDE_CODE_DISABLE_THINKING"),
             disable_adaptive: truthy("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"),
             max_thinking_tokens: lookup("MAX_THINKING_TOKENS")
@@ -1329,131 +1339,51 @@ fn validated_effort(options: &RichOptions) -> Result<Option<&str>> {
     }
 }
 
-fn known_non_reasoning_openai_model(model: &str) -> bool {
-    let model = super::canonical_model_name(model);
-    model.contains("gpt-4o")
-        || model.contains("gpt-4.1")
-        || model == "gpt-4"
-        || model.contains("gpt-4-")
-        || model.contains("gpt-4-turbo")
-        || model.contains("gpt-3.5")
-}
-
 fn supports_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
-    if gates.always_effort {
-        return true;
-    }
-    if let Some(supported) = gates.capability(model, kind, "effort") {
-        return supported;
-    }
-    if let Some(descriptor) = crate::model_catalog::catalog().lookup_known(model, kind) {
-        return descriptor.capabilities.effort;
-    }
-    supports_effort_legacy(model, kind)
-}
-
-/// Pre-catalog heuristic, retained as the unknown-model fallback and as the
-/// oracle the catalog differential test compares against.
-fn supports_effort_legacy(model: &str, kind: ProviderKind) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
-    ) && known_non_reasoning_openai_model(model)
-    {
-        return false;
-    }
-    // The alias/vendor-family heuristics describe Anthropic model naming. A
-    // compatibility wire (Chat/Responses/Gemini) may legitimately carry a
-    // literal legacy family id — an Agent's `model: "sonnet"` — and that is
-    // not evidence the wire cannot accept a level. Unknown merge ids on these
-    // wires default to supported, matching the compat converters, which never
-    // consult the family heuristics.
-    if !kind.is_anthropic_messages() {
-        return true;
-    }
-    let m = model.to_ascii_lowercase();
-    let legacy_alias = matches!(
-        m.as_str(),
-        "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan"
-    );
-    let legacy_vendor_id = m.starts_with("claude-")
-        || m.starts_with("anthropic.claude-")
-        || m.contains(".anthropic.claude-");
-    if !legacy_alias && !legacy_vendor_id {
-        return !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
-    }
-    if m.contains("opus-4-6") || m.contains("sonnet-4-6") {
-        return true;
-    }
-    if ["haiku", "sonnet", "opus"]
-        .iter()
-        .any(|family| m.contains(family))
-    {
-        return false;
-    }
-    !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex)
+    // A deployment ID is opaque. Keep the operator's complete capability row
+    // authoritative; without one, send the selected protocol field and let an
+    // explicit provider rejection negotiate compatibility, not a model-name guess.
+    gates.capability(model, kind, "effort").unwrap_or(true)
 }
 
 /// Shared with the transport's beta assembly. The legacy effort beta is also
-/// enabled when effort itself is unset, so the presence of output_config is
+/// enabled when effort itself is unset, so the presence of `output_config` is
 /// not a sufficient header gate.
 pub fn model_supports_effort_for_provider(model: &str, kind: ProviderKind) -> bool {
     supports_effort(model, kind, &ThinkingGates::from_env())
 }
 
-/// Legacy `resolveAppliedEffort` (`src/utils/effort.ts`): `max` is an
-/// application-level choice, not every effort-capable model accepts it. A
-/// model that advertises `effort` without `max_effort` receives `high`, which
-/// is the highest level it actually declared. Unknown/custom models keep
-/// `max` so a gateway that accepts the level is not downgraded on a guess.
+/// Resolve a selected level only against the connected deployment's explicit
+/// contract. No built-in model family can suppress or reinterpret its effort.
 fn applied_effort<'a>(
     model: &str,
     kind: ProviderKind,
     effort: &'a str,
     gates: &ThinkingGates,
 ) -> &'a str {
-    if effort == "xhigh" && kind.is_anthropic_messages() {
-        if supports_max_effort(model, kind, gates) {
-            "max"
-        } else {
-            "high"
-        }
-    } else if effort == "max" && !supports_max_effort(model, kind, gates) {
-        "high"
-    } else {
-        effort
+    match effort {
+        "xhigh" if !supports_xhigh_effort(model, kind, gates) => "high",
+        "max" if supports_max_effort(model, kind, gates) => "max",
+        "max" if supports_xhigh_effort(model, kind, gates) => "xhigh",
+        "max" => "high",
+        _ => effort,
     }
+}
+
+fn supports_xhigh_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
+    supports_effort(model, kind, gates)
+        && gates
+            .capability(model, kind, "xhigh_effort")
+            .unwrap_or(true)
 }
 
 fn supports_max_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
-    if let Some(supported) = gates.capability(model, kind, "max_effort") {
-        return supported;
-    }
-    if !supports_effort(model, kind, gates) {
-        return false;
-    }
-    // The legacy `max` downgrade is an Anthropic Messages rule. The OpenAI
-    // compat wires (Chat standard / Responses) deliberately keep the level for
-    // gateways that understand it, which the wire tests pin.
-    if !kind.is_anthropic_messages() {
-        return true;
-    }
-    let canonical = super::canonical_model_name(model);
-    canonical.contains("opus-4-6")
+    supports_effort(model, kind, gates)
+        && gates.capability(model, kind, "max_effort").unwrap_or(true)
 }
 
-/// Whether this deployment's `CLAUDE_CODE_MODEL_CAPABILITIES` row declares a
-/// level strictly above `high`.
-///
-/// On a gateway (`127.0.0.1`, an internal router, a private deployment) the host
-/// is not `api.openai.com`, so [`crate::chat_effort::standard_max_level`] cannot
-/// know the model. The user's own declaration is the only evidence that `max`
-/// selects something above `high`; without it the picker hid `Max` and the wire
-/// carried `high` for a model that accepts `xhigh`.
-pub fn model_declares_effort_above_high(model: &str, kind: ProviderKind) -> bool {
-    let gates = ThinkingGates::from_env();
-    gates.capability(model, kind, "xhigh_effort") == Some(true)
-        || gates.capability(model, kind, "max_effort") == Some(true)
+pub(super) fn request_effort_level<'a>(model: &str, kind: ProviderKind, level: &'a str) -> &'a str {
+    applied_effort(model, kind, level, &ThinkingGates::from_env())
 }
 
 /// The UI-side twin of [`supports_max_effort`]. `ModelRuntime::effort_caps`
@@ -1467,19 +1397,17 @@ pub fn model_supports_max_effort_for_provider(model: &str, kind: ProviderKind) -
 pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &str) -> bool {
     let parsed = reqwest::Url::parse(base_url).ok();
     let host = parsed.as_ref().and_then(reqwest::Url::host_str);
-    let (standard, switch_only) = super::chat_effort::chat_effort_wire(kind, host)
+    let (_, switch_only) = super::chat_effort::chat_effort_wire(kind, host)
         // An invalid `CODENESS_CHAT_EFFORT_MODE` already fails client
         // construction (`GatewaySupport::for_client`), so this fallback is
         // unreachable in a running session; treating it as a gateway keeps the
         // picker from hiding a level on a settings typo.
         .unwrap_or_default();
-    if standard {
-        return super::chat_effort::standard_max_level(kind, host, model).is_some()
-            || model_declares_effort_above_high(model, kind);
-    }
+    let gates = ThinkingGates::from_env();
     !switch_only
         && kind != ProviderKind::Gemini
-        && model_supports_max_effort_for_provider(model, kind)
+        && (model_supports_max_effort_for_provider(model, kind)
+            || supports_xhigh_effort(model, kind, &gates))
 }
 
 /// The budget actually sent after the provider cap is known.
@@ -1580,7 +1508,7 @@ fn thinking_intent(options: &RichOptions, gates: &ThinkingGates) -> Result<Optio
             // `main.rs::resolve_session_thinking`, which can see which source
             // the number came from. Providers only ever sees the env.
             None => match gates.max_thinking_tokens {
-                Some(tokens) if tokens == 0 || tokens < 0 => Some(ThinkingIntent::Disabled),
+                Some(tokens) if tokens <= 0 => Some(ThinkingIntent::Disabled),
                 Some(_) => None,
                 None => validated_effort(options)?.map(|effort| {
                     if effort == "none" {
@@ -1648,83 +1576,33 @@ fn thinking_parameters(
     let Some(intent @ (ThinkingIntent::Adaptive | ThinkingIntent::Budget(_))) = intent else {
         return Ok(None);
     };
-    let canonical = super::canonical_model_name(model);
-    let third_party = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
-    let descriptor = crate::model_catalog::catalog().lookup_known(model, kind);
-    let supported = gates
-        .capability(model, kind, "thinking")
-        .unwrap_or_else(|| {
-            descriptor.map_or_else(
-                || legacy_thinking_support(&canonical, third_party),
-                |descriptor| descriptor.capabilities.thinking,
-            )
-        });
-    if !supported {
+    if gates.capability(model, kind, "thinking") == Some(false) {
         return Ok(None);
     }
+    // Thinking is a wire/deployment contract, not a family-name heuristic.
+    // Adaptive intent never invents a fixed budget from a built-in model table.
     let adaptive = gates
         .capability(model, kind, "adaptive_thinking")
-        .unwrap_or_else(|| {
-            descriptor.map_or_else(
-                || legacy_thinking_adaptive(&canonical, third_party),
-                |descriptor| descriptor.capabilities.adaptive_thinking,
-            )
-        });
-    // `claude.ts:1611-1619`: when the model supports adaptive thinking and
-    // `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` is unset, legacy emits
-    // `{type:'adaptive'}` and NEVER reads `budgetTokens` — that read lives in the
-    // `else` branch at `:1624-1629`. Letting a `Budget` intent win here (the
-    // previous `&& !matches!(intent, ThinkingIntent::Budget(_))`) therefore put
-    // `{type:'enabled', budget_tokens}` on the wire where legacy puts
-    // `{type:'adaptive'}`, for every adaptive-capable model with a
-    // `MAX_THINKING_TOKENS` budget — including the no-flag case, which is the
-    // common one.
+        .unwrap_or(true);
     if adaptive && !gates.disable_adaptive {
         return Ok(Some(json!({"type":"adaptive"})));
     }
-    let upper_limit = if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
-        128_000u64
-    } else if canonical.contains("opus-4-1")
-        || (canonical.contains("opus-4") && !canonical.contains("opus-4-5"))
-    {
-        32_000
-    } else {
-        64_000
+    let ThinkingIntent::Budget(budget) = intent else {
+        bail!(
+            "connected model {model} has adaptive thinking disabled; explicitly configure a thinking budget for a budget-based endpoint, or enable adaptive thinking"
+        );
     };
-    let upper_limit = descriptor.map_or(upper_limit, |d| d.thinking_budget_upper);
-    let budget = match intent {
-        ThinkingIntent::Budget(tokens) => tokens,
-        _ => upper_limit.saturating_sub(1),
-    };
+    if gates.capability(model, kind, "adaptive_only") == Some(true) {
+        bail!(
+            "connected model {model} declares adaptive-only thinking and cannot accept a legacy thinking budget"
+        );
+    }
     let cap = max_tokens
         .checked_sub(1)
         .context("thinking requires positive max_tokens")?;
     Ok(Some(
         json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap)).max(1)}),
     ))
-}
-
-/// Pre-catalog half of `thinking_parameters`, retained for unknown ids and as
-/// the differential-test oracle.
-fn legacy_thinking_support(canonical: &str, third_party: bool) -> bool {
-    if third_party {
-        canonical.contains("sonnet-4") || canonical.contains("opus-4")
-    } else {
-        !canonical.contains("claude-3-")
-    }
-}
-
-fn legacy_thinking_adaptive(canonical: &str, third_party: bool) -> bool {
-    if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
-        true
-    } else if ["opus", "sonnet", "haiku"]
-        .iter()
-        .any(|v| canonical.contains(v))
-    {
-        false
-    } else {
-        !third_party
-    }
 }
 
 struct ChatThinking {
@@ -1756,7 +1634,7 @@ impl ChatThinking {
         // rule. Keeping the env fallback there prevents an explicit adaptive
         // mode from resurrecting MAX_THINKING_TOKENS.
         let requested = super::chat_effort::requested_budget(options, gates.max_thinking_tokens)
-            .or_else(|| match intent {
+            .or(match intent {
                 Some(ThinkingIntent::Budget(tokens)) => Some(tokens),
                 _ => None,
             });
@@ -1777,8 +1655,13 @@ impl ChatThinking {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
             Some("high") => Some("high"),
-            Some("xhigh") => Some("xhigh"),
-            Some("max") => Some("max"),
+            Some(level @ ("xhigh" | "max")) => Some(
+                match applied_effort(model, ProviderKind::OpenAiChat, level, gates) {
+                    "max" => "max",
+                    "xhigh" => "xhigh",
+                    _ => "high",
+                },
+            ),
             Some(n) if n.parse::<i64>().is_ok() => Some("high"),
             _ => None,
         };
@@ -2184,7 +2067,8 @@ fn anthropic_rich_body_with(
             } else {
                 bail!("system message requires text");
             }
-        } else if m.role == "assistant" && m.content.iter().all(is_thinking_block)
+        } else if m.role == "assistant"
+            && m.content.iter().all(is_thinking_block)
             && !crate::query_helpers::is_anthropic_recovery_pair(m, messages.get(index + 1))
         {
             // Legacy `filterOrphanedThinkingOnlyMessages`
@@ -2205,16 +2089,16 @@ fn anthropic_rich_body_with(
     // blocks of the last message are removed. Its `[No message content]`
     // placeholder for an all-thinking message cannot be reached here because
     // the orphan filter above already dropped such a message.
-    if let Some(last) = rest.last_mut().filter(|last| last["role"] == "assistant") {
-        if let Some(blocks) = last["content"].as_array_mut() {
-            while blocks.last().is_some_and(|block| {
-                matches!(
-                    block["type"].as_str(),
-                    Some("thinking" | "redacted_thinking")
-                )
-            }) {
-                blocks.pop();
-            }
+    if let Some(last) = rest.last_mut().filter(|last| last["role"] == "assistant")
+        && let Some(blocks) = last["content"].as_array_mut()
+    {
+        while blocks.last().is_some_and(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        }) {
+            blocks.pop();
         }
     }
     // The capability gates above resolve against the *raw* `model`, exactly as
@@ -3014,7 +2898,9 @@ impl ProviderAdapter for Responses {
                     }
                 }
                 "function_call" if turn.status == TurnStatus::TruncatedToolBatch => {
-                    let raw = item["arguments"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?;
+                    let raw = item["arguments"]
+                        .as_str()
+                        .ok_or_else(InvalidProviderToolArguments::invalid_field)?;
                     validate_cut_tool_arguments(raw)?;
                 }
                 "function_call" => {
@@ -3036,7 +2922,9 @@ impl ProviderAdapter for Responses {
                     )?;
                 }
                 "reasoning" => {
-                    turn.content.push(ContentBlock::ResponsesReasoning(super::ResponsesReasoningItem::received(item)?));
+                    turn.content.push(ContentBlock::ResponsesReasoning(
+                        super::ResponsesReasoningItem::received(item)?,
+                    ));
                 }
                 other => bail!("unsupported Responses output item: {other}"),
             }
@@ -3868,10 +3756,19 @@ pub(crate) fn provider_error_envelope(value: &Value) -> String {
         .or_else(|| error.pointer("/message").and_then(Value::as_str))
         .or_else(|| value.pointer("/message").and_then(Value::as_str))
         .unwrap_or("provider error");
-    let kind = error
+    let nested_kind = error
         .pointer("/type")
         .and_then(Value::as_str)
-        .or_else(|| error.pointer("/code").and_then(Value::as_str))
+        .or_else(|| error.pointer("/code").and_then(Value::as_str));
+    // Responses SSE uses an ErrorEvent with an outer code field. Keep the
+    // existing nested error type/code untouched and normalize only this shape.
+    let kind = nested_kind
+        .or_else(|| {
+            value
+                .get("code")
+                .and_then(Value::as_str)
+                .map(normalize_provider_error_kind)
+        })
         .unwrap_or("provider_error");
     format!(
         "provider SSE error: {}",
@@ -3879,22 +3776,208 @@ pub(crate) fn provider_error_envelope(value: &Value) -> String {
     )
 }
 
+fn normalize_provider_error_kind(kind: &str) -> &str {
+    match kind {
+        "server_error" => "api_error",
+        "rate_limit_exceeded" => "rate_limit_error",
+        _ => kind,
+    }
+}
+
+#[cfg(test)]
+mod provider_error_envelope_tests {
+    use super::provider_error_envelope;
+    use crate::api::{ProviderErrorKind, RetryableErrorKind};
+    use serde_json::{Value, json};
+
+    fn envelope(value: Value) -> Value {
+        serde_json::from_str(
+            provider_error_envelope(&value)
+                .strip_prefix("provider SSE error: ")
+                .expect("error envelope prefix"),
+        )
+        .expect("valid normalized provider error")
+    }
+
+    #[test]
+    fn responses_outer_code_survives_normalization() {
+        for (code, expected_type) in [
+            ("overloaded_error", "overloaded_error"),
+            ("server_error", "api_error"),
+            ("rate_limit_exceeded", "rate_limit_error"),
+            ("invalid_request_error", "invalid_request_error"),
+        ] {
+            let error = envelope(json!({
+                "type": "error",
+                "code": code,
+                "message": "provider message",
+            }));
+            assert_eq!(error["error"]["type"], expected_type);
+            assert_eq!(error["error"]["message"], "provider message");
+        }
+    }
+
+    #[test]
+    fn responses_outer_codes_reach_the_live_stream_classifier() {
+        for (code, expected) in [
+            (
+                "overloaded_error",
+                ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded),
+            ),
+            (
+                "server_error",
+                ProviderErrorKind::Retryable(RetryableErrorKind::Server),
+            ),
+            (
+                "rate_limit_exceeded",
+                ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited),
+            ),
+        ] {
+            let frame = json!({
+                "type": "error",
+                "code": code,
+                "message": "provider message",
+            });
+            let raw_frame = frame.to_string();
+            let mut stream = super::RichStream::for_kind(super::ProviderKind::OpenAiResponses);
+            let error = stream
+                .accept(crate::api::SseFrame::unnamed(&raw_frame), &mut |_| {})
+                .expect_err("provider error frame must fail the stream");
+            assert_eq!(
+                crate::api::classify_stream_error_text(&error.to_string()),
+                expected,
+                "Responses code {code}"
+            );
+            if code == "overloaded_error" {
+                assert!(crate::api::SseFrame::unnamed(&raw_frame).is_overload());
+            }
+        }
+
+        let fatal = json!({
+            "type": "error",
+            "code": "invalid_request_error",
+            "message": "invalid request",
+        });
+        assert_eq!(
+            crate::api::classify_stream_error_text(&provider_error_envelope(&fatal)),
+            ProviderErrorKind::Protocol(crate::api::ProtocolErrorKind::MalformedSse)
+        );
+    }
+
+    #[test]
+    fn nested_provider_kind_precedes_unrelated_outer_code() {
+        let error = envelope(json!({
+            "type": "error",
+            "code": "invalid_request_error",
+            "error": {"type": "overloaded_error", "message": "busy"},
+            "message": "outer message",
+        }));
+        assert_eq!(error["error"]["type"], "overloaded_error");
+        assert_eq!(error["error"]["message"], "busy");
+    }
+
+    #[test]
+    fn existing_nested_provider_codes_are_not_rewritten() {
+        for code in ["server_error", "rate_limit_exceeded"] {
+            let error = envelope(json!({
+                "error": {"code": code, "message": "provider message"},
+                "code": "invalid_request_error",
+            }));
+            assert_eq!(error["error"]["type"], code);
+        }
+    }
+
+    #[test]
+    fn responses_summary_stream_is_separate_from_private_reasoning_deltas() {
+        let mut stream = super::RichStream::for_kind(super::ProviderKind::OpenAiResponses);
+        let mut events = Vec::new();
+        let summary = serde_json::json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": "Reviewing the task requirements."
+        });
+        stream
+            .accept(
+                crate::api::SseFrame {
+                    event: Some("response.reasoning_summary_text.delta".into()),
+                    data: summary.to_string(),
+                },
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::api::RichEvent::ReasoningSummary(text)
+                if text == "Reviewing the task requirements."
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, crate::api::RichEvent::Reasoning(_)))
+        );
+
+        let reasoning = serde_json::json!({
+            "type": "response.reasoning_text.delta",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "private reasoning text"
+        });
+        stream
+            .accept(
+                crate::api::SseFrame {
+                    event: Some("response.reasoning_text.delta".into()),
+                    data: reasoning.to_string(),
+                },
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::api::RichEvent::Reasoning(text) if text == "private reasoning text"
+        )));
+    }
+}
+
 fn validate_responses_completed_snapshot(previous: &Value, snapshot: &Value) -> Result<()> {
-    let previous = previous.as_object().ok_or_else(|| super::responses_reasoning::protocol_error("Responses completed output item is not an object"))?;
-    if !snapshot.is_object() || previous.iter().any(|(key, value)| snapshot.get(key) != Some(value)) {
-        return Err(super::responses_reasoning::protocol_error("Responses terminal output conflicts with a completed output item"));
+    let previous = previous.as_object().ok_or_else(|| {
+        super::responses_reasoning::protocol_error(
+            "Responses completed output item is not an object",
+        )
+    })?;
+    if !snapshot.is_object()
+        || previous
+            .iter()
+            .any(|(key, value)| snapshot.get(key) != Some(value))
+    {
+        return Err(super::responses_reasoning::protocol_error(
+            "Responses terminal output conflicts with a completed output item",
+        ));
     }
     Ok(())
 }
 
-fn validate_responses_terminal_manifest(completed: &BTreeMap<u64, Value>, response: &Value) -> Result<()> {
+fn validate_responses_terminal_manifest(
+    completed: &BTreeMap<u64, Value>,
+    response: &Value,
+) -> Result<()> {
     let Some(output) = response.get("output") else {
         return Ok(());
     };
-    let output = output.as_array().ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output must be an array when present"))?;
+    let output = output.as_array().ok_or_else(|| {
+        super::responses_reasoning::protocol_error(
+            "Responses terminal output must be an array when present",
+        )
+    })?;
     for (ordinal, previous) in completed {
-        let snapshot = usize::try_from(*ordinal).ok().and_then(|ordinal| output.get(ordinal))
-            .ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output omitted a completed output item"))?;
+        let snapshot = usize::try_from(*ordinal)
+            .ok()
+            .and_then(|ordinal| output.get(ordinal))
+            .ok_or_else(|| {
+                super::responses_reasoning::protocol_error(
+                    "Responses terminal output omitted a completed output item",
+                )
+            })?;
         validate_responses_completed_snapshot(previous, snapshot)?;
     }
     Ok(())
@@ -3998,7 +4081,15 @@ impl RichStream {
         if !delta.is_empty() {
             match kind {
                 ResponsesTextKind::Answer => self.text(key, delta, emit),
-                _ => {
+                ResponsesTextKind::Summary => {
+                    self.thinking_parts
+                        .entry(key)
+                        .or_default()
+                        .thinking
+                        .push_str(delta);
+                    self.reasoning_summary_event(delta, emit);
+                }
+                ResponsesTextKind::Reasoning => {
                     self.thinking_parts
                         .entry(key)
                         .or_default()
@@ -4017,17 +4108,31 @@ impl RichStream {
         item: &Value,
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<()> {
-        self.responses_item_kind(output_index, item["type"].as_str().context("missing Responses item type")?)?;
+        self.responses_item_kind(
+            output_index,
+            item["type"]
+                .as_str()
+                .context("missing Responses item type")?,
+        )?;
         if item["type"] == "reasoning" {
             let received = super::ResponsesReasoningItem::received(item)?;
             if let Some(id) = received.id() {
-                if self.responses_identities.get(&output_index).is_some_and(|previous| previous != id) {
+                if self
+                    .responses_identities
+                    .get(&output_index)
+                    .is_some_and(|previous| previous != id)
+                {
                     bail!("Responses reasoning identity changed");
                 }
-                if self.responses_identities.iter().any(|(index, previous)| *index != output_index && previous == id) {
+                if self
+                    .responses_identities
+                    .iter()
+                    .any(|(index, previous)| *index != output_index && previous == id)
+                {
                     bail!("duplicate Responses reasoning identity");
                 }
-                self.responses_identities.insert(output_index, id.to_owned());
+                self.responses_identities
+                    .insert(output_index, id.to_owned());
             }
             if let Some((_, previous)) = self.responses_native.get_mut(&output_index) {
                 previous.merge_snapshot(&received)?;
@@ -4070,7 +4175,11 @@ impl RichStream {
         let id = tool_identity_field(&item["call_id"])?;
         let name = tool_identity_field(&item["name"])?;
         let key = self.tool_key(output_index);
-        if self.tool_parts.iter().any(|(other, part)| *other != key && part.id == id) {
+        if self
+            .tool_parts
+            .iter()
+            .any(|(other, part)| *other != key && part.id == id)
+        {
             return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
         let part = self.tool_parts.entry(key).or_default();
@@ -4081,7 +4190,9 @@ impl RichStream {
         part.name = name.to_owned();
         if let Some(arguments) = item.get("arguments") {
             part.merge_responses_arguments(
-                arguments.as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
+                arguments
+                    .as_str()
+                    .ok_or_else(InvalidProviderToolArguments::invalid_field)?,
             )?;
         }
         Ok(())
@@ -4156,7 +4267,11 @@ impl RichStream {
         if !matches!(kind, "reasoning" | "message" | "function_call") {
             bail!("unsupported Responses output item type");
         }
-        if self.responses_kinds.get(&output_index).is_some_and(|previous| previous != kind) {
+        if self
+            .responses_kinds
+            .get(&output_index)
+            .is_some_and(|previous| previous != kind)
+        {
             bail!("Responses output item type changed");
         }
         self.responses_kinds.insert(output_index, kind.to_owned());
@@ -4174,17 +4289,29 @@ impl RichStream {
         let Some(output) = response.get("output") else {
             return Ok(());
         };
-        let output = output.as_array().context("Responses terminal output must be an array when present")?;
+        let output = output
+            .as_array()
+            .context("Responses terminal output must be an array when present")?;
         validate_responses_tool_identities(output)?;
         for (ordinal, key) in &self.tool_slots {
-            let item = output.get(*ordinal).filter(|item| item["type"] == "function_call")
-                .ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output omitted a streamed tool call"))?;
+            let item = output
+                .get(*ordinal)
+                .filter(|item| item["type"] == "function_call")
+                .ok_or_else(|| {
+                    super::responses_reasoning::protocol_error(
+                        "Responses terminal output omitted a streamed tool call",
+                    )
+                })?;
             if let Some(part) = self.tool_parts.get(key) {
                 if (!part.id.is_empty() && item["call_id"] != part.id)
                     || (!part.name.is_empty() && item["name"] != part.name)
-                    || !item["arguments"].as_str().is_some_and(|arguments| arguments.starts_with(&part.args))
+                    || !item["arguments"]
+                        .as_str()
+                        .is_some_and(|arguments| arguments.starts_with(&part.args))
                 {
-                    return Err(super::responses_reasoning::protocol_error("Responses terminal output conflicts with a streamed tool call"));
+                    return Err(super::responses_reasoning::protocol_error(
+                        "Responses terminal output conflicts with a streamed tool call",
+                    ));
                 }
             }
         }
@@ -4195,14 +4322,25 @@ impl RichStream {
             let Some(text) = self.text_parts.get(key).filter(|text| !text.is_empty()) else {
                 continue;
             };
-            let part = usize::try_from(*ordinal).ok().and_then(|ordinal| output.get(ordinal))
+            let part = usize::try_from(*ordinal)
+                .ok()
+                .and_then(|ordinal| output.get(ordinal))
                 .filter(|item| item["type"] == "message")
                 .and_then(|item| item["content"].as_array())
-                .and_then(|parts| usize::try_from(*part_index).ok().and_then(|index| parts.get(index)));
-            if !part.is_some_and(|part| part["type"] == "output_text"
-                && part["text"].as_str().is_some_and(|snapshot| snapshot.starts_with(text)))
-            {
-                return Err(super::responses_reasoning::protocol_error("Responses terminal output omitted or changed streamed answer content"));
+                .and_then(|parts| {
+                    usize::try_from(*part_index)
+                        .ok()
+                        .and_then(|index| parts.get(index))
+                });
+            if !part.is_some_and(|part| {
+                part["type"] == "output_text"
+                    && part["text"]
+                        .as_str()
+                        .is_some_and(|snapshot| snapshot.starts_with(text))
+            }) {
+                return Err(super::responses_reasoning::protocol_error(
+                    "Responses terminal output omitted or changed streamed answer content",
+                ));
             }
         }
         Ok(())
@@ -4249,6 +4387,15 @@ impl RichStream {
         }
         self.emitted = true;
         emit(RichEvent::Reasoning(text.into()));
+    }
+
+    fn reasoning_summary_event(&mut self, text: &str, emit: &mut impl FnMut(RichEvent)) {
+        if !self.first_token {
+            self.first_token = true;
+            emit(RichEvent::FirstToken);
+        }
+        self.emitted = true;
+        emit(RichEvent::ReasoningSummary(text.into()));
     }
     /// Legacy resolves every delta against the block opened at its index and
     /// throws when there is none (`src/services/api/claude.ts:2192-2203`) or
@@ -4430,11 +4577,14 @@ impl RichStream {
                                 let id = tool_identity_field(&b["id"])?;
                                 let name = tool_identity_field(&b["name"])?;
                                 if self.tool_parts.values().any(|part| part.id == id) {
-                                    return Err(InvalidProviderToolArguments::invalid_identity().into());
+                                    return Err(
+                                        InvalidProviderToolArguments::invalid_identity().into()
+                                    );
                                 }
                                 self.anthropic_block_types.insert(i, "tool_use");
                                 self.tool_delta(i, Some(id), Some(name), "", emit)?;
-                                self.tool_parts.get_mut(&i).unwrap().initial_input = Some(b["input"].clone());
+                                self.tool_parts.get_mut(&i).unwrap().initial_input =
+                                    Some(b["input"].clone());
                             }
                             "thinking" => {
                                 // Legacy discards the start block's own `thinking`
@@ -4456,19 +4606,28 @@ impl RichStream {
                         }
                     }
                     "content_block_delta" => {
-                        let i = value["index"].as_u64().ok_or_else(InvalidProviderToolArguments::invalid_block_update)? as usize;
+                        let i = value["index"]
+                            .as_u64()
+                            .ok_or_else(InvalidProviderToolArguments::invalid_block_update)?
+                            as usize;
                         let d = &value["delta"];
                         let expected = match d["type"].as_str() {
                             Some("text_delta") => "text",
                             Some("input_json_delta") => "tool_use",
                             Some("thinking_delta" | "signature_delta") => "thinking",
-                            _ => return Err(InvalidProviderToolArguments::invalid_block_update().into()),
+                            _ => {
+                                return Err(
+                                    InvalidProviderToolArguments::invalid_block_update().into()
+                                );
+                            }
                         };
                         self.require_anthropic_delta_block(i, expected)?;
                         match d["type"].as_str().unwrap_or("") {
                             "text_delta" => self.text(
                                 i,
-                                d["text"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?,
+                                d["text"].as_str().ok_or_else(
+                                    InvalidProviderToolArguments::invalid_block_update,
+                                )?,
                                 emit,
                             ),
                             "input_json_delta" => {
@@ -4476,7 +4635,9 @@ impl RichStream {
                                     i,
                                     None,
                                     None,
-                                    d["partial_json"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
+                                    d["partial_json"]
+                                        .as_str()
+                                        .ok_or_else(InvalidProviderToolArguments::invalid_field)?,
                                     emit,
                                 )?;
                                 // An explicitly streamed empty document is not
@@ -4486,7 +4647,9 @@ impl RichStream {
                                 self.tool_parts.get_mut(&i).unwrap().saw_argument_delta = true;
                             }
                             "thinking_delta" => {
-                                let t = d["thinking"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?;
+                                let t = d["thinking"].as_str().ok_or_else(
+                                    InvalidProviderToolArguments::invalid_block_update,
+                                )?;
                                 // `claude.ts:2286-2298`: appended to the open
                                 // thinking block, and still surfaced to the
                                 // caller as a normalized reasoning event.
@@ -4494,8 +4657,9 @@ impl RichStream {
                                 self.reasoning_event(t, emit);
                             }
                             "signature_delta" => {
-                                let s =
-                                    d["signature"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?;
+                                let s = d["signature"].as_str().ok_or_else(
+                                    InvalidProviderToolArguments::invalid_block_update,
+                                )?;
                                 // Assigned, not appended (`claude.ts:2284`).
                                 self.anthropic_thinking_block(i)?.signature = s.into();
                             }
@@ -4554,13 +4718,18 @@ impl RichStream {
                         // the malformed call.
                         if self.anthropic_block_types.get(&i) == Some(&"tool_use") {
                             match self.completed_tool_call(i) {
-                                Ok(call) if self.early_tools && self.pending_tool_arguments.is_none() => {
+                                Ok(call)
+                                    if self.early_tools
+                                        && self.pending_tool_arguments.is_none() =>
+                                {
                                     self.streamed_tool_ids.insert(call.id.clone());
                                     emit(RichEvent::ToolUse(call));
                                 }
                                 Ok(_) => {}
                                 Err(error) => {
-                                    if let Some(arguments) = error.downcast_ref::<InvalidProviderToolArguments>() {
+                                    if let Some(arguments) =
+                                        error.downcast_ref::<InvalidProviderToolArguments>()
+                                    {
                                         if arguments.is_incomplete_json() {
                                             self.pending_tool_arguments = Some(*arguments);
                                             return Ok(());
@@ -4722,19 +4891,18 @@ impl RichStream {
                 }
                 "response.output_item.done" => {
                     let item = &value["item"];
-                    let output_index = value["output_index"].as_u64().context("missing Responses output_index")?;
+                    let output_index = value["output_index"]
+                        .as_u64()
+                        .context("missing Responses output_index")?;
                     if item["type"] == "function_call" {
                         // Same `output_index` the `added` and argument-delta
                         // events used, mapped through the block-key allocator so
                         // the call cannot land on the text block's key.
-                        let i = usize::try_from(output_index).context("Responses output_index is too large")?;
+                        let i = usize::try_from(output_index)
+                            .context("Responses output_index is too large")?;
                         self.responses_tool_item_snapshot(i, item)?;
                     } else if item["type"] == "reasoning" || item["type"] == "message" {
-                        self.responses_item_snapshot(
-                            output_index,
-                            item,
-                            emit,
-                        )?;
+                        self.responses_item_snapshot(output_index, item, emit)?;
                     } else {
                         bail!("unsupported Responses stream output item");
                     }
@@ -4746,7 +4914,12 @@ impl RichStream {
                         .context("missing Responses output_index")?
                         as usize;
                     let item = &value["item"];
-                    self.responses_item_kind(i as u64, item["type"].as_str().context("missing Responses item type")?)?;
+                    self.responses_item_kind(
+                        i as u64,
+                        item["type"]
+                            .as_str()
+                            .context("missing Responses item type")?,
+                    )?;
                     match item["type"].as_str().unwrap_or("") {
                         "message" => {}
                         "function_call" => {
@@ -4755,26 +4928,29 @@ impl RichStream {
                             let name = tool_identity_field(&item["name"])?;
                             if self.tool_parts.iter().any(|(other, part)| {
                                 if *other == key {
-                                    (!part.id.is_empty() && part.id != id) || (!part.name.is_empty() && part.name != name)
-                                } else { part.id == id }
+                                    (!part.id.is_empty() && part.id != id)
+                                        || (!part.name.is_empty() && part.name != name)
+                                } else {
+                                    part.id == id
+                                }
                             }) {
                                 return Err(InvalidProviderToolArguments::invalid_identity().into());
                             }
                             let arguments = match item.get("arguments") {
-                                Some(value) => value.as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
+                                Some(value) => value
+                                    .as_str()
+                                    .ok_or_else(InvalidProviderToolArguments::invalid_field)?,
                                 None => "",
                             };
-                            self.tool_delta(
-                                key,
-                                Some(id),
-                                Some(name),
-                                arguments,
-                                emit,
-                            )?;
+                            self.tool_delta(key, Some(id), Some(name), arguments, emit)?;
                         }
                         "reasoning" => {
                             if let Some(id) = item["id"].as_str() {
-                                if self.responses_identities.get(&(i as u64)).is_some_and(|previous| previous != id) {
+                                if self
+                                    .responses_identities
+                                    .get(&(i as u64))
+                                    .is_some_and(|previous| previous != id)
+                                {
                                     bail!("Responses reasoning identity changed");
                                 }
                                 self.responses_identities.insert(i as u64, id.to_owned());
@@ -4849,7 +5025,9 @@ impl RichStream {
                             if status == "response.completed" && item["type"] == "function_call" {
                                 self.responses_tool_item_snapshot(index, item)?;
                             } else if item["type"] == "function_call" {
-                                let raw = item["arguments"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?;
+                                let raw = item["arguments"]
+                                    .as_str()
+                                    .ok_or_else(InvalidProviderToolArguments::invalid_field)?;
                                 if self.turn.status == TurnStatus::TruncatedToolBatch {
                                     validate_cut_tool_arguments(raw)?;
                                 } else {
@@ -4933,7 +5111,10 @@ impl RichStream {
         let output_cut = self.is_complete()
             && (self.turn.status == TurnStatus::TruncatedToolBatch
                 || matches!(&self.turn.status, TurnStatus::Incomplete(reason) if super::is_output_limit_stop(reason)));
-        let argument_error = if matches!(self.kind, ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex) {
+        let argument_error = if matches!(
+            self.kind,
+            ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex
+        ) {
             self.tool_argument_error()
         } else {
             None
@@ -4954,8 +5135,11 @@ impl RichStream {
             && !self.tool_parts.is_empty()
         {
             for part in self.tool_parts.values() {
-                if output_cut { validate_cut_tool_arguments(&part.args)?; }
-                else { part.arguments()?; }
+                if output_cut {
+                    validate_cut_tool_arguments(&part.args)?;
+                } else {
+                    part.arguments()?;
+                }
             }
             if output_cut {
                 self.turn.status = TurnStatus::TruncatedToolBatch;
@@ -4974,7 +5158,10 @@ impl RichStream {
         }
         for (output_index, (key, item)) in self.responses_native {
             responses_order.insert(key, (output_index, 0));
-            if blocks.insert(key, ContentBlock::ResponsesReasoning(item)).is_some() {
+            if blocks
+                .insert(key, ContentBlock::ResponsesReasoning(item))
+                .is_some()
+            {
                 bail!("stream content index collision");
             }
         }
@@ -5015,9 +5202,9 @@ impl RichStream {
         if self.kind == ProviderKind::OpenAiChat {
             let output_cut = self.turn.stop_reason.as_deref() == Some("max_tokens");
             let tools = std::mem::take(&mut self.tool_parts);
-            let parts = tools.iter().map(|(&i, p)| {
-                Ok((i, p.id.as_str(), p.name.as_str(), p.args.as_str()))
-            });
+            let parts = tools
+                .iter()
+                .map(|(&i, p)| Ok((i, p.id.as_str(), p.name.as_str(), p.args.as_str())));
             if let Some(batch) = chat_tool_batch(parts, output_cut)? {
                 for (index, call) in batch {
                     self.turn.tool_calls.push(call.clone());
@@ -5047,8 +5234,15 @@ impl RichStream {
         }
         if self.kind == ProviderKind::OpenAiResponses {
             let mut ordered: Vec<_> = blocks.into_iter().collect();
-            ordered.sort_by_key(|(key, _)| responses_order.get(key).copied().unwrap_or((u64::MAX, *key as u64)));
-            self.turn.content.extend(ordered.into_iter().map(|(_, block)| block));
+            ordered.sort_by_key(|(key, _)| {
+                responses_order
+                    .get(key)
+                    .copied()
+                    .unwrap_or((u64::MAX, *key as u64))
+            });
+            self.turn
+                .content
+                .extend(ordered.into_iter().map(|(_, block)| block));
         } else {
             self.turn.content.extend(blocks.into_values());
         }
@@ -5064,6101 +5258,17 @@ impl RichStream {
             self.turn.content.push(ContentBlock::Text(String::new()));
         }
         if self.kind == ProviderKind::OpenAiResponses {
-            self.turn.tool_calls = self.turn.content.iter().filter_map(|block| match block {
-                ContentBlock::ToolUse(call) => Some(call.clone()),
-                _ => None,
-            }).collect();
+            self.turn.tool_calls = self
+                .turn
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .collect();
             super::responses_reasoning::validate_received_turn(&self.turn)?;
         }
         Ok(self.turn)
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -8,9 +8,8 @@
 //! (`InteractiveState::submit`'s `self.busy` branch, porting
 //! `handlePromptSubmit.ts:314-351`) was therefore runtime-dead: a real user
 //! typing "while Claude is thinking" hit a terminal that answered nothing,
-//! and no keystroke ever reached the shared [`TurnQueue`]. The drain side was
-//! fully wired and test-pinned (`tests/command_queue_e2e.rs`); only this
-//! producer was unreachable.
+//! and no keystroke ever reached the shared [`TurnQueue`]. The Windows pump
+//! below now connects that producer to the busy-turn path.
 //!
 //! ## The legacy contract this restores
 //!
@@ -78,9 +77,8 @@
 //!   The P0 producer is fixed on Windows; Unix needs a coordinated writer or
 //!   a half-raw termios dependency first. The idle-loop pop-queue wiring and
 //!   the queue itself are platform-independent.
-//! * The pump starts only for prompt turns. A slash turn's handler owns its
-//!   own event-reading UX (pickers, confirmations) and crossterm serves one
-//!   reader, so slash turns keep the pre-existing behaviour.
+//! * Prompt-bearing slash turns can also start the pump. Local slash controls
+//!   that do not start a prompt keep their handler-specific event-reading UX.
 //! * With no spare display row the reader still captures the draft; it becomes
 //!   visible again when the idle prompt takes over.
 //! * A provider request that has parked in a blocking call between two
@@ -90,7 +88,7 @@
 //!   under).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc::Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -99,7 +97,7 @@ use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseEvent};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 use super::{
-    InputEvent, InteractiveState, MultiLineInput, cursor::MeasuredText, keybindings,
+    InputEvent, InteractiveState, MultiLineInput, Suggestion, cursor::MeasuredText, keybindings,
     live_review::Direction, map_key, multiline, prompt_editor,
 };
 use crate::command_queue::TurnQueue;
@@ -117,15 +115,41 @@ const PUMP_POLL: Duration = Duration::from_millis(50);
 /// stop flag.
 const PUMP_JOIN: Duration = Duration::from_millis(400);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalPanelRequest {
+    Effort,
+    Status,
+    Model,
+}
+
+impl LocalPanelRequest {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Effort => "/effort",
+            Self::Status => "/status",
+            Self::Model => "/model",
+        }
+    }
+}
+
 /// What a busy-turn keystroke resolved to, after the buffer/queue work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BusyKeyAction {
     /// Ordinary editing (or a dropped key): the draft block may have changed.
     Redraw,
+    LocalPanel(LocalPanelRequest),
     ModeChanged(crate::permissions::PermissionMode),
     PageStreamPreview(Direction),
     /// Enter committed the draft; it is already in the shared queue.
     Queued(String),
+    /// A local busy command changed session controls and carries a transcript
+    /// breadcrumb/result for the retained conversation.
+    LocalCommand {
+        command: String,
+        result: String,
+        mode: Option<crate::permissions::PermissionMode>,
+        committed: bool,
+    },
     /// Esc/Ctrl+C with a live task: abort it. The draft and the queue stay
     /// untouched (`useCancelRequest.ts:95-102`).
     Interrupt,
@@ -195,11 +219,15 @@ pub(crate) struct BusyKeyboard {
     user_bindings: Vec<keybindings::Binding>,
     status: Option<String>,
     live: Option<super::LiveControls>,
+    command_catalog: Vec<crate::command_registry::DiscoveredCommand>,
+    suggestions: Vec<Suggestion>,
+    selected_suggestion: Option<usize>,
     /// Enter commits, in submission order. Replayed into the real history
     /// store at the fold (the pump's in-memory pushes would race the main
     /// loop's writer for `history.jsonl`).
     commits: Vec<String>,
     committed_pastes: Vec<prompt_editor::PastedContents>,
+    local_command_history: Vec<(String, String, bool)>,
     queue: TurnQueue,
     /// Bumped by every visible change; the pump repaints the draft when it
     /// moves and parks the counter when the rows land on screen.
@@ -222,8 +250,12 @@ impl BusyKeyboard {
             user_bindings: Vec::new(),
             status: None,
             live: None,
+            command_catalog: Vec::new(),
+            suggestions: Vec::new(),
+            selected_suggestion: None,
             commits: Vec::new(),
             committed_pastes: Vec::new(),
+            local_command_history: Vec::new(),
             queue,
             version: 0,
             painted_version: 0,
@@ -263,7 +295,76 @@ impl BusyKeyboard {
             caret: self.input.offset(),
             status: self.status.clone(),
             multiline: self.multiline.active(),
+            suggestions: self.suggestions.clone(),
+            selected_suggestion: self.selected_suggestion,
         }
+    }
+
+    fn set_command_catalog(&mut self, catalog: Vec<crate::command_registry::DiscoveredCommand>) {
+        self.command_catalog = catalog;
+        self.refresh_suggestions();
+    }
+
+    fn refresh_suggestions(&mut self) {
+        if self.multiline.active() || self.literal_draft {
+            self.suggestions.clear();
+            self.selected_suggestion = None;
+            return;
+        }
+        let Some(super::SuggestionQuery::Command(prefix)) =
+            super::suggestion_query(&self.input.text(), self.input.offset())
+        else {
+            self.suggestions.clear();
+            self.selected_suggestion = None;
+            return;
+        };
+        let prefix = prefix.as_str();
+        let suggestions =
+            crate::command_registry::suggestions_from_catalog(&self.command_catalog, &prefix)
+                .into_iter()
+                .filter(|command| command.name != "advisor")
+                .take(8)
+                .map(|suggestion| {
+                    let alias = suggestion.aliases.iter().find(|alias| {
+                        !suggestion.name.starts_with(&prefix) && alias.starts_with(&prefix)
+                    });
+                    let display = alias.map_or_else(
+                        || format!("/{}", suggestion.name),
+                        |alias| format!("/{} ({alias})", suggestion.name),
+                    );
+                    Suggestion::command_display(
+                        suggestion.name.clone(),
+                        display,
+                        crate::command_registry::description_with_source(&suggestion),
+                    )
+                })
+                .collect::<Vec<_>>();
+        let changed = self.suggestions != suggestions;
+        self.suggestions = suggestions;
+        self.selected_suggestion = if self.suggestions.is_empty() {
+            None
+        } else if changed {
+            Some(0)
+        } else {
+            self.selected_suggestion
+                .filter(|index| *index < self.suggestions.len())
+                .or(Some(0))
+        };
+    }
+
+    fn accept_selected_suggestion(&mut self) -> bool {
+        let Some(suggestion) = self
+            .selected_suggestion
+            .and_then(|index| self.suggestions.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.input.set_text(&format!("/{} ", suggestion.name));
+        self.input.end();
+        self.status = None;
+        self.refresh_suggestions();
+        true
     }
 
     fn seed_draft(
@@ -318,7 +419,11 @@ impl BusyKeyboard {
         if mapped == InputEvent::CycleMode && key.kind != KeyEventKind::Press {
             return InputEvent::Unhandled;
         }
-        self.multiline.map_key(key, mapped)
+        if mapped == InputEvent::CycleMode {
+            mapped
+        } else {
+            self.multiline.map_key(key, mapped)
+        }
     }
 
     /// Map a wheel tick onto the reading key it stands for.
@@ -449,7 +554,9 @@ impl BusyKeyboard {
         } else {
             event
         };
-        if event != InputEvent::ThinkingToggle && self.multiline.handle(&event, &mut self.input) {
+        if !matches!(event, InputEvent::ThinkingToggle | InputEvent::CycleMode)
+            && self.multiline.handle(&event, &mut self.input)
+        {
             if event == InputEvent::Unhandled {
                 return BusyKeyAction::Redraw;
             }
@@ -504,11 +611,17 @@ impl BusyKeyboard {
                 InputEvent::Unhandled => BusyKeyAction::Redraw,
                 InputEvent::Char(character) => {
                     self.input.insert_char(character);
+                    if self.input.row_count() == 1 && !self.input.is_empty() {
+                        self.literal_draft = false;
+                    }
                     self.status = None;
                     self.bump()
                 }
                 InputEvent::Paste(text) => {
                     self.input.insert_str(&super::clean_multiline_text(&text));
+                    if self.input.row_count() == 1 && !self.input.is_empty() {
+                        self.literal_draft = false;
+                    }
                     self.status = None;
                     self.bump()
                 }
@@ -541,7 +654,15 @@ impl BusyKeyboard {
                     self.bump()
                 }
                 InputEvent::Up | InputEvent::Down => {
-                    if event == InputEvent::Up {
+                    if !self.suggestions.is_empty() {
+                        let len = self.suggestions.len();
+                        let current = self.selected_suggestion.unwrap_or(0);
+                        self.selected_suggestion = Some(if event == InputEvent::Up {
+                            (current + len - 1) % len
+                        } else {
+                            (current + 1) % len
+                        });
+                    } else if event == InputEvent::Up {
                         self.input.move_up();
                     } else {
                         self.input.move_down();
@@ -579,7 +700,11 @@ impl BusyKeyboard {
                         .set_columns(super::input_body_columns_for(width, true));
                     self.bump()
                 }
-                InputEvent::Tab | InputEvent::BackTab => self.bump(),
+                InputEvent::Tab => {
+                    self.accept_selected_suggestion();
+                    self.bump()
+                }
+                InputEvent::BackTab => self.bump(),
                 InputEvent::ToggleHelp => {
                     // `map_key` routes `?` here, and the idle prompt decides
                     // "empty -> open help / text -> insert". The pump has no
@@ -594,6 +719,9 @@ impl BusyKeyboard {
                     // `handlePromptSubmit.ts:314-351`: trim, enqueue
                     // `prompt`/`next`, clear the buffer. No nested turn is
                     // started - the commit belongs to the queue.
+                    if !self.suggestions.is_empty() {
+                        self.accept_selected_suggestion();
+                    }
                     let raw = self.input.text();
                     let trimmed = raw.trim();
                     if trimmed.is_empty() || trimmed == "/" {
@@ -607,9 +735,11 @@ impl BusyKeyboard {
                     {
                         self.input.clear();
                         let Some(live) = &self.live else {
-                            self.status =
-                                Some("Bypass requires a local interactive session.".into());
-                            return self.bump();
+                            return self.finish_local_command(
+                                trimmed,
+                                "Bypass requires a local interactive session.".into(),
+                                None,
+                            );
                         };
                         let change = match command.arguments.trim() {
                             "on" => Some(true),
@@ -617,40 +747,71 @@ impl BusyKeyboard {
                             _ => None,
                         };
                         if !live.slash_enabled || (self.pasted_draft && change == Some(true)) {
-                            self.status = Some(
-                                "Bypass not changed. Type /bypass on in a local prompt to opt in."
-                                    .into(),
+                            return self.finish_local_command(
+                                trimmed,
+                                "Bypass not changed; use /bypass on in a local prompt.".into(),
+                                None,
                             );
                         } else if let Some(on) = change {
                             match live.set_bypass(on) {
                                 Ok(mode) => {
-                                    self.status = None;
-                                    self.bump();
-                                    return BusyKeyAction::ModeChanged(mode);
+                                    return self.finish_local_command(
+                                        trimmed,
+                                        if on {
+                                            "Bypass permissions enabled".into()
+                                        } else {
+                                            "Bypass permissions disabled".into()
+                                        },
+                                        Some(mode),
+                                    );
                                 }
-                                Err(error) => self.status = Some(error.to_string()),
+                                Err(error) => {
+                                    return self.finish_local_command(
+                                        trimmed,
+                                        error.to_string(),
+                                        None,
+                                    );
+                                }
                             }
                         } else {
-                            self.status = Some(format!(
-                                "Permission: {}. Usage: /bypass on | /bypass off",
-                                live.mode().as_str()
-                            ));
+                            return self.finish_local_command(
+                                trimmed,
+                                format!(
+                                    "Permission: {}. Usage: /bypass on | /bypass off",
+                                    live.mode().as_str()
+                                ),
+                                None,
+                            );
                         }
-                        return self.bump();
                     }
                     if !self.literal_draft
                         && !raw.contains(['\n', '\r'])
                         && self.live.as_ref().is_none_or(|live| live.slash_enabled)
                         && let Some(command) = crate::slash::parse(trimmed)
-                        && command.name == "effort"
                         && !command.is_mcp
                     {
-                        self.status = Some(self.live.as_ref().map_or_else(
-                            || "Busy effort controls unavailable".into(),
-                            |live| live.effort.command(command.arguments),
-                        ));
-                        self.input.clear();
-                        return self.bump();
+                        if command.arguments.trim().is_empty() {
+                            let panel = match command.name {
+                                "effort" => Some(LocalPanelRequest::Effort),
+                                "status" => Some(LocalPanelRequest::Status),
+                                "model" => Some(LocalPanelRequest::Model),
+                                _ => None,
+                            };
+                            if let Some(panel) = panel {
+                                self.input.clear();
+                                self.status = None;
+                                self.bump();
+                                return BusyKeyAction::LocalPanel(panel);
+                            }
+                        }
+                        if command.name == "effort" {
+                            let result = self.live.as_ref().map_or_else(
+                                || "Busy effort controls unavailable".into(),
+                                |live| live.effort.command(command.arguments),
+                            );
+                            self.input.clear();
+                            return self.finish_local_command(trimmed, result, None);
+                        }
                     }
                     let submitted =
                         prompt_editor::expand_pasted_text(trimmed, &self.pasted_contents);
@@ -669,7 +830,7 @@ impl BusyKeyboard {
                         crate::command_queue::PromptEnqueueOutcome::Enqueued(_) => {
                             self.input.clear();
                             self.literal_draft = false;
-                            self.status = Some("queued for next turn".into());
+                            self.status = Some(format!("Queued for next turn: {trimmed}"));
                             self.commits.push(trimmed.to_owned());
                             self.committed_pastes
                                 .push(std::mem::take(&mut self.pasted_contents));
@@ -709,7 +870,7 @@ impl BusyKeyboard {
 
     /// The turn's fold result: the unsubmitted draft, the committed texts,
     /// the last status line, and whether the turn was interrupted.
-    fn into_fold(self) -> BusyFold {
+    pub(crate) fn into_fold(self) -> BusyFold {
         BusyFold {
             draft: self.input.text(),
             caret: self.input.offset(),
@@ -718,6 +879,7 @@ impl BusyKeyboard {
             pasted_contents: self.pasted_contents,
             commits: self.commits,
             committed_pastes: self.committed_pastes,
+            local_command_history: self.local_command_history,
             status: self.status,
             interrupted: self.interrupted,
             right_click_selection_cleanup: self.right_click_selection_cleanup,
@@ -725,8 +887,30 @@ impl BusyKeyboard {
     }
 
     fn bump(&mut self) -> BusyKeyAction {
+        self.refresh_suggestions();
         self.version = self.version.wrapping_add(1);
         BusyKeyAction::Redraw
+    }
+
+    fn finish_local_command(
+        &mut self,
+        command: &str,
+        result: String,
+        mode: Option<crate::permissions::PermissionMode>,
+    ) -> BusyKeyAction {
+        self.status = Some(format!("{command} · {result}"));
+        self.commits.push(command.to_owned());
+        self.committed_pastes
+            .push(std::mem::take(&mut self.pasted_contents));
+        self.local_command_history
+            .push((command.to_owned(), result.clone(), false));
+        self.bump();
+        BusyKeyAction::LocalCommand {
+            command: command.to_owned(),
+            result,
+            mode,
+            committed: false,
+        }
     }
 }
 
@@ -735,20 +919,24 @@ struct DraftSnapshot {
     caret: usize,
     status: Option<String>,
     multiline: bool,
+    suggestions: Vec<Suggestion>,
+    selected_suggestion: Option<usize>,
 }
 
 pub(super) fn next_turn_draft(
     width: u16,
     budget: usize,
 ) -> (Vec<String>, bool, Option<(u16, usize)>) {
-    with_keyboard(|kb| {
-        kb.status = None;
+    let framed = super::session_viewport::diagnostics().owned;
+    let snapshot = with_keyboard(|kb| {
         let snapshot = kb.draft_snapshot();
         kb.painted_version = kb.version;
-        let (rows, caret) = snapshot.layout_with_budget(width, budget);
+        snapshot
+    });
+    snapshot.map_or_else(Default::default, |snapshot| {
+        let (rows, caret) = snapshot.layout_with_budget(width, budget, framed);
         (rows, snapshot.multiline, caret)
     })
-    .unwrap_or_default()
 }
 
 /// What a finished turn hands back to the main loop.
@@ -761,9 +949,17 @@ pub(crate) struct BusyFold {
     pasted_contents: prompt_editor::PastedContents,
     pub commits: Vec<String>,
     committed_pastes: Vec<prompt_editor::PastedContents>,
+    pub local_command_history: Vec<(String, String, bool)>,
     pub status: Option<String>,
     pub interrupted: bool,
     right_click_selection_cleanup: bool,
+}
+
+fn local_commands_for_persistence(commands: Vec<(String, String, bool)>) -> Vec<(String, String)> {
+    commands
+        .into_iter()
+        .map(|(command, result, _displayed_in_tui)| (command, result))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +1099,34 @@ static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
 // A dialog's caller may translate the failure into a tool result or MCP
 // Cancel. Keep it latched so run_tui still exits even if cleanup later joins.
 static HANDOFF_FAILED: AtomicBool = AtomicBool::new(false);
+static LIVE_CONTROLS: OnceLock<Mutex<Option<super::LiveControls>>> = OnceLock::new();
+static LOCAL_PANEL: OnceLock<Mutex<Option<Sender<LocalPanelRequest>>>> = OnceLock::new();
+
+pub(crate) fn install_local_panel(sender: Sender<LocalPanelRequest>) {
+    *LOCAL_PANEL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(sender);
+}
+
+pub(crate) fn clear_local_panel() {
+    *LOCAL_PANEL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+fn shared_live_controls() -> &'static Mutex<Option<super::LiveControls>> {
+    LIVE_CONTROLS.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn current_mode() -> Option<crate::permissions::PermissionMode> {
+    shared_live_controls()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map(super::LiveControls::mode)
+}
 
 pub(crate) fn check_handoff() -> Result<(), HandoffError> {
     if HANDOFF_FAILED.load(Ordering::SeqCst) {
@@ -925,6 +1149,7 @@ pub(crate) fn start(
     queue: TurnQueue,
     user_bindings: &[keybindings::Binding],
     live: Option<super::LiveControls>,
+    command_catalog: Vec<crate::command_registry::DiscoveredCommand>,
     seed: Option<(
         MultiLineInput,
         multiline::DraftMode,
@@ -933,7 +1158,11 @@ pub(crate) fn start(
     )>,
     mouse_capture_active: bool,
 ) -> Result<(), HandoffError> {
+    *shared_live_controls()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = live.clone();
     install_with_bindings(queue, user_bindings, live)?;
+    with_keyboard(|keyboard| keyboard.set_command_catalog(command_catalog));
     with_keyboard(|keyboard| keyboard.mouse_capture_active = mouse_capture_active);
     if let Some((input, multiline, status, pasted_contents)) = seed {
         with_keyboard(|keyboard| keyboard.seed_draft(input, multiline, status, pasted_contents));
@@ -941,11 +1170,6 @@ pub(crate) fn start(
     spawn_reader();
     check_handoff()
 }
-
-
-
-
- 
 
 /// Stop and join any previous reader before replacing the turn's keyboard.
 fn install_with_bindings(
@@ -1044,9 +1268,13 @@ fn join_reader(slot: &mut Option<JoinHandle<()>>, timeout: Duration) -> Result<b
 /// [`BusyKeyboard`] out so the main loop owns the draft again. Returns `None`
 /// when no pump ran this turn, so the caller can fold unconditionally.
 pub(crate) fn fold() -> Option<BusyFold> {
+    *shared_live_controls()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
     if stop_and_join().is_err() {
         return None;
     }
+    clear_local_panel();
     let keyboard = keyboard_slot()
         .lock()
         .ok()
@@ -1056,6 +1284,14 @@ pub(crate) fn fold() -> Option<BusyFold> {
     // draft lines are ordinary scrollback of prompt text the human typed -
     // the same contract a committed tool row gets (`StreamBandGuard`'s doc).
     Some(keyboard.into_fold())
+}
+
+pub(crate) fn finish_handoff(state: &mut InteractiveState) {
+    if stop_and_join().is_ok()
+        && let Some(folded) = fold()
+    {
+        apply_fold(state, folded);
+    }
 }
 
 /// Resume the pump after a pause (the dialog closed, the turn continues).
@@ -1179,10 +1415,15 @@ fn pump_loop() {
 fn pump_loop_inner() {
     #[cfg(windows)]
     let clipboard = crate::image_paste::Win32Clipboard::new();
+    let mut transient_poll_errors = 0u8;
+    let mut transient_read_errors = 0u8;
     while PUMP_RUNNING.load(Ordering::SeqCst) {
         match super::poll_composer_event(PUMP_POLL) {
-            Ok(true) => {}
+            Ok(true) => {
+                transient_poll_errors = 0;
+            }
             Ok(false) => {
+                transient_poll_errors = 0;
                 // Nothing to read is the idle tick: advance the busy frame if
                 // its interval has come round, then re-check the stop flag.
                 super::publish_turn_tick();
@@ -1190,16 +1431,47 @@ fn pump_loop_inner() {
             }
             // A vanished console ends this reader. Do not poll again merely to
             // diagnose an error: that could prefetch a later event at handoff.
+            Err(_) if turn_is_live() && transient_poll_errors < 8 => {
+                transient_poll_errors += 1;
+                super::publish_turn_tick();
+                std::thread::sleep(PUMP_POLL);
+                continue;
+            }
             Err(_) => return,
         }
-        let Ok(Some(ev)) = read_owned_busy_event_with(
-            || reader_owns_next_event(
-                PUMP_RUNNING.load(Ordering::SeqCst),
-                super::SESSION_MODAL_PAINTS.load(Ordering::SeqCst),
-            ),
-            super::read_composer_event,
-        ) else {
-            return;
+        let ev = match read_owned_busy_event_with(
+            || {
+                reader_owns_next_event(
+                    PUMP_RUNNING.load(Ordering::SeqCst),
+                    super::SESSION_MODAL_PAINTS.load(Ordering::SeqCst),
+                )
+            },
+            || {
+                super::read_composer_event_with(Some(&|| {
+                    PUMP_RUNNING.load(Ordering::SeqCst)
+                        && super::SESSION_MODAL_PAINTS.load(Ordering::SeqCst) == 0
+                }))
+            },
+        ) {
+            Ok(Some(event)) => {
+                transient_read_errors = 0;
+                event
+            }
+            Ok(None) => {
+                // A modal can briefly own the terminal while the busy turn
+                // remains alive. Do not kill the keyboard pump: resume on the
+                // next poll once the modal releases its ownership.
+                super::publish_turn_tick();
+                continue;
+            }
+            Err(_) if turn_is_live() && transient_read_errors < 8 => {
+                transient_read_errors += 1;
+                super::publish_turn_tick();
+                std::thread::sleep(PUMP_POLL);
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return,
+            Err(_) => return,
         };
         let notice = super::take_composer_notice();
         let live = turn_is_live();
@@ -1208,7 +1480,9 @@ fn pump_loop_inner() {
                 native_windows: cfg!(windows),
                 remote: super::right_click::remote_environment(),
                 capture_active: true,
-                mouse_disabled: super::env_truthy(std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref()),
+                mouse_disabled: super::env_truthy(
+                    std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref(),
+                ),
                 clicks_disabled: super::is_mouse_clicks_disabled(),
                 text_focused: true,
                 application_focused: super::right_click::application_focus().active(),
@@ -1265,10 +1539,46 @@ fn pump_loop_inner() {
                 )
                 && super::follow_session_input(&input).is_err()
             {
-                return;
+                // Review restoration is best-effort. A stale/closing viewport
+                // must not terminate the busy keyboard and make later input
+                // appear dead; the next key will retry the follow operation.
             }
             match action {
                 BusyKeyAction::ModeChanged(mode) => super::publish_busy_mode(mode),
+                BusyKeyAction::LocalPanel(request) => {
+                    let sender = LOCAL_PANEL
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if let Some(sender) = sender {
+                        let _ = sender.send(request);
+                    }
+                }
+                BusyKeyAction::LocalCommand {
+                    command,
+                    result,
+                    mode,
+                    committed,
+                } => {
+                    if let Some(mode) = mode {
+                        super::publish_busy_mode(mode);
+                    }
+                    let _ = with_keyboard(|keyboard| {
+                        keyboard.status = Some(format!("{command} · {result}"));
+                        keyboard.bump();
+                    });
+                    if !committed && super::commit_busy_local_command(&command, &result).is_ok() {
+                        let _ = with_keyboard(|keyboard| {
+                            if let Some(last) = keyboard.local_command_history.last_mut()
+                                && last.0 == command
+                            {
+                                last.2 = true;
+                            }
+                            keyboard.bump();
+                        });
+                    }
+                }
                 BusyKeyAction::PageStreamPreview(direction) => {
                     super::page_stream_preview(direction)
                 }
@@ -1312,70 +1622,111 @@ pub(crate) fn republish_draft() {
     if (!pump_is_running() && !busy_turn_active()) || !super::band_frame_live() {
         return;
     }
+    let framed = super::session_viewport::diagnostics().owned;
     super::publish_busy_draft(&|width, budget| {
         let snapshot = with_keyboard(|kb| {
             kb.painted_version = kb.version;
             kb.draft_snapshot()
         });
         snapshot.map_or_else(Default::default, |draft| {
-            let (rows, caret) = draft.layout_with_budget(width, budget);
+            let (rows, caret) = draft.layout_with_budget(width, budget, framed);
             (rows, draft.multiline, caret)
         })
     });
 }
 
 impl DraftSnapshot {
-    
-
-
-     
-
-    
-
-
-     
-
-    fn layout_with_budget(&self, width: u16, budget: usize) -> (Vec<String>, Option<(u16, usize)>) {
+    fn layout_with_budget(
+        &self,
+        width: u16,
+        budget: usize,
+        framed: bool,
+    ) -> (Vec<String>, Option<(u16, usize)>) {
         if width == 0
             || budget == 0
-            || (self.text.is_empty() && self.status.is_none() && !self.multiline)
+            || (self.text.is_empty()
+                && self.status.is_none()
+                && self.suggestions.is_empty()
+                && !self.multiline)
         {
             return (Vec::new(), None);
         }
+        let suggestion_count = if self.multiline {
+            0
+        } else {
+            self.suggestions.len().min(8)
+        };
         let max_rows = if self.multiline {
             budget.saturating_sub(2).max(1)
         } else {
             BUSY_DRAFT_MAX_ROWS.min(budget)
         };
+        let suggestion_rows = suggestion_count.min(max_rows.saturating_sub(1));
         let mut cursor = None;
+        let width_cells = usize::from(width.max(1));
+        let status_inset = super::ui::design::composer_outer_inset(width);
+        let status_room = width_cells.saturating_sub(status_inset);
         let status = self
             .status
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| MeasuredText::without_normalization(s, usize::from(width.max(1))));
+            .filter(|status| !status.is_empty())
+            .map(|status| {
+                format!(
+                    "{}{}",
+                    " ".repeat(status_inset),
+                    super::truncate_to_width(status, status_room)
+                )
+            });
         let minimum_text_rows = if self.multiline { max_rows.min(2) } else { 1 };
         let hint_rows = usize::from(self.multiline && max_rows > minimum_text_rows);
-        let status_rows = status.as_ref().map_or(0, |s| {
-            s.line_count().min(max_rows - minimum_text_rows - hint_rows)
-        });
+        let status_rows =
+            if suggestion_rows == 0 && status.is_some() && max_rows > minimum_text_rows + hint_rows
+            {
+                1
+            } else {
+                0
+            };
+        let forced_status = status_rows == 0 && status.is_some() && self.text.is_empty();
         let mut rows = Vec::new();
         if hint_rows > 0 {
-            rows.push(multiline::hint(usize::from(width)).to_owned());
+            let inset = super::ui::design::composer_outer_inset(width as u16);
+            let available = width_cells.saturating_sub(inset).max(1);
+            rows.push(format!(
+                "{}{}",
+                " ".repeat(inset),
+                multiline::hint(available)
+            ));
         }
-        if let Some(status) = status {
-            for index in status.line_count() - status_rows..status.line_count() {
-                rows.push(status.line_text(index).to_owned());
-            }
+        if let Some(status) = status.filter(|_| status_rows > 0) {
+            rows.push(status);
         }
         // The busy draft uses the same marker as the idle composer
         // (`❯` + NBSP), so the input line does not change shape when a turn
         // starts or ends. `input_prefix` already encodes the narrow-terminal
         // case (no marker below five columns).
-        let marker = super::input_prefix(width, true);
-        let marker_width = super::band_width(marker);
+        let marker = super::ui::composer_input_prefix(width, true);
+        let continuation = super::ui::composer_continuation_prefix(width, true);
+        let marker_width = super::band_width(&marker);
+        let theme = super::theme::current();
+        let input_row = |row: String| {
+            if framed && width >= 40 {
+                super::ui::composer_frame_input(ratatui::text::Line::from(row), width, &theme)
+                    .to_string()
+            } else {
+                row
+            }
+        };
         if self.text.is_empty() {
-            cursor = Some((marker_width as u16, rows.len()));
-            rows.push(marker.to_owned());
+            cursor = Some((
+                (marker_width
+                    + if framed {
+                        super::ui::design::composer_frame_offset(width)
+                    } else {
+                        0
+                    }) as u16,
+                rows.len(),
+            ));
+            rows.push(input_row(marker));
         } else {
             let caret = self.caret
                 + 3 * self
@@ -1392,25 +1743,62 @@ impl DraftSnapshot {
             // The band can trim this window from the head again on a short screen.
             let (caret_row, caret_col) = measured.position(caret);
             let end = caret_row + 1;
-            let continuation = " ".repeat(marker_width);
             for index in end.saturating_sub(text_rows)..end {
-                let prefix: &str = if marker.is_empty() {
-                    ""
-                } else if index == 0 {
-                    marker
+                let prefix = if index == 0 {
+                    marker.as_str()
                 } else {
-                    &continuation
+                    continuation.as_str()
                 };
                 if index == caret_row {
                     // `caret_col` is a display-cell offset, so the marker must
                     // be measured in cells too: `❯` + NBSP is two cells but
                     // five UTF-8 bytes.
-                    let column = (super::band_width(prefix) + caret_col)
-                        .min(usize::from(width.saturating_sub(1)));
+                    let column = (super::band_width(prefix)
+                        + caret_col
+                        + if framed {
+                            super::ui::design::composer_frame_offset(width)
+                        } else {
+                            0
+                        })
+                    .min(usize::from(width.saturating_sub(1)));
                     cursor = Some((column as u16, rows.len()));
                 }
-                rows.push(format!("{prefix}{}", measured.line_text(index)));
+                rows.push(input_row(format!("{prefix}{}", measured.line_text(index))));
             }
+        }
+        if !self.multiline {
+            let inset = super::ui::design::composer_outer_inset(width);
+            let available = width_cells.saturating_sub(inset);
+            let available_rows = max_rows.saturating_sub(rows.len() + 1);
+            for (index, suggestion) in self
+                .suggestions
+                .iter()
+                .take(suggestion_rows.min(available_rows))
+                .enumerate()
+            {
+                let marker = if self.selected_suggestion == Some(index) {
+                    "› "
+                } else {
+                    "  "
+                };
+                let text = format!(
+                    "{marker}{}  {}",
+                    suggestion.display_text, suggestion.description
+                );
+                rows.push(format!(
+                    "{}{}",
+                    " ".repeat(inset),
+                    super::truncate_to_width(&text, available)
+                ));
+            }
+        }
+        if forced_status && let Some(status) = self.status.as_deref() {
+            let status = super::truncate_to_width(status, width_cells);
+            if rows.len() >= max_rows {
+                rows.pop();
+            }
+            rows.insert(0, status);
+            cursor = None;
         }
         (rows, cursor)
     }
@@ -1432,7 +1820,7 @@ fn refresh_draft() {
 /// committed texts join the history the way `submit()` records them, and the
 /// last status line carries over so "queued for next turn" / "interrupting"
 /// survives into the idle frame.
-pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
+pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) -> Vec<(String, String)> {
     let BusyFold {
         draft,
         caret,
@@ -1441,6 +1829,7 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
         pasted_contents,
         commits,
         committed_pastes,
+        local_command_history,
         status,
         interrupted,
         right_click_selection_cleanup,
@@ -1456,6 +1845,7 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
             state.status = Some(format!("history not saved: {error:#}"));
         }
     }
+    let pending = local_commands_for_persistence(local_command_history);
     if let Some(status) = status {
         state.status = Some(status);
     }
@@ -1463,7 +1853,7 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
         state.status = Some("turn interrupted - queued prompts kept".into());
     }
     if state.multiline.active() || state.input.row_count() != 1 || !state.input.is_empty() {
-        return;
+        return pending;
     }
     if multiline.active() || !draft.is_empty() {
         state.input.set_text(&draft);
@@ -1475,1787 +1865,498 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
             state.maybe_truncate_input_to_placeholder();
         }
     }
+    pending
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod draft_layout_tests {
+    use super::*;
+
+    #[test]
+    fn busy_reader_keeps_ownership_only_when_no_modal_is_active() {
+        assert!(reader_owns_next_event(true, 0));
+        assert!(!reader_owns_next_event(true, 1));
+        assert!(!reader_owns_next_event(false, 0));
+    }
+
+    #[test]
+    fn busy_reader_returns_none_without_consuming_an_event_when_modal_owns_input() {
+        let result = read_owned_busy_event_with(
+            || false,
+            || {
+                panic!("event reader must not be called while a modal owns input");
+            },
+        );
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn local_command_persistence_is_independent_of_tui_display_commit() {
+        let commands = vec![
+            (
+                "/effort max".to_owned(),
+                "set for next request".to_owned(),
+                true,
+            ),
+            ("/bypass on".to_owned(), "enabled".to_owned(), false),
+        ];
+        assert_eq!(
+            local_commands_for_persistence(commands),
+            vec![
+                ("/effort max".to_owned(), "set for next request".to_owned()),
+                ("/bypass on".to_owned(), "enabled".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn busy_local_effort_command_returns_a_visible_command_result() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.live = Some(super::super::LiveControls::new(
+            crate::permissions::PermissionMode::Default,
+            false,
+            true,
+        ));
+        for character in "/effort max".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+
+        let action = keyboard.handle(InputEvent::Submit, true);
+        let BusyKeyAction::LocalCommand {
+            command,
+            result,
+            mode,
+            ..
+        } = action
+        else {
+            panic!("busy /effort should be handled locally");
+        };
+        assert_eq!(command, "/effort max");
+        assert!(result.contains("max"));
+        assert_eq!(mode, None);
+        assert!(keyboard.input().is_empty());
+        assert!(keyboard.queue.snapshot().is_empty());
+        let folded = keyboard.into_fold();
+        assert_eq!(folded.commits, vec![command.clone()]);
+        assert_eq!(folded.local_command_history, vec![(command, result, false)]);
+    }
+
+    #[test]
+    fn busy_empty_local_panel_commands_clear_draft_and_typeahead() {
+        for (text, expected) in [
+            ("/effort", LocalPanelRequest::Effort),
+            ("/status", LocalPanelRequest::Status),
+            ("/model", LocalPanelRequest::Model),
+        ] {
+            let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+            keyboard.set_command_catalog(vec![crate::command_registry::DiscoveredCommand {
+                name: text.trim_start_matches('/').to_owned(),
+                aliases: Vec::new(),
+                description: "local panel".to_owned(),
+                source: "builtin".to_owned(),
+                kind: crate::commands::CommandType::Local,
+                availability: crate::command_registry::Availability::Ready,
+                argument_hint: None,
+            }]);
+            for character in text.chars() {
+                keyboard.handle(InputEvent::Char(character), true);
+            }
+            assert!(!keyboard.suggestions.is_empty());
+
+            assert_eq!(
+                keyboard.handle(InputEvent::Submit, true),
+                BusyKeyAction::LocalPanel(expected)
+            );
+            assert!(keyboard.input().is_empty());
+            assert!(keyboard.suggestions.is_empty());
+        }
+    }
+
+    #[test]
+    fn busy_shift_tab_cycles_permission_mode_in_multiline_draft() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.live = Some(super::super::LiveControls::new(
+            crate::permissions::PermissionMode::Default,
+            false,
+            true,
+        ));
+        keyboard.handle(InputEvent::ToggleMultiline, true);
+        let mapped = keyboard.map_key(&KeyEvent::new(
+            crossterm::event::KeyCode::BackTab,
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
+        assert_eq!(mapped, InputEvent::CycleMode);
+
+        let action = keyboard.handle(InputEvent::CycleMode, true);
+
+        assert!(matches!(
+            action,
+            BusyKeyAction::ModeChanged(crate::permissions::PermissionMode::AcceptEdits)
+        ));
+    }
+
+    #[test]
+    fn busy_local_bypass_command_records_its_result_and_mode_change() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.live = Some(super::super::LiveControls::new(
+            crate::permissions::PermissionMode::Default,
+            false,
+            true,
+        ));
+        for character in "/bypass on".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        let action = keyboard.handle(InputEvent::Submit, true);
+        let BusyKeyAction::LocalCommand {
+            command,
+            result,
+            mode,
+            ..
+        } = action
+        else {
+            panic!("busy /bypass should be handled locally");
+        };
+        assert_eq!(command, "/bypass on");
+        assert_eq!(result, "Bypass permissions enabled");
+        assert_eq!(
+            mode,
+            Some(crate::permissions::PermissionMode::BypassPermissions)
+        );
+        assert!(keyboard.queue.snapshot().is_empty());
+        let folded = keyboard.into_fold();
+        assert_eq!(folded.commits, vec![command.clone()]);
+        assert_eq!(folded.local_command_history, vec![(command, result, false)]);
+    }
+
+    #[test]
+    fn busy_slash_prompt_is_visible_as_queued_status_and_runs_later() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        for character in "/review".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+
+        let action = keyboard.handle(InputEvent::Submit, true);
+        let BusyKeyAction::Queued(command) = action else {
+            panic!("prompt command should queue for the next turn");
+        };
+        assert_eq!(command, "/review");
+        let rendered = keyboard.draft_snapshot();
+        assert!(rendered.status.as_deref().unwrap().contains("/review"));
+        let queued = keyboard.queue.snapshot();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].value.extract_text(), "/review");
+    }
+
+    #[test]
+    fn busy_slash_typeahead_filters_and_tab_accepts_a_command() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.set_command_catalog(vec![crate::command_registry::DiscoveredCommand {
+            name: "effort".to_owned(),
+            aliases: Vec::new(),
+            description: "Set effort level".to_owned(),
+            source: "builtin".to_owned(),
+            kind: crate::commands::CommandType::Local,
+            availability: crate::command_registry::Availability::Ready,
+            argument_hint: None,
+        }]);
+        for character in "/e".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        let snapshot = keyboard.draft_snapshot();
+        assert_eq!(snapshot.suggestions.len(), 1);
+        let (rows, caret) = snapshot.layout_with_budget(80, 4, false);
+        assert!(rows[0].contains("/e"));
+        assert!(rows.iter().any(|row| row.contains("/effort")));
+        assert_eq!(caret, Some((6, 0)));
+
+        keyboard.handle(InputEvent::Tab, true);
+        assert_eq!(keyboard.input().text(), "/effort ");
+        assert!(keyboard.suggestions.is_empty());
+    }
+
+    #[test]
+    fn busy_enter_on_selected_slash_suggestion_queues_command() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.set_command_catalog(vec![crate::command_registry::DiscoveredCommand {
+            name: "review".to_owned(),
+            aliases: Vec::new(),
+            description: "Review the current changes".to_owned(),
+            source: "builtin".to_owned(),
+            kind: crate::commands::CommandType::Prompt,
+            availability: crate::command_registry::Availability::Ready,
+            argument_hint: None,
+        }]);
+        for character in "/rev".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        let action = keyboard.handle(InputEvent::Submit, true);
+        assert_eq!(action, BusyKeyAction::Queued("/review".into()));
+        assert!(
+            keyboard
+                .draft_snapshot()
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("/review")
+        );
+        assert_eq!(keyboard.queue.snapshot()[0].value.extract_text(), "/review");
+    }
+
+    #[test]
+    fn busy_slash_typeahead_uses_the_shared_command_registry() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.set_command_catalog(vec![
+            crate::command_registry::DiscoveredCommand {
+                name: "export".into(),
+                aliases: Vec::new(),
+                description: "Export a file".into(),
+                source: "builtin".into(),
+                kind: crate::commands::CommandType::Local,
+                availability: crate::command_registry::Availability::Ready,
+                argument_hint: None,
+            },
+            crate::command_registry::DiscoveredCommand {
+                name: "update-config".into(),
+                aliases: Vec::new(),
+                description: "Update configuration".into(),
+                source: "builtin".into(),
+                kind: crate::commands::CommandType::Local,
+                availability: crate::command_registry::Availability::Ready,
+                argument_hint: None,
+            },
+        ]);
+        for character in "/fi".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        assert!(!keyboard.suggestions.is_empty());
+        assert!(keyboard.suggestions.iter().any(|row| row.name == "export"));
+    }
+
+    #[test]
+    fn busy_status_without_arguments_opens_a_local_panel() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        for character in "/status".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        assert_eq!(
+            keyboard.handle(InputEvent::Submit, true),
+            BusyKeyAction::LocalPanel(LocalPanelRequest::Status)
+        );
+        assert!(keyboard.queue.snapshot().is_empty());
+    }
+
+    #[test]
+    fn busy_status_with_arguments_remains_queued_for_the_host() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        for character in "/status details".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+        assert_eq!(
+            keyboard.handle(InputEvent::Submit, true),
+            BusyKeyAction::Queued("/status details".into())
+        );
+        let queued = keyboard.queue.snapshot();
+        assert_eq!(queued.len(), 1);
+        assert!(crate::command_queue::is_host_command(&queued[0]));
+    }
+
+    #[test]
+    fn busy_status_is_retained_when_only_one_row_is_available() {
+        let snapshot = DraftSnapshot {
+            caret: 0,
+            text: String::new(),
+            status: Some("/effort max · set for next request".into()),
+            multiline: false,
+            suggestions: Vec::new(),
+            selected_suggestion: None,
+        };
+        let (rows, caret) = snapshot.layout_with_budget(30, 1, false);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("/effort max"));
+        assert_eq!(caret, None);
+    }
+
+    #[test]
+    fn busy_draft_prefix_and_caret_follow_composer_geometry_after_resize() {
+        for width in [17, 18, 39, 40, 88, 104] {
+            let body_width = super::super::input_body_columns_for(width, true);
+            let text = "x".repeat(body_width + 2);
+            let snapshot = DraftSnapshot {
+                caret: text.len(),
+                text,
+                status: None,
+                multiline: false,
+                suggestions: Vec::new(),
+                selected_suggestion: None,
+            };
+            let (rows, caret) = snapshot.layout_with_budget(width, 4, true);
+            let marker = super::super::ui::composer_input_prefix(width, true);
+            let continuation = super::super::ui::composer_continuation_prefix(width, true);
+
+            let border = if width >= 40 { "│" } else { "" };
+            let first_marker = format!("{border}{marker}");
+            let first_continuation = format!("{border}{continuation}");
+            assert!(
+                rows[0].starts_with(&first_marker),
+                "width={width}, rows={rows:?}"
+            );
+            assert!(
+                rows[1].starts_with(&first_continuation),
+                "width={width}, rows={rows:?}"
+            );
+            if width >= 40 {
+                assert!(rows.iter().all(|row| row.ends_with('│')));
+            }
+            assert!(
+                rows.iter()
+                    .all(|row| super::super::band_width(row) <= usize::from(width))
+            );
+            assert_eq!(
+                caret,
+                Some((
+                    (super::super::band_width(&marker)
+                        + 2
+                        + super::super::ui::design::composer_frame_offset(width))
+                        as u16,
+                    1
+                ),)
+            );
+        }
+    }
+
+    #[test]
+    fn busy_queue_status_is_one_clipped_row_on_the_composer_rail() {
+        let width = 40;
+        let snapshot = DraftSnapshot {
+            text: "draft text".to_owned(),
+            caret: 5,
+            status: Some("queue full - prompt kept in the editor while the task continues".into()),
+            multiline: false,
+            suggestions: Vec::new(),
+            selected_suggestion: None,
+        };
+        let (rows, caret) = snapshot.layout_with_budget(width, 4, true);
+        let inset = super::super::ui::design::composer_outer_inset(width);
+
+        assert_eq!(rows.len(), 2, "rows={rows:?}");
+        assert!(rows[0].starts_with(&" ".repeat(inset)), "rows={rows:?}");
+        assert!(rows[0].contains("queue full"), "rows={rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| super::super::band_width(row) <= usize::from(width))
+        );
+        assert_eq!(
+            caret.map(|(x, _)| x),
+            Some(
+                (super::super::band_width(&super::super::ui::composer_input_prefix(width, true))
+                    + 5
+                    + super::super::ui::design::composer_frame_offset(width))
+                    as u16
+            )
+        );
+    }
+
+    #[test]
+    fn busy_keyboard_snapshot_keeps_the_editor_visible_across_small_budgets_and_resizes() {
+        use crate::tty::{HistoryStore, InteractiveState, LiveBand, TurnFrame, ui};
+
+        let now = std::time::Instant::now();
+        let text = "保留中文输入🙂 and follow-up text ".repeat(5);
+        for multiline in [false, true] {
+            let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+            keyboard.handle(InputEvent::Paste(text.clone()), true);
+            if multiline {
+                keyboard.handle(InputEvent::ToggleMultiline, true);
+            }
+            for width in [120, 39, 40, 17, 18, 88] {
+                keyboard.handle(InputEvent::Resize(width, 30), true);
+                keyboard.status = Some("queue full - prompt kept in the editor".to_owned());
+                let snapshot = keyboard.draft_snapshot();
+                assert_eq!(snapshot.text, text);
+                assert_eq!(snapshot.multiline, multiline);
+                let mut state = InteractiveState::with_history(
+                    HistoryStore::in_memory(
+                        "busy-snapshot-handoff",
+                        Some("busy-snapshot-handoff".to_owned()),
+                    ),
+                    (width, 30),
+                );
+                state.chrome = true;
+                let rendered = ui::render(&state, width, now);
+                let rows = ui::plain_rows(&rendered.buffer);
+                let prompt_row = usize::from(rendered.caret.expect("idle editor caret").1);
+                let editor_start = if width >= 40 {
+                    prompt_row - 1
+                } else {
+                    prompt_row
+                };
+                let editor_end = if width >= 40 {
+                    prompt_row + 2
+                } else {
+                    prompt_row + 1
+                };
+                let tail = rows[editor_start..editor_end].to_vec();
+                let frame = TurnFrame {
+                    show_status: false,
+                    tip: None,
+                    spinner: 0,
+                    verb: "Thinking".to_owned(),
+                    started_at: now,
+                    ticked_at: now,
+                };
+                for budget in [0, 1, 2, 3, 4, 6, 12] {
+                    let mut band = LiveBand::with_rows(width, budget);
+                    band.composer = Some((frame.clone(), Vec::new()));
+                    band.tail = tail.clone();
+                    let (draft, caret) = snapshot.layout_with_budget(width, budget, true);
+                    band.draft = draft;
+                    band.draft_caret = caret;
+                    band.draft_multiline = multiline;
+
+                    let rendered = band.block_parts();
+                    assert!(
+                        rendered.rows.len() <= budget,
+                        "width={width}, budget={budget}"
+                    );
+                    assert!(
+                        rendered
+                            .rows
+                            .iter()
+                            .all(|row| row.width() <= usize::from(width)),
+                        "width={width}, budget={budget}, rows={:?}",
+                        rendered.rows
+                    );
+                    if budget == 0 {
+                        assert_eq!(rendered.caret, None);
+                        continue;
+                    }
+                    let (column, row) = rendered.caret.expect("busy draft caret");
+                    assert!(column < width);
+                    assert!(row < rendered.rows.len());
+                    if width >= 40 {
+                        let input = rendered.rows[row].to_string();
+                        assert!(input.starts_with('│') && input.ends_with('│'), "{input:?}");
+                    }
+                    if width >= 40 && budget >= 6 {
+                        assert_eq!(
+                            rendered
+                                .rows
+                                .iter()
+                                .filter(|row| row.to_string().starts_with('╭'))
+                                .count(),
+                            1
+                        );
+                        assert_eq!(
+                            rendered
+                                .rows
+                                .iter()
+                                .filter(|row| row.to_string().starts_with('╰'))
+                                .count(),
+                            1
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

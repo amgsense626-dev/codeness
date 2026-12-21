@@ -1,6 +1,6 @@
-﻿//! Controlled same-process ConPTY lifecycle (Windows-only).
+//! Controlled same-process `ConPTY` lifecycle (Windows-only).
 //!
-//! This module owns the narrow acceptance from MIGRATION_PLAN P2:
+//! This module owns the narrow acceptance from `MIGRATION_PLAN` P2:
 //! "controlled same-process PTY lifecycle".  It creates exactly one
 //! pseudo-console for one child process in this process, drives the child
 //! through the console's pipes, resizes the pseudo-console, and on drop
@@ -19,23 +19,31 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::lifecycle::windows_process::JobHandle;
 
-/// `EXTENDED_STARTUPINFO_PRESENT` is 0x0008_0000, **not** 0x0001_0000.
+/// `EXTENDED_STARTUPINFO_PRESENT` is `0x0008_0000`, **not** `0x0001_0000`.
 ///
-/// 0x0001_0000 is `INHERIT_PARENT_AFFINITY`; with that bit set and this one
+/// `0x0001_0000` is `INHERIT_PARENT_AFFINITY`; with that bit set and this one
 /// clear, `CreateProcessW` never reads `lpAttributeList` at all, so
 /// `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` is silently dropped and the child is
 /// given its own fresh console instead of the pseudo-console. That child still
 /// answers `mode con` with real geometry — which is why the failure looked like
-/// "the console attaches but the relay is dead". Measured: 0x0001_0000 → 0
-/// relayed bytes, 0x0008_0000 → the child's output arrives.
+/// "the console attaches but the relay is dead". Measured: `0x0001_0000` → 0
+/// relayed bytes, `0x0008_0000` → the child's output arrives.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+const INFINITE: u32 = u32::MAX;
 /// `STARTF_USESTDHANDLES` with all three `hStd*` left NULL.
 ///
 /// With `dwFlags == 0`, `CreateProcessW` copies the PARENT's std handles into
@@ -50,7 +58,7 @@ const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 /// Required whenever `environment` is a UTF-16 block, which is the only form
 /// [`build_env_block`] produces. Omitting it makes `CreateProcessW` read the
-/// block as ANSI and fail the whole call with ERROR_INVALID_PARAMETER (87),
+/// block as ANSI and fail the whole call with `ERROR_INVALID_PARAMETER` (87),
 /// measured on this host.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
@@ -65,9 +73,15 @@ const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// A caller that writes to a child which is not reading must not park this
-/// thread forever on a full ConPTY input pipe.
+/// thread forever on a full `ConPTY` input pipe.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for waiting on a pending input-writer thread during shutdown or
+/// `Drop`. Normal writers exit in milliseconds once `CancelSynchronousIo` fires;
+/// if the OS thread remains wedged past this deadline, detach it rather than
+/// hanging `Drop` forever.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+const INPUT_WRITER_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_COLUMNS: u16 = 120;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -229,6 +243,8 @@ unsafe extern "system" {
         startup: *const StartupInfoExW,
         process: *mut ProcessInformation,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+    fn ResumeThread(thread: *mut c_void) -> u32;
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -393,6 +409,12 @@ enum ChildState {
     Exited(u32),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+struct PendingInputWriter {
+    handle: std::thread::JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
+}
+
 /// One controlled pseudo-console session: one console, one child, owned pipes.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PtySession {
@@ -406,7 +428,7 @@ pub struct PtySession {
     size: PtySize,
     child: ChildState,
     output_truncated: bool,
-    input_write_pending: Option<std::thread::JoinHandle<()>>,
+    input_write_pending: Option<PendingInputWriter>,
 }
 
 // The session owns raw handles.  It is not marked Send/Sync: every method
@@ -433,6 +455,9 @@ impl PtySession {
     ) -> Result<Self> {
         if command_line.is_empty() || command_line.contains('\0') {
             bail!("pty command line must be nonempty without NUL");
+        }
+        if let Some(block) = env_block {
+            validate_windows_env_block(block).context("invalid pty environment block")?;
         }
         let mut input_read: *mut c_void = std::ptr::null_mut();
         let mut input_write: *mut c_void = std::ptr::null_mut();
@@ -622,9 +647,11 @@ impl PtySession {
         };
         // SAFETY: `startup` points at a live `STARTUPINFOEXW` whose
         // attribute list is initialized; `command_line_w` is a mutable
-        // NUL-terminated buffer as CreateProcessW requires; the child
-        // inherits no handles (`inherit` = 0), so the pipe ends cannot
-        // leak into unrelated processes.
+        // NUL-terminated buffer as CreateProcessW requires; `env_ptr` is
+        // either null or a UTF-16 double-NUL-terminated block validated by
+        // `validate_windows_env_block`; the child inherits no handles
+        // (`inherit` = 0), so the pipe ends cannot leak into unrelated
+        // processes.
         //
         // `CREATE_NO_WINDOW` is deliberately ABSENT. It asks for a fresh,
         // windowless console of the child's own, and it beats
@@ -634,6 +661,8 @@ impl PtySession {
         // `ConsoleWindowClass` default 120x9001 instead of the pcon's
         // geometry. A pseudo-console child never needs it — the console it
         // attaches to is already headless (`conhost.exe --headless`).
+        // Create suspended so no child code can spawn a descendant before
+        // assignment to the kill-on-close job object.
         let created = unsafe {
             CreateProcessW(
                 std::ptr::null(),
@@ -642,6 +671,7 @@ impl PtySession {
                 std::ptr::null(),
                 0,
                 EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_SUSPENDED
                     | if env_block.is_some() {
                         CREATE_UNICODE_ENVIRONMENT
                     } else {
@@ -666,30 +696,88 @@ impl PtySession {
             return Err(error).context("could not start pty child process");
         }
         if process_info.process.is_null() || process_info.thread.is_null() {
+            let cleanup = terminate_and_wait(process_info.process);
             unsafe {
-                if !process_info.process.is_null() {
-                    TerminateProcess(process_info.process, 1);
-                    close_if_live(process_info.process);
-                }
-                if !process_info.thread.is_null() {
-                    close_if_live(process_info.thread);
-                }
+                close_if_live(process_info.thread);
+                close_if_live(process_info.process);
                 ClosePseudoConsole(console);
                 close_if_live(input_write);
                 close_if_live(output_read);
             }
+            if let Err(error) = cleanup {
+                return Err(error).context("could not clean up incomplete suspended pty child");
+            }
             bail!("pty child process created without handles");
         }
         let job = match JobHandle::kill_on_close() {
-            Ok(job) if job.assign(process_info.process).is_ok() => Some(job),
-            _ => None,
+            Ok(job) => job,
+            Err(error) => {
+                let cleanup = terminate_and_wait(process_info.process);
+                unsafe {
+                    close_if_live(process_info.thread);
+                    close_if_live(process_info.process);
+                    ClosePseudoConsole(console);
+                    close_if_live(input_write);
+                    close_if_live(output_read);
+                }
+                if let Err(cleanup_error) = cleanup {
+                    return Err(error).context(format!(
+                        "could not create pty child job; suspended child cleanup also failed: {cleanup_error}"
+                    ));
+                }
+                return Err(error).context("could not create pty child job");
+            }
         };
+        if let Err(error) = job.assign(process_info.process) {
+            let cleanup = terminate_and_wait(process_info.process);
+            unsafe {
+                close_if_live(process_info.thread);
+                close_if_live(process_info.process);
+                ClosePseudoConsole(console);
+                close_if_live(input_write);
+                close_if_live(output_read);
+            }
+            if let Err(cleanup_error) = cleanup {
+                return Err(error).context(format!(
+                    "could not assign suspended pty child to its job; child cleanup also failed: {cleanup_error}"
+                ));
+            }
+            return Err(error).context("could not assign suspended pty child to its job");
+        }
+        // SAFETY: `process_info.thread` is the initial thread returned by
+        // CreateProcessW and remains suspended until this call.
+        let resumed = unsafe { ResumeThread(process_info.thread) };
+        if resumed != 1 {
+            let error = if resumed == u32::MAX {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other(format!(
+                    "unexpected initial thread suspend count: {resumed}"
+                ))
+            };
+            let _ = job.terminate(1);
+            let cleanup = terminate_and_wait(process_info.process);
+            drop(job);
+            unsafe {
+                close_if_live(process_info.thread);
+                close_if_live(process_info.process);
+                ClosePseudoConsole(console);
+                close_if_live(input_write);
+                close_if_live(output_read);
+            }
+            if let Err(cleanup_error) = cleanup {
+                return Err(error).context(format!(
+                    "could not resume suspended pty child; child cleanup also failed: {cleanup_error}"
+                ));
+            }
+            return Err(error).context("could not resume suspended pty child");
+        }
         Ok(Self {
             console,
             process: process_info.process,
             thread: process_info.thread,
             process_id: process_info.process_id,
-            job,
+            job: Some(job),
             input_write,
             output_read,
             size,
@@ -795,24 +883,36 @@ impl PtySession {
             ))
             .context("could not write to pty input pipe");
         }
+        if self.input_write.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pty input pipe is already closed",
+            ))
+            .context("could not write to pty input pipe");
+        }
         let mut owned = duplicate_input_handle(self.input_write)
             .context("could not duplicate the pty input pipe")?;
         let data = bytes.to_vec();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let writer = std::thread::Builder::new()
             .name("pty-input-write".into())
             .spawn(move || {
-                let result = owned.write_all(&data);
+                let result = owned.write_all_cancellable(&data, &cancel_worker);
                 let _ = sender.send(result);
             })
             .context("could not start pty input writer")?;
-        self.input_write_pending = Some(writer);
+        self.input_write_pending = Some(PendingInputWriter {
+            handle: writer,
+            cancel,
+        });
         Ok(receiver)
     }
 
     fn finish_input_writer(&mut self) {
         if let Some(writer) = self.input_write_pending.take() {
-            let _ = writer.join();
+            let _ = writer.handle.join();
         }
     }
 
@@ -820,33 +920,37 @@ impl PtySession {
         if self
             .input_write_pending
             .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
+            .is_some_and(|writer| writer.handle.is_finished())
             && let Some(writer) = self.input_write_pending.take()
         {
-            let _ = writer.join();
+            let _ = writer.handle.join();
         }
     }
 
     /// Stop a writer blocked in `WriteFile` before closing the console.
     ///
     /// A duplicated pipe handle keeps a synchronous write alive independently
-    /// of the session's own handle. If that write is still pending when the
-    /// child exits, `ClosePseudoConsole` and the output-pipe EOF both wait on
-    /// it. `CancelSynchronousIo` targets the writer thread without closing a
-    /// handle underneath an in-flight I/O; repeat it to cover the writer moving
-    /// between 4 KiB chunks.
+    /// of the session's own handle. Closing `self.input_write` first ensures
+    /// the pipe reaches EOF as soon as the worker exits, and
+    /// `CancelSynchronousIo` plus the cancellation flag interrupts an in-flight
+    /// write. Waiting is bounded by [`INPUT_WRITER_CANCEL_TIMEOUT`] so a wedged
+    /// OS thread is detached instead of hanging shutdown or `Drop` forever.
     fn cancel_pending_input_writer(&mut self) {
+        // SAFETY: the session owns `input_write`; replacing with null prevents double-close.
+        unsafe {
+            close_if_live(std::mem::replace(
+                &mut self.input_write,
+                std::ptr::null_mut(),
+            ));
+        }
         let Some(writer) = self.input_write_pending.take() else {
             return;
         };
-        let thread = writer.as_raw_handle() as *mut c_void;
-        while !writer.is_finished() {
-            let canceled = unsafe { CancelSynchronousIo(thread) } != 0;
-            if !canceled && io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_FOUND) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        let _ = writer.join();
+        let _ = cancel_input_writer_with_timeout(
+            writer.handle,
+            Some(&writer.cancel),
+            INPUT_WRITER_CANCEL_TIMEOUT,
+        );
     }
 
     /// Read once from the child's console output.  Returns 0 on EOF.
@@ -925,13 +1029,6 @@ impl PtySession {
             .spawn(move || closer.close())
             .context("could not start pseudo-console shutdown")?;
         self.console = std::ptr::null_mut();
-        // SAFETY: the child has exited; remove the owned input handle before closing it.
-        unsafe {
-            close_if_live(std::mem::replace(
-                &mut self.input_write,
-                std::ptr::null_mut(),
-            ))
-        };
         Ok(())
     }
 
@@ -1025,12 +1122,19 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         self.terminate();
+        drop(self.job.take());
         self.cancel_pending_input_writer();
         // Drop discards any unread output. Release the pipes before waiting so a
         // full pipe cannot strand the console writer during shutdown.
         unsafe {
-            close_if_live(self.input_write);
-            close_if_live(self.output_read);
+            close_if_live(std::mem::replace(
+                &mut self.input_write,
+                std::ptr::null_mut(),
+            ));
+            close_if_live(std::mem::replace(
+                &mut self.output_read,
+                std::ptr::null_mut(),
+            ));
         }
         if self.child == ChildState::Terminating {
             let _ = self.wait_for_process(2_000);
@@ -1060,9 +1164,76 @@ unsafe fn close_if_live(handle: *mut c_void) {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn write_all(handle: *mut c_void, bytes: &[u8]) -> io::Result<usize> {
+fn terminate_and_wait(process: *mut c_void) -> io::Result<()> {
+    if process.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the caller owns a live process handle created by CreateProcessW.
+    // A failed termination is harmless if the process already exited; the wait
+    // below decides whether it is safe to close the handle.
+    unsafe {
+        TerminateProcess(process, 1);
+    }
+    // SAFETY: the process handle remains owned and live until this completes.
+    match unsafe { WaitForSingleObject(process, INFINITE) } {
+        0 => Ok(()),
+        u32::MAX => Err(io::Error::last_os_error()),
+        result => Err(io::Error::other(format!(
+            "unexpected process wait result during cleanup: {result}"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+enum CancelWriterOutcome {
+    Joined,
+    TimedOutDetached,
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn cancel_input_writer_with_timeout(
+    writer: std::thread::JoinHandle<()>,
+    cancel_flag: Option<&AtomicBool>,
+    timeout: Duration,
+) -> CancelWriterOutcome {
+    if let Some(flag) = cancel_flag {
+        flag.store(true, Ordering::Release);
+    }
+    let deadline = Instant::now() + timeout;
+    let thread = writer.as_raw_handle() as *mut c_void;
+    while !writer.is_finished() {
+        // SAFETY: `thread` is the live OS thread handle owned by `writer` for
+        // the duration of this loop prior to joining or detaching it.
+        let _ = unsafe { CancelSynchronousIo(thread) };
+        if writer.is_finished() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(writer);
+            return CancelWriterOutcome::TimedOutDetached;
+        }
+        std::thread::sleep(Duration::from_millis(1).min(remaining));
+    }
+    let _ = writer.join();
+    CancelWriterOutcome::Joined
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn write_all_cancellable(
+    handle: *mut c_void,
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> io::Result<usize> {
     let mut offset = 0usize;
     while offset < bytes.len() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "pty input write canceled",
+            ));
+        }
         let end = (offset + IO_CHUNK_BYTES).min(bytes.len());
         let mut written: u32 = 0;
         // SAFETY: `bytes[offset..end]` is a live slice and `written` is a live
@@ -1095,8 +1266,8 @@ struct OwnedInputHandle(OwnedHandle);
 
 impl OwnedInputHandle {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        write_all(self.0.as_raw_handle().cast(), bytes)
+    fn write_all_cancellable(&mut self, bytes: &[u8], cancel: &AtomicBool) -> io::Result<usize> {
+        write_all_cancellable(self.0.as_raw_handle().cast(), bytes, Some(cancel))
     }
 }
 
@@ -1169,6 +1340,55 @@ pub fn spawn_and_collect(
         size,
         output_truncated,
     })
+}
+
+/// Validate a UTF-16 Windows environment block before passing it to
+/// `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`.
+///
+/// The block must either be an empty environment block (`[0, 0]`) or one or
+/// more NUL-terminated `NAME=VALUE` UTF-16 entries followed by a terminating
+/// NUL (double-NUL at the end) with no trailing bytes after the terminator.
+/// Windows hidden per-drive entries such as `=C:=C:\...` (starting with `=`
+/// followed by a non-empty name and a second `=`) are permitted.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn validate_windows_env_block(block: &[u16]) -> io::Result<()> {
+    const EQUALS: u16 = b'=' as u16;
+
+    if block.len() < 2 || block[block.len() - 2..] != [0, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "windows environment block must be double-NUL terminated",
+        ));
+    }
+    if block.len() == 2 {
+        return Ok(());
+    }
+    for entry in block[..block.len() - 2].split(|&unit| unit == 0) {
+        if entry.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "windows environment block contains an empty entry or trailing data after double-NUL terminator",
+            ));
+        }
+        if entry[0] == EQUALS {
+            let has_hidden_name = matches!(
+                entry[1..].iter().position(|&unit| unit == EQUALS),
+                Some(pos) if pos > 0
+            );
+            if !has_hidden_name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "windows environment block entry has an empty variable name",
+                ));
+            }
+        } else if !entry.contains(&EQUALS) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "windows environment block entry is missing '='",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Build the environment block `CreateProcessW` wants: double-NUL-terminated
@@ -1249,289 +1469,271 @@ fn find_windows_posix_shell() -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// Whether `path` names a usable console device handle.
-#[allow(dead_code)]
-fn is_console_handle(_path: &Path) -> bool {
-    false
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_tui_probe() {
+        let Ok(exe) = std::env::var("CODENESS_TUI_PROBE_EXE") else {
+            return;
+        };
+        let command = format!("\"{exe}\"");
+        let mut pty = PtySession::spawn(
+            &command,
+            Path::new("E:\\test"),
+            PtySize::new(100, 35).unwrap(),
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let drain = |pty: &mut PtySession, output: &mut Vec<u8>, duration: Duration| {
+            let deadline = Instant::now() + duration;
+            let mut buffer = [0u8; 8192];
+            while Instant::now() < deadline {
+                if pty.output_available().unwrap_or(0) > 0 {
+                    let read = pty.read_output(&mut buffer).unwrap();
+                    output.extend_from_slice(&buffer[..read]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        drain(&mut pty, &mut output, Duration::from_secs(3));
+        pty.write_input(b"/effort").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(800));
+        output.extend_from_slice(b"\n--- IDLE EFFORT ---\n");
+        pty.write_input(&[21]).unwrap();
+        pty.write_input(b"hi\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(700));
+        output.extend_from_slice(b"\n--- BUSY EFFORT ---\n");
+        pty.write_input(b"/effort").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(800));
+        pty.write_input(b"\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_secs(3));
+        let plain = String::from_utf8_lossy(&output);
+        assert!(
+            plain.contains("Effort"),
+            "busy effort panel was not painted"
+        );
+        assert!(
+            plain.contains("Effort set to") || plain.contains("Set effort level"),
+            "busy effort confirmation did not complete"
+        );
+        output.extend_from_slice(b"\n--- AFTER EFFORT ---\n");
+        pty.write_input(b"\x1b").unwrap();
+        pty.write_input(&[21]).unwrap();
+        pty.write_input(b"/status").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(500));
+        pty.write_input(b"\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(1500));
+        output.extend_from_slice(b"\n--- BUSY STATUS ---\n");
+        pty.write_input(b"\x1b").unwrap();
+        pty.write_input(&[21]).unwrap();
+        pty.write_input(b"/model").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(700));
+        pty.write_input(b"\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_millis(1500));
+        output.extend_from_slice(b"\n--- BUSY MODEL ---\n");
+        let plain = String::from_utf8_lossy(&output);
+        let directory = std::env::temp_dir().join("codeness-tui-probe");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("session.ansi"), &output).unwrap();
+        assert!(
+            plain.contains("Select model"),
+            "busy /model did not open the model picker"
+        );
+        pty.write_input(b"\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_secs(8));
+        output.extend_from_slice(b"\n--- MODEL SELECTED ---\n");
+        let directory = std::env::temp_dir().join("codeness-tui-probe");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("session.ansi"), &output).unwrap();
+        let selected = String::from_utf8_lossy(&output).contains("Set model to");
+        pty.write_input(b"\x1b").unwrap();
+        pty.write_input(&[21]).unwrap();
+        pty.write_input(b"/status\r").unwrap();
+        drain(&mut pty, &mut output, Duration::from_secs(2));
+        output.extend_from_slice(b"\n--- AFTER MODEL ---\n");
+        let directory = std::env::temp_dir().join("codeness-tui-probe");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("session.ansi"), &output).unwrap();
+        assert!(selected, "busy /model selection did not produce an outcome");
+        pty.write_input(b"/exit\r").unwrap();
+        let _ = pty.read_until_exit(Duration::from_secs(3));
+        let directory = std::env::temp_dir().join("codeness-tui-probe");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("session.ansi"), &output).unwrap();
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn validate_env_block_accepts_valid_entries_and_build_env_block() {
+        validate_windows_env_block(&utf16("FOO=bar\0\0")).expect("single entry should pass");
+        validate_windows_env_block(&utf16("FOO=bar\0BAZ=1=2\0EMPTY=\0\0"))
+            .expect("multiple entries with embedded '=' and empty value should pass");
+
+        let built = build_env_block(&[
+            ("FOO".to_string(), "bar".to_string()),
+            ("EMPTY".to_string(), String::new()),
+            ("NESTED".to_string(), "a=b=c".to_string()),
+        ])
+        .expect("build_env_block should succeed");
+        validate_windows_env_block(&built).expect("build_env_block output must validate");
+    }
+
+    #[test]
+    fn validate_env_block_accepts_empty_double_nul_block() {
+        validate_windows_env_block(&[0, 0]).expect("empty environment block [0, 0] is valid");
+    }
+
+    #[test]
+    fn validate_env_block_accepts_windows_drive_cwd_entries() {
+        validate_windows_env_block(&utf16("=C:=C:\\Windows\0PATH=C:\\Windows\\System32\0\0"))
+            .expect("drive-cwd entry should pass");
+        validate_windows_env_block(&utf16("=::=::\\\0=D:=D:\\work\0=ExitCode=00000000\0\0"))
+            .expect("Windows hidden '=' entries should pass");
+    }
+
+    #[test]
+    fn validate_env_block_rejects_missing_or_single_nul_termination() {
+        for bad in [
+            Vec::new(),
+            vec![0],
+            utf16("FOO=bar"),
+            utf16("FOO=bar\0"),
+            utf16("FOO=bar\0BAZ=1\0"),
+        ] {
+            let err = validate_windows_env_block(&bad).expect_err("unterminated block must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn validate_env_block_rejects_trailing_bytes_and_empty_entries() {
+        for bad in [
+            utf16("FOO=bar\0\0X"),
+            utf16("FOO=bar\0\0BAR=baz\0\0"),
+            utf16("FOO=bar\0\0\0"),
+            utf16("\0FOO=bar\0\0"),
+            vec![0, 0, 0],
+        ] {
+            let err =
+                validate_windows_env_block(&bad).expect_err("trailing data or empty entry fails");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn validate_env_block_rejects_missing_equals_and_empty_keys() {
+        for bad in [
+            utf16("FOOBAR\0\0"),
+            utf16("=val\0\0"),
+            utf16("=\0\0"),
+            utf16("==val\0\0"),
+            utf16("OK=1\0BAD\0\0"),
+            utf16("OK=1\0=empty\0\0"),
+        ] {
+            let err = validate_windows_env_block(&bad).expect_err("malformed entry must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn spawn_with_env_rejects_invalid_env_block_fail_closed() {
+        for bad in [
+            utf16("FOO=bar\0"),
+            utf16("=val\0\0"),
+            utf16("NO_EQUALS\0\0"),
+        ] {
+            let err = match PtySession::spawn_with_env(
+                "cmd.exe /D /S /C echo should-not-run",
+                Path::new(""),
+                PtySize::default_size(),
+                Some(&bad),
+            ) {
+                Ok(_) => panic!("invalid env_block must fail before spawning"),
+                Err(err) => err,
+            };
+            let io_err = err
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .expect("root cause should be io::Error");
+            assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn cancel_input_writer_joins_blocked_pipe_writer_promptly() {
+        let mut read_end: *mut c_void = std::ptr::null_mut();
+        let mut write_end: *mut c_void = std::ptr::null_mut();
+        let security = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: std::ptr::null_mut(),
+            inherit_handle: 0,
+        };
+        let ok = unsafe { CreatePipe(&mut read_end, &mut write_end, &security, 4096) != 0 };
+        assert!(ok, "CreatePipe should succeed");
+        let _read_guard = unsafe { OwnedHandle::from_raw_handle(read_end as RawHandle) };
+        let mut write_guard =
+            OwnedInputHandle(unsafe { OwnedHandle::from_raw_handle(write_end as RawHandle) });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let writer = std::thread::Builder::new()
+            .name("test-pty-blocked-writer".into())
+            .spawn(move || {
+                let payload = vec![b'x'; 128 * 1024];
+                let _ = started_tx.send(());
+                let _ = write_guard.write_all_cancellable(&payload, &cancel_worker);
+            })
+            .expect("spawn blocked writer thread");
+
+        started_rx.recv().expect("writer thread started");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let started = Instant::now();
+        let outcome =
+            cancel_input_writer_with_timeout(writer, Some(&cancel), Duration::from_secs(2));
+        assert_eq!(outcome, CancelWriterOutcome::Joined);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "blocked pipe writer should cancel and join promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancel_input_writer_detaches_wedged_thread_at_deadline() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let writer = std::thread::Builder::new()
+            .name("test-pty-wedged-writer".into())
+            .spawn(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged writer thread");
+
+        started_rx.recv().expect("wedged thread started");
+
+        let started = Instant::now();
+        let outcome =
+            cancel_input_writer_with_timeout(writer, Some(&cancel), Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        // Allow the detached test thread to exit cleanly.
+        let _ = release_tx.send(());
+
+        assert_eq!(outcome, CancelWriterOutcome::TimedOutDetached);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wedged writer cancellation should stay bounded, took {:?}",
+            elapsed
+        );
+    }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

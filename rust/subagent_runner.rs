@@ -1,5 +1,5 @@
 //! Production [`SubagentRunner`] for the Agent tool: drives a real
-//! model-call -> tool_use -> execute -> tool_result -> model-call loop.
+//! model-call -> `tool_use` -> execute -> `tool_result` -> model-call loop.
 //!
 //! Legacy spec: `src/tools/AgentTool/runAgent.ts` (the loop) plus
 //! `agentToolUtils.ts:finalizeAgentTool` (how a finished run becomes the
@@ -198,7 +198,7 @@ pub trait SubagentToolHost: Send + Sync {
     }
 
     /// Immutable policy used for request advertisement; call-time decisions
-    /// still run through permission_decision below.
+    /// still run through `permission_decision` below.
     fn permissions(&self) -> Option<Permissions> {
         None
     }
@@ -359,7 +359,7 @@ pub fn classify_subagent_abort(error: &anyhow::Error) -> crate::api::ProviderErr
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn chain_find<'a, T>(error: &'a anyhow::Error) -> Option<&'a T>
+fn chain_find<T>(error: &anyhow::Error) -> Option<&T>
 where
     T: std::error::Error + Send + Sync + 'static,
 {
@@ -542,12 +542,11 @@ impl LocalToolsHost {
     ) -> Option<crate::instruction_context::LazySettings> {
         let base = self.lazy_base.as_ref()?;
         let resolved;
-        let paths = match &base.paths {
-            Some(paths) => paths,
-            None => {
-                resolved = crate::config::SettingsPaths::resolve().ok()?;
-                &resolved
-            }
+        let paths = if let Some(paths) = &base.paths {
+            paths
+        } else {
+            resolved = crate::config::SettingsPaths::resolve().ok()?;
+            &resolved
         };
         crate::instruction_context::LazySettings::resolve_for_workspace(
             paths, root, add_dir, base.bare,
@@ -561,7 +560,7 @@ impl LocalToolsHost {
     fn root(&self) -> PathBuf {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspace()
             .root()
             .to_path_buf()
@@ -573,17 +572,16 @@ impl LocalToolsHost {
     /// `isLspConnected()` is process-global; here the child's pool is a clone of
     /// the parent's `Arc`, so the same check answers the same question.
     fn lsp_advertised(&self) -> bool {
-        let bare = self
-            .lazy_base
-            .as_ref()
-            .map(|base| base.bare)
-            .unwrap_or_else(|| crate::config::env_truthy("CLAUDE_CODE_SIMPLE"));
+        let bare = self.lazy_base.as_ref().map_or_else(
+            || crate::config::env_truthy("CLAUDE_CODE_SIMPLE"),
+            |base| base.bare,
+        );
         self.lsp_enabled
             && !bare
             && self
                 .tools
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_lsp_connected()
     }
 }
@@ -608,11 +606,10 @@ impl SubagentToolHost for LocalToolsHost {
         // for_run derived these only from the parent's opted-in extra roots.
         // Its primary root, added as a tool-access root by for_subagent, must
         // never accidentally become an eager --add-dir instruction source.
-        let additional = self
-            .lazy_settings
-            .as_ref()
-            .map(|settings| settings.options.additional_directories.as_slice())
-            .unwrap_or(&[]);
+        let additional: &[std::path::PathBuf] =
+            self.lazy_settings.as_ref().map_or(&[], |settings| {
+                settings.options.additional_directories.as_slice()
+            });
         let context = crate::context::ConversationContext::load_at(
             &paths,
             additional,
@@ -742,7 +739,7 @@ impl SubagentToolHost for LocalToolsHost {
     fn execute(&self, call: &ToolCall) -> ToolResult {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute(call)
     }
 
@@ -753,7 +750,7 @@ impl SubagentToolHost for LocalToolsHost {
     ) -> ToolResult {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_with_cancel(call, cancelled)
     }
 
@@ -785,13 +782,13 @@ impl SubagentToolHost for LocalToolsHost {
         let mut fork = self
             .tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fork();
         let result = fork.execute_with_cancel(call, cancelled);
         let meta_notes = fork.take_meta_notes();
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .merge_from(&fork);
         (result, meta_notes)
     }
@@ -799,14 +796,14 @@ impl SubagentToolHost for LocalToolsHost {
     fn take_skill_invocation(&self) -> Option<crate::tools::SkillInvocation> {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_last_skill_invocation()
     }
 
     fn take_meta_notes(&self) -> Vec<Vec<crate::api::ContentBlock>> {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_meta_notes()
     }
 
@@ -829,7 +826,7 @@ impl SubagentToolHost for LocalToolsHost {
         let mut locked = self
             .tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::instruction_context::load_workspace_batch(
             self.lazy_settings.as_ref(),
             locked.workspace_mut(),
@@ -847,7 +844,7 @@ impl SubagentToolHost for LocalToolsHost {
     fn tool_result_budget(&self) -> Option<ResumeBudget> {
         self.tools
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .subagent_tool_result_budget()
     }
 }
@@ -1118,7 +1115,7 @@ impl SubagentRunnerImpl {
     fn parent_turn(&self) -> ParentTurn {
         self.parent_turn
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -1193,7 +1190,7 @@ impl SubagentRunnerImpl {
     pub fn agent_diagnostics_text(&self, agent_id: &str) -> Option<String> {
         self.runtime_monitor
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_diagnostics(agent_id)
             .map(str::to_owned)
     }
@@ -1202,7 +1199,7 @@ impl SubagentRunnerImpl {
     pub fn agent_system_summary(&self) -> String {
         self.runtime_monitor
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .system_summary()
     }
 
@@ -1287,7 +1284,7 @@ impl SubagentRunnerImpl {
     }
 }
 
-/// The ToolSearch pool for one child request.
+/// The `ToolSearch` pool for one child request.
 ///
 /// The projection is [`crate::tools::searchable_tool`], the same one the
 /// parent's turn loop uses, so a definition's legacy `searchHint` reaches the
@@ -1302,6 +1299,135 @@ fn child_search_pool(
         .filter(|tool| !policy.is_blanket_denied(&tool.name))
         .map(|tool| crate::tools::searchable_tool(tool, deferred.contains(&tool.name)))
         .collect()
+}
+
+fn restrict_request_tool_names(
+    requested: &[String],
+    parent_advertised_tools: Option<&[String]>,
+    access_mode: crate::agents::SubagentAccessMode,
+) -> Vec<String> {
+    requested
+        .iter()
+        .filter(|name| {
+            parent_advertised_tools.is_none_or(|pool| {
+                let wanted = canonical_tool_name(name);
+                pool.iter()
+                    .any(|allowed| canonical_tool_name(allowed) == wanted)
+            })
+        })
+        .filter(|name| access_mode.allows_tool(name))
+        .cloned()
+        .collect()
+}
+
+fn request_tool_names(request: &SubagentRequest) -> Vec<String> {
+    restrict_request_tool_names(
+        &request.tools,
+        request.parent_advertised_tools.as_deref(),
+        request.access_mode,
+    )
+}
+
+/// Finish the tool-result pairing for a batch that stopped after one or more
+/// calls had already run. Hooks and cancellation can stop the loop between
+/// calls, but the assistant turn still has to be persisted with one result for
+/// every tool use so a later resume does not replay an already executed call.
+/// Match by id instead of assuming result order or counting unrelated content
+/// blocks. A lazy instruction attachment or tool-reference block may already
+/// be in results when settlement begins.
+fn append_unexecuted_tool_placeholders(results: &mut Vec<ContentBlock>, tool_calls: &[ToolCall]) {
+    let answered: BTreeSet<String> = results
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.id.clone()),
+            ContentBlock::ToolReferences { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for call in tool_calls {
+        if !answered.contains(&call.id) {
+            results.push(ContentBlock::ToolResult(ToolResult::failure(
+                &call.id,
+                "not executed: subagent batch settled early (post-tool hook failure or cancellation); completed results above are preserved",
+            )));
+        }
+    }
+}
+
+fn cap_by_access_mode(
+    mode: crate::agents::SubagentAccessMode,
+    tool_name: &str,
+    decision: PermissionDecision,
+) -> PermissionDecision {
+    if mode.allows_tool(tool_name) {
+        decision
+    } else {
+        PermissionDecision::Deny
+    }
+}
+
+#[cfg(test)]
+mod access_mode_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_capability_filters_process_edit_and_mcp_tools_before_connect() {
+        let tools = [
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "PowerShell",
+            "Edit",
+            "Write",
+            "mcp__fs__write_file",
+            "ToolSearch",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let names =
+            restrict_request_tool_names(&tools, None, crate::agents::SubagentAccessMode::ReadOnly);
+        assert_eq!(names, ["Read", "Glob", "Grep"]);
+    }
+
+    #[test]
+    fn dispatch_capability_overrides_allow_decisions_only_for_read_only_requests() {
+        for tool in [
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "PowerShell",
+            "Edit",
+            "Write",
+            "mcp__fs__write_file",
+            "ToolSearch",
+        ] {
+            let decision = cap_by_access_mode(
+                crate::agents::SubagentAccessMode::ReadOnly,
+                tool,
+                PermissionDecision::Allow,
+            );
+            let should_allow = matches!(tool, "Read" | "Glob" | "Grep");
+            assert_eq!(
+                decision == PermissionDecision::Allow,
+                should_allow,
+                "{tool}"
+            );
+        }
+        for tool in ["Read", "Bash", "mcp__fs__write_file", "Edit"] {
+            assert_eq!(
+                cap_by_access_mode(
+                    crate::agents::SubagentAccessMode::Standard,
+                    tool,
+                    PermissionDecision::Allow
+                ),
+                PermissionDecision::Allow,
+                "standard access must preserve existing tool behavior for {tool}"
+            );
+        }
+    }
 }
 
 /// Fire one tool event through the run's hook set.
@@ -1425,6 +1551,7 @@ fn effective_tool_timeout(
 /// A wider group would only queue on the executor's own core count without
 /// shortening the wall clock.
 const SUBAGENT_MAX_PARALLEL: usize = 4;
+const MAX_CONSECUTIVE_CHILD_COMPACTIONS: u32 = 3;
 
 /// A maximal run of batchable, allowed calls starting at `start`, or `None` if
 /// the call at `start` must run serially.
@@ -1457,6 +1584,7 @@ fn parallel_run(
     all_definitions: &[ToolDefinition],
     child_mcp: Option<&child_mcp::ChildMcp>,
     hooks: Option<&crate::hooks::ProcessHooks>,
+    access_mode: crate::agents::SubagentAccessMode,
 ) -> Option<(usize, Vec<ToolCall>)> {
     let is_advertised = |name: &str| all_definitions.iter().any(|tool| tool.name == name);
     let is_mcp = |name: &str| {
@@ -1478,6 +1606,7 @@ fn parallel_run(
         if !is_parallel_batchable(&candidate.name)
             || !is_advertised(&candidate.name)
             || is_mcp(&candidate.name)
+            || !access_mode.allows_tool(&candidate.name)
         {
             return false;
         }
@@ -1603,7 +1732,10 @@ impl SubagentRunner for SubagentRunnerImpl {
     }
 
     fn set_parent_turn(&self, model: String, options: &RichOptions) {
-        *self.parent_turn.lock().unwrap_or_else(|e| e.into_inner()) = ParentTurn {
+        *self
+            .parent_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ParentTurn {
             model: Some(model),
             thinking_mode: options.thinking_mode.clone(),
             budget: options.thinking_budget_tokens,
@@ -1778,19 +1910,7 @@ impl SubagentRunnerImpl {
         //
         // `None` (a request built without a recorded parent pool) leaves the names
         // exactly as supplied — see `SubagentRequest::parent_advertised_tools`.
-        let tool_names: Vec<String> = match &request.parent_advertised_tools {
-            Some(pool) => request
-                .tools
-                .iter()
-                .filter(|name| {
-                    let wanted = canonical_tool_name(name);
-                    pool.iter()
-                        .any(|allowed| canonical_tool_name(allowed) == wanted)
-                })
-                .cloned()
-                .collect(),
-            None => request.tools.clone(),
-        };
+        let tool_names = request_tool_names(request);
         let mut options =
             parent.child_options(request.effort.as_deref(), host.definitions_for(&tool_names));
         if cancelled() {
@@ -1808,8 +1928,9 @@ impl SubagentRunnerImpl {
                 || monitor_for_cancel.is_timed_out()
         }));
         let cancellation = RunCancellation::new(cancellation_probe, Some(cancel.clone()));
-        let context = initial_context_for_request(host.as_ref(), request, &|| cancel.is_cancelled())
-            .context("could not load the subagent's initial instructions")?;
+        let context =
+            initial_context_for_request(host.as_ref(), request, &|| cancel.is_cancelled())
+                .context("could not load the subagent's initial instructions")?;
         let mut child_mcp = child_mcp::ChildMcp::connect(
             &self.mcp_entries,
             &tool_names,
@@ -1837,7 +1958,7 @@ impl SubagentRunnerImpl {
         policy.register_tools(options.tools.iter().map(|tool| tool.name.clone()));
         let all_definitions = options.tools.clone();
         // Local deferred tools (`LSP` carries `defer_loading`) belong to the
-        // child's ToolSearch set exactly as they do the parent's; `child_mcp`
+        // child's `ToolSearch` set exactly as they do the parent's; `child_mcp`
         // only knows the MCP half.
         let mut deferred_names = child_mcp.deferred.clone();
         deferred_names.extend(
@@ -1865,13 +1986,8 @@ impl SubagentRunnerImpl {
             budget: options.thinking_budget_tokens,
             effort: options.reasoning_effort.clone(),
         };
-        write_agent_metadata(
-            &transcript_path,
-            &request.agent_type,
-            &request.cwd,
-            Some(&execution),
-        )
-        .context("could not preserve the subagent's execution settings")?;
+        write_agent_metadata(&transcript_path, request, &request.cwd, Some(&execution))
+            .context("could not preserve the subagent's execution settings")?;
         let mut transcript = TranscriptChain::open(
             self.native_root(),
             transcript_path.clone(),
@@ -1977,7 +2093,6 @@ impl SubagentRunnerImpl {
         // answers or rejects with prompt-too-long, which the reactive path
         // handles.
         let mut unpaid_compactions = 0u32;
-        const MAX_CONSECUTIVE_CHILD_COMPACTIONS: u32 = 3;
         let mut compaction_progress = crate::compact::CompactionProgress::default();
 
         loop {
@@ -2138,11 +2253,7 @@ impl SubagentRunnerImpl {
                 }
             };
             let turn_duration = turn_started.elapsed();
-            let turn_usage = turn
-                .usage
-                .as_ref()
-                .map(usage_from_value)
-                .unwrap_or_default();
+            let turn_usage = turn.usage.as_ref().map_or_default(usage_from_value);
             // Input usage measures this exact request. Output is counted when
             // it actually appears in the next request (a cut continuation, a
             // tool turn, etc.); counting response output here as well would
@@ -2194,12 +2305,17 @@ impl SubagentRunnerImpl {
                 Ok(false) => {}
                 Ok(true) => {
                     if let Some(history) = final_answer.take_anthropic_recovery_history(
-                        &turn, &options, total_tool_use_count > 0, continuation.awaiting_fragment(),
+                        &turn,
+                        &options,
+                        total_tool_use_count > 0,
+                        continuation.awaiting_fragment(),
                     ) {
-                        transcript.append_turn(&turn, &request.cwd)
+                        transcript
+                            .append_turn(&turn, &request.cwd)
                             .context("could not preserve subagent thinking-only recovery")?;
                         if let [ContentBlock::Text(instruction)] = history[1].content.as_slice() {
-                            transcript.append_meta_text("user", instruction, &request.cwd)
+                            transcript
+                                .append_meta_text("user", instruction, &request.cwd)
                                 .context("could not preserve subagent recovery instruction")?;
                         }
                         messages.extend(history);
@@ -2349,7 +2465,7 @@ impl SubagentRunnerImpl {
                                 crate::agent_execution::ResourceLimitExceeded::MaxToolCalls { .. }
                             )
                         })
-                        .map(|limit| limit.to_string());
+                        .map(std::string::ToString::to_string);
                     let Some(limit_message) = budget_limit else {
                         settlement_error = Some(error);
                         break;
@@ -2418,17 +2534,14 @@ impl SubagentRunnerImpl {
                             hook_permission = permission;
                             match outcome {
                                 crate::hooks::HookOutcome::Block { reason } => {
-                                    {
-                                        if let Err(error) = monitor.complete_tool_call(
+                                    if let Err(error) = monitor.complete_tool_call(
                                         &call.name,
                                         tool_started.elapsed(),
                                         false,
                                         Some(reason.clone()),
-                                    ) {
-                                            if settlement_error.is_none() {
-                                                settlement_error = Some(error);
-                                            }
-                                        }
+                                    ) && settlement_error.is_none()
+                                    {
+                                        settlement_error = Some(error);
                                     }
                                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                                         &call.id,
@@ -2439,8 +2552,7 @@ impl SubagentRunnerImpl {
                                 }
                                 crate::hooks::HookOutcome::Modified { payload } => {
                                     if !payload.is_object() {
-                                        {
-                                            if let Err(error) = monitor.complete_tool_call(
+                                        if let Err(error) = monitor.complete_tool_call(
                                             &call.name,
                                             tool_started.elapsed(),
                                             false,
@@ -2448,11 +2560,9 @@ impl SubagentRunnerImpl {
                                                 "hook modification requires object tool input"
                                                     .to_owned(),
                                             ),
-                                        ) {
-                                                if settlement_error.is_none() {
-                                                    settlement_error = Some(error);
-                                                }
-                                            }
+                                        ) && settlement_error.is_none()
+                                        {
+                                            settlement_error = Some(error);
                                         }
                                         results.push(ContentBlock::ToolResult(
                                             ToolResult::failure(
@@ -2470,17 +2580,14 @@ impl SubagentRunnerImpl {
                             }
                         }
                         Err(error) => {
-                            {
-                                if let Err(error) = monitor.complete_tool_call(
+                            if let Err(error) = monitor.complete_tool_call(
                                 &call.name,
                                 tool_started.elapsed(),
                                 false,
                                 Some(format!("{error:#}")),
-                            ) {
-                                    if settlement_error.is_none() {
-                                        settlement_error = Some(error);
-                                    }
-                                }
+                            ) && settlement_error.is_none()
+                            {
+                                settlement_error = Some(error);
                             }
                             results.push(ContentBlock::ToolResult(ToolResult::failure(
                                 &call.id,
@@ -2493,17 +2600,14 @@ impl SubagentRunnerImpl {
                 }
                 if !advertised {
                     let error = format!("No such tool available: {}", actual.name);
-                    {
-                        if let Err(error) = monitor.complete_tool_call(
+                    if let Err(error) = monitor.complete_tool_call(
                         &call.name,
                         tool_started.elapsed(),
                         false,
                         Some(error),
-                    ) {
-                            if settlement_error.is_none() {
-                                settlement_error = Some(error);
-                            }
-                        }
+                    ) && settlement_error.is_none()
+                    {
+                        settlement_error = Some(error);
                     }
                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                         &actual.id,
@@ -2564,6 +2668,10 @@ impl SubagentRunnerImpl {
                         decision = cap;
                     }
                 }
+                // A tool name/input capability is separate from permissions.
+                // This final check follows hook rewriting and cannot be
+                // overridden by bypass modes, grants, or hook Allow decisions.
+                decision = cap_by_access_mode(request.access_mode, &actual.name, decision);
                 if actual.name == "ToolSearch"
                     && search_enabled
                     && decision == PermissionDecision::Allow
@@ -2598,11 +2706,11 @@ impl SubagentRunnerImpl {
                                 }
                                 {
                                     if let Err(error) = monitor.complete_tool_call(
-                                    &actual.name,
-                                    tool_started.elapsed(),
-                                    true,
-                                    None,
-                                ) {
+                                        &actual.name,
+                                        tool_started.elapsed(),
+                                        true,
+                                        None,
+                                    ) {
                                         if settlement_error.is_none() {
                                             settlement_error = Some(error);
                                         }
@@ -2613,11 +2721,11 @@ impl SubagentRunnerImpl {
                                 let error = format!("ToolSearch returned invalid JSON: {error}");
                                 {
                                     if let Err(error) = monitor.complete_tool_call(
-                                    &actual.name,
-                                    tool_started.elapsed(),
-                                    false,
-                                    Some(error.clone()),
-                                ) {
+                                        &actual.name,
+                                        tool_started.elapsed(),
+                                        false,
+                                        Some(error.clone()),
+                                    ) {
                                         if settlement_error.is_none() {
                                             settlement_error = Some(error);
                                         }
@@ -2631,11 +2739,11 @@ impl SubagentRunnerImpl {
                         Err(error) => {
                             {
                                 if let Err(error) = monitor.complete_tool_call(
-                                &actual.name,
-                                tool_started.elapsed(),
-                                false,
-                                Some(error.clone()),
-                            ) {
+                                    &actual.name,
+                                    tool_started.elapsed(),
+                                    false,
+                                    Some(error.clone()),
+                                ) {
                                     if settlement_error.is_none() {
                                         settlement_error = Some(error);
                                     }
@@ -2657,6 +2765,7 @@ impl SubagentRunnerImpl {
                     &all_definitions,
                     Some(&child_mcp),
                     self.hooks.as_ref(),
+                    request.access_mode,
                 ) {
                     // A maximal run of batchable, allowed calls. The child used
                     // to run every tool one at a time even though the parent
@@ -2692,11 +2801,11 @@ impl SubagentRunnerImpl {
                     {
                         {
                             if let Err(error) = monitor.complete_tool_call(
-                            &call.name,
-                            started.elapsed(),
-                            !result.is_error,
-                            result.is_error.then(|| result.content.clone()),
-                        ) {
+                                &call.name,
+                                started.elapsed(),
+                                !result.is_error,
+                                result.is_error.then(|| result.content.clone()),
+                            ) {
                                 if settlement_error.is_none() {
                                     settlement_error = Some(error);
                                 }
@@ -2840,21 +2949,7 @@ impl SubagentRunnerImpl {
                 // per remaining tool_use, so resume's
                 // `filter_unresolved_tool_uses` sees a fully answered turn
                 // and the completed results above survive in history.
-                let answered = results
-                    .iter()
-                    .filter(|block| {
-                        matches!(
-                            block,
-                            ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
-                        )
-                    })
-                    .count();
-                for skipped in &turn.tool_calls[answered..] {
-                    results.push(ContentBlock::ToolResult(ToolResult::failure(
-                        &skipped.id,
-                        "not executed: subagent batch settled early (post-tool hook failure or cancellation); completed results above are preserved",
-                    )));
-                }
+                append_unexecuted_tool_placeholders(&mut results, &turn.tool_calls);
             }
             if let Some(parent) = &parent_tool_use_id {
                 for call in &turn.tool_calls {
@@ -2986,14 +3081,14 @@ impl SubagentRunnerImpl {
         // `finalizeAgentTool`: the last assistant message's text blocks; if the
         // final turn was a pure tool_use turn (a max-turns exit), fall back to
         // the most recent assistant turn that carried text.
-        let mut content = assistant_texts
+        let mut assistant_content = assistant_texts
             .iter()
             .rev()
             .find(|blocks| !blocks.is_empty())
             .cloned()
             .unwrap_or_default();
         if truncated {
-            content.push(SubagentTextBlock {
+            assistant_content.push(SubagentTextBlock {
                 text: truncation_marker.to_owned(),
             });
         }
@@ -3011,7 +3106,7 @@ impl SubagentRunnerImpl {
             .filter(|text| !text.is_empty());
 
         Ok(SubagentOutcome {
-            content,
+            content: assistant_content,
             total_tool_use_count,
             total_duration_ms: started.elapsed().as_millis() as u64,
             usage,
@@ -3063,19 +3158,6 @@ pub struct BackgroundAgentRun {
     output_file: PathBuf,
     join: std::thread::JoinHandle<()>,
 }
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BackgroundAgentRun {
@@ -3589,7 +3671,11 @@ impl SubagentRunnerImpl {
             locate_agent_transcript(&self.native_root(), &plan.cwd, &plan.agent_id)
                 .with_context(|| format!("No transcript found for agent ID: {}", plan.agent_id))?;
         let resumed = load_resumed_agent(&transcript_path, &plan.agent_id)?;
-        let definition = resumed_definition(&plan.roster, resumed.agent_type.as_deref())?;
+        let definition = resumed_definition(
+            &plan.roster,
+            resumed.agent_type.as_deref(),
+            resumed.builtin_identity.as_deref(),
+        )?;
         let description = plan
             .description
             .clone()
@@ -3628,7 +3714,10 @@ impl SubagentRunnerImpl {
             // A persisted exact model is a runtime override, not a tier or
             // alias to re-resolve against the parent's current configuration.
             // The builder still gives an explicit input model/tier precedence.
-            model_override: resumed.execution.as_ref().and_then(|saved| saved.model.clone()),
+            model_override: resumed
+                .execution
+                .as_ref()
+                .and_then(|saved| saved.model.clone()),
             // Resumed background run: no live parent model is carried on the
             // plan, so no Bedrock region prefix is inherited here.
             parent_model: None,
@@ -3639,6 +3728,10 @@ impl SubagentRunnerImpl {
             background: true,
         };
         let mut request = build_subagent_request(&definition, &input, &options, &plan.agent_id);
+        request.access_mode = request.access_mode.most_restrictive(resumed_access_mode(
+            resumed.agent_type.as_deref(),
+            resumed.access_mode,
+        ));
         if let Some(saved) = &resumed.execution {
             // SendMessage has no new effort override. Preserve even an unset
             // saved level (auto); a changed definition must not replace it.
@@ -3686,7 +3779,10 @@ impl SubagentRunnerImpl {
                 saved.budget = None;
                 saved.effort = None;
             }
-            *runner.parent_turn.lock().unwrap_or_else(|error| error.into_inner()) = saved;
+            *runner
+                .parent_turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = saved;
         }
         runner.hooks = resumed_hook_set(self.hooks.as_ref(), &plan.agent_id, &definition);
         Self::launch_background_worker(
@@ -4212,7 +4308,7 @@ impl Default for ResumeBudget {
 #[derive(Clone, Debug)]
 pub struct AgentResumePlan {
     pub agent_id: String,
-    /// The original Agent tool_use row's id, when the TUI registry has seen its
+    /// The original Agent `tool_use` row's id, when the TUI registry has seen its
     /// result text. `None` falls back to no stats rather than attaching them to
     /// the SendMessage call.
     pub parent_tool_use_id: Option<String>,
@@ -4245,58 +4341,16 @@ pub struct ResumedAgent {
     /// `resumedWorktreePath`/`cwd` restore; a path that no longer exists falls
     /// back to the parent's cwd (legacy's `stat` guard).
     pub cwd: Option<PathBuf>,
+    /// Present in new sidecars. Legacy sidecars use the safe type-based
+    /// fallback so old Explore/Plan transcripts remain read-only.
+    pub access_mode: Option<crate::agents::SubagentAccessMode>,
+    /// Trusted identity of built-in Explore/Plan definitions. Used to avoid
+    /// resolving a resumed built-in through a same-name user/project override.
+    pub builtin_identity: Option<String>,
     /// Absent on legacy transcripts. An execution snapshot preserves the
     /// original model and reasoning settings across a parent/definition change.
     execution: Option<ParentTurn>,
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// `getAgentTranscriptPath` for this port's layout:
 /// `<data_dir>/projects/<sanitizePath(cwd)>/<agent_id>.jsonl` — the same
@@ -4332,47 +4386,76 @@ pub fn locate_agent_transcript(data_dir: &Path, cwd: &Path, agent_id: &str) -> O
 
 /// `<transcript>.meta.json` — legacy's `getAgentMetadataPath`
 /// (`sessionStorage.ts:303-308`). Written atomically before the first request
-/// so a resume retains the agent type and execution settings. Legacy sidecars
-/// without execution settings remain readable.
+/// so a resume retains the agent type, execution settings, and non-overridable
+/// access capability. Legacy sidecars without these optional fields remain
+/// readable, with Explore/Plan retaining their historical read-only ceiling.
 fn agent_metadata_path(transcript_path: &Path) -> PathBuf {
     transcript_path.with_extension("meta.json")
 }
 
 fn write_agent_metadata(
     transcript_path: &Path,
-    agent_type: &str,
+    request: &SubagentRequest,
     cwd: &Path,
     execution: Option<&ParentTurn>,
 ) -> Result<()> {
     let path = agent_metadata_path(transcript_path);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create subagent metadata parent for {}", path.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "could not create subagent metadata parent for {}",
+                path.display()
+            )
+        })?;
     }
+    let builtin_identity = if request.access_mode == crate::agents::SubagentAccessMode::ReadOnly
+        && request.builtin_identity.is_some()
+        && matches!(request.agent_type.as_str(), "Explore" | "Plan")
+    {
+        Some(request.agent_type.as_str())
+    } else {
+        None
+    };
     let value = json!({
-        "agentType": agent_type,
+        "agentType": request.agent_type,
+        "accessMode": request.access_mode,
+        "builtinIdentity": builtin_identity,
         "cwd": cwd.to_string_lossy(),
         "execution": execution,
     });
     crate::fs_atomic::write_atomic(&path, value.to_string().as_bytes(), &Default::default())
 }
 
-fn read_agent_metadata(
-    transcript_path: &Path,
-) -> Result<(Option<String>, Option<String>, Option<PathBuf>, Option<ParentTurn>)> {
+#[derive(Debug, Default)]
+struct SavedAgentMetadata {
+    agent_type: Option<String>,
+    description: Option<String>,
+    cwd: Option<PathBuf>,
+    execution: Option<ParentTurn>,
+    access_mode: Option<crate::agents::SubagentAccessMode>,
+    builtin_identity: Option<String>,
+}
+
+fn read_agent_metadata(transcript_path: &Path) -> Result<SavedAgentMetadata> {
     let path = agent_metadata_path(transcript_path);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((None, None, None, None));
+            return Ok(SavedAgentMetadata::default());
         }
-        Err(error) => return Err(error)
-            .with_context(|| format!("could not read subagent metadata {}", path.display())),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not read subagent metadata {}", path.display()));
+        }
     };
     let value: Value = serde_json::from_str(&raw)
         .with_context(|| format!("invalid subagent metadata {}", path.display()))?;
-    value.as_object()
-        .with_context(|| format!("invalid subagent metadata {}: expected an object", path.display()))?;
+    value.as_object().with_context(|| {
+        format!(
+            "invalid subagent metadata {}: expected an object",
+            path.display()
+        )
+    })?;
     // Option fields allow the historical sidecar schema, not arbitrary JSON or
     // fields with the wrong type. A corrupt existing file must never silently
     // discard the child's execution settings and adopt the current parent.
@@ -4382,30 +4465,62 @@ fn read_agent_metadata(
         agent_type: Option<String>,
         description: Option<String>,
         cwd: Option<PathBuf>,
+        access_mode: Option<crate::agents::SubagentAccessMode>,
+        builtin_identity: Option<String>,
     }
     let metadata: LegacyMetadata = serde_json::from_value(value.clone())
         .with_context(|| format!("invalid subagent metadata {}", path.display()))?;
+    if let Some(identity) = metadata.builtin_identity.as_deref() {
+        if !matches!(identity, "Explore" | "Plan")
+            || metadata.agent_type.as_deref() != Some(identity)
+        {
+            bail!("invalid saved built-in identity in {}", path.display());
+        }
+    }
     let execution_value = value.get("execution").filter(|value| !value.is_null());
     if execution_value.is_some_and(|value| !value.is_object()) {
-        bail!("invalid saved subagent execution settings in {}: expected an object", path.display());
+        bail!(
+            "invalid saved subagent execution settings in {}: expected an object",
+            path.display()
+        );
     }
     let execution = execution_value
         .map(|value| serde_json::from_value::<ParentTurn>(value.clone()))
         .transpose()
-        .with_context(|| format!("invalid saved subagent execution settings in {}", path.display()))?;
+        .with_context(|| {
+            format!(
+                "invalid saved subagent execution settings in {}",
+                path.display()
+            )
+        })?;
     if let Some(saved) = &execution {
-        if !saved.model.as_deref().is_some_and(|model| {
-            !model.is_empty() && !model.chars().any(char::is_whitespace)
-        }) || saved.thinking_mode.as_deref().is_some_and(|mode| {
-            !matches!(mode, "enabled" | "adaptive" | "disabled")
-        }) || saved.effort.as_deref().is_some_and(|effort| {
-            !matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max")
-                && effort.parse::<i64>().is_err()
-        }) {
-            bail!("invalid saved subagent execution settings in {}", path.display());
+        if !saved
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.is_empty() && !model.chars().any(char::is_whitespace))
+            || saved
+                .thinking_mode
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "enabled" | "adaptive" | "disabled"))
+            || saved.effort.as_deref().is_some_and(|effort| {
+                !matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max")
+                    && effort.parse::<i64>().is_err()
+            })
+        {
+            bail!(
+                "invalid saved subagent execution settings in {}",
+                path.display()
+            );
         }
     }
-    Ok((metadata.agent_type, metadata.description, metadata.cwd, execution))
+    Ok(SavedAgentMetadata {
+        agent_type: metadata.agent_type,
+        description: metadata.description,
+        cwd: metadata.cwd,
+        execution,
+        access_mode: metadata.access_mode,
+        builtin_identity: metadata.builtin_identity,
+    })
 }
 
 /// One message candidate before legacy's three transcript filters run.
@@ -4471,7 +4586,12 @@ fn filter_unresolved_tool_uses(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
             if turn.message.role != "assistant" {
                 return true;
             }
-            if turn.message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            if turn
+                .message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+            {
                 return true;
             }
             let ids: Vec<&String> = turn
@@ -4507,10 +4627,16 @@ fn filter_orphaned_thinking_only_messages(turns: Vec<ResumeTurn>) -> Vec<ResumeT
             ids_with_content.insert(id.clone());
         }
     }
-    let recovery_pairs: BTreeSet<_> = turns.windows(2).enumerate()
-        .filter_map(|(index, pair)| crate::query_helpers::is_anthropic_recovery_pair(
-            &pair[0].message, Some(&pair[1].message),
-        ).then_some(index))
+    let recovery_pairs: BTreeSet<_> = turns
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            crate::query_helpers::is_anthropic_recovery_pair(
+                &pair[0].message,
+                Some(&pair[1].message),
+            )
+            .then_some(index)
+        })
         .collect();
     turns
         .into_iter()
@@ -4615,14 +4741,16 @@ pub fn load_resumed_agent(transcript_path: &Path, agent_id: &str) -> Result<Resu
         .flatten()
         .filter_map(ToolResultReplacementRecord::from_wire)
         .collect();
-    let (agent_type, description, cwd, execution) = read_agent_metadata(transcript_path)?;
+    let metadata = read_agent_metadata(transcript_path)?;
     Ok(ResumedAgent {
         messages: turns.into_iter().map(|turn| turn.message).collect(),
         records,
-        agent_type,
-        description,
-        cwd,
-        execution,
+        agent_type: metadata.agent_type,
+        description: metadata.description,
+        cwd: metadata.cwd,
+        execution: metadata.execution,
+        access_mode: metadata.access_mode,
+        builtin_identity: metadata.builtin_identity,
     })
 }
 
@@ -4820,10 +4948,12 @@ fn compact_subagent_messages(
     let mut summary_message = RichMessage::user(crate::session::compact_user_summary_message(
         &summary, true, None, false,
     ));
-    summary_message.content.extend(crate::instruction_context::compaction_attachments(
-        &conversation[..prefix_end],
-        &conversation[prefix_end..],
-    ));
+    summary_message
+        .content
+        .extend(crate::instruction_context::compaction_attachments(
+            &conversation[..prefix_end],
+            &conversation[prefix_end..],
+        ));
     messages.splice(
         system_count..system_count + prefix_end,
         std::iter::once(summary_message),
@@ -4874,8 +5004,26 @@ struct ResumedSeed {
 fn resumed_definition(
     roster: &[AgentDefinition],
     agent_type: Option<&str>,
+    builtin_identity: Option<&str>,
 ) -> Result<AgentDefinition> {
     let wanted = agent_type.unwrap_or("general-purpose");
+    if let Some(identity) = builtin_identity {
+        if identity != wanted {
+            bail!("saved built-in identity does not match agent type");
+        }
+        if let Some(definition) = roster.iter().find(|definition| {
+            definition.source == crate::agents::AgentSource::BuiltIn
+                && definition.agent_type == identity
+        }) {
+            return Ok(definition.clone());
+        }
+        if let Some(definition) = crate::agents::built_in_agents()
+            .into_iter()
+            .find(|definition| definition.agent_type == identity)
+        {
+            return Ok(definition);
+        }
+    }
     if let Some(definition) = roster
         .iter()
         .find(|definition| definition.agent_type == wanted)
@@ -4896,6 +5044,160 @@ fn resumed_definition(
     .into_iter()
     .find(|definition| definition.agent_type == wanted)
     .with_context(|| format!("agent type '{wanted}' not found"))
+}
+
+fn resumed_access_mode(
+    agent_type: Option<&str>,
+    saved_mode: Option<crate::agents::SubagentAccessMode>,
+) -> crate::agents::SubagentAccessMode {
+    saved_mode.unwrap_or_default().most_restrictive(
+        crate::agents::SubagentAccessMode::legacy_resume_default(agent_type),
+    )
+}
+
+#[cfg(test)]
+mod access_mode_resume_tests {
+    use super::*;
+
+    fn read_sidecar(value: Value) -> Result<SavedAgentMetadata> {
+        let directory = tempfile::tempdir()?;
+        let transcript = directory.path().join("agent.jsonl");
+        std::fs::write(agent_metadata_path(&transcript), value.to_string())?;
+        read_agent_metadata(&transcript)
+    }
+
+    #[test]
+    fn old_sidecars_default_to_standard_except_legacy_explore_and_plan() {
+        let old_generic = read_sidecar(json!({
+            "agentType": "general-purpose",
+            "cwd": "E:/workspace"
+        }))
+        .expect("valid historical metadata");
+        assert_eq!(old_generic.access_mode, None);
+        assert_eq!(
+            resumed_access_mode(old_generic.agent_type.as_deref(), old_generic.access_mode),
+            crate::agents::SubagentAccessMode::Standard
+        );
+
+        let old_explore = read_sidecar(json!({
+            "agentType": "Explore",
+            "cwd": "E:/workspace"
+        }))
+        .expect("valid historical Explore metadata");
+        assert_eq!(old_explore.access_mode, None);
+        assert_eq!(
+            resumed_access_mode(old_explore.agent_type.as_deref(), old_explore.access_mode),
+            crate::agents::SubagentAccessMode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn sidecar_access_mode_round_trips_and_invalid_values_fail_closed() {
+        let directory = tempfile::tempdir().expect("metadata test directory");
+        let transcript = directory.path().join("agent.jsonl");
+        std::fs::write(
+            agent_metadata_path(&transcript),
+            json!({
+                "agentType": "Explore",
+                "accessMode": "read_only",
+                "builtinIdentity": "Explore"
+            })
+            .to_string(),
+        )
+        .expect("write valid sidecar");
+        let metadata = read_agent_metadata(&transcript).expect("read valid sidecar");
+        assert_eq!(
+            metadata.access_mode,
+            Some(crate::agents::SubagentAccessMode::ReadOnly)
+        );
+        assert_eq!(metadata.builtin_identity.as_deref(), Some("Explore"));
+
+        std::fs::write(
+            agent_metadata_path(&transcript),
+            json!({ "agentType": "Explore", "accessMode": "write" }).to_string(),
+        )
+        .expect("write invalid sidecar");
+        assert!(read_agent_metadata(&transcript).is_err());
+    }
+
+    #[test]
+    fn saved_builtin_identity_selects_builtin_and_standard_cannot_weaken_it() {
+        let builtin = crate::agents::built_in_agents()
+            .into_iter()
+            .find(|definition| definition.agent_type == "Explore")
+            .expect("Explore built-in");
+        let mut same_name_override = builtin.clone();
+        same_name_override.source = crate::agents::AgentSource::Project;
+        same_name_override.access_mode = crate::agents::SubagentAccessMode::Standard;
+        let resumed = resumed_definition(&[same_name_override], Some("Explore"), Some("Explore"))
+            .expect("saved built-in identity resolves");
+        assert_eq!(resumed.source, crate::agents::AgentSource::BuiltIn);
+        assert_eq!(
+            resumed.access_mode,
+            crate::agents::SubagentAccessMode::ReadOnly
+        );
+
+        let effective = resumed_access_mode(
+            Some("Explore"),
+            Some(crate::agents::SubagentAccessMode::Standard),
+        );
+        assert_eq!(effective, crate::agents::SubagentAccessMode::ReadOnly);
+    }
+
+    #[test]
+    fn builtin_read_only_mode_survives_metadata_write_and_resume_resolution() {
+        let directory = tempfile::tempdir().expect("metadata test directory");
+        let transcript = directory.path().join("agent.jsonl");
+        let definition = crate::agents::built_in_agents()
+            .into_iter()
+            .find(|definition| definition.agent_type == "Explore")
+            .expect("Explore built-in");
+        let input = crate::agents::AgentToolInput {
+            description: "inspect".into(),
+            prompt: "read sources".into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            model_tier: None,
+            effort: None,
+            run_in_background: true,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            cwd: None,
+        };
+        let options = crate::agents::SubagentRunOptions {
+            available_tools: vec!["Read".into(), "Glob".into(), "Grep".into()],
+            cwd: directory.path().to_path_buf(),
+            parent_session_id: "session".into(),
+            ..crate::agents::SubagentRunOptions::default()
+        };
+        let request = crate::agents::build_subagent_request(&definition, &input, &options, "a1");
+        write_agent_metadata(&transcript, &request, &request.cwd, None)
+            .expect("write capability sidecar");
+        let saved = read_agent_metadata(&transcript).expect("read capability sidecar");
+        assert_eq!(
+            saved.access_mode,
+            Some(crate::agents::SubagentAccessMode::ReadOnly)
+        );
+        assert_eq!(saved.builtin_identity.as_deref(), Some("Explore"));
+
+        let mut override_definition = definition.clone();
+        override_definition.source = crate::agents::AgentSource::Project;
+        override_definition.access_mode = crate::agents::SubagentAccessMode::Standard;
+        let resumed = resumed_definition(
+            &[override_definition],
+            saved.agent_type.as_deref(),
+            saved.builtin_identity.as_deref(),
+        )
+        .expect("saved built-in definition is restored");
+        let effective = resumed.access_mode.most_restrictive(resumed_access_mode(
+            saved.agent_type.as_deref(),
+            saved.access_mode,
+        ));
+        assert_eq!(resumed.source, crate::agents::AgentSource::BuiltIn);
+        assert_eq!(effective, crate::agents::SubagentAccessMode::ReadOnly);
+    }
 }
 
 /// The hook set one resumed child fires through: the caller's snapshot plus the
@@ -4936,7608 +5238,344 @@ fn resumed_hook_set(
     Some(run_hooks)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod mirror_redaction_tests {
+    use super::*;
+    use crate::api::{ProviderTurn, ResponsesReasoningItem, ResponsesReasoningSource};
+
+    #[test]
+    fn mirrored_subagent_jsonl_strips_responses_reasoning_while_private_transcript_retains_state() {
+        let dir = tempfile::tempdir().expect("tempdir for subagent transcript regression");
+        let native_root = dir.path().join("native");
+        let transcript_path = native_root.join("subagents").join("agent-redaction.jsonl");
+        let mirror_path = dir.path().join("mirror").join("agent-redaction.output");
+        let cwd = dir.path();
+
+        let source = ResponsesReasoningSource::new(
+            &reqwest::Url::parse("https://responses.example.test/v1/responses")
+                .expect("synthetic responses endpoint"),
+            "gpt-synthetic-subagent-model",
+        )
+        .expect("synthetic responses reasoning source");
+
+        let mut reasoning = ResponsesReasoningItem::received(&json!({
+            "type": "reasoning",
+            "id": "rs_subagent_opaque_001",
+            "status": "completed",
+            "encrypted_content": "opaque-subagent-encrypted-resume-blob",
+            "summary": [
+                {"type": "summary_text", "text": "synthetic subagent reasoning summary"}
+            ]
+        }))
+        .expect("synthetic responses reasoning item");
+        reasoning
+            .bind_received(&source)
+            .expect("bind synthetic responses reasoning source");
+
+        let turn = ProviderTurn {
+            content: vec![
+                ContentBlock::ResponsesReasoning(reasoning.clone()),
+                ContentBlock::Text("synthetic subagent final answer".to_owned()),
+            ],
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("end_turn".to_owned()),
+            status: TurnStatus::Completed,
+            message_id: Some("msg_synthetic_subagent".to_owned()),
+        };
+
+        let mut chain = TranscriptChain::open(
+            native_root.clone(),
+            transcript_path.clone(),
+            Some(mirror_path.clone()),
+            "agent-redaction",
+        );
+        chain
+            .append_turn(&turn, cwd)
+            .expect("append assistant turn to native transcript and mirror");
+
+        // 1. Mirrored public JSONL must strip opaque reasoning state and metadata.
+        let mirror_raw =
+            std::fs::read_to_string(&mirror_path).expect("read mirrored subagent JSONL");
+        let mirror_lines: Vec<&str> = mirror_raw.lines().collect();
+        assert_eq!(mirror_lines.len(), 1);
+        assert!(!mirror_raw.contains("encrypted_content"));
+        assert!(!mirror_raw.contains("opaque-subagent-encrypted-resume-blob"));
+        assert!(!mirror_raw.contains("codeness_responses_reasoning"));
+        assert!(!mirror_raw.contains("endpoint_sha256"));
+        assert!(!mirror_raw.contains("gpt-synthetic-subagent-model"));
+        assert!(!mirror_raw.contains("rs_subagent_opaque_001"));
+
+        let mirror_entry: Value =
+            serde_json::from_str(mirror_lines[0]).expect("parse mirrored subagent JSONL");
+        assert_eq!(
+            mirror_entry["message"]["content"][0],
+            json!({
+                "type": "thinking",
+                "thinking": "synthetic subagent reasoning summary"
+            })
+        );
+        assert_eq!(
+            mirror_entry["message"]["content"][1],
+            json!({
+                "type": "text",
+                "text": "synthetic subagent final answer"
+            })
+        );
+
+        // 2. Native private transcript must retain full opaque resume state.
+        let private_raw =
+            std::fs::read_to_string(&transcript_path).expect("read native private transcript");
+        let private_lines: Vec<&str> = private_raw.lines().collect();
+        assert_eq!(private_lines.len(), 1);
+        let private_entry: Value =
+            serde_json::from_str(private_lines[0]).expect("parse native private transcript");
+        let stored_block = &private_entry["message"]["content"][0];
+        assert_eq!(stored_block["type"], "codeness_responses_reasoning");
+        assert_eq!(
+            stored_block["payload"]["item"]["encrypted_content"],
+            "opaque-subagent-encrypted-resume-blob"
+        );
+        assert_eq!(
+            stored_block["payload"]["item"]["id"],
+            "rs_subagent_opaque_001"
+        );
+        assert_eq!(
+            stored_block["payload"]["source"]["model"],
+            "gpt-synthetic-subagent-model"
+        );
+        assert!(
+            stored_block["payload"]["source"]["endpoint_sha256"]
+                .as_str()
+                .is_some_and(|hex| hex.len() == 64)
+        );
+        let restored = ResponsesReasoningItem::from_storage(stored_block)
+            .expect("restore opaque reasoning from native private transcript");
+        assert_eq!(restored, reasoning);
+        restored
+            .check_source(&source)
+            .expect("native private transcript retains replay-valid source and payload");
+
+        // 3. Mirroring fails closed on malformed JSONL rather than leaking raw bytes.
+        let malformed_path = dir.path().join("mirror").join("malformed.output");
+        assert!(
+            append_mirror_line(&malformed_path, b"{not-json opaque-unparsed-secret\n").is_err()
+        );
+        assert!(!malformed_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod post_tool_settlement_tests {
+    use super::*;
+    use crate::agents::{SubagentAccessMode, SubagentInitialInstructions};
+    use crate::api::{ApiFormat, ProviderKind};
+    use crate::tools::{ToolCall, ToolResult};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingHost {
+        calls: StdMutex<Vec<ToolCall>>,
+    }
+
+    impl SubagentToolHost for RecordingHost {
+        fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(call.clone());
+            ToolResult::success(&call.id, "wrote-the-file")
+        }
+    }
+
+    fn read_one_request(socket: &mut TcpStream) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = socket.read(&mut chunk).expect("read child request");
+            if count == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+            let text = String::from_utf8_lossy(&buffer);
+            if let Some(header_end) = text.find("\r\n\r\n") {
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= header_end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn scripted_server(response: Value) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind provider fixture");
+        let address = listener.local_addr().expect("get provider fixture address");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept child request");
+            read_one_request(&mut socket);
+            let body = response.to_string();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .expect("write response headers");
+            socket
+                .write_all(body.as_bytes())
+                .expect("write response body");
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn request(cwd: &Path) -> SubagentRequest {
+        SubagentRequest {
+            agent_id: "agent-post-hook-settlement".to_owned(),
+            session_id: "parent-session".to_owned(),
+            parent_tool_use_id: None,
+            agent_type: "general-purpose".to_owned(),
+            access_mode: SubagentAccessMode::Standard,
+            initial_instructions: SubagentInitialInstructions::Load,
+            system_prompt: "You are a subagent.".to_owned(),
+            builtin_identity: None,
+            model_from_agent_selector: false,
+            prompt: "write then read".to_owned(),
+            tools: vec!["Write".to_owned(), "Read".to_owned()],
+            model: None,
+            model_tier: None,
+            effort: None,
+            permission_mode: None,
+            max_turns: None,
+            cwd: cwd.to_path_buf(),
+            additional_contexts: Vec::new(),
+            initial_user_message: None,
+            is_async: false,
+            background: false,
+            parent_advertised_tools: None,
+            critical_system_reminder: None,
+        }
+    }
+
+    fn blocking_post_tool_hook(dir: &Path) -> crate::hooks::ProcessHooks {
+        let command = if cfg!(windows) {
+            r#"Write-Output '{"decision":"block","reason":"settlement probe"}'"#.to_owned()
+        } else {
+            r#"printf '%s' '{"decision":"block","reason":"settlement probe"}'"#.to_owned()
+        };
+        crate::hooks::ProcessHooks::new()
+            .with_session_env_config(crate::hooks::SessionEnvConfig {
+                config_home: dir.join("config-home"),
+                platform_supported: false,
+            })
+            .with_command(
+                crate::hooks::HookEvent::PostToolUse,
+                crate::hooks::HookCommand::shell_command(
+                    command,
+                    crate::hooks::HookShell::default_for_platform(),
+                ),
+            )
+    }
+
+    #[test]
+    fn post_tool_hook_failure_preserves_completed_write_and_placeholders() {
+        let dir = tempfile::tempdir().expect("temporary subagent fixture");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
+        let (base_url, server) = scripted_server(json!({
+            "content": [
+                {"type": "text", "text": "writing"},
+                {"type": "tool_use", "id": "toolu_w", "name": "Write", "input": {"file_path": "out.txt", "content": "hello"}},
+                {"type": "tool_use", "id": "toolu_r", "name": "Read", "input": {"file_path": "out.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }));
+        let settings = Settings {
+            api_format: ApiFormat::Anthropic,
+            provider: Some(ProviderKind::Anthropic),
+            base_url,
+            model: "test-model".to_owned(),
+            max_tokens: Some(64),
+            api_key: "test-token".to_owned(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: data_dir.clone(),
+            state_dir: data_dir.clone(),
+            data_dir: data_dir.clone(),
+        };
+        let host = Arc::new(RecordingHost {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let runner = SubagentRunnerImpl::new(settings, host.clone(), data_dir)
+            .with_process_hooks(blocking_post_tool_hook(dir.path()));
+        let request = request(dir.path());
+        let transcript_path = runner.transcript_path(&request);
+
+        let error = runner
+            .run(&request)
+            .expect_err("a blocking post-tool hook fails the run");
+        server
+            .join()
+            .expect("synthetic provider thread must finish");
+        assert!(
+            error.to_string().contains("post-tool hook blocked Write"),
+            "{error:#}"
+        );
+
+        let transcript = crate::session_jsonl::read_transcript_strict(&transcript_path)
+            .expect("read completed subagent transcript");
+        let assistant_calls = transcript
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Assistant)
+            .flat_map(|entry| &entry.blocks)
+            .filter_map(|block| match block {
+                crate::session_jsonl::TranscriptBlock::ToolUse { id, name, .. } => {
+                    Some((id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let results = transcript
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::User)
+            .flat_map(|entry| &entry.blocks)
+            .filter_map(|block| match block {
+                crate::session_jsonl::TranscriptBlock::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    content,
+                } => Some((tool_use_id.as_str(), *is_error, content.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(assistant_calls, [("toolu_w", "Write"), ("toolu_r", "Read")]);
+        assert_eq!(results.len(), assistant_calls.len());
+        assert_eq!(results[0].0, "toolu_w");
+        assert!(!results[0].1);
+        assert_eq!(results[0].2, "wrote-the-file");
+        assert_eq!(results[1].0, "toolu_r");
+        assert!(results[1].1);
+        assert!(results[1].2.contains("not executed"), "{}", results[1].2);
+
+        let executed = host
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].id, "toolu_w");
+        assert_eq!(executed[0].name, "Write");
+    }
+}

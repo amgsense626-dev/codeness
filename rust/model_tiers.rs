@@ -80,14 +80,12 @@ impl ModelAliasTarget {
 /// this module. Nothing in normal selection, display, or Agent parsing calls
 /// the legacy table while it is off.
 pub(crate) fn legacy_model_migration_enabled() -> bool {
-    std::env::var("CODENESS_LEGACY_MODEL_MIGRATION")
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+    std::env::var("CODENESS_LEGACY_MODEL_MIGRATION").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Whether a reference is one of the reserved pre-capability family names.
@@ -205,10 +203,9 @@ fn role_alias(reference: &str) -> Option<ModelAliasTarget> {
         .as_str()
     {
         "best" => Some(ModelAliasTarget::Best),
-        "plan" => Some(ModelAliasTarget::Plan),
+        "plan" | "opusplan" => Some(ModelAliasTarget::Plan),
         // `opusplan` is a plan-mode role in the legacy CLI, not a model
         // family: keep resolving it without the retired-family switch.
-        "opusplan" => Some(ModelAliasTarget::Plan),
         _ => None,
     }
 }
@@ -378,7 +375,7 @@ fn family_from_tokens(lower: &str) -> Option<ModelTier> {
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
         .collect();
-    let family = |name: &str| tokens.iter().any(|token| *token == name);
+    let family = |name: &str| tokens.contains(&name);
     let known_version = tokens.iter().any(|token| {
         token
             .parse::<u32>()
@@ -458,141 +455,3 @@ pub(crate) fn with_context(model: &str, suffix: &str) -> String {
         format!("{model}{suffix}")
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

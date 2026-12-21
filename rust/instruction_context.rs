@@ -4,10 +4,12 @@ use anyhow::{Result, bail};
 
 use crate::agents::{InstructionRead, InstructionsLoaded};
 use crate::api::{ContentBlock, RichMessage};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-/// Hard ceiling for one instruction attachment. Memory files are guidance
-/// snippets; a larger file is rejected rather than copied into every request.
+/// Hard ceiling for one lazy instruction attachment. Oversized attachments are
+/// rejected before batching. `reminder()` also defensively truncates oversized
+/// raw text at a UTF-8 boundary before formatting a provider message.
 pub const MAX_INSTRUCTION_ATTACHMENT_BYTES: usize = crate::agents::MAX_MEMORY_FILE_BYTES;
 
 pub fn reminder(path: &str, content: &str) -> String {
@@ -42,6 +44,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 /// eager loader's other knobs (`include_external`, `discover_standard`,
 /// `walk_ancestors`) have no effect on a per-target conditional scan and are
 /// not faked here.
+#[derive(Clone)]
 pub struct LazySettings {
     pub paths: crate::config::SettingsPaths,
     /// `enabled_setting_sources()` — a `--setting-sources user` run must load
@@ -321,109 +324,6 @@ pub fn compaction_attachments(
         .collect()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// Drain this batch's Read targets from `workspace` and load what they trigger.
 ///
 /// The whole call site for a turn loop: take the targets the successful `Read`
@@ -491,7 +391,41 @@ fn append_reminder(blocks: &mut Vec<ContentBlock>, text: String) {
     }
 }
 
+/// Fast read-only predicate: returns `true` iff [`request_history`] must
+/// rewrite or validate any message (because an `InstructionAttachment` block is
+/// present or a user `ToolReferences` turn lacks a `"Tool loaded."` boundary).
+pub fn needs_request_history_rewrite(history: &[RichMessage]) -> bool {
+    history.iter().any(|message| {
+        let mut has_tool_refs = false;
+        let mut has_tool_loaded = false;
+        for block in &message.content {
+            match block {
+                ContentBlock::InstructionAttachment { .. } => return true,
+                ContentBlock::ToolReferences { .. } => has_tool_refs = true,
+                ContentBlock::Text(text) if text.starts_with("Tool loaded.") => {
+                    has_tool_loaded = true;
+                }
+                _ => {}
+            }
+        }
+        message.role == "user" && has_tool_refs && !has_tool_loaded
+    })
+}
+
+/// Borrowing fast-path variant of [`request_history`]: returns
+/// `Cow::Borrowed(history)` with zero allocations when no message carries an
+/// `InstructionAttachment` or an unbound `ToolReferences` block.
+pub fn request_history_cow(history: &[RichMessage]) -> Result<Cow<'_, [RichMessage]>> {
+    if !needs_request_history_rewrite(history) {
+        return Ok(Cow::Borrowed(history));
+    }
+    request_history(history).map(Cow::Owned)
+}
+
 pub fn request_history(history: &[RichMessage]) -> Result<Vec<RichMessage>> {
+    if !needs_request_history_rewrite(history) {
+        return Ok(history.to_vec());
+    }
     let mut result: Vec<RichMessage> = Vec::with_capacity(history.len());
     for message in history {
         let has_attachments = message
@@ -590,559 +524,178 @@ pub fn request_history(history: &[RichMessage]) -> Result<Vec<RichMessage>> {
     Ok(result)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::tools::{ToolCall, ToolResult};
+
+    #[test]
+    fn clean_history_borrows_without_cloning() {
+        let history = vec![
+            RichMessage::user("hello"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "call_1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "/tmp/a.rs"}),
+                })],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("call_1", "ok")]),
+        ];
+        assert!(!needs_request_history_rewrite(&history));
+        let cow = request_history_cow(&history).unwrap();
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        assert_eq!(
+            serde_json::to_vec(cow.as_ref()).unwrap(),
+            serde_json::to_vec(&request_history(&history).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn tool_references_and_instruction_attachments_match_owned_path() {
+        let with_tool_ref = vec![RichMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::ToolReferences {
+                id: "call_search".into(),
+                names: vec!["Read".into()],
+            }],
+            is_meta: None,
+        }];
+        assert!(needs_request_history_rewrite(&with_tool_ref));
+        let cow = request_history_cow(&with_tool_ref).unwrap();
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(
+            serde_json::to_vec(cow.as_ref()).unwrap(),
+            serde_json::to_vec(&request_history(&with_tool_ref).unwrap()).unwrap()
+        );
+
+        // Once the "Tool loaded." boundary is already present, the fast path borrows.
+        let already_bound = cow.into_owned();
+        assert!(!needs_request_history_rewrite(&already_bound));
+        assert!(matches!(
+            request_history_cow(&already_bound).unwrap(),
+            Cow::Borrowed(_)
+        ));
+
+        let with_attachment = vec![
+            RichMessage::user("inspect"),
+            RichMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::InstructionAttachment {
+                    path: "CLAUDE.md".into(),
+                    content: "rule".into(),
+                }],
+                is_meta: None,
+            },
+        ];
+        assert!(needs_request_history_rewrite(&with_attachment));
+        let cow = request_history_cow(&with_attachment).unwrap();
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(
+            serde_json::to_vec(cow.as_ref()).unwrap(),
+            serde_json::to_vec(&request_history(&with_attachment).unwrap()).unwrap()
+        );
+
+        let invalid = vec![RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::InstructionAttachment {
+                path: "CLAUDE.md".into(),
+                content: "rule".into(),
+            }],
+            is_meta: None,
+        }];
+        assert!(needs_request_history_rewrite(&invalid));
+        assert!(request_history_cow(&invalid).is_err());
+    }
+
+    #[test]
+    fn instruction_reminder_respects_the_one_mibibyte_utf8_boundary() {
+        let at_limit = "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES);
+        let rendered = reminder("CLAUDE.md", &at_limit);
+        assert!(rendered.contains(&at_limit));
+        assert!(!rendered.contains("[instruction truncated:"));
+
+        // The byte limit falls inside this four-byte scalar. Truncation backs
+        // up to a valid UTF-8 boundary and preserves the original path label.
+        let over_limit = format!("{}😀", "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES - 1));
+        let rendered = reminder("nested/CLAUDE.md", &over_limit);
+        assert!(rendered.is_char_boundary(rendered.len()));
+        assert!(rendered.contains(&format!(
+            "{}\n\n[instruction truncated: file exceeds 1 MiB]",
+            "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES - 1)
+        )));
+        assert!(rendered.contains("Contents of nested/CLAUDE.md:"));
+    }
+
+    #[test]
+    fn lazy_instruction_batch_rejects_either_oversized_content_copy() {
+        let path = PathBuf::from("E:\\workspace\\CLAUDE.md");
+        let make_read = |content: String, raw_content: String| InstructionRead {
+            file: crate::agents::MemoryFile {
+                path: path.clone(),
+                kind: crate::config::MemoryType::Project,
+                content,
+                parent: None,
+                globs: None,
+            },
+            raw_content,
+            partial_view: false,
+        };
+
+        let exact_limit = "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES);
+        let valid = make_read(exact_limit.clone(), exact_limit);
+        let accepted = load_batch(
+            &[PathBuf::from("E:\\workspace\\src\\main.rs")],
+            &|_| Ok(vec![valid.clone()]),
+            &mut |_| true,
+        )
+        .expect("a file exactly at the limit is accepted");
+        assert_eq!(accepted.reads.len(), 1);
+
+        for oversized in [
+            make_read("x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 1), "x".into()),
+            make_read("x".into(), "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 1)),
+        ] {
+            let mut claimed = false;
+            let result = load_batch(
+                &[PathBuf::from("E:\\workspace\\src\\main.rs")],
+                &|_| Ok(vec![oversized.clone()]),
+                &mut |_| {
+                    claimed = true;
+                    true
+                },
+            );
+            assert!(result.is_err());
+            assert!(!claimed, "oversized files must not claim history state");
+        }
+    }
+
+    #[test]
+    fn request_copy_smooshes_attachment_without_mutating_saved_history() {
+        let original = RichMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::InstructionAttachment {
+                path: "nested/CLAUDE.md".into(),
+                content: format!("{}😀", "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES - 1)),
+            }],
+            is_meta: Some(true),
+        };
+
+        let provider_history = request_history(std::slice::from_ref(&original)).unwrap();
+        assert!(matches!(
+            original.content.as_slice(),
+            [ContentBlock::InstructionAttachment { path, content }]
+                if path == "nested/CLAUDE.md" && content.ends_with("😀")
+        ));
+        assert_eq!(provider_history.len(), 1);
+        assert_eq!(provider_history[0].is_meta, Some(true));
+        let [ContentBlock::Text(reminder_text)] = provider_history[0].content.as_slice() else {
+            panic!("provider copy should contain one legacy reminder text block");
+        };
+        assert!(reminder_text.contains("Contents of nested/CLAUDE.md:"));
+        assert!(reminder_text.contains("[instruction truncated: file exceeds 1 MiB]"));
+        assert!(!reminder_text.contains("😀"));
+    }
+}

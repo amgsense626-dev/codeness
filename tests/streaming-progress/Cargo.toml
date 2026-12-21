@@ -1,0 +1,24 @@
+[package]
+name = "codeness-streaming-progress-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# The standalone package avoids rebuilding the root binary test target. Load
+# the production executor, not a copy.
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[profile.dev]
+debug = 1
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = 1
+[profile.test.package."*"]
+debug = false

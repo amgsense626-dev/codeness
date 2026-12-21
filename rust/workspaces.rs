@@ -40,7 +40,7 @@ pub struct WorkspaceConfig {
     pub name: String,
     /// Root directory path for the workspace
     pub path: PathBuf,
-    /// Creation timestamp (seconds since UNIX_EPOCH)
+    /// Creation timestamp (seconds since \`UNIX_EPOCH\`).
     pub created_at: u64,
     /// Last accessed timestamp
     pub last_accessed: u64,
@@ -57,10 +57,7 @@ impl WorkspaceConfig {
     /// Create a new workspace configuration
     pub fn new(id: String, name: String, path: PathBuf) -> Result<Self> {
         if name.is_empty() || name.len() > MAX_WORKSPACE_NAME_LEN {
-            bail!(
-                "workspace name must be 1-{} characters",
-                MAX_WORKSPACE_NAME_LEN
-            );
+            bail!("workspace name must be 1-{MAX_WORKSPACE_NAME_LEN} characters");
         }
 
         // Validate that the path exists and is a directory
@@ -143,8 +140,7 @@ impl WorkspaceSessionState {
         if self
             .last_session_id
             .as_ref()
-            .map(|id| id == session_id)
-            .unwrap_or(false)
+            .is_some_and(|id| id == session_id)
         {
             self.last_session_id = self.session_ids.last().cloned();
         }
@@ -288,7 +284,7 @@ impl WorkspaceManager {
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         if workspaces.len() >= MAX_WORKSPACES {
-            bail!("maximum number of workspaces ({}) reached", MAX_WORKSPACES);
+            bail!("maximum number of workspaces ({MAX_WORKSPACES}) reached");
         }
 
         workspaces.insert(id.clone(), config);
@@ -310,7 +306,7 @@ impl WorkspaceManager {
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         let Some(removed_config) = workspaces.remove(workspace_id) else {
-            bail!("workspace not found: {}", workspace_id);
+            bail!("workspace not found: {workspace_id}");
         };
         // Always lock workspaces before sessions; no path takes them in the
         // opposite order, so holding both across the two commits is safe.
@@ -361,7 +357,7 @@ impl WorkspaceManager {
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         let Some(previous) = workspaces.get(workspace_id).cloned() else {
-            bail!("workspace not found: {}", workspace_id);
+            bail!("workspace not found: {workspace_id}");
         };
 
         // Update last accessed time
@@ -408,7 +404,7 @@ impl WorkspaceManager {
             .map(|workspaces| {
                 let mut list: Vec<_> = workspaces.values().cloned().collect();
                 // Sort by last accessed (most recent first)
-                list.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed));
+                list.sort_by_key(|workspace| std::cmp::Reverse(workspace.last_accessed));
                 list
             })
     }
@@ -661,8 +657,7 @@ fn read_json_map_or_recover<T: DeserializeOwned>(
         Err(error) => {
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_millis())
-                .unwrap_or(0);
+                .map_or(0, |duration| duration.as_millis());
             let backup = path.with_extension(format!("json.corrupt.{stamp}"));
             match fs::rename(path, &backup) {
                 Ok(()) => eprintln!(
@@ -695,170 +690,12 @@ fn uuid_short() -> String {
     std::thread::current().id().hash(&mut hasher);
 
     let hash = hasher.finish();
-    format!("ws_{:x}", hash)
+    format!("ws_{hash:x}")
 }
 
 /// Get current timestamp in seconds
 fn current_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

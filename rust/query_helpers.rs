@@ -40,15 +40,25 @@ impl OutputContinuation {
 
     pub(crate) fn tool_message(&mut self, turn: &ProviderTurn) -> RichMessage {
         let mut message = turn.assistant_message();
-        if self.has_native_prefix() || turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+        if self.has_native_prefix()
+            || turn
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+        {
             message.content.splice(0..0, self.take_ordered_prefix());
             self.text = None;
             return message;
         }
-        let prefix: String = self.request_history.drain(..)
+        let prefix: String = self
+            .request_history
+            .drain(..)
             .filter(|message| message.role == "assistant")
             .flat_map(|message| message.content)
-            .filter_map(|block| match block { ContentBlock::Text(text) => Some(text), _ => None })
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text),
+                _ => None,
+            })
             .collect();
         if let Some(text) = &mut self.text {
             text.push_str(&turn.text());
@@ -60,7 +70,12 @@ impl OutputContinuation {
     }
 
     pub(crate) fn finish(&mut self, turn: &mut ProviderTurn) {
-        if self.has_native_prefix() || turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+        if self.has_native_prefix()
+            || turn
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+        {
             turn.content.splice(0..0, self.take_ordered_prefix());
             self.text = None;
             return;
@@ -72,34 +87,52 @@ impl OutputContinuation {
     }
 
     pub(crate) fn retain_native(&mut self, turn: &ProviderTurn) {
-        if turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+        if turn
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+        {
             self.request_history.push(turn.assistant_message());
         }
     }
 
     fn has_native_prefix(&self) -> bool {
-        self.request_history.iter().flat_map(|message| &message.content)
+        self.request_history
+            .iter()
+            .flat_map(|message| &message.content)
             .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
     }
 
     fn take_ordered_prefix(&mut self) -> Vec<ContentBlock> {
-        self.request_history.drain(..).filter(|message| message.role == "assistant")
-            .flat_map(|message| message.content).collect()
+        self.request_history
+            .drain(..)
+            .filter(|message| message.role == "assistant")
+            .flat_map(|message| message.content)
+            .collect()
     }
 }
 
 /// A complete Anthropic native-only response retained with the exact internal
 /// recovery user message. Keep its response boundary and original block order;
 /// it must not be flattened into the next response's signed thinking sequence.
-pub(crate) fn is_anthropic_recovery_pair(message: &RichMessage, next: Option<&RichMessage>) -> bool {
+pub(crate) fn is_anthropic_recovery_pair(
+    message: &RichMessage,
+    next: Option<&RichMessage>,
+) -> bool {
     message.role == "assistant"
         && !message.content.is_empty()
-        && message.content.iter().all(|block| matches!(block,
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-        ))
-        && next.is_some_and(|next| next.role == "user" && next.is_meta == Some(true)
-            && matches!(next.content.as_slice(), [ContentBlock::Text(text)]
-                if text == CONTINUE_TASK_REQUEST || text == FINAL_ANSWER_REQUEST))
+        && message.content.iter().all(|block| {
+            matches!(
+                block,
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+            )
+        })
+        && next.is_some_and(|next| {
+            next.role == "user"
+                && next.is_meta == Some(true)
+                && matches!(next.content.as_slice(), [ContentBlock::Text(text)]
+                if text == CONTINUE_TASK_REQUEST || text == FINAL_ANSWER_REQUEST)
+        })
 }
 
 fn prepend_text(blocks: &mut Vec<ContentBlock>, mut prefix: String) {
@@ -128,7 +161,10 @@ fn has_visible_answer(turn: &ProviderTurn) -> bool {
 fn has_reasoning(turn: &ProviderTurn) -> bool {
     turn.content.iter().any(|block| match block {
         ContentBlock::Reasoning(text) => !text.trim().is_empty(),
-        ContentBlock::Thinking { thinking, signature } => !thinking.trim().is_empty() || !signature.is_empty(),
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+        } => !thinking.trim().is_empty() || !signature.is_empty(),
         ContentBlock::RedactedThinking { data } => !data.is_empty(),
         ContentBlock::ResponsesReasoning(_) => true,
         _ => false,
@@ -270,349 +306,3 @@ pub fn is_result_successful(turn: &ProviderTurn) -> bool {
     }
     turn.stop_reason.as_deref() == Some("end_turn") && !has_reasoning(turn)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

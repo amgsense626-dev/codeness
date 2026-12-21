@@ -121,6 +121,25 @@ pub(crate) fn register(origin: &str, model: &str, limits: DeploymentLimits) {
     });
 }
 
+/// Record that the active deployment did not publish facts for this model.
+/// Model-only consumers then see the latest selected deployment's miss rather
+/// than inheriting an older gateway's same-named model limits.
+pub(crate) fn register_missing(origin: &str, model: &str) {
+    if model.is_empty() {
+        return;
+    }
+    let origin = normalize_origin(origin);
+    let mut entries = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|entry| !(entry.model == model && entry.origin == origin));
+    entries.push(Entry {
+        origin: origin.to_owned(),
+        model: model.to_owned(),
+        limits: DeploymentLimits::default(),
+    });
+}
+
 /// The registered limits for `model`, preferring an exact `origin` when the
 /// caller knows which deployment it is talking to.
 ///
@@ -134,13 +153,11 @@ fn registered_limits(origin: Option<&str>, model: &str) -> Option<DeploymentLimi
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(origin) = origin {
         let origin = normalize_origin(origin);
-        if let Some(entry) = entries
+        return entries
             .iter()
             .rev()
             .find(|entry| entry.model == model && entry.origin == origin)
-        {
-            return Some(entry.limits);
-        }
+            .map(|entry| entry.limits);
     }
     entries
         .iter()
@@ -177,7 +194,13 @@ pub(crate) fn parse_model_row(row: &Value) -> DeploymentLimits {
         // left a published 1M window looking unpublished, which sent the model
         // back to the 200k default.
         let as_positive = |number: f64| -> Option<u64> {
-            (number.is_finite() && number > 0.0 && number <= u64::MAX as f64)
+            // Token limits are counts. A fractional value must not be
+            // truncated and then win over a later valid alias. `u64::MAX as
+            // f64` rounds up to 2^64, so the upper comparison is strict.
+            (number.is_finite()
+                && number > 0.0
+                && number.fract() == 0.0
+                && number < u64::MAX as f64)
                 .then_some(number as u64)
         };
         if let Some(tokens) = value.as_f64().and_then(as_positive) {
@@ -222,21 +245,6 @@ pub(crate) fn parse_model_row(row: &Value) -> DeploymentLimits {
 /// alias. Only a UNIFORM window across every published row is safe to adopt —
 /// a heterogeneous listing says nothing about an unknown id. Returns `None`
 /// when the listing is empty, mixed, or publishes no window.
-pub(crate) fn uniform_limits(rows: &[Value]) -> DeploymentLimits {
-    let parsed = rows.iter().map(parse_model_row).collect::<Vec<_>>();
-    // Every row must publish the field: one silent row means the listing is
-    // not uniform, and adopting the others would invent a fact.
-    let uniform = |values: Vec<Option<u64>>| -> Option<u64> {
-        let values = values.into_iter().collect::<Option<Vec<_>>>()?;
-        let first = *values.first()?;
-        values.iter().all(|value| *value == first).then_some(first)
-    };
-    DeploymentLimits {
-        context_window: uniform(parsed.iter().map(|limits| limits.context_window).collect()),
-        max_output: uniform(parsed.iter().map(|limits| limits.max_output).collect()),
-    }
-}
-
 /// Cache root for discovered deployment limits.
 pub(crate) fn cache_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("cache").join("deployment-limits")
@@ -360,6 +368,87 @@ pub(crate) fn store(
     std::fs::rename(&temporary, &path)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        DeploymentLimits, context_window_for, parse_model_row, register, register_missing,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn fractional_primary_limit_falls_back_to_the_next_valid_alias() {
+        let limits = parse_model_row(&json!({
+            "context_window": 1.9,
+            "context_length": 1000
+        }));
+
+        assert_eq!(limits.context_window, Some(1000));
+    }
+
+    #[test]
+    fn numeric_and_string_integer_float_limits_are_preserved() {
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": 1_000_000.0 })).context_window,
+            Some(1_000_000)
+        );
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": "1e6" })).context_window,
+            Some(1_000_000)
+        );
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": "1000000.0" })).context_window,
+            Some(1_000_000)
+        );
+    }
+
+    #[test]
+    fn fractional_and_out_of_range_limits_are_rejected_without_truncation() {
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": 1.9 })).context_window,
+            None
+        );
+        assert_eq!(
+            parse_model_row(&json!({
+                "context_window": 1.9,
+                "context_length": "2.5"
+            }))
+            .context_window,
+            None
+        );
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": 18_446_744_073_709_551_616.0 }))
+                .context_window,
+            None
+        );
+        assert_eq!(
+            parse_model_row(&json!({ "context_window": u64::MAX })).context_window,
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn negative_active_origin_does_not_reuse_an_older_gateways_limits() {
+        let model = format!("provider/shared-name-{}", std::process::id());
+        let old_origin = format!("gateway-old-{}", std::process::id());
+        let new_origin = format!("gateway-new-{}", std::process::id());
+        register(
+            &old_origin,
+            &model,
+            DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(100_000),
+            },
+        );
+        assert_eq!(context_window_for(None, &model), Some(1_000_000));
+        register_missing(&new_origin, &model);
+        assert_eq!(
+            context_window_for(Some(&old_origin), &model),
+            Some(1_000_000)
+        );
+        assert_eq!(context_window_for(None, &model), None);
+    }
+}
+
 /// Fill an in-memory map used by the differential tests and by diagnostics.
 ///
 /// Kept small: the production lookups above are the real interface.
@@ -372,327 +461,3 @@ pub(crate) fn snapshot() -> BTreeMap<(String, String), DeploymentLimits> {
         .map(|entry| ((entry.origin.clone(), entry.model.clone()), entry.limits))
         .collect()
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

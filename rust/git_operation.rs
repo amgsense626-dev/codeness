@@ -245,7 +245,8 @@ fn match_ranges(re: &Regex, text: &str) -> Vec<(usize, usize)> {
 /// advance the JS engine makes when a zero-width assertion fails, which is what
 /// lets `git merge-base main; git merge other` still hit.
 fn git_merge_re_test(command: &str) -> bool {
-    let base = git_cmd_re("merge");
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let base = PATTERN.get_or_init(|| git_cmd_re("merge"));
     let mut pos = 0usize;
     while let Some(m) = base.find_at(command, pos) {
         if command.as_bytes().get(m.end()) != Some(&b'-') {
@@ -526,22 +527,32 @@ fn parse_ref_from_command(command: &str, verb: &str) -> Option<String> {
 
 /// `GIT_COMMIT_RE.test` (`src/tools/shared/gitOperationTracking.ts:29`, `:147`).
 pub fn git_commit_re_test(command: &str) -> bool {
-    git_cmd_re("commit").is_match(command)
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| git_cmd_re("commit"))
+        .is_match(command)
 }
 
 /// `GIT_PUSH_RE.test` (`src/tools/shared/gitOperationTracking.ts:30`, `:160`).
 pub fn git_push_re_test(command: &str) -> bool {
-    git_cmd_re("push").is_match(command)
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| git_cmd_re("push")).is_match(command)
 }
 
 /// `GIT_CHERRY_PICK_RE.test` (`src/tools/shared/gitOperationTracking.ts:31`, `:146`).
 fn git_cherry_pick_re_test(command: &str) -> bool {
-    git_cmd_re("cherry-pick").is_match(command)
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| git_cmd_re("cherry-pick"))
+        .is_match(command)
 }
 
 /// `GIT_REBASE_RE.test` (`src/tools/shared/gitOperationTracking.ts:33`, `:171`).
 fn git_rebase_re_test(command: &str) -> bool {
-    git_cmd_re("rebase").is_match(command)
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| git_cmd_re("rebase"))
+        .is_match(command)
 }
 
 /// `/--amend\b/.test(command)` (`src/tools/shared/gitOperationTracking.ts:154`).
@@ -1023,1269 +1034,128 @@ fn link_pr_for_command(
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod cached_command_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn cached_git_command_patterns_preserve_detector_results() {
+        let commands = [
+            "pwd",
+            "Get-ChildItem .",
+            "echo no-git",
+            "git commit -m message",
+            "git push origin main",
+            "git cherry-pick abc123",
+            "git merge other",
+            "git merge-base main; git merge other",
+            "git merge-base main",
+            "git rebase main",
+            "git -c core.quotePath=false push origin main",
+            "git --git-dir=.git --work-tree=. commit --amend",
+            "é git commit -m x",
+            "git\u{a0}commit -m x",
+            "git\u{feff}push origin main",
+            "git\u{85}commit -m x",
+            "xgit commit -m x",
+            "git commit-other",
+            "gh pr create",
+            "gh pr merge",
+            "git merge a git merge b",
+            "git merge a; git rebase b",
+            "git commit --amend; git push",
+        ];
+        let outputs = [
+            "",
+            "[main abc1234] message",
+            "Fast-forward\nSuccessfully rebased",
+            "To https://example.test/repo\n abc..def main -> main",
+            "https://github.com/example/repo/pull/17",
+            "Pull request #17",
+        ];
+
+        for command in commands {
+            for output in outputs {
+                let expected = uncached_reference(command, output);
+                assert_eq!(
+                    detect_git_operation(command, output),
+                    expected,
+                    "command={command:?} output={output:?}"
+                );
+            }
+        }
+    }
+
+    fn uncached_reference(command: &str, output: &str) -> GitDetected {
+        let mut result = GitDetected::default();
+        let cherry_pick = git_cmd_re("cherry-pick").is_match(command);
+        if git_cmd_re("commit").is_match(command) || cherry_pick {
+            if let Some(sha) = parse_git_commit_id(output) {
+                let kind = if cherry_pick {
+                    CommitKind::CherryPicked
+                } else if amend_flag_test(command) {
+                    CommitKind::Amended
+                } else {
+                    CommitKind::Committed
+                };
+                result.commit = Some(GitCommit {
+                    sha: sha.chars().take(6).collect(),
+                    kind,
+                });
+            }
+        }
+        if git_cmd_re("push").is_match(command) {
+            if let Some(branch) = parse_git_push_branch(output) {
+                result.push = Some(GitPush { branch });
+            }
+        }
+        if uncached_merge(command) && merge_output_test(output) {
+            if let Some(r#ref) =
+                parse_ref_from_command(command, "merge").filter(|value| !value.is_empty())
+            {
+                result.branch = Some(GitBranch {
+                    r#ref,
+                    action: BranchAction::Merged,
+                });
+            }
+        }
+        if git_cmd_re("rebase").is_match(command) && rebase_output_test(output) {
+            if let Some(r#ref) =
+                parse_ref_from_command(command, "rebase").filter(|value| !value.is_empty())
+            {
+                result.branch = Some(GitBranch {
+                    r#ref,
+                    action: BranchAction::Rebased,
+                });
+            }
+        }
+        if let Some(action) = gh_pr_action_hit(command) {
+            if let Some(pr) = find_pr_in_stdout(output) {
+                result.pr = Some(GitPr {
+                    number: pr.pr_number,
+                    url: Some(pr.pr_url),
+                    action,
+                });
+            } else if let Some(number) = parse_pr_number_from_text(output) {
+                result.pr = Some(GitPr {
+                    number,
+                    url: None,
+                    action,
+                });
+            }
+        }
+        result
+    }
+
+    fn uncached_merge(command: &str) -> bool {
+        let base = git_cmd_re("merge");
+        let mut position = 0;
+        while let Some(found) = base.find_at(command, position) {
+            if command.as_bytes().get(found.end()) != Some(&b'-') {
+                return true;
+            }
+            position = found.start() + 1;
+        }
+        false
+    }
+}

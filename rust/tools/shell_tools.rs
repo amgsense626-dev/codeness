@@ -176,7 +176,7 @@ fn parse_timeout_env(raw: &str) -> Option<u64> {
     let digits: String = raw
         .trim_start()
         .chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     if digits.is_empty() {
         return None;
@@ -220,8 +220,10 @@ fn max_timeout_ms() -> u64 {
     env::var("BASH_MAX_TIMEOUT_MS")
         .ok()
         .and_then(|value| parse_timeout_env(&value))
-        .map(|maximum| maximum.max(default))
-        .unwrap_or_else(|| MAX_TIMEOUT_MS.max(default))
+        .map_or_else(
+            || MAX_TIMEOUT_MS.max(default),
+            |maximum| maximum.max(default),
+        )
 }
 
 /// The effective foreground timeout for one shell call:
@@ -236,9 +238,9 @@ fn effective_timeout_ms(name: &str, requested: Option<usize>) -> u64 {
         .filter(|value| *value > 0)
         .map(|value| value as u64);
     match name {
-        "PowerShell" => explicit
-            .map(|value| value.min(max_timeout_ms()))
-            .unwrap_or_else(default_timeout_ms),
+        "PowerShell" => {
+            explicit.map_or_else(default_timeout_ms, |value| value.min(max_timeout_ms()))
+        }
         _ => explicit.unwrap_or_else(default_timeout_ms),
     }
 }
@@ -838,9 +840,10 @@ fn snapshot_ripgrep_resolution(
     exe: Option<&Path>,
 ) -> (String, Vec<String>, Option<String>) {
     if bundled {
-        let command = exe
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| config.command.clone());
+        let command = exe.map_or_else(
+            || config.command.clone(),
+            |path| path.to_string_lossy().into_owned(),
+        );
         return (
             command,
             vec!["--no-config".to_owned()],
@@ -1008,7 +1011,7 @@ fn snapshot_script(
                 shell_quote(&path.to_string_lossy())
             )
         })
-        .unwrap_or_else(|| ":".to_owned());
+        .map_or_else(|| ":".to_owned(), |source| source);
     let output = shell_quote(&destination.to_string_lossy());
     let shell_name = shell
         .file_name()
@@ -1076,9 +1079,7 @@ fn create_shell_snapshot_for(shell: &Path, cancelled: &impl Fn() -> bool) -> Opt
     scrub_subprocess_environment(&mut command);
     let finished = run_snapshot_command(command, SNAPSHOT_TIMEOUT, cancelled)
         .is_ok_and(|status| status.success());
-    let snapshot_size = fs::metadata(&destination)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let snapshot_size = fs::metadata(&destination).map_or(0, |metadata| metadata.len());
     if !finished || snapshot_size == 0 || snapshot_size > SNAPSHOT_MAX_BYTES {
         let _ = fs::remove_file(&destination);
         return None;
@@ -1179,72 +1180,119 @@ fn session_id_from_environment() -> Option<String> {
     .map(|value| value.to_string_lossy().into_owned())
 }
 
-fn subprocess_env_scrub_enabled() -> bool {
-    // Keep the existing opt-in contract: some build and SDK commands use the
-    // caller's provider credentials. When enabled, scrub native and legacy
-    // provider names alike rather than protecting only the legacy key.
-    env::var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+/// Policy for stripping inherited credential-like environment variables before
+/// spawning a shell subprocess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubprocessEnvScrubPolicy {
+    /// Interactive `Bash`/`PowerShell` tool contract: preserve inherited
+    /// credentials unless `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is explicitly set
+    /// to a truthy value (`1`, `true`, `yes`, `on`).
+    #[default]
+    EnvOptIn,
+    /// Prompt/plugin/skill Markdown `!` shell expansion contract: scrub
+    /// inherited credential-like environment variables by default even when
+    /// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is unset. An explicit falsy value
+    /// (`0`, `false`, `no`, `off`) opts out.
+    DefaultOn,
+}
+
+thread_local! {
+    static SUBPROCESS_ENV_SCRUB_POLICY: std::cell::Cell<SubprocessEnvScrubPolicy> =
+        const { std::cell::Cell::new(SubprocessEnvScrubPolicy::EnvOptIn) };
+}
+
+struct SubprocessEnvScrubPolicyGuard {
+    previous: SubprocessEnvScrubPolicy,
+}
+
+impl Drop for SubprocessEnvScrubPolicyGuard {
+    fn drop(&mut self) {
+        SUBPROCESS_ENV_SCRUB_POLICY.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Run `f` with `policy` active for shell subprocesses prepared on this thread.
+///
+/// The previous policy is restored via a `Drop` guard so nested calls and
+/// unwinding panics cannot leak the policy to later interactive shell calls.
+pub(crate) fn with_subprocess_env_scrub_policy<T>(
+    policy: SubprocessEnvScrubPolicy,
+    f: impl FnOnce() -> T,
+) -> T {
+    let previous = SUBPROCESS_ENV_SCRUB_POLICY.with(|slot| slot.replace(policy));
+    let _guard = SubprocessEnvScrubPolicyGuard { previous };
+    f()
+}
+
+fn current_subprocess_env_scrub_policy() -> SubprocessEnvScrubPolicy {
+    SUBPROCESS_ENV_SCRUB_POLICY.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) static SUBPROCESS_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn has_posix_shell() -> bool {
+    find_suitable_shell().is_some()
+}
+
+fn parse_subprocess_env_scrub_override(raw: Option<&str>) -> Option<bool> {
+    let value = raw?.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn should_scrub_subprocess_env_for(
+    policy: SubprocessEnvScrubPolicy,
+    env_override: Option<&str>,
+) -> bool {
+    match parse_subprocess_env_scrub_override(env_override) {
+        Some(explicit) => explicit,
+        None => matches!(policy, SubprocessEnvScrubPolicy::DefaultOn),
+    }
+}
+
+fn subprocess_env_scrub_enabled_for(policy: SubprocessEnvScrubPolicy) -> bool {
+    // Keep the existing opt-in contract for interactive shell commands (`EnvOptIn`),
+    // while allowing prompt/plugin Markdown shell expansion (`DefaultOn`) to scrub
+    // inherited credentials by default unless explicitly opted out.
+    should_scrub_subprocess_env_for(
+        policy,
+        env::var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB").ok().as_deref(),
+    )
+}
+
+/// Classifies inherited credential environment variable names using the
+/// crate-wide subprocess credential policy in [`crate::security`].
+#[cfg(test)]
+fn is_subprocess_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name(name)
 }
 
 fn scrub_subprocess_environment(command: &mut Command) {
+    scrub_subprocess_environment_with_policy(command, current_subprocess_env_scrub_policy());
+}
+
+fn scrub_subprocess_environment_with_policy(
+    command: &mut Command,
+    policy: SubprocessEnvScrubPolicy,
+) {
     // `subprocessEnv()` (`src/utils/subprocessEnv.ts:84-88`) spreads the
     // upstreamproxy map into every child. It is applied before the scrub
     // (legacy spreads it first) because no proxy key is in the scrub list, so
     // the order is not observable — but keeping legacy's order means a future
     // key added to both lists keeps behaving.
-    for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
+    let proxy_env = crate::upstream_proxy::get_upstream_proxy_env();
+    for (key, value) in &proxy_env {
         command.env(key, value);
     }
-    if !subprocess_env_scrub_enabled() {
-        return;
-    }
-    for key in [
-        "CODENESS_API_KEY",
-        "CODENESS_BEDROCK_BEARER_TOKEN",
-        "CODENESS_VERTEX_ACCESS_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
-        "CLAUDE_BRIDGE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_OAUTH_TOKEN_URL",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_FOUNDRY_API_KEY",
-        "ANTHROPIC_CUSTOM_HEADERS",
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_BEARER_TOKEN_BEDROCK",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_CLIENT_CERTIFICATE_PATH",
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
-        "ACTIONS_RUNTIME_TOKEN",
-        "ACTIONS_RUNTIME_URL",
-        "ALL_INPUTS",
-        "OVERRIDE_GITHUB_TOKEN",
-        "DEFAULT_WORKFLOW_TOKEN",
-        "SSH_SIGNING_KEY",
-    ] {
-        command.env_remove(key);
-        let input = format!("INPUT_{key}");
-        command.env_remove(input);
-    }
+    crate::lifecycle::windows_process::subprocess_env::apply_shell_environment(
+        command,
+        subprocess_env_scrub_enabled_for(policy),
+    );
 }
 
 /// The session-environment text the provider splices into the command line, or
@@ -1629,8 +1677,7 @@ pub fn last_sandbox_decision() -> Option<(String, bool)> {
 pub fn sandboxed_call_count() -> usize {
     SANDBOX_GATE
         .lock()
-        .map(|state| state.sandboxed.load(Ordering::SeqCst))
-        .unwrap_or(0)
+        .map_or(0, |state| state.sandboxed.load(Ordering::SeqCst))
 }
 
 /// Take the wrapper the gate installed, if any.
@@ -2120,7 +2167,9 @@ fn shell_tick_payload(
     started: Instant,
 ) -> super::progress::Payload {
     let (output, full_output, total_lines, total_bytes) = {
-        let live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (output, full_output) = live.snapshot();
         (output, full_output, live.total_lines(), live.total_bytes())
     };
@@ -2851,8 +2900,7 @@ impl ForegroundShell {
 /// starts from the original cwd, and a `cd` inside it is reset silently.
 fn should_maintain_project_working_dir() -> bool {
     env::var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR")
-        .ok()
-        .is_some_and(|value| crate::config::is_env_truthy(&value))
+        .is_ok_and(|value| crate::config::is_env_truthy(&value))
 }
 
 /// `pathInAllowedWorkingPath` (`src/utils/permissions/filesystem.ts:683-705`):
@@ -3949,8 +3997,7 @@ fn heuristically_extract_powershell_base_command(command: &str) -> String {
     let last = command
         .split([';', '|'])
         .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .next_back()
+        .rfind(|segment| !segment.is_empty())
         .unwrap_or(command);
     powershell_base_command(last)
 }
@@ -4342,3812 +4389,317 @@ pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompleti
     shell_completions_with(input, cursor_offset, shell_type, &run_completion_command)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = env::var_os(key);
+            unsafe { env::set_var(key, value) };
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = env::var_os(key);
+            unsafe { env::remove_var(key) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                unsafe { env::set_var(self.key, value) };
+            } else {
+                unsafe { env::remove_var(self.key) };
+            }
+        }
+    }
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = env::temp_dir().join(format!(
+                "codeness-shell-tools-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp test workspace");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn scrub_policy_matrix_preserves_opt_in_and_enables_default_on() {
+        // Interactive shell contract (`EnvOptIn`): off unless explicitly truthy.
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            None
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("unknown")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("0")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("false")
+        ));
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(
+                should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::EnvOptIn, Some(truthy)),
+                "expected truthy override {truthy:?} to enable scrubbing under EnvOptIn"
+            );
+        }
+
+        // Prompt/plugin shell contract (`DefaultOn`): on by default unless explicitly falsy.
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            None
+        ));
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            Some("")
+        ));
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            Some("unknown")
+        ));
+        for truthy in ["1", "true", "yes", "on"] {
+            assert!(
+                should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::DefaultOn, Some(truthy)),
+                "expected truthy override {truthy:?} to keep scrubbing enabled under DefaultOn"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "Off"] {
+            assert!(
+                !should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::DefaultOn, Some(falsy)),
+                "expected falsy override {falsy:?} to disable scrubbing under DefaultOn"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_env_classifier_catches_credentials_and_preserves_safe_vars() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "CODENESS_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "INPUT_ANTHROPIC_API_KEY",
+            "INPUT_GH_TOKEN",
+            "gh_token",
+            "SYNTHETIC_CUSTOM_TOKEN",
+            "CUSTOM_PROVIDER_API_KEY",
+            "SERVICE_PASSWORD",
+            "APP_CLIENT_SECRET",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "ALL_INPUTS",
+        ] {
+            assert!(
+                is_subprocess_secret_env_name(secret),
+                "expected {secret} to be classified as secret"
+            );
+        }
+
+        for safe in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "CODENESS_SHELL_TOOLS_SAFE_MARKER",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "SSH_AUTH_SOCK",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "CLAUDE_PLUGIN_ROOT",
+        ] {
+            assert!(
+                !is_subprocess_secret_env_name(safe),
+                "expected {safe} to remain preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_policy_restores_on_nested_exit_and_panic() {
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+        with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+            assert_eq!(
+                current_subprocess_env_scrub_policy(),
+                SubprocessEnvScrubPolicy::DefaultOn
+            );
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::EnvOptIn, || {
+                assert_eq!(
+                    current_subprocess_env_scrub_policy(),
+                    SubprocessEnvScrubPolicy::EnvOptIn
+                );
+            });
+            assert_eq!(
+                current_subprocess_env_scrub_policy(),
+                SubprocessEnvScrubPolicy::DefaultOn
+            );
+        });
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                panic!("synthetic panic inside scrub policy guard");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+    }
+
+    #[test]
+    fn interactive_shell_preserves_env_by_default_and_scrubs_when_opted_in() {
+        let _lock = SUBPROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+        let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-key");
+        let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-key");
+        let _aws = ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret");
+        let _gh = ScopedEnvVar::set("GH_TOKEN", "synthetic-gh-token");
+        let _custom = ScopedEnvVar::set("SYNTHETIC_CUSTOM_TOKEN", "synthetic-custom-token");
+        let _safe = ScopedEnvVar::set("CODENESS_SHELL_TOOLS_SAFE_MARKER", "synthetic-safe-val");
+
+        let temp = TempTestDir::new("env-scrub");
+        let mut workspace = Workspace::new(&temp.path, &[]).expect("open temp workspace");
+        let probe = serde_json::json!({
+            "command": "Write-Output \"$env:ANTHROPIC_API_KEY|$env:OPENAI_API_KEY|$env:AWS_SECRET_ACCESS_KEY|$env:GH_TOKEN|$env:SYNTHETIC_CUSTOM_TOKEN|$env:CODENESS_SHELL_TOOLS_SAFE_MARKER\""
+        });
+
+        // Default interactive `PowerShell` call keeps opt-in contract when env var is unset.
+        let interactive_default = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("interactive default shell execution");
+        assert_eq!(
+            interactive_default.trim(),
+            "synthetic-anthropic-key|synthetic-openai-key|synthetic-aws-secret|synthetic-gh-token|synthetic-custom-token|synthetic-safe-val"
+        );
+
+        // `DefaultOn` policy scrubs credentials even when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is unset.
+        let default_on_output =
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                execute(&mut workspace, "PowerShell", &probe, &|| false)
+            })
+            .expect("default-on scrubbed shell execution");
+        assert_eq!(default_on_output.trim(), "|||||synthetic-safe-val");
+
+        // Explicit opt-in (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`) also scrubs interactive calls.
+        let _opt_in = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        let interactive_opt_in = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("interactive opt-in shell execution");
+        assert_eq!(interactive_opt_in.trim(), "|||||synthetic-safe-val");
+    }
+
+    #[test]
+    fn unified_scrubber_strips_cloud_profile_and_metadata_credential_vars() {
+        let _lock = SUBPROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+        // Cloud profile/file/endpoint credential vars closed by unifying with `crate::security`.
+        let _aws_profile = ScopedEnvVar::set("AWS_PROFILE", "synthetic-aws-profile");
+        let _aws_config = ScopedEnvVar::set("AWS_CONFIG_FILE", "synthetic-aws-config");
+        let _aws_shared =
+            ScopedEnvVar::set("AWS_SHARED_CREDENTIALS_FILE", "synthetic-aws-shared-creds");
+        let _aws_web_id =
+            ScopedEnvVar::set("AWS_WEB_IDENTITY_TOKEN_FILE", "synthetic-aws-web-id-token");
+        let _aws_container_uri = ScopedEnvVar::set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://127.0.0.1/synthetic-container-creds",
+        );
+        let _cloudsdk_config = ScopedEnvVar::set("CLOUDSDK_CONFIG", "synthetic-gcloud-dir");
+        let _azure_config = ScopedEnvVar::set("AZURE_CONFIG_DIR", "synthetic-azure-dir");
+        let _identity_endpoint =
+            ScopedEnvVar::set("IDENTITY_ENDPOINT", "http://127.0.0.1/synthetic-identity");
+        let _msi_endpoint =
+            ScopedEnvVar::set("MSI_ENDPOINT", "http://127.0.0.1/synthetic-msi-endpoint");
+        let _msi_secret = ScopedEnvVar::set("MSI_SECRET", "synthetic-msi-secret");
+        let _safe = ScopedEnvVar::set(
+            "CODENESS_SHELL_TOOLS_SAFE_MARKER",
+            "synthetic-cloud-safe-val",
+        );
+
+        for name in [
+            "AWS_PROFILE",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "CLOUDSDK_CONFIG",
+            "AZURE_CONFIG_DIR",
+            "IDENTITY_ENDPOINT",
+            "MSI_ENDPOINT",
+            "MSI_SECRET",
+        ] {
+            assert!(
+                is_subprocess_secret_env_name(name),
+                "expected unified classifier to scrub {name}"
+            );
+        }
+
+        let temp = TempTestDir::new("env-scrub-cloud");
+        let mut workspace = Workspace::new(&temp.path, &[]).expect("open temp workspace");
+        let probe = serde_json::json!({
+            "command": "Write-Output \"$env:AWS_PROFILE|$env:AWS_CONFIG_FILE|$env:AWS_SHARED_CREDENTIALS_FILE|$env:AWS_WEB_IDENTITY_TOKEN_FILE|$env:AWS_CONTAINER_CREDENTIALS_FULL_URI|$env:CLOUDSDK_CONFIG|$env:AZURE_CONFIG_DIR|$env:IDENTITY_ENDPOINT|$env:MSI_ENDPOINT|$env:MSI_SECRET|$env:CODENESS_SHELL_TOOLS_SAFE_MARKER\""
+        });
+
+        // Under `DefaultOn` (prompt/plugin shell expansion), all 10 cloud vars are scrubbed.
+        let default_on_output =
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                execute(&mut workspace, "PowerShell", &probe, &|| false)
+            })
+            .expect("default-on cloud scrubbed shell execution");
+        assert_eq!(
+            default_on_output.trim(),
+            "||||||||||synthetic-cloud-safe-val"
+        );
+
+        // Under opted-in interactive shell (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`), all 10 are scrubbed.
+        let _opt_in = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        let opt_in_output = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("opt-in cloud scrubbed shell execution");
+        assert_eq!(opt_in_output.trim(), "||||||||||synthetic-cloud-safe-val");
+    }
+}

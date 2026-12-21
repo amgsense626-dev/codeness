@@ -1,4 +1,4 @@
-﻿//! SQLite database layer for command history storage.
+//! SQLite database layer for command history storage.
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -262,7 +262,7 @@ impl Database {
 
     /// Search commands by partial match.
     pub fn search_commands(&self, query: &str, limit: usize) -> Result<Vec<CommandEntry>> {
-        let pattern = format!("%{}%", query);
+        let pattern = format!("%{query}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id
              FROM commands
@@ -404,70 +404,3 @@ fn command_hash(pattern: &str) -> String {
     hasher.update(pattern.as_bytes());
     format!("{:x}", hasher.finalize())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

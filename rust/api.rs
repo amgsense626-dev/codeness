@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
     fmt::Write as _,
     io::{IsTerminal, Read},
     sync::{
@@ -13,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
-    Certificate, Identity, Proxy, StatusCode, Url,
+    Certificate, Proxy, StatusCode, Url,
     blocking::{Client, RequestBuilder, Response},
     header::{HeaderMap, RETRY_AFTER},
 };
@@ -43,16 +44,16 @@ const MAX_BACKOFF_MS: u64 = 32_000;
 /// Legacy `MAX_529_RETRIES`: consecutive overloads before the request gives up.
 const MAX_529_RETRIES: usize = 3;
 /// Legacy `PERSISTENT_RESET_CAP_MS`: the ceiling on any server-directed wait.
-const MAX_SERVER_DIRECTED_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_SERVER_DIRECTED_WAIT: Duration = Duration::from_hours(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Legacy `getAnthropicClient` timeout: `parseInt(process.env.API_TIMEOUT_MS ||
 /// String(600 * 1000), 10)` — 10 minutes unless the environment overrides it.
 /// An invalid or non-positive value falls back to the legacy default, matching
 /// `parseInt` yielding `NaN`/`0` and the SDK treating those as "no override".
 const LEGACY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
-/// Non-streaming provider responses are JSON messages or plain text; a peer
-/// cannot make this process grow an unbounded body while the streaming path
-/// already bounds its per-frame buffers.
+/// Bound provider response-body buffering across both JSON and streaming paths.
+/// SSE also has a smaller per-frame limit, but a peer must not grow an unlimited
+/// sequence of valid frames over one response.
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const COMPAT_OUTPUT_DEFAULT: u32 = 8192;
 /// The allowance an unknown, self-hosted deployment gets when the operator
@@ -94,12 +95,14 @@ const TOKEN_COUNT_THINKING_BUDGET: u64 = 1024;
 /// the beta list is empty.
 const TOKEN_COUNTING_BETA: &str = "token-counting-2024-11-01";
 
+#[path = "mtls.rs"]
+mod mtls;
 #[path = "token_count.rs"]
 mod token_count;
 const FAST_MODE_BETA_HEADER: &str = "fast-mode-2026-02-01";
-const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: Duration = Duration::from_mins(30);
 const FAST_MODE_SHORT_RETRY_THRESHOLD: Duration = Duration::from_secs(20);
-const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_mins(10);
 
 /// A content block in a message.
 ///
@@ -121,7 +124,7 @@ const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 ///
 /// # Serialization
 ///
-/// ContentBlocks are persisted in Rust-native session format and converted to
+/// `ContentBlocks` are persisted in Rust-native session format and converted to
 /// provider-specific wire formats during API requests.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ContentBlock {
@@ -146,8 +149,8 @@ pub enum ContentBlock {
     },
     ToolUse(ToolCall),
     ToolResult(ToolResult),
-    /// ToolSearch results retain structured references across process resumes.
-    /// Existing string ToolResult serialization remains unchanged.
+    /// `ToolSearch` results retain structured references across process resumes.
+    /// Existing string `ToolResult` serialization remains unchanged.
     ToolReferences {
         id: String,
         names: Vec<String>,
@@ -181,7 +184,7 @@ pub enum ContentBlock {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RichMessage {
     pub role: String,
     pub content: Vec<ContentBlock>,
@@ -278,26 +281,45 @@ const EXIT_PLAN_MODE_V2_TOOL_NAME: &str = "ExitPlanMode";
 /// an alias, so matching the canonical name is equivalent to legacy's
 /// `tools.find(t => toolMatchesName(t, block.name))`.
 pub fn normalize_tool_input_for_api(tool_name: &str, input: &Value) -> Value {
-    let Some(map) = input.as_object() else {
-        return input.clone();
-    };
+    let mut normalized = input.clone();
+    normalize_tool_input_for_api_in_place(tool_name, &mut normalized);
+    normalized
+}
+
+fn normalize_tool_input_for_api_in_place(tool_name: &str, input: &mut Value) -> bool {
     match tool_name {
-        EXIT_PLAN_MODE_V2_TOOL_NAME
-            if map.contains_key("plan") || map.contains_key("planFilePath") =>
-        {
-            let mut rest = map.clone();
-            rest.remove("plan");
-            rest.remove("planFilePath");
-            Value::Object(rest)
+        EXIT_PLAN_MODE_V2_TOOL_NAME => {
+            let Some(map) = input.as_object_mut() else {
+                return false;
+            };
+            if !map.contains_key("plan") && !map.contains_key("planFilePath") {
+                return false;
+            }
+            let before_len = map.len();
+            // `Map::retain` preserves remaining key insertion order under
+            // `serde_json`'s `preserve_order` feature (`Map::remove` uses
+            // `swap_remove`, which would reorder trailing keys).
+            map.retain(|key, _| !matches!(key.as_str(), "plan" | "planFilePath"));
+            map.len() != before_len
         }
-        FILE_EDIT_TOOL_NAME if map.contains_key("edits") => {
-            let mut rest = map.clone();
-            rest.remove("old_string");
-            rest.remove("new_string");
-            rest.remove("replace_all");
-            Value::Object(rest)
+        FILE_EDIT_TOOL_NAME => {
+            let Some(map) = input.as_object_mut() else {
+                return false;
+            };
+            if !map.contains_key("edits")
+                || (!map.contains_key("old_string")
+                    && !map.contains_key("new_string")
+                    && !map.contains_key("replace_all"))
+            {
+                return false;
+            }
+            let before_len = map.len();
+            map.retain(|key, _| {
+                !matches!(key.as_str(), "old_string" | "new_string" | "replace_all")
+            });
+            map.len() != before_len
         }
-        _ => input.clone(),
+        _ => false,
     }
 }
 
@@ -317,6 +339,54 @@ pub fn normalize_tool_input_for_api_with_tool(
     normalize_tool_input_for_api(&tool.name, input)
 }
 
+fn tool_input_needs_normalization(tool_name: &str, input: &Value) -> bool {
+    match tool_name {
+        EXIT_PLAN_MODE_V2_TOOL_NAME => input
+            .as_object()
+            .is_some_and(|map| map.contains_key("plan") || map.contains_key("planFilePath")),
+        FILE_EDIT_TOOL_NAME => input.as_object().is_some_and(|map| {
+            map.contains_key("edits")
+                && (map.contains_key("old_string")
+                    || map.contains_key("new_string")
+                    || map.contains_key("replace_all"))
+        }),
+        _ => false,
+    }
+}
+
+fn needs_tool_input_normalization(messages: &[RichMessage]) -> bool {
+    messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .any(|message| {
+            message.content.iter().any(|block| match block {
+                ContentBlock::ToolUse(call) => {
+                    tool_input_needs_normalization(&call.name, &call.input)
+                }
+                _ => false,
+            })
+        })
+}
+
+fn normalize_tool_inputs_for_api_cow(
+    mut messages: Cow<'_, [RichMessage]>,
+) -> Cow<'_, [RichMessage]> {
+    if !needs_tool_input_normalization(&messages) {
+        return messages;
+    }
+    normalize_tool_inputs_for_api(messages.to_mut());
+    messages
+}
+
+/// Prepare a rich message history for provider wire encoding without cloning
+/// when the history is already normalized and cleanly paired.
+pub(crate) fn prepare_rich_messages(messages: &[RichMessage]) -> Result<Cow<'_, [RichMessage]>> {
+    let messages = crate::instruction_context::request_history_cow(messages)?;
+    let messages = crate::messages::normalize_history_for_api_cow(messages);
+    let messages = normalize_tool_inputs_for_api_cow(messages);
+    Ok(crate::tool_pairing::repair_history_cow(messages))
+}
+
 /// Apply [`normalize_tool_input_for_api`] to every `tool_use` block of every
 /// assistant turn, mirroring legacy's map over `message.message.content`
 /// (`src/utils/messages.ts:2209-2228`). Other roles and block kinds are left
@@ -328,10 +398,7 @@ pub fn normalize_tool_inputs_for_api(messages: &mut [RichMessage]) {
             let ContentBlock::ToolUse(call) = block else {
                 continue;
             };
-            let input = normalize_tool_input_for_api(&call.name, &call.input);
-            if input != call.input {
-                call.input = input;
-            }
+            normalize_tool_input_for_api_in_place(&call.name, &mut call.input);
         }
     }
 }
@@ -411,8 +478,7 @@ pub fn compute_fingerprint(message_text: &str, version: &str) -> String {
             // replacement bytes its UTF-8 encoder emits for it.
             units
                 .get(index)
-                .map(|&unit| String::from_utf16_lossy(&[unit]))
-                .unwrap_or_else(|| "0".to_owned())
+                .map_or_else(|| "0".to_owned(), |&unit| String::from_utf16_lossy(&[unit]))
         })
         .collect();
     let input = format!("{FINGERPRINT_SALT}{chars}{version}");
@@ -429,8 +495,7 @@ pub fn compute_fingerprint_from_messages(messages: &[Value]) -> String {
     let text = messages
         .iter()
         .find(|message| message["role"] == "user")
-        .map(first_message_text)
-        .unwrap_or_default();
+        .map_or_default(first_message_text);
     compute_fingerprint(&text, &crate::bootstrap::legacy_version())
 }
 
@@ -481,8 +546,7 @@ pub fn attribution_header(fingerprint: &str, workload: Option<&str>) -> String {
         std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_else(|_| "unknown".to_owned());
     let workload_pair = workload
         .filter(|tag| !tag.is_empty())
-        .map(|tag| format!(" cc_workload={tag};"))
-        .unwrap_or_default();
+        .map_or_default(|tag| format!(" cc_workload={tag};"));
     format!(
         "x-anthropic-billing-header: cc_version={version}; cc_entrypoint={entrypoint};{workload_pair}"
     )
@@ -556,49 +620,48 @@ pub fn split_sys_prompt_prefix(
         return result;
     }
 
-    if global_cache_enabled {
-        if let Some(boundary_index) = system_prompt
+    if global_cache_enabled
+        && let Some(boundary_index) = system_prompt
             .iter()
             .position(|block| block.as_str() == SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-        {
-            let mut attribution_header: Option<&str> = None;
-            let mut system_prompt_prefix: Option<&str> = None;
-            let mut static_blocks: Vec<&str> = Vec::new();
-            let mut dynamic_blocks: Vec<&str> = Vec::new();
-            for (index, block) in system_prompt.iter().enumerate() {
-                if block.is_empty() || block.as_str() == SYSTEM_PROMPT_DYNAMIC_BOUNDARY {
-                    continue;
-                }
-                if is_attribution_header(block) {
-                    attribution_header = Some(block.as_str());
-                } else if is_cli_sysprompt_prefix(block) {
-                    system_prompt_prefix = Some(block.as_str());
-                } else if index < boundary_index {
-                    static_blocks.push(block.as_str());
-                } else {
-                    dynamic_blocks.push(block.as_str());
-                }
+    {
+        let mut attribution_header: Option<&str> = None;
+        let mut system_prompt_prefix: Option<&str> = None;
+        let mut static_blocks: Vec<&str> = Vec::new();
+        let mut dynamic_blocks: Vec<&str> = Vec::new();
+        for (index, block) in system_prompt.iter().enumerate() {
+            if block.is_empty() || block.as_str() == SYSTEM_PROMPT_DYNAMIC_BOUNDARY {
+                continue;
             }
-            let mut result = Vec::new();
-            if let Some(text) = attribution_header {
-                result.push(system_block(text, None));
+            if is_attribution_header(block) {
+                attribution_header = Some(block.as_str());
+            } else if is_cli_sysprompt_prefix(block) {
+                system_prompt_prefix = Some(block.as_str());
+            } else if index < boundary_index {
+                static_blocks.push(block.as_str());
+            } else {
+                dynamic_blocks.push(block.as_str());
             }
-            if let Some(text) = system_prompt_prefix {
-                result.push(system_block(text, None));
-            }
-            let static_joined = static_blocks.join("\n\n");
-            if !static_joined.is_empty() {
-                result.push(system_block(&static_joined, Some(CacheScope::Global)));
-            }
-            let dynamic_joined = dynamic_blocks.join("\n\n");
-            if !dynamic_joined.is_empty() {
-                result.push(system_block(&dynamic_joined, None));
-            }
-            return result;
         }
-        // Legacy logs `tengu_sysprompt_missing_boundary_marker` here (`:406`)
-        // and falls through to the default arm.
+        let mut result = Vec::new();
+        if let Some(text) = attribution_header {
+            result.push(system_block(text, None));
+        }
+        if let Some(text) = system_prompt_prefix {
+            result.push(system_block(text, None));
+        }
+        let static_joined = static_blocks.join("\n\n");
+        if !static_joined.is_empty() {
+            result.push(system_block(&static_joined, Some(CacheScope::Global)));
+        }
+        let dynamic_joined = dynamic_blocks.join("\n\n");
+        if !dynamic_joined.is_empty() {
+            result.push(system_block(&dynamic_joined, None));
+        }
+        return result;
     }
+    // Legacy logs `tengu_sysprompt_missing_boundary_marker` when the global
+    // cache is enabled without a boundary marker, then falls through.
 
     let mut attribution_header: Option<&str> = None;
     let mut system_prompt_prefix: Option<&str> = None;
@@ -684,7 +747,7 @@ pub fn expand_system_prompt_text(text: &str) -> Vec<String> {
             if let Some(remainder) = first.strip_prefix(prefix)
                 && let Some(remainder) = remainder.strip_prefix("\n\n")
             {
-                result[0] = (*prefix).to_owned();
+                (*prefix).clone_into(&mut result[0]);
                 if !remainder.is_empty() {
                     result.insert(1, remainder.to_owned());
                 }
@@ -874,8 +937,7 @@ impl TurnStatus {
     pub(crate) fn exhausted_recovery_message(&self, max_tokens: u32) -> String {
         if self == &Self::TruncatedToolBatch {
             format!(
-                "API Error: The provider reached the {} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits.",
-                max_tokens
+                "API Error: The provider reached the {max_tokens} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits."
             )
         } else {
             output_limit_error(max_tokens)
@@ -936,6 +998,9 @@ pub enum RichEvent {
     FirstToken,
     Text(String),
     Reasoning(String),
+    /// Provider-authored reasoning summary text, distinct from private
+    /// reasoning deltas and therefore eligible for a compact live preview.
+    ReasoningSummary(String),
     ToolUseDelta {
         index: usize,
         id: Option<String>,
@@ -1086,9 +1151,9 @@ pub(crate) use chat_effort::EffortReport;
 mod providers;
 #[path = "responses_reasoning.rs"]
 pub(crate) mod responses_reasoning;
-pub use responses_reasoning::{ResponsesReasoningItem, ResponsesReasoningSource};
 pub(crate) use providers::max_effort_reaches_the_wire;
 pub(crate) use providers::model_supports_effort_for_provider;
+pub use responses_reasoning::{ResponsesReasoningItem, ResponsesReasoningSource};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -1132,7 +1197,7 @@ pub struct ProviderAccountingSnapshot {
     pub total_cost_usd: f64,
     /// Legacy `getModelUsage()`.
     pub models: BTreeMap<String, ModelUsage>,
-    /// Legacy `this.totalUsage`, in the wire's snake_case shape.
+    /// Legacy `this.totalUsage`, in the wire's `snake_case` shape.
     pub cumulative_usage: Value,
 }
 
@@ -1435,46 +1500,6 @@ impl ProviderAccounting {
             .or_default()
             .accumulate(usage, cost);
     }
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
 }
 
 /// Wall-clock windows one [`ApiClient::send_with_retries`] call spans, captured
@@ -1530,7 +1555,9 @@ impl Accounted for ProviderTurn {
             TurnStatus::Failed(reason) => {
                 *reason = "Responses provider failed; remote diagnostic withheld to protect opaque reasoning state".into();
             }
-            TurnStatus::Incomplete(reason) if !matches!(reason.as_str(), "max_output_tokens" | "content_filter") => {
+            TurnStatus::Incomplete(reason)
+                if !matches!(reason.as_str(), "max_output_tokens" | "content_filter") =>
+            {
                 *reason = "Responses provider incomplete; remote diagnostic withheld to protect opaque reasoning state".into();
             }
             _ => {}
@@ -1706,8 +1733,7 @@ impl CostEnvironment {
     pub fn from_env() -> Self {
         Self {
             fast_mode_disabled: std::env::var("CLAUDE_CODE_DISABLE_FAST_MODE")
-                .ok()
-                .is_some_and(|value| crate::config::is_env_truthy(&value)),
+                .is_ok_and(|value| crate::config::is_env_truthy(&value)),
             default_sonnet_model: std::env::var("ANTHROPIC_DEFAULT_SONNET_MODEL")
                 .ok()
                 .filter(|value| !value.is_empty()),
@@ -2037,9 +2063,8 @@ fn strip_model_context_suffix(model: &str) -> &str {
     let Some(rest) = trimmed.strip_suffix(']') else {
         return trimmed;
     };
-    let open = match rest.rfind('[') {
-        Some(index) => index,
-        None => return trimmed,
+    let Some(open) = rest.rfind('[') else {
+        return trimmed;
     };
     let body = &rest[open + 1..];
     let (digits, unit) = match body.strip_suffix(['k', 'K', 'm', 'M']) {
@@ -2086,7 +2111,7 @@ impl CancellationToken {
             || self
                 .shutdown
                 .as_ref()
-                .is_some_and(|token| token.is_cancelled())
+                .is_some_and(super::lifecycle::CancellationToken::is_cancelled)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -2450,6 +2475,13 @@ fn exhausted_reasoning_limit(message: &str) -> Option<u32> {
 
 /// One non-success response, read once: the classified error plus every
 /// recovery the retry loop can drive from its body.
+/// The generated effort field read from the final, merged request. Retrying
+/// uses this value rather than reconstructing it from the pre-merge body.
+struct AttemptedEffort {
+    model: String,
+    level: String,
+}
+
 struct ApiErrorDetails {
     error: ProviderError,
     overflow: Option<ContextOverflow>,
@@ -2606,12 +2638,11 @@ fn legacy_429_detail(message: &str) -> &str {
     let stripped = message
         .strip_prefix("429")
         .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map(|rest| rest.trim_start())
-        .unwrap_or(message);
-    if let Some(inner) = extract_inner_message(stripped) {
-        if !inner.is_empty() {
-            return inner;
-        }
+        .map_or(message, str::trim_start);
+    if let Some(inner) = extract_inner_message(stripped)
+        && !inner.is_empty()
+    {
+        return inner;
     }
     if stripped.is_empty() {
         "this may be a temporary capacity issue — check status.anthropic.com"
@@ -2630,10 +2661,7 @@ fn extract_inner_message(text: &str) -> Option<&str> {
     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         const WS: &str = r"[\x09\x0A\x0B\x0C\x0D\x20\xA0\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
         regex::Regex::new(&format!(r#""message"{WS}*:{WS}*"([^"]*)""#)).unwrap_or_else(|e| {
-            panic!(
-                "inner-message regex pattern is invalid (this is a bug): {}",
-                e
-            )
+            panic!("inner-message regex pattern is invalid (this is a bug): {e}")
         })
     });
     PATTERN
@@ -2702,10 +2730,10 @@ fn api_failure_from_provider_message(message: &str) -> crate::retry::ApiFailure 
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if top_level.is_empty() {
-            if let Some(nested) = crate::retry::extract_nested_error_message(value) {
-                failure.message = nested;
-            }
+        if top_level.is_empty()
+            && let Some(nested) = crate::retry::extract_nested_error_message(value)
+        {
+            failure.message = nested;
         }
     }
     // Legacy `isBedrockAuthError` reads `isAwsCredentialsProviderError(error)`
@@ -2722,20 +2750,23 @@ fn api_failure_from_provider_message(message: &str) -> crate::retry::ApiFailure 
         .as_ref()
         .and_then(|value| value.get("name"))
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            message
-                .split(':')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        });
+        .map_or_else(
+            || {
+                message
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            },
+            str::to_owned,
+        );
     failure.is_aws_credentials_error = crate::auth::is_aws_credentials_provider_error(&error_name);
     failure
 }
 
-/// `content: \`${API_ERROR_MESSAGE_PREFIX}: ${formatAPIError(error)}\``
+/// Legacy's content expression combines `API_ERROR_MESSAGE_PREFIX` with
+/// `formatAPIError(error)`.
 /// (`src/services/api/errors.ts:926-929`, the `APIConnectionError` arm of
 /// `getAssistantMessageFromError`). The same prefix also fronts the generic
 /// `Error` arm (`:934-939`), so a provider failure that arrives as text keeps
@@ -2817,139 +2848,6 @@ pub fn prompt_too_long_token_gap(counts: &PromptTooLongTokens) -> Option<u64> {
 }
 
 // ===========================================================================
-// CC-1180: prompt-too-long head-drop retry for the compaction request
-// (`src/services/compact/compact.ts:243-291` + the `for(;;)` loops at :450
-// and :862). Round 13 parked `compact::ptl_retry_drop_count` as pure math
-// with zero callers; this is its call site.
-// ===========================================================================
-
-/// `truncateHeadForPTLRetry` (compact.ts:243) over the plain text-message list
-/// this transport sends. The pure drop-count selection lives in
-/// `crate::compact::ptl_retry_drop_count` (pinned there against the p23
-/// oracle); this wrapper supplies the two inputs legacy reads from real
-/// messages:
-///
-/// * the previous-retry synthetic marker strip (compact.ts:250-255). Legacy
-///   additionally requires `isMeta` on the first user message; the transport's
-///   [`Message`] carries only role + text, so the marker is recognized by its
-///   verbatim content. This is the only producer of that exact string in a
-///   transport message list, and without the strip retry 2+ provably stalls
-///   (the probe `.tmp-vim-probe/compact/p24-ptl-wire.ts` `secondRetryNoMeta`
-///   shows legacy dropping the marker group, re-adding the marker, and making
-///   zero progress — the defect the legacy comment warns about). Recorded as
-///   a divergence with proof, not a silent simplification.
-/// * per-group token weights through `roughTokenCountEstimationForMessages`
-///   (tokenEstimation.ts:327). For string content the legacy function sums
-///   `Math.round(content.length / 4)` per message — byte-verified by probe
-///   p24 (`groupWeights` == `expectedWeights` == the `rough_token_count`
-///   string arm), so the weights reuse `crate::compact::rough_token_count`.
-///
-/// Returns the retried message list — leading with the synthetic
-/// [`crate::compact::PTL_RETRY_MARKER`] user message whenever the kept slice
-/// starts with an assistant message (compact.ts:284-289, marker JSON measured
-/// at p24 `assistantFirstMarkerJson`) — or `None` where legacy returns null
-/// (fewer than two API rounds, or nothing safely droppable).
-pub fn truncate_head_for_ptl_retry(
-    messages: &[Message],
-    token_gap: Option<u64>,
-) -> Option<Vec<Message>> {
-    let input: &[Message] = messages
-        .first()
-        .filter(|message| {
-            message.role == "user" && message.content == crate::compact::PTL_RETRY_MARKER
-        })
-        .map_or(messages, |_| &messages[1..]);
-
-    let groups = crate::session::group_messages_by_api_round(input);
-    let group_sizes: Vec<usize> = groups.iter().map(|(start, end)| end - start).collect();
-    let group_weights: Vec<i64> = groups
-        .iter()
-        .map(|(start, end)| {
-            input[*start..*end]
-                .iter()
-                .map(|message| crate::compact::rough_token_count(&message.content))
-                .sum()
-        })
-        .collect();
-    let drop = crate::compact::ptl_retry_drop_count(
-        &group_sizes,
-        &group_weights,
-        token_gap.map(|gap| i64::try_from(gap).unwrap_or(i64::MAX)),
-    )?;
-
-    let mut sliced: Vec<Message> = groups[drop..]
-        .iter()
-        .flat_map(|(start, end)| input[*start..*end].iter().cloned())
-        .collect();
-    if sliced
-        .first()
-        .is_some_and(|message| message.role == "assistant")
-    {
-        sliced.insert(0, Message::user(crate::compact::PTL_RETRY_MARKER));
-    }
-    Some(sliced)
-}
-
-/// The `for(;;)` prompt-too-long loop of `compactConversation`
-/// (compact.ts:450-491) and `partialCompactConversation` (:862-899): re-issue
-/// the summarization request with the head of the message list truncated by
-/// whole API rounds until it fits, at most `MAX_PTL_RETRIES` times. `send`
-/// stands in for `streamCompactSummary` — the caller's closure owns the
-/// prompt, client, and cancel wiring and reports a provider failure as `Err`.
-///
-/// Legacy parity notes:
-/// * The loop trigger in legacy is the assistant TEXT starting with
-///   `PROMPT_TOO_LONG_ERROR_MESSAGE` (the SDK surfaces a 400/413 as a
-///   synthetic error message, not a throw). This transport classifies the
-///   same provider failure from the [`ProviderError`] text instead
-///   ([`classify_prompt_too_long`]), which is why the check runs on `Err`
-///   rather than on a returned string.
-/// * `ptlAttempts <= MAX_PTL_RETRIES` counts TRUNCATION attempts (compact
-///   `for(;;)` increments before the `<=` test): attempt 1 is the first retry
-///   after the first failure. The `None` return here surfaces the ORIGINAL
-///   provider error unchanged; legacy instead throws
-///   `ERROR_MESSAGE_PROMPT_TOO_LONG` ("Conversation too long. Press esc twice
-///   to go up a few messages and try again."), which the compaction caller
-///   owns — the error is returned so the caller can both downcast the
-///   [`ProviderError`] (retryable, `prompt_too_long()` present) and pick the
-///   legacy display text.
-/// * Legacy also threads the truncated set through
-///   `cacheSafeParams.forkContextMessages` (compact.ts:487-490); the
-///   transport has no fork path, so the retry sends the truncated list
-///   directly. The `tengu_compact_ptl_retry` analytics log has no Rust
-///   analytics caller here and is not reproduced.
-pub fn compact_prompt_too_long_retry<T, F>(messages: &[Message], mut send: F) -> Result<T>
-where
-    F: FnMut(&[Message]) -> Result<T>,
-{
-    let mut current = messages.to_vec();
-    let mut ptl_attempts = 0i64;
-    loop {
-        match send(&current) {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                let is_ptl = error
-                    .downcast_ref::<ProviderError>()
-                    .and_then(ProviderError::prompt_too_long);
-                let Some(verdict) = is_ptl else {
-                    return Err(error);
-                };
-                ptl_attempts += 1;
-                let truncated = if ptl_attempts <= crate::compact::MAX_PTL_RETRIES {
-                    truncate_head_for_ptl_retry(&current, verdict.token_gap)
-                } else {
-                    None
-                };
-                match truncated {
-                    None => return Err(error),
-                    Some(truncated) => current = truncated,
-                }
-            }
-        }
-    }
-}
-
-// ===========================================================================
 // apiMicrocompact.ts — the `context_management` request-body wiring
 // (`getAPIContextManagement`, called from `claude.ts:1639`; body gate at
 // `claude.ts:1724-1728`). Round 13 parked `compact::api_context_management`
@@ -2961,8 +2859,7 @@ where
 fn now_unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// Legacy bootstrap state (`src/bootstrap/state.ts:761-765`): the timestamp of
@@ -2978,7 +2875,7 @@ static THINKING_CLEAR_LATCHED: AtomicBool = AtomicBool::new(false);
 
 /// Legacy `claude.ts:1452-1462`, verbatim: the latch only advances from
 /// AGENTIC queries ("a classifier call doesn't flip the main thread's
-/// context_management mid-turn"). Once set, it sticks.
+/// `context_management` mid-turn"). Once set, it sticks.
 fn thinking_clear_latched(is_agentic_query: bool) -> bool {
     let mut latched = THINKING_CLEAR_LATCHED.load(Ordering::Acquire);
     if !latched && is_agentic_query {
@@ -3115,8 +3012,9 @@ impl crate::retry::RetryClock for LiveRetryClock {
     fn now_ms(&mut self) -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(i64::MAX as u128) as i64
+            })
     }
 
     fn sleep_ms(&mut self, _ms: i64) {}
@@ -3213,10 +3111,10 @@ impl RetryPolicy {
         if let Some(delay) = retry_after(headers) {
             return Some(delay.min(self.max_server_wait));
         }
-        if status.as_u16() == 429 {
-            if let Some(delay) = rate_limit_reset(headers) {
-                return Some(delay.min(self.max_server_wait));
-            }
+        if status.as_u16() == 429
+            && let Some(delay) = rate_limit_reset(headers)
+        {
+            return Some(delay.min(self.max_server_wait));
         }
         // `status_delay`'s callers pass the loop's 0-based attempt index;
         // `delay` takes legacy's 1-based attempt number.
@@ -3259,8 +3157,7 @@ fn directive_allows_retry(
     ant: bool,
     subscriber_not_enterprise: bool,
 ) -> Option<bool> {
-    match directive.map(|value| value.to_ascii_lowercase()) {
-        None => None,
+    match directive.map(str::to_ascii_lowercase) {
         Some(value) if value == "true" => Some(!subscriber_not_enterprise),
         Some(value) if value == "false" => {
             if ant && status.as_u16() >= 500 {
@@ -3269,7 +3166,7 @@ fn directive_allows_retry(
                 Some(false)
             }
         }
-        Some(_) => None,
+        _ => None,
     }
 }
 
@@ -3403,7 +3300,7 @@ fn max_retries_from(legacy: Option<&str>, native: Option<&str>) -> usize {
     [legacy, native]
         .into_iter()
         .flatten()
-        .map(|value| value.trim())
+        .map(str::trim)
         .find(|value| !value.is_empty())
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(DEFAULT_MAX_RETRIES)
@@ -3499,7 +3396,7 @@ fn parse_int_prefix_millis(raw: &str) -> Option<Duration> {
         return Some(Duration::ZERO);
     }
     let millis = seconds.saturating_mul(1000);
-    Some(Duration::from_millis(millis as u64).min(MAX_SERVER_DIRECTED_WAIT))
+    Some(Duration::from_millis(millis.cast_unsigned()).min(MAX_SERVER_DIRECTED_WAIT))
 }
 
 /// Parse an HTTP-date (§5.6.7 of RFC 9110) to a unix-second timestamp, in any
@@ -3512,6 +3409,11 @@ fn parse_int_prefix_millis(raw: &str) -> Option<Duration> {
 /// all, so there is no legacy weekday rule to preserve, and senders are
 /// identical in practice whichever weekday they print for a date.
 fn parse_http_date(value: &str) -> Option<u64> {
+    const FORMATS: &[&str] = &[
+        "%a, %d %b %Y %H:%M:%S", // IMF-fixdate
+        "%A, %d-%b-%y %H:%M:%S", // RFC 850 (obsolete)
+        "%a %b %d %H:%M:%S %Y",  // asctime (obsolete)
+    ];
     // asctime pads a single-digit day with a second space ("Sun Nov  6");
     // collapsing runs of whitespace lets one format handle it, and is a no-op
     // for the other two forms, which use single spaces throughout.
@@ -3522,11 +3424,6 @@ fn parse_http_date(value: &str) -> Option<u64> {
         .strip_suffix(" GMT")
         .or_else(|| collapsed.strip_suffix(" UTC"))
         .unwrap_or(&collapsed);
-    const FORMATS: &[&str] = &[
-        "%a, %d %b %Y %H:%M:%S", // IMF-fixdate
-        "%A, %d-%b-%y %H:%M:%S", // RFC 850 (obsolete)
-        "%a %b %d %H:%M:%S %Y",  // asctime (obsolete)
-    ];
     for format in FORMATS {
         if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(body, format) {
             return u64::try_from(parsed.and_utc().timestamp()).ok();
@@ -3568,7 +3465,7 @@ fn get_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
     if seconds <= 0 {
         return None;
     }
-    let millis = (seconds as u64).saturating_mul(1000);
+    let millis = seconds.cast_unsigned().saturating_mul(1000);
     Some(Duration::from_millis(millis).min(MAX_SERVER_DIRECTED_WAIT))
 }
 
@@ -3660,10 +3557,17 @@ fn responses_diagnostic_code(kind: ProviderErrorKind) -> &'static str {
 }
 
 fn responses_diagnostic_message(kind: ProviderErrorKind) -> String {
-    format!("{} Responses {}: remote diagnostic withheld to protect opaque reasoning state.", kind.user_message(), responses_diagnostic_code(kind))
+    format!(
+        "{} Responses {}: remote diagnostic withheld to protect opaque reasoning state.",
+        kind.user_message(),
+        responses_diagnostic_code(kind)
+    )
 }
 
 fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(too_large) = find_typed::<ProviderResponseTooLarge>(&error) {
+        return (*too_large).into();
+    }
     if let Some(arguments) = InvalidProviderToolArguments::find(&error) {
         return (*arguments).into();
     }
@@ -3680,23 +3584,41 @@ fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
         safe.provider_type = format!("codeness.responses.{}", responses_diagnostic_code(kind));
         safe.message = if let Some(prompt) = provider.prompt_too_long() {
             match (prompt.counts.actual_tokens, prompt.counts.limit_tokens) {
-                (Some(actual), Some(limit)) => format!("Prompt is too long: {actual} tokens > {limit} maximum"),
+                (Some(actual), Some(limit)) => {
+                    format!("Prompt is too long: {actual} tokens > {limit} maximum")
+                }
                 _ => PROMPT_TOO_LONG_ERROR_MESSAGE.into(),
             }
-        } else if let Some(overflow) = parse_max_tokens_context_overflow(provider.status, &provider.message) {
-            format!("input length and `max_tokens` exceed context limit: {} + {} > {}", overflow.input_tokens, overflow.max_tokens, overflow.context_limit)
+        } else if let Some(overflow) =
+            parse_max_tokens_context_overflow(provider.status, &provider.message)
+        {
+            format!(
+                "input length and `max_tokens` exceed context limit: {} + {} > {}",
+                overflow.input_tokens, overflow.max_tokens, overflow.context_limit
+            )
         } else {
             let classified = match kind {
-                ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded) => "{\"type\":\"overloaded_error\"}",
-                ProviderErrorKind::Permission(PermissionErrorKind::Revoked) => "OAuth token has been revoked",
+                ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded) => {
+                    "{\"type\":\"overloaded_error\"}"
+                }
+                ProviderErrorKind::Permission(PermissionErrorKind::Revoked) => {
+                    "OAuth token has been revoked"
+                }
                 ProviderErrorKind::Quota => "credit balance is too low",
                 ProviderErrorKind::Protocol(ProtocolErrorKind::InvalidModel) => "invalid model",
                 _ => kind.user_message(),
             };
-            format!("{classified}. Remote Responses diagnostic withheld to protect opaque reasoning state.")
+            format!(
+                "{classified}. Remote Responses diagnostic withheld to protect opaque reasoning state."
+            )
         };
         safe.request_id = None;
-        safe.error_kind = safe.error_kind.filter(|code| matches!(code.as_str(), "invalid_request" | "billing_error" | "authentication_failed"));
+        safe.error_kind = safe.error_kind.filter(|code| {
+            matches!(
+                code.as_str(),
+                "invalid_request" | "billing_error" | "authentication_failed"
+            )
+        });
         return safe.into();
     }
     if let Some(overload) = find_typed::<StreamOverload>(&error) {
@@ -3705,7 +3627,8 @@ fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
             before_output: overload.before_output,
             previously_retryable: overload.previously_retryable,
             kind: overload.kind,
-        }.into();
+        }
+        .into();
     }
     if let Some(limit) = find_typed::<StreamReasoningLimit>(&error) {
         return StreamReasoningLimit {
@@ -3715,7 +3638,11 @@ fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
         }.into();
     }
     if let Some(retryable) = find_typed::<StreamRetryable>(&error) {
-        return StreamRetryable { reason: responses_diagnostic_message(retryable.kind), kind: retryable.kind }.into();
+        return StreamRetryable {
+            reason: responses_diagnostic_message(retryable.kind),
+            kind: retryable.kind,
+        }
+        .into();
     }
     if find_typed::<ProviderCancelled>(&error).is_some() {
         return ProviderCancelled.into();
@@ -3727,13 +3654,32 @@ fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
         return IncompleteProviderStream.into();
     }
     if let Some(transport) = find_typed::<ProviderTransportFailure>(&error) {
-        let code = transport.code.as_deref().filter(|code| {
-            crate::retry::SSL_ERROR_CODES.contains(code) || matches!(*code, "ECONNRESET" | "ECONNREFUSED" | "ECONNABORTED" | "ETIMEDOUT" | "EPIPE" | "EHOSTUNREACH" | "ENETUNREACH")
-        }).map(str::to_owned);
-        return ProviderTransportFailure::new(responses_diagnostic_message(transport.kind()), code).into();
+        let code = transport
+            .code
+            .as_deref()
+            .filter(|code| {
+                crate::retry::SSL_ERROR_CODES.contains(code)
+                    || matches!(
+                        *code,
+                        "ECONNRESET"
+                            | "ECONNREFUSED"
+                            | "ECONNABORTED"
+                            | "ETIMEDOUT"
+                            | "EPIPE"
+                            | "EHOSTUNREACH"
+                            | "ENETUNREACH"
+                    )
+            })
+            .map(str::to_owned);
+        return ProviderTransportFailure::new(responses_diagnostic_message(transport.kind()), code)
+            .into();
     }
     let kind = stream_error_kind(&error);
-    ProviderSseError { message: responses_diagnostic_message(kind), kind }.into()
+    ProviderSseError {
+        message: responses_diagnostic_message(kind),
+        kind,
+    }
+    .into()
 }
 
 /// The typed error behind one SSE error frame, from the frame's own body.
@@ -3785,6 +3731,9 @@ fn stream_error_kind(error: &anyhow::Error) -> ProviderErrorKind {
     }
     if find_typed::<ProviderCancelled>(error).is_some() {
         return ProviderErrorKind::Cancelled;
+    }
+    if find_typed::<ProviderResponseTooLarge>(error).is_some() {
+        return ProviderErrorKind::Protocol(ProtocolErrorKind::Other);
     }
     if find_typed::<StreamIdleTimeout>(error).is_some() {
         return ProviderErrorKind::Retryable(RetryableErrorKind::Transport);
@@ -3913,6 +3862,7 @@ fn skip_stream_fallback(error: &anyhow::Error) -> bool {
     if error.is::<StreamOverload>()
         || error.is::<StreamReasoningLimit>()
         || error.is::<StreamRetryable>()
+        || find_typed::<ProviderResponseTooLarge>(error).is_some()
     {
         return true;
     }
@@ -3953,7 +3903,7 @@ pub const API_MAX_MEDIA_PER_REQUEST: usize = 100;
 fn is_media_block(block: &Value) -> bool {
     matches!(
         block.get("type").and_then(Value::as_str),
-        Some("image") | Some("document")
+        Some("image" | "document")
     )
 }
 
@@ -3988,10 +3938,10 @@ pub fn strip_excess_media_items(messages: &mut [Value], limit: usize) -> usize {
             if is_media_block(block) {
                 counted += 1;
             }
-            if is_tool_result_block(block) {
-                if let Some(nested) = block.get("content").and_then(Value::as_array) {
-                    counted += nested.iter().filter(|value| is_media_block(value)).count();
-                }
+            if is_tool_result_block(block)
+                && let Some(nested) = block.get("content").and_then(Value::as_array)
+            {
+                counted += nested.iter().filter(|value| is_media_block(value)).count();
             }
         }
     }
@@ -4064,46 +4014,57 @@ pub fn strip_excess_media_items(messages: &mut [Value], limit: usize) -> usize {
 /// * when `anthropic_beta` is absent or not an array — including a truthy
 ///   non-array such as a string, which legacy's `Array.isArray` guard rejects —
 ///   the headers REPLACE it (`:330-333`).
-pub fn extra_body_params(beta_headers: &[String]) -> serde_json::Map<String, Value> {
-    let mut result = serde_json::Map::new();
-    if let Ok(raw) = std::env::var("CLAUDE_CODE_EXTRA_BODY") {
-        if !raw.is_empty() {
-            if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&raw) {
-                // Owned per call, so the merge below cannot poison a cache the
-                // way legacy's LRU-cached `safeParseJSON` could (`:303-306`).
-                result = fields;
-            }
-        }
+fn parse_extra_body_env() -> serde_json::Map<String, Value> {
+    let Ok(raw) = std::env::var("CLAUDE_CODE_EXTRA_BODY") else {
+        return serde_json::Map::new();
+    };
+    if raw.is_empty() {
+        return serde_json::Map::new();
     }
-    if !beta_headers.is_empty() {
-        let existing = result.get("anthropic_beta").and_then(Value::as_array);
-        match existing {
-            Some(existing) => {
-                let mut merged = existing.clone();
-                for header in beta_headers {
-                    if !existing
-                        .iter()
-                        .any(|value| value.as_str() == Some(header.as_str()))
-                    {
-                        merged.push(Value::String(header.clone()));
-                    }
+    if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&raw) {
+        // Owned per call, so the merge below cannot poison a cache the
+        // way legacy's LRU-cached `safeParseJSON` could (`:303-306`).
+        return fields;
+    }
+    serde_json::Map::new()
+}
+
+fn merge_extra_beta_headers(result: &mut serde_json::Map<String, Value>, beta_headers: &[String]) {
+    if beta_headers.is_empty() {
+        return;
+    }
+    let existing = result.get("anthropic_beta").and_then(Value::as_array);
+    match existing {
+        Some(existing) => {
+            let mut merged = existing.clone();
+            for header in beta_headers {
+                if !existing
+                    .iter()
+                    .any(|value| value.as_str() == Some(header.as_str()))
+                {
+                    merged.push(Value::String(header.clone()));
                 }
-                result.insert("anthropic_beta".to_owned(), Value::Array(merged));
             }
-            None => {
-                result.insert(
-                    "anthropic_beta".to_owned(),
-                    Value::Array(
-                        beta_headers
-                            .iter()
-                            .cloned()
-                            .map(Value::String)
-                            .collect::<Vec<_>>(),
-                    ),
-                );
-            }
+            result.insert("anthropic_beta".to_owned(), Value::Array(merged));
+        }
+        None => {
+            result.insert(
+                "anthropic_beta".to_owned(),
+                Value::Array(
+                    beta_headers
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect::<Vec<_>>(),
+                ),
+            );
         }
     }
+}
+
+pub fn extra_body_params(beta_headers: &[String]) -> serde_json::Map<String, Value> {
+    let mut result = parse_extra_body_env();
+    merge_extra_beta_headers(&mut result, beta_headers);
     result
 }
 
@@ -4152,7 +4113,7 @@ fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String
     let Some(body) = wire_body.as_object_mut() else {
         return;
     };
-    for (key, value) in extra.iter() {
+    for (key, value) in extra {
         if key == "output_config" || key == "speed" {
             continue;
         }
@@ -4161,7 +4122,11 @@ fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String
     match built_output_config {
         Some(Value::Object(fields)) => {
             for (key, value) in fields {
-                merged_output_config.insert(key, value);
+                // An explicitly pinned effort belongs to the operator, not
+                // compatibility negotiation. Keep other assembled keys intact.
+                if key != "effort" || !merged_output_config.contains_key("effort") {
+                    merged_output_config.insert(key, value);
+                }
             }
             if !merged_output_config.is_empty() {
                 body.insert(
@@ -4286,6 +4251,18 @@ impl std::fmt::Debug for ClientCredential {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatewayModel {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+struct ModelListCache {
+    refreshed_at: Instant,
+    models: Option<Vec<GatewayModel>>,
+}
+
 pub struct ApiClient {
     http: Client,
     settings: Settings,
@@ -4294,14 +4271,16 @@ pub struct ApiClient {
     /// `None` until `set_model` is called; every wire read goes through
     /// [`Self::model`] / [`Self::model_owned`], never `settings.model`
     /// directly, so a swap is visible to all handles.
-    model_override: Mutex<Option<String>>,
+    model_override: Arc<Mutex<Option<String>>>,
     kind: ProviderKind,
     base: Url,
-    chat_effort: chat_effort::GatewaySupport,
+    chat_effort: Arc<chat_effort::GatewaySupport>,
     signer: Option<Arc<dyn RequestSigner>>,
     retry: RetryPolicy,
-    /// Effective per-request ceiling, from [`request_timeout`]. Held here so the
-    /// transport and the "Request timed out after Ns" message can never disagree.
+    /// Effective total deadline for aggregate responses, from [`request_timeout`].
+    /// Streaming requests retain the blocking client's per-read wait and the
+    /// optional stream idle watchdog instead of a whole-stream deadline.
+    /// Held here so aggregate transport and timeout messages cannot disagree.
     timeout: Duration,
     /// Legacy `CLAUDE_ENABLE_STREAM_WATCHDOG` idle timer, resolved at
     /// construction from the environment (see [`StreamIdleWatchdog::from_env`]).
@@ -4347,6 +4326,7 @@ pub struct ApiClient {
     /// Stored as the retry loop's absolute expiry; an expired value is not a
     /// cooldown.
     fast_mode_cooldown_until: Mutex<Option<Instant>>,
+    model_catalog_cache: Mutex<Option<ModelListCache>>,
 }
 
 /// The live client's [`crate::retry::CloudCredentialCache`]. Legacy clears a
@@ -4452,7 +4432,10 @@ impl ApiClient {
             .and_then(Value::as_str)
             .unwrap_or(&settings.model);
         let source = if self.kind == ProviderKind::OpenAiResponses {
-            Some(ResponsesReasoningSource::new(&self.endpoint(stream)?, wire_model)?)
+            Some(ResponsesReasoningSource::new(
+                &self.endpoint(stream)?,
+                wire_model,
+            )?)
         } else {
             None
         };
@@ -4460,7 +4443,7 @@ impl ApiClient {
         let effort =
             self.output_limit_effort(wire_model, options.reasoning_effort.as_deref(), &extra);
         let mut body = adapter_for(self.kind).rich_body_with_source(
-            if self.kind == ProviderKind::OpenAiResponses { wire_model } else { &settings.model },
+            wire_model,
             self.output_token_limit_for(wire_model, effort),
             messages,
             &options,
@@ -4480,8 +4463,14 @@ impl ApiClient {
     }
 
     pub(crate) fn effort_report(&self, options: &RichOptions) -> EffortReport {
-        self.resolve_effort_report(options)
-            .unwrap_or(EffortReport::Unavailable)
+        let report = self
+            .resolve_effort_report(options)
+            .unwrap_or(EffortReport::Unavailable);
+        if chat_effort::explicitly_off(options) {
+            report
+        } else {
+            report.with_selection(options.reasoning_effort.as_deref())
+        }
     }
 
     fn resolve_effort_report(&self, options: &RichOptions) -> Result<EffortReport> {
@@ -4504,14 +4493,21 @@ impl ApiClient {
         if custom {
             return Ok(EffortReport::CustomBody);
         }
-        if self.kind == ProviderKind::OpenAiChat
+        self.apply_cached_effort(&mut wire, &extra);
+        Ok(self.report_from_wire(options, &wire))
+    }
+
+    fn apply_cached_effort(&self, wire: &mut Value, extra: &serde_json::Map<String, Value>) {
+        if chat_effort::effort_pinned(self.kind, extra) {
+            return;
+        }
+        if let Some(field) = chat_effort::effort_field(self.kind)
             && let Some(rejection) = wire["model"]
                 .as_str()
                 .and_then(|model| self.chat_effort.rejection(model))
         {
-            rejection.apply(&mut wire, "reasoning_effort");
+            rejection.apply(wire, field);
         }
-        Ok(self.report_from_wire(options, &wire))
     }
 
     fn report_from_wire(&self, options: &RichOptions, wire: &Value) -> EffortReport {
@@ -4741,12 +4737,11 @@ impl ApiClient {
             }
             ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => {
                 match self.chat_effort.rejection(model) {
-                    Some(chat_effort::EffortRejection::Field) => None,
-                    Some(chat_effort::EffortRejection::MaxAs(level))
-                        if generated == Some("max") =>
-                    {
-                        Some(level)
-                    }
+                    Some(rejection) if rejection.removes_level() => None,
+                    Some(chat_effort::EffortRejection::LevelAs {
+                        rejected,
+                        alternative,
+                    }) if generated == Some(rejected) => Some(alternative),
                     _ => generated,
                 }
             }
@@ -4793,7 +4788,7 @@ impl ApiClient {
         let metadata = std::fs::symlink_metadata(&path).ok()?;
         if !metadata.is_file()
             || metadata.len() > 128
-            || metadata.modified().ok()?.elapsed().ok()? > Duration::from_secs(24 * 60 * 60)
+            || metadata.modified().ok()?.elapsed().ok()? > Duration::from_hours(24)
         {
             return None;
         }
@@ -4859,7 +4854,11 @@ impl ApiClient {
         );
         let path = self.output_limit_cache_path(model);
         std::fs::create_dir_all(path.parent().expect("cache file has a parent"))?;
-        crate::fs_atomic::write_atomic(&path, limit.to_string().as_bytes(), &Default::default())
+        crate::fs_atomic::write_atomic(
+            &path,
+            limit.to_string().as_bytes(),
+            &crate::fs_atomic::WriteOptions::default(),
+        )
     }
 
     fn compat_default_output_limit(model: &str, effort: Option<&str>) -> u32 {
@@ -5112,6 +5111,7 @@ impl ApiClient {
         if cached.is_none()
             && crate::deployment_limits::has_fresh_entry(&config_dir, &origin, model)
         {
+            crate::deployment_limits::register_missing(&origin, model);
             return;
         }
         if !self.is_self_hosted() {
@@ -5122,6 +5122,7 @@ impl ApiClient {
             crate::deployment_limits::register(&origin, model, limits);
             let _ = crate::deployment_limits::store(&config_dir, &origin, model, &limits);
         } else {
+            crate::deployment_limits::register_missing(&origin, model);
             // Remember the miss briefly so an offline gateway does not make
             // every launch wait out the probe timeout.
             let _ = crate::deployment_limits::store(
@@ -5178,6 +5179,111 @@ impl ApiClient {
         model: &str,
         cancel: &CancellationToken,
     ) -> Option<crate::deployment_limits::DeploymentLimits> {
+        let data = self.fetch_model_listing(cancel)?;
+        if let Some(row) = data.iter().find(|row| row["id"].as_str() == Some(model)) {
+            return Some(crate::deployment_limits::parse_model_row(row));
+        }
+        None
+    }
+
+    pub(crate) fn list_models(&self) -> Option<Vec<GatewayModel>> {
+        let now = Instant::now();
+        if let Some(cache) = self
+            .model_catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            && now.saturating_duration_since(cache.refreshed_at)
+                < if cache.models.is_some() {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(15)
+                }
+        {
+            return cache.models.clone();
+        }
+        let models = self
+            .fetch_model_listing(&CancellationToken::new())
+            .map(|data| {
+                let mut seen = HashSet::new();
+                data.into_iter()
+                    .take(4096)
+                    .filter_map(|row| {
+                        let id = row["id"].as_str()?.trim();
+                        if id.is_empty()
+                            || id.chars().any(char::is_whitespace)
+                            || id.chars().any(char::is_control)
+                            || !seen.insert(id.to_owned())
+                        {
+                            return None;
+                        }
+                        let magpie_label = row["magpie_label"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|label| !label.is_empty());
+                        let label = magpie_label
+                            .or_else(|| {
+                                row["display_name"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|label| !label.is_empty())
+                            })
+                            .unwrap_or(id)
+                            .to_owned();
+                        let description = if id.starts_with("group/") && magpie_label.is_some() {
+                            "routing group · via magpie".to_owned()
+                        } else if let Some(owner) = row["owned_by"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|owner| !owner.is_empty())
+                        {
+                            if magpie_label.is_some() {
+                                format!("{owner} · via magpie")
+                            } else {
+                                format!("{owner} · listed by gateway")
+                            }
+                        } else if magpie_label.is_some() {
+                            "via magpie".to_owned()
+                        } else {
+                            "Listed by current gateway".to_owned()
+                        };
+                        Some(GatewayModel {
+                            id: id.to_owned(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            });
+        *self
+            .model_catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ModelListCache {
+            refreshed_at: Instant::now(),
+            models: models.clone(),
+        });
+        models
+    }
+
+    /// The provider's display label for the current deployment. The request
+    /// continues to use the literal model ID; this is presentation metadata.
+    pub(crate) fn model_display_label(&self) -> String {
+        let model = self.model();
+        self.list_models()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|entry| entry.id == model)
+            .map_or(model, |entry| entry.label)
+    }
+
+    /// Discover deployment limits for the currently active gateway route.
+    /// UI display names are resolved through the gateway catalog rather than
+    /// being persisted as model IDs.
+    pub(crate) fn warm_active_deployment_limits(&self) {
+        self.warm_deployment_limits(&self.model());
+    }
+
+    fn fetch_model_listing(&self, cancel: &CancellationToken) -> Option<Vec<Value>> {
         let mut url = self.base.clone();
         let path = url.path().trim_end_matches('/');
         let path = if path.ends_with("/v1") {
@@ -5188,12 +5294,18 @@ impl ApiClient {
         url.set_path(&path);
         // This optional metadata request may carry custom auth headers. Keep
         // them on the configured origin even when a gateway sends a redirect.
-        let http = http_client_builder(self.timeout.min(Duration::from_secs(2)), &self.base)
+        let timeout = self.timeout.min(Duration::from_secs(2));
+        let http = http_client_builder(timeout, &self.base)
             .ok()?
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
-        let request = self.decorate(http.get(url.clone()).header("accept", "application/json"));
+        let request = self
+            .decorate(http.get(url.clone()).header("accept", "application/json"))
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("codeness/", env!("CARGO_PKG_VERSION")),
+            );
         // A keyless gateway must be asked with no auth header at all: an empty
         // `Authorization: Bearer ` is not the same as having no credential, and a
         // strict gateway rejects it — which would cache a negative answer and leave
@@ -5213,22 +5325,19 @@ impl ApiClient {
             self.authorize(request, &url, &Value::Null, &credential)
                 .ok()?
         };
-        let response = send_request_cancelable(request, cancel).ok()?.ok()?;
+        let response = send_request_cancelable(
+            request,
+            cancel,
+            crate::transport_deadline::BlockingResponseDeadline::Aggregate(timeout),
+        )
+        .ok()?
+        .ok()?;
         if !response.status().is_success() {
             return None;
         }
         let bytes = read_response_cancelable(response, cancel).ok()?;
         let listing = serde_json::from_slice::<Value>(&bytes).ok()?;
-        let data = listing["data"].as_array()?;
-        if let Some(row) = data.iter().find(|m| m["id"].as_str() == Some(model)) {
-            return Some(crate::deployment_limits::parse_model_row(row));
-        }
-        // The requested id is an alias the listing does not name (a proxy such
-        // as `scnet/SCNet-Max` routed to one backend). Adopt the published
-        // window/output only when EVERY row agrees; a heterogeneous listing
-        // says nothing about the alias.
-        let uniform = crate::deployment_limits::uniform_limits(data);
-        (uniform.context_window.is_some() || uniform.max_output.is_some()).then_some(uniform)
+        Some(listing["data"].as_array()?.clone())
     }
 
     pub fn credential_refresher(&self) -> Option<CredentialRefresher> {
@@ -5289,8 +5398,8 @@ impl ApiClient {
         self.signer.clone()
     }
 
-    /// The per-request ceiling this client enforces, i.e. `API_TIMEOUT_MS` or
-    /// the legacy 600 s default.
+    /// The request-level ceiling for aggregate responses, i.e. `API_TIMEOUT_MS`
+    /// or the legacy 600 s default. Streaming requests use idle semantics instead.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -5526,13 +5635,13 @@ impl ApiClient {
         self.signer = Some(signer);
     }
 
-    /// Rebuild the transport with a different per-request ceiling.
+    /// Rebuild the transport with a different aggregate-response deadline.
     ///
     /// Legacy configures exactly one timeout, from `API_TIMEOUT_MS`, at client
     /// construction; this exists so a caller (and the tests) can exercise a
     /// shorter ceiling without mutating process-global environment. The stored
-    /// [`Self::timeout`] is what the timeout error text reports, so the two
-    /// cannot drift.
+    /// [`Self::timeout`] is what aggregate requests enforce and timeout errors
+    /// report; streaming requests retain their separate idle handling.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
         self.http = http_client_with_timeout(timeout, &self.base)?;
         self.timeout = timeout;
@@ -5668,6 +5777,7 @@ impl ApiClient {
         // switch reports the conservative 200k default for a 1M deployment.
         let model = self.model_owned();
         self.prime_cached_deployment_limits(&model);
+        self.warm_deployment_limits(&model);
         Ok(())
     }
 
@@ -5691,13 +5801,13 @@ impl ApiClient {
         Ok(Self {
             http,
             settings,
-            model_override: Mutex::new(None),
+            model_override: Arc::new(Mutex::new(None)),
             kind,
-            chat_effort: chat_effort::GatewaySupport::for_client(
+            chat_effort: Arc::new(chat_effort::GatewaySupport::for_client(
                 kind,
                 base.host_str(),
                 base.as_str(),
-            )?,
+            )?),
             base,
             signer,
             retry: RetryPolicy::default(),
@@ -5729,6 +5839,7 @@ impl ApiClient {
             fast_mode_intent: Mutex::new(None),
             fast_mode_header_latched: AtomicBool::new(false),
             fast_mode_cooldown_until: Mutex::new(None),
+            model_catalog_cache: Mutex::new(None),
         })
     }
 
@@ -5800,7 +5911,7 @@ impl ApiClient {
             ..RichOptions::default()
         });
         self.send_with_retries(
-            &body,
+            body,
             false,
             cancel,
             false,
@@ -5876,11 +5987,19 @@ impl ApiClient {
         }
         Some((|| {
             let body = self.body(messages, false)?;
-            self.send_with_retries(&body, false, cancel, false, None, None, |response, cancel, _source| {
-                let text = String::from_utf8(read_response_cancelable(response, cancel)?)
-                    .context("provider response body is not UTF-8")?;
-                Ok(Attempt::Done(parse_response(self.kind, &text)?))
-            })
+            self.send_with_retries(
+                body,
+                false,
+                cancel,
+                false,
+                None,
+                None,
+                |response, cancel, _source| {
+                    let text = String::from_utf8(read_response_cancelable(response, cancel)?)
+                        .context("provider response body is not UTF-8")?;
+                    Ok(Attempt::Done(parse_response(self.kind, &text)?))
+                },
+            )
         })())
     }
 
@@ -5896,7 +6015,7 @@ impl ApiClient {
         let body = self.body(messages, true)?;
         let mut started = false;
         let idle = self.stream_idle_guard();
-        self.send_with_retries(&body, true, cancel, false, None, None, |response, cancel, _source| {
+        self.send_with_retries(body, true, cancel, false, None, None, |response, cancel, _source| {
             if !started {
                 started = true;
                 emit(StreamEvent::Start);
@@ -5904,31 +6023,43 @@ impl ApiClient {
             let mut decoder = FrameSource::for_kind(self.kind);
             let mut state = StreamState::new(self.kind);
             let mut retry_reason = None;
-            let read = for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
-                for frame in decoder.push(chunk)? {
-                    // Legacy's `resetStreamIdleTimer()` is the first statement of
-                    // the loop body (`claude.ts:2079`), ahead of any handling of
-                    // the event, so progress is recorded even for an event that
-                    // the state machine rejects.
-                    idle.touch();
-                    cancel.check()?;
-                    if retry_reason.is_some() {
-                        return Ok(ChunkFlow::Stop);
-                    }
-                    let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
-                        state.accept(&frame, emit)
-                    });
-                    if let Err(error) = accepted {
-                        if !skip_stream_fallback(&error) && !state.emitted_any_content() && is_retryable_stream_error(&error) {
-                            retry_reason = Some(error.to_string());
+            let read = for_each_response_chunk_cancelable(
+                response,
+                cancel,
+                idle.clone(),
+                MAX_PROVIDER_RESPONSE_BYTES,
+                |chunk| {
+                    for frame in decoder.push(chunk)? {
+                        // Legacy's `resetStreamIdleTimer()` is the first statement of
+                        // the loop body (`claude.ts:2079`), ahead of any handling of
+                        // the event, so progress is recorded even for an event that
+                        // the state machine rejects.
+                        idle.touch();
+                        cancel.check()?;
+                        if retry_reason.is_some() {
                             return Ok(ChunkFlow::Stop);
                         }
-                        return Err(error);
+                        let accepted = self.accept_stream_frame(
+                            frame,
+                            state.emitted_any_content(),
+                            true,
+                            |frame| state.accept(&frame, emit),
+                        );
+                        if let Err(error) = accepted {
+                            if !skip_stream_fallback(&error)
+                                && !state.emitted_any_content()
+                                && is_retryable_stream_error(&error)
+                            {
+                                retry_reason = Some(error.to_string());
+                                return Ok(ChunkFlow::Stop);
+                            }
+                            return Err(error);
+                        }
+                        cancel.check()?;
                     }
-                    cancel.check()?;
-                }
-                Ok(ChunkFlow::Continue)
-            });
+                    Ok(ChunkFlow::Continue)
+                },
+            );
             if let Err(error) = read {
                 // The idle watchdog is the one hole the whole-request
                 // `API_TIMEOUT_MS` cannot cover, and legacy does not treat it as
@@ -6021,13 +6152,10 @@ impl ApiClient {
         options: &RichOptions,
         cancel: &CancellationToken,
     ) -> Result<ProviderTurn> {
-        let messages = crate::instruction_context::request_history(messages)?;
-        let mut messages = crate::messages::normalize_history_for_api(messages);
-        normalize_tool_inputs_for_api(&mut messages);
-        let messages = crate::tool_pairing::repair_history(messages);
+        let messages = prepare_rich_messages(messages)?;
         let body = self.rich_request_body(&messages, options, false)?;
         self.send_with_retries(
-            &body,
+            body,
             false,
             cancel,
             true,
@@ -6075,9 +6203,10 @@ impl ApiClient {
             cancel,
             Some(&mut |event| match event {
                 RichEvent::ToolUseDelta { .. } => saw_tool = true,
-                RichEvent::Text(_) | RichEvent::Reasoning(_) | RichEvent::Usage(_) => {
-                    observe(event)
-                }
+                RichEvent::Text(_)
+                | RichEvent::Reasoning(_)
+                | RichEvent::ReasoningSummary(_)
+                | RichEvent::Usage(_) => observe(event),
                 _ => {}
             }),
         );
@@ -6107,32 +6236,12 @@ impl ApiClient {
         cancel: &CancellationToken,
         mut observe: Option<&mut dyn FnMut(RichEvent)>,
     ) -> Result<ProviderTurn> {
-        let messages = crate::instruction_context::request_history(messages)?;
-        // Legacy `normalizeMessagesForAPI` (`src/utils/messages.ts:1989`) runs
-        // BEFORE `ensureToolResultPairing` (`src/services/api/claude.ts:1272`
-        // then `:1307`). It lives here, inside the request function, for the
-        // same reason `repair_history` below does: it is one provider-agnostic
-        // step, so Anthropic, Bedrock, Vertex and the three compat wires all
-        // see the same message shape and no caller can forget it. Wire-only —
-        // the persisted history is never rewritten. It folds a queued user
-        // prompt into the preceding user turn, removes a whitespace-only or
-        // trailing-thinking assistant turn that a cancel/resume left behind,
-        // and re-merges the user turns that removal exposes (DEFECT
-        // r123-e2e-1 is the fold; r140/messagestream is the rest).
-        let mut messages = crate::messages::normalize_history_for_api(messages);
-        // Legacy `normalizeToolInputForAPI` runs inside the `assistant` arm of
-        // `normalizeMessagesForAPI` (`src/utils/messages.ts:2209-2228`), after
-        // the history folding above and before `ensureToolResultPairing`
-        // (`src/services/api/claude.ts:1272` then `:1307`). It strips
-        // hook/SDK-only fields (`ExitPlanMode`'s plan, resumed-session Edit
-        // aliases) so they never reach the wire.
-        normalize_tool_inputs_for_api(&mut messages);
-        // Last transform before encoding, matching legacy's placement of
-        // `ensureToolResultPairing` INSIDE the request function
-        // (`src/services/api/claude.ts:1307`) rather than at any call site — so
-        // subagent runs and tool-use summaries are repaired exactly like the
-        // main turn. See `rust/tool_pairing.rs` for what it repairs.
-        let messages = crate::tool_pairing::repair_history(messages);
+        // Legacy `normalizeMessagesForAPI` (`src/utils/messages.ts:1989`),
+        // `normalizeToolInputForAPI` (`:2209-2228`), and `ensureToolResultPairing`
+        // (`src/services/api/claude.ts:1307`) run inside the request function via
+        // `prepare_rich_messages` so every provider sees the same wire shape while
+        // clean histories stay borrowed with zero copies.
+        let messages = prepare_rich_messages(messages)?;
         // Legacy never issues a non-streaming PRIMARY request: every
         // `queryModel` call goes through `client.messages.stream`, so the body
         // always carries `stream:true` and the response is SSE
@@ -6142,19 +6251,20 @@ impl ApiClient {
         // SSE (what legacy's provider sends) and a JSON message (compat
         // gateways and the existing non-streaming fixtures).
         let body = self.rich_request_body(&messages, options, true)?;
-        let outcome = self.send_with_retries(
-            &body,
+        self.send_with_retries(
+            body,
             true,
             cancel,
             true,
             Some(options),
             None,
             |response, cancel, source| match &mut observe {
-                Some(observer) => self.blocking_rich_turn(response, cancel, Some(&mut **observer), source),
+                Some(observer) => {
+                    self.blocking_rich_turn(response, cancel, Some(&mut **observer), source)
+                }
                 None => self.blocking_rich_turn(response, cancel, None, source),
             },
-        );
-        outcome
+        )
     }
 
     /// Read one rich response, accepting SSE and compatibility JSON.
@@ -6196,16 +6306,25 @@ impl ApiClient {
         };
         if live_preview {
             let idle = self.stream_idle_guard();
-            let read = for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
-                for frame in decoder.push(chunk)? {
-                    cancel.check()?;
-                    idle.touch();
-                    self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
-                        state.accept(frame, &mut emit)
-                    })?;
-                }
-                Ok(ChunkFlow::Continue)
-            });
+            let read = for_each_response_chunk_cancelable(
+                response,
+                cancel,
+                idle.clone(),
+                MAX_PROVIDER_RESPONSE_BYTES,
+                |chunk| {
+                    for frame in decoder.push(chunk)? {
+                        cancel.check()?;
+                        idle.touch();
+                        self.accept_stream_frame(
+                            frame,
+                            state.emitted_any_content(),
+                            false,
+                            |frame| state.accept(frame, &mut emit),
+                        )?;
+                    }
+                    Ok(ChunkFlow::Continue)
+                },
+            );
             if let Err(error) = read {
                 cancel.check()?;
                 return Err(state.tool_argument_error().map_or(error, Into::into));
@@ -6226,13 +6345,15 @@ impl ApiClient {
                 cancel.check()?;
                 return Ok(Attempt::Done(turn));
             }
-            let frames = decoder.push(&bytes)
+            let frames = decoder
+                .push(&bytes)
                 .map_err(|error| state.tool_argument_error().map_or(error, Into::into))?;
             for frame in frames {
                 cancel.check()?;
-                let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
-                    state.accept(frame, &mut emit)
-                });
+                let accepted =
+                    self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
+                        state.accept(frame, &mut emit)
+                    });
                 if let Err(error) = accepted {
                     cancel.check()?;
                     return Err(state.tool_argument_error().map_or(error, Into::into));
@@ -6300,13 +6421,7 @@ impl ApiClient {
     where
         F: FnMut(RichEvent),
     {
-        self.stream_rich_with_admission_state(
-            messages,
-            options,
-            cancel,
-            Some(tool_admitted),
-            emit,
-        )
+        self.stream_rich_with_admission_state(messages, options, cancel, Some(tool_admitted), emit)
     }
 
     fn stream_rich_with_admission_state<F>(
@@ -6420,7 +6535,7 @@ impl ApiClient {
                     }
                     ContentBlock::ResponsesReasoning(item) => {
                         let summary = item.summary_text();
-                        (!summary.is_empty()).then_some(RichEvent::Reasoning(summary))
+                        (!summary.is_empty()).then_some(RichEvent::ReasoningSummary(summary))
                     }
                     _ => None,
                 };
@@ -6479,19 +6594,13 @@ impl ApiClient {
         tool_admitted: Option<&std::sync::atomic::AtomicBool>,
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<ProviderTurn> {
-        let messages = crate::instruction_context::request_history(messages)?;
-        // Paired with the same calls in [`Self::send_rich`]; see the note there
-        // for why request normalization and pairing repair belong inside
-        // these request functions rather than at callers.
-        let mut messages = crate::messages::normalize_history_for_api(messages);
-        normalize_tool_inputs_for_api(&mut messages);
-        let messages = crate::tool_pairing::repair_history(messages);
+        let messages = prepare_rich_messages(messages)?;
         let body = self.rich_request_body(&messages, options, true)?;
         let mut started = false;
         let mut sse_iteration = false;
         let idle = self.stream_idle_guard();
         let outcome = self.send_with_retries(
-            &body,
+            body,
             true,
             cancel,
             true,
@@ -6509,16 +6618,20 @@ impl ApiClient {
                     .is_some_and(is_json_response_content_type);
                 if !sse_iteration {
                     let bytes = read_response_cancelable(response, cancel)?;
-                    let value: Value = serde_json::from_slice(&bytes)
-                        .context("provider returned invalid JSON")?;
+                    let value: Value =
+                        serde_json::from_slice(&bytes).context("provider returned invalid JSON")?;
                     let turn = adapter_for(self.kind).turn(&value)?;
                     return self.complete_rich_response(turn, source, None, cancel, emit);
                 }
                 let mut decoder = FrameSource::for_kind(self.kind);
                 let mut state = providers::RichStream::for_kind(self.kind);
                 let mut retry_reason = None;
-                let read =
-                    for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
+                let read = for_each_response_chunk_cancelable(
+                    response,
+                    cancel,
+                    idle.clone(),
+                    MAX_PROVIDER_RESPONSE_BYTES,
+                    |chunk| {
                         for frame in decoder.push(chunk)? {
                             idle.touch();
                             cancel.check()?;
@@ -6551,7 +6664,8 @@ impl ApiClient {
                             cancel.check()?;
                         }
                         Ok(ChunkFlow::Continue)
-                    });
+                    },
+                );
                 if let Err(error) = read {
                     cancel.check()?;
                     if let Some(arguments) = state.tool_argument_error() {
@@ -6616,13 +6730,17 @@ impl ApiClient {
     /// helpers pass `false`.
     fn send_with_retries<T>(
         &self,
-        body: &Value,
+        body: Value,
         stream: bool,
         cancel: &CancellationToken,
         agentic_query: bool,
         thinking: Option<&RichOptions>,
         tool_admitted: Option<&std::sync::atomic::AtomicBool>,
-        consume: impl FnMut(Response, &CancellationToken, Option<&ResponsesReasoningSource>) -> Result<Attempt<T>>,
+        consume: impl FnMut(
+            Response,
+            &CancellationToken,
+            Option<&ResponsesReasoningSource>,
+        ) -> Result<Attempt<T>>,
     ) -> Result<T>
     where
         T: Accounted,
@@ -6659,10 +6777,12 @@ impl ApiClient {
             );
         }
         if self.kind == ProviderKind::OpenAiResponses && agentic_query && timing.dispatched {
-            outcome.map(|mut value| {
-                value.redact_responses_diagnostics();
-                value
-            }).map_err(redact_responses_error)
+            outcome
+                .map(|mut value| {
+                    value.redact_responses_diagnostics();
+                    value
+                })
+                .map_err(redact_responses_error)
         } else {
             outcome
         }
@@ -6674,14 +6794,18 @@ impl ApiClient {
     /// [`Self::send_with_retries`].
     fn retry_attempts<T>(
         &self,
-        body: &Value,
+        mut body: Value,
         stream: bool,
         cancel: &CancellationToken,
         agentic_query: bool,
         thinking: Option<&RichOptions>,
         tool_admitted: Option<&std::sync::atomic::AtomicBool>,
         timing: &mut RequestTiming,
-        mut consume: impl FnMut(Response, &CancellationToken, Option<&ResponsesReasoningSource>) -> Result<Attempt<T>>,
+        mut consume: impl FnMut(
+            Response,
+            &CancellationToken,
+            Option<&ResponsesReasoningSource>,
+        ) -> Result<Attempt<T>>,
     ) -> Result<T> {
         let mut last_reason = None;
         let mut overloads = self
@@ -6711,6 +6835,8 @@ impl ApiClient {
         let mut attempts = 0..=self.retry.max_retries;
         let mut same_attempt = None;
         let mut downgraded = None;
+        let mut effort_replay_used = false;
+        let mut negotiated_effort = None;
         // Negotiate only a level generated by us, and remember the *wire* model.
         // A custom budget is independent and survives both toggle-only and a retry.
         let extra = extra_body_params(&[]);
@@ -6726,30 +6852,11 @@ impl ApiClient {
         let fallback = self
             .distinct_fallback(&active_model)
             .filter(|_| body.get("model").is_none() || !extra.contains_key("model"));
-        let chat_model = extra
-            .get("model")
-            .or_else(|| body.get("model"))
-            .and_then(Value::as_str)
-            .filter(|_| {
-                self.kind == ProviderKind::OpenAiChat
-                    && !self.chat_effort.is_standard()
-                    && body.get("reasoning_effort").is_some()
-                    && !extra.contains_key("reasoning_effort")
-                    && extra.get("enable_thinking").and_then(Value::as_bool) != Some(false)
-            });
         while let Some(attempt) = same_attempt.take().or_else(|| attempts.next()) {
             cancel.check()?;
-            if downgraded.is_none()
-                && let Some(rejection) = chat_model.and_then(|m| self.chat_effort.rejection(m))
-            {
-                let mut compatible = body.clone();
-                if rejection.apply(&mut compatible, "reasoning_effort") {
-                    downgraded = Some(compatible);
-                }
-            }
             let was_fast_mode_active = self.is_fast_mode_active();
-            let (request, response_source) = self.request_with_source(
-                downgraded.as_ref().unwrap_or(body),
+            let (request, response_source, attempted_effort) = self.request_with_source(
+                downgraded.as_mut().unwrap_or(&mut body),
                 stream,
                 agentic_query,
                 thinking,
@@ -6761,7 +6868,12 @@ impl ApiClient {
             // aborted request too, `src/services/api/claude.ts:2858-2864`).
             timing.dispatched = true;
             timing.attempt_started = Instant::now();
-            let response = match send_request_cancelable(request, cancel)? {
+            let response_deadline = if stream {
+                crate::transport_deadline::BlockingResponseDeadline::StreamingIdle
+            } else {
+                crate::transport_deadline::BlockingResponseDeadline::Aggregate(self.timeout)
+            };
+            let response = match send_request_cancelable(request, cancel, response_deadline)? {
                 Ok(response) => response,
                 Err(error)
                     if attempt < self.retry.max_retries
@@ -6860,7 +6972,13 @@ impl ApiClient {
                 // (`withRetry.ts:384-427`) sits ABOVE the `shouldRetry` verdict
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
-                let failure = self.error_with_context_overflow(response, cancel);
+                let failure = self.error_with_context_overflow(
+                    response,
+                    cancel,
+                    attempted_effort
+                        .as_ref()
+                        .map(|effort| effort.level.as_str()),
+                );
                 let ApiErrorDetails {
                     error,
                     overflow,
@@ -6887,7 +7005,7 @@ impl ApiClient {
                     && attempt < self.retry.max_retries
                     && let Some(next) = self.too_large_output_limit(
                         &active_model,
-                        body,
+                        &body,
                         &extra,
                         initial_output_limit,
                         max_tokens_override,
@@ -6932,7 +7050,7 @@ impl ApiClient {
                         let next = self.reasoning_retry_output_limit(
                             &active_model,
                             limit,
-                            body,
+                            &body,
                             max_tokens_override,
                             &extra,
                             cancel,
@@ -6949,29 +7067,48 @@ impl ApiClient {
                     continue;
                 }
                 if let Some(rejection) = effort_rejection
-                    && downgraded.is_none()
-                    && (chat_model.is_some() || self.standard_effort())
+                    && !effort_replay_used
+                    && !chat_effort::effort_pinned(self.kind, &extra)
+                    && let Some(field) = chat_effort::effort_field(self.kind)
                 {
-                    let field = if self.kind == ProviderKind::OpenAiResponses {
-                        "reasoning"
-                    } else {
-                        "reasoning_effort"
-                    };
                     let mut compatible = body.clone();
-                    if !extra.contains_key(field) && rejection.apply(&mut compatible, field) {
-                        if let Some(model) = chat_model {
-                            self.chat_effort.record_rejection(model, rejection);
-                        }
-                        downgraded = Some(compatible);
-                        if !std::io::stdout().is_terminal() {
-                            match rejection {
-                                chat_effort::EffortRejection::Field => eprintln!(
-                                    "codeness: provider rejected {field}; retrying without the level"
-                                ),
-                                chat_effort::EffortRejection::MaxAs(level) => eprintln!(
-                                    "codeness: provider rejected max effort; retrying with {level}"
-                                ),
+                    merge_extra_body_params(&mut compatible, &extra);
+                    self.apply_cached_effort(&mut compatible, &extra);
+                    if rejection.apply(&mut compatible, field) {
+                        effort_replay_used = true;
+                        // Remember only after a successful response. Collapse a
+                        // previous cached mapping into this request's original
+                        // selected wire value instead of losing its source.
+                        let learned = match rejection {
+                            chat_effort::EffortRejection::LevelAs {
+                                rejected,
+                                alternative,
+                            } => {
+                                let rejected = chat_effort::effort_value(&body, field)
+                                    .and_then(chat_effort::named_level)
+                                    .unwrap_or(rejected);
+                                chat_effort::EffortRejection::LevelAs {
+                                    rejected,
+                                    alternative,
+                                }
                             }
+                            other => other,
+                        };
+                        negotiated_effort = attempted_effort
+                            .as_ref()
+                            .map(|effort| (effort.model.clone(), learned));
+                        downgraded = Some(compatible);
+                        match rejection {
+                            chat_effort::EffortRejection::Field
+                            | chat_effort::EffortRejection::Parent => eprintln!(
+                                "codeness: provider rejected {field}; retrying without the level"
+                            ),
+                            chat_effort::EffortRejection::LevelAs {
+                                rejected,
+                                alternative,
+                            } => eprintln!(
+                                "codeness: provider rejected {rejected} effort; retrying with {alternative}"
+                            ),
                         }
                         same_attempt = Some(attempt);
                         continue;
@@ -7076,12 +7213,19 @@ impl ApiClient {
             // the upstream failure. Keep the retry directives from the headers.
             let stream_headers = stream.then(|| response.headers().clone());
             match consume(response, cancel, response_source.as_ref()) {
-                Ok(Attempt::Done(value)) => return Ok(value),
+                Ok(Attempt::Done(value)) => {
+                    if let Some((model, rejection)) = negotiated_effort {
+                        self.chat_effort.record_rejection(&model, rejection);
+                    }
+                    return Ok(value);
+                }
                 Ok(Attempt::Retry(reason)) => {
-                    if tool_admitted.is_some_and(|admitted| {
-                        admitted.load(std::sync::atomic::Ordering::Acquire)
-                    }) {
-                        bail!("provider stream requested retry after a tool was admitted: {reason}");
+                    if tool_admitted
+                        .is_some_and(|admitted| admitted.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        bail!(
+                            "provider stream requested retry after a tool was admitted: {reason}"
+                        );
                     }
                     last_reason = Some(reason)
                 }
@@ -7089,9 +7233,9 @@ impl ApiClient {
                     // The stream consumer can synchronously start safe tools
                     // while parsing a completed tool block. Replaying the
                     // request after that point could repeat a side effect.
-                    if tool_admitted.is_some_and(|admitted| {
-                        admitted.load(std::sync::atomic::Ordering::Acquire)
-                    }) {
+                    if tool_admitted
+                        .is_some_and(|admitted| admitted.load(std::sync::atomic::Ordering::Acquire))
+                    {
                         return Err(error);
                     }
                     // A completed tool block is evidence from this attempt,
@@ -7111,7 +7255,7 @@ impl ApiClient {
                         let next = self.reasoning_retry_output_limit(
                             &active_model,
                             exhausted.limit,
-                            body,
+                            &body,
                             max_tokens_override,
                             &extra,
                             cancel,
@@ -7455,6 +7599,7 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
+        attempted_effort: Option<&str>,
     ) -> Result<ApiErrorDetails> {
         let status = response.status().as_u16();
         let request_id = response_request_id(response.headers());
@@ -7478,21 +7623,12 @@ impl ApiClient {
             // The raw body, not the truncated `ProviderError.message`: the
             // ceiling can sit past the 500-character display cap.
             output_rejection: crate::retry::parse_max_tokens_too_large(status, &body),
-            effort_rejection: match self.kind {
-                ProviderKind::OpenAiChat if chat_effort::field_rejected(status, &body) => {
-                    Some(chat_effort::EffortRejection::Field)
-                }
-                ProviderKind::OpenAiChat if !self.standard_effort() => {
-                    chat_effort::max_alternative(status, &body)
-                        .map(chat_effort::EffortRejection::MaxAs)
-                }
-                ProviderKind::OpenAiResponses
-                    if chat_effort::field_rejected_for(status, &body, "reasoning") =>
-                {
-                    Some(chat_effort::EffortRejection::Field)
-                }
-                _ => None,
-            },
+            effort_rejection: chat_effort::rejection_for(
+                self.kind,
+                status,
+                &body,
+                attempted_effort,
+            ),
         })
     }
 
@@ -7523,6 +7659,25 @@ impl ApiClient {
         wire_body: &Value,
         credential: &ClientCredential,
     ) -> Result<RequestBuilder> {
+        if adapter_for(self.kind).auth_scheme() == AuthScheme::Signed {
+            let payload = crate::json::to_string_js(wire_body)
+                .context("could not encode provider request body")?;
+            return self.authorize_payload(request, endpoint, payload.as_bytes(), credential);
+        }
+        self.authorize_payload(request, endpoint, &[], credential)
+    }
+
+    /// Apply this client's auth scheme to a fresh request builder using an
+    /// already-serialized wire payload. Signing `payload` directly avoids
+    /// double-serializing multi-megabyte Bedrock request bodies while
+    /// guaranteeing the signed bytes are identical to the transmitted HTTP body.
+    fn authorize_payload(
+        &self,
+        request: RequestBuilder,
+        endpoint: &Url,
+        payload: &[u8],
+        credential: &ClientCredential,
+    ) -> Result<RequestBuilder> {
         Ok(match adapter_for(self.kind).auth_scheme() {
             // A bearer token on the Anthropic wire format means OAuth.
             AuthScheme::AnthropicApiKey if credential.bearer_auth => request
@@ -7543,9 +7698,6 @@ impl ApiClient {
                         self.kind.as_str()
                     )
                 })?;
-                let payload = crate::json::to_string_js(wire_body)
-                    .context("could not encode provider request body")?
-                    .into_bytes();
                 let host = endpoint
                     .host_str()
                     .context("provider endpoint has no host")?;
@@ -7557,7 +7709,7 @@ impl ApiClient {
                         region: None,
                         service: None,
                     },
-                    &payload,
+                    payload,
                 )?;
                 request.header("authorization", authorization)
             }
@@ -7601,35 +7753,36 @@ impl ApiClient {
         thinking: Option<&RichOptions>,
         max_tokens_override: Option<u32>,
     ) -> Result<RequestBuilder> {
-        Ok(self.request_with_source(body, stream, agentic_query, thinking, max_tokens_override)?.0)
+        let mut owned = body.clone();
+        Ok(self
+            .request_with_source(
+                &mut owned,
+                stream,
+                agentic_query,
+                thinking,
+                max_tokens_override,
+            )?
+            .0)
     }
 
     fn request_with_source(
         &self,
-        body: &Value,
+        body: &mut Value,
         stream: bool,
         agentic_query: bool,
         thinking: Option<&RichOptions>,
         max_tokens_override: Option<u32>,
-    ) -> Result<(RequestBuilder, Option<ResponsesReasoningSource>)> {
+    ) -> Result<(
+        RequestBuilder,
+        Option<ResponsesReasoningSource>,
+        Option<AttemptedEffort>,
+    )> {
         let endpoint = self.endpoint(stream)?;
-        // Keep a per-request copy because a few Anthropic capabilities are
-        // expressed in the JSON body as well as the beta header.  The adapter
-        // owns the provider-neutral shape; this layer adds the request-wide
-        // context-management strategy after the final beta list is known.
-        let mut wire_body = body.clone();
-        // Legacy runs these inside `toolToAPISchema` while it builds the
-        // request's tool array (`src/utils/api.ts:199-260`); the adapter has
-        // already serialized that array, so the same gates run on it here —
-        // after the adapter and before `authorize` signs the bytes.
-        apply_tool_schema_gates(
-            &mut wire_body,
-            self.kind,
-            is_first_party_base_url(&self.base),
-        );
+        let first_party_base = is_first_party_base_url(&self.base);
         // Read the live credential, not `settings`: a refresh swaps it mid-run.
         let credential = self.credential();
         let mut request = self.http.post(endpoint.clone());
+        let model_owned = self.model_owned();
         // All three Anthropic-family wires compute the same model beta list, but
         // Bedrock splits it: legacy's `getMergedBetas` (`KR`) takes the computed
         // list and REMOVES a small set ([`BEDROCK_BODY_BETA_HEADERS`]) from the
@@ -7649,17 +7802,20 @@ impl ApiClient {
         let advisor = advisor_request(
             &self.settings.config_dir,
             include_first_party_only_betas(self.kind, &gates),
-            &self.model_owned(),
+            &model_owned,
             self.query_source(),
             agentic_query,
         );
         let mut betas: Vec<String> = Vec::new();
+        let mut context_management: Option<Value> = None;
+        let mut fast_mode_active = false;
+        let mut bedrock_body_betas: Vec<String> = Vec::new();
         if matches!(
             self.kind,
             ProviderKind::Anthropic | ProviderKind::Vertex | ProviderKind::Bedrock
         ) {
             betas = model_betas(
-                &self.model_owned(),
+                &model_owned,
                 self.kind,
                 credential.bearer_auth,
                 agentic_query,
@@ -7683,7 +7839,7 @@ impl ApiClient {
             // leaves Anthropic and Vertex exactly as they were before Bedrock
             // entered this branch.
             if self.kind != ProviderKind::Bedrock
-                && providers::model_supports_effort_for_provider(&self.model_owned(), self.kind)
+                && providers::model_supports_effort_for_provider(&model_owned, self.kind)
                 && !betas.iter().any(|beta| beta == "effort-2025-11-24")
             {
                 betas.push("effort-2025-11-24".to_owned());
@@ -7694,7 +7850,7 @@ impl ApiClient {
             // already present, and `shouldIncludeFirstPartyOnlyBetas()` holds.
             // The body builder (`apply_task_budget`) already encoded all three
             // conditions, so the serialized body is the single source of truth.
-            if wire_body.pointer("/output_config/task_budget").is_some()
+            if body.pointer("/output_config/task_budget").is_some()
                 && include_first_party_only_betas(self.kind, &gates)
                 && !betas.iter().any(|beta| beta == TASK_BUDGETS_BETA_HEADER)
             {
@@ -7708,7 +7864,7 @@ impl ApiClient {
                         "1" | "true" | "yes" | "on"
                     )
                 })
-                && wire_body
+                && body
                     .get("tools")
                     .and_then(Value::as_array)
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "ToolSearch"))
@@ -7752,7 +7908,7 @@ impl ApiClient {
                 })
                 .unwrap_or((None, None));
             if self.kind == ProviderKind::Anthropic {
-                if let Some(context_management) = request_context_management(
+                context_management = request_context_management(
                     &betas,
                     has_thinking_for_context_management(
                         thinking_mode,
@@ -7762,15 +7918,13 @@ impl ApiClient {
                     ),
                     None,
                     (),
-                ) {
-                    wire_body["context_management"] = context_management;
-                }
+                );
             }
             // Legacy `speed: 'fast'` is absent at standard speed; it is not
             // `speed: 'standard'`.
             if self.kind == ProviderKind::Anthropic && self.is_fast_mode_active() {
                 let _ = self.fast_mode_header_latched.swap(true, Ordering::Relaxed);
-                wire_body["speed"] = json!("fast");
+                fast_mode_active = true;
             }
             if self.kind == ProviderKind::Anthropic
                 && self.fast_mode_header_latched()
@@ -7787,11 +7941,70 @@ impl ApiClient {
             if self.kind == ProviderKind::Bedrock {
                 let (body_betas, header_betas) = split_bedrock_body_betas(betas);
                 betas = header_betas;
-                merge_bedrock_body_betas(&mut wire_body, body_betas);
+                bedrock_body_betas = body_betas;
             }
             if !betas.is_empty() {
                 request = request.header("anthropic-beta", betas.join(","));
             }
+        }
+        let mut extra = parse_extra_body_env();
+        let check_advisor = !betas.iter().any(|beta| beta == ADVISOR_BETA_HEADER);
+        let (messages_need_advisor_strip, messages_need_media_strip) = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|messages| {
+                inspect_messages_for_request(messages, check_advisor, API_MAX_MEDIA_PER_REQUEST)
+            })
+            .unwrap_or((false, false));
+        let tools_mutated = tool_schema_gates_may_mutate(self.kind, first_party_base)
+            || advisor.model.is_some()
+            || extra.contains_key("tools");
+        let messages_mutated = messages_need_advisor_strip
+            || messages_need_media_strip
+            || extra.contains_key("messages");
+
+        let mut borrow_keys: [&'static str; 7] = [""; 7];
+        let mut borrow_len = 0usize;
+        if !messages_mutated {
+            borrow_keys[borrow_len] = "messages";
+            borrow_len += 1;
+        }
+        if !tools_mutated {
+            borrow_keys[borrow_len] = "tools";
+            borrow_len += 1;
+        }
+        for key in [
+            "input",
+            "contents",
+            "system",
+            "systemInstruction",
+            "instructions",
+        ] {
+            if !extra.contains_key(key) {
+                borrow_keys[borrow_len] = key;
+                borrow_len += 1;
+            }
+        }
+        // Keep a per-request copy of small/mutated fields while moving unmodified
+        // heavy fields (`messages`, `tools`, `system`, `input`, `contents`, ...)
+        // under an RAII guard that restores them into `body` on Drop so retry
+        // attempts always observe the untouched original body.
+        let mut wire_guard = WireBodyGuard::new(body, &borrow_keys[..borrow_len]);
+        // Legacy runs these inside `toolToAPISchema` while it builds the
+        // request's tool array (`src/utils/api.ts:199-260`); the adapter has
+        // already serialized that array, so the same gates run on it here —
+        // after the adapter and before `authorize` signs the bytes.
+        if tools_mutated {
+            apply_tool_schema_gates(&mut wire_guard.wire, self.kind, first_party_base);
+        }
+        if let Some(context_management) = context_management {
+            wire_guard.wire["context_management"] = context_management;
+        }
+        if fast_mode_active {
+            wire_guard.wire["speed"] = json!("fast");
+        }
+        if !bedrock_body_betas.is_empty() {
+            merge_bedrock_body_betas(&mut wire_guard.wire, bedrock_body_betas);
         }
         // `claude.ts:1392-1399`: the advisor model rides in tools[] as an
         // already-shaped server tool. Appended here — after
@@ -7800,15 +8013,18 @@ impl ApiClient {
         // entirely. `advisor.model` is `None` on a non-agentic query and on any
         // wire `isAdvisorEnabled()` refuses (Bedrock/Vertex).
         if let Some(model) = &advisor.model {
-            append_advisor_tool(&mut wire_body, model);
+            append_advisor_tool(&mut wire_guard.wire, model);
         }
         // `claude.ts:1309-1312`: the API rejects advisor blocks without the beta
         // header, so history carrying them is stripped whenever the FINAL list
         // lacks it — read from the list itself, as legacy reads `betas`, because
         // `ANTHROPIC_BETAS` can add the header without the advisor being
         // configured. Ordered before the media trim, as legacy orders them.
-        if !betas.iter().any(|beta| beta == ADVISOR_BETA_HEADER)
-            && let Some(messages) = wire_body.get_mut("messages").and_then(Value::as_array_mut)
+        if messages_need_advisor_strip
+            && let Some(messages) = wire_guard
+                .wire
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
         {
             strip_advisor_blocks(messages);
         }
@@ -7822,7 +8038,12 @@ impl ApiClient {
         // adapter owns cache breakpoints: a `cache_control` marker that legacy
         // would have placed on a SURVIVING block can be lost with the block it
         // was attached to.
-        if let Some(messages) = wire_body.get_mut("messages").and_then(Value::as_array_mut) {
+        if messages_need_media_strip
+            && let Some(messages) = wire_guard
+                .wire
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+        {
             strip_excess_media_items(messages, API_MAX_MEDIA_PER_REQUEST);
         }
         // Legacy's `...getExtraBodyParams(bedrockBetas)` spread (`:1729`), the
@@ -7832,8 +8053,9 @@ impl ApiClient {
         // (the split in the beta branch) — plus the effort beta the adapter
         // wrote — so it is read back here from the body's own `anthropic_beta`
         // field and merged, exactly as legacy reads its `bedrockBetas`.
-        let extra_beta_headers: Vec<String> = if self.kind == ProviderKind::Bedrock {
-            wire_body
+        if self.kind == ProviderKind::Bedrock {
+            let extra_beta_headers: Vec<String> = wire_guard
+                .wire
                 .get("anthropic_beta")
                 .and_then(Value::as_array)
                 .map(|list| {
@@ -7842,26 +8064,34 @@ impl ApiClient {
                         .map(str::to_owned)
                         .collect()
                 })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let extra = extra_body_params(&extra_beta_headers);
-        merge_extra_body_params(&mut wire_body, &extra);
+                .unwrap_or_default();
+            merge_extra_beta_headers(&mut extra, &extra_beta_headers);
+        }
+        merge_extra_body_params(&mut wire_guard.wire, &extra);
         let response_source = if self.kind == ProviderKind::OpenAiResponses {
-            responses_reasoning::prepare_request(&mut wire_body)?;
+            responses_reasoning::prepare_request(&mut wire_guard.wire)?;
             if agentic_query {
                 if extra.contains_key("input") {
-                    bail!("Responses input is managed by the conversation; remove the conflicting extra-body input override");
+                    bail!(
+                        "Responses input is managed by the conversation; remove the conflicting extra-body input override"
+                    );
                 }
-                let expected = body["input"].as_array().context("Responses input must be a history array")?
-                    .clone();
-                responses_reasoning::verify_final_input(&wire_body, &expected)?;
-                if expected.iter().any(|item| item["type"] == "reasoning") && wire_body["model"] != body["model"] {
+                let expected = wire_guard.wire["input"]
+                    .as_array()
+                    .context("Responses input must be a history array")?;
+                responses_reasoning::verify_final_input(&wire_guard.wire, expected)?;
+                if expected.iter().any(|item| item["type"] == "reasoning")
+                    && wire_guard.wire["model"] != wire_guard.original["model"]
+                {
                     bail!("Responses wire model changed after native reasoning history validation");
                 }
             }
-            Some(ResponsesReasoningSource::new(&endpoint, wire_body["model"].as_str().context("Responses wire model is missing")?)?)
+            Some(ResponsesReasoningSource::new(
+                &endpoint,
+                wire_guard.wire["model"]
+                    .as_str()
+                    .context("Responses wire model is missing")?,
+            )?)
         } else {
             None
         };
@@ -7877,15 +8107,15 @@ impl ApiClient {
         // let an operator `max_tokens` resurrect the ceiling the 400 had just
         // rejected. All provider spellings of the same ceiling are removed
         // first, so a stale field from either source cannot survive.
-        apply_max_tokens_override(&mut wire_body, self, max_tokens_override);
+        apply_max_tokens_override(&mut wire_guard.wire, self, max_tokens_override);
         // The adapter clamped the budget against the cap it built the body
         // with, so a retry carrying a new ceiling must re-derive it from the
         // request instead of keeping the old clamp.
         if let (Some(cap), Some(options)) = (max_tokens_override, thinking) {
             chat_effort::rebuild_request_budget(
                 self.kind,
-                &mut wire_body,
-                &self.model_owned(),
+                &mut wire_guard.wire,
+                &model_owned,
                 options,
                 cap,
                 &extra,
@@ -7893,27 +8123,48 @@ impl ApiClient {
         }
         chat_effort::limit_generated_budget(
             self.kind,
-            &mut wire_body,
+            &mut wire_guard.wire,
             &extra,
             self.minimum_thinking_budget(),
         )?;
-        let request = self.authorize(request, &endpoint, &wire_body, &credential)?;
+        self.apply_cached_effort(&mut wire_guard.wire, &extra);
+        let attempted_effort = if chat_effort::effort_pinned(self.kind, &extra) {
+            None
+        } else {
+            chat_effort::effort_field(self.kind).and_then(|field| {
+                let level = chat_effort::effort_value(&wire_guard.wire, field)?;
+                // Dropping an explicit off instruction could enable reasoning.
+                // Never negotiate it into an implicit provider default.
+                (level != "none").then(|| AttemptedEffort {
+                    model: wire_guard.wire["model"]
+                        .as_str()
+                        .unwrap_or(&model_owned)
+                        .into(),
+                    level: level.into(),
+                })
+            })
+        };
         // Legacy hands the provider a `JSON.stringify`ed body: the Anthropic SDK
         // serializes `body` itself, and the OpenAI-compatible adapters build the
         // string directly (`src/services/api/openaiCompat.ts:287`,
         // `openaiResponsesCompat.ts:276`). `serde_json`'s spelling is not JS's
-        // (`2.0`, `-0.0`, an exact `u64` above 2^53), so serialize with the JS
-        // oracle and set the header `.json()` used to add. The signed path in
-        // [`Self::authorize`] already signs [`crate::json::to_string_js`]
-        // bytes; this keeps the bytes actually sent identical to the signed
-        // payload.
-        let payload = crate::json::to_string_js(&wire_body)
-            .context("could not encode provider request body")?;
-        Ok((self.decorate(
-            request
-                .header("content-type", "application/json")
-                .body(payload),
-        ), response_source))
+        // (`2.0`, `-0.0`, an exact `u64` above 2^53), so serialize once with the
+        // JS oracle, sign those exact bytes in [`Self::authorize_payload`] for
+        // `AuthScheme::Signed` (Bedrock), and transmit the identical payload.
+        // The wire body is already a Value. Skip to_string_js's full to_value copy.
+        let payload = crate::json::stringify_js(&wire_guard.wire);
+        drop(wire_guard);
+        let request =
+            self.authorize_payload(request, &endpoint, payload.as_bytes(), &credential)?;
+        Ok((
+            self.decorate(
+                request
+                    .header("content-type", "application/json")
+                    .body(payload),
+            ),
+            response_source,
+            attempted_effort,
+        ))
     }
 
     /// The headers every provider request carries beyond auth and betas:
@@ -8094,13 +8345,16 @@ impl ApiClient {
         credential: &ClientCredential,
         betas: &[String],
     ) -> Result<RequestBuilder> {
-        let request =
-            self.authorize(self.http.post(endpoint.clone()), endpoint, body, credential)?;
+        let payload = crate::json::stringify_js(body);
+        let request = self.authorize_payload(
+            self.http.post(endpoint.clone()),
+            endpoint,
+            payload.as_bytes(),
+            credential,
+        )?;
         // One comma-joined header, exactly as the SDK builds it. The normal path
         // omits `anthropic-beta` when the list is empty; this one never can,
         // because `TOKEN_COUNTING_BETA` is always in the list.
-        let payload =
-            crate::json::to_string_js(body).context("could not encode provider request body")?;
         let request = request
             .header("anthropic-beta", betas.join(","))
             .header("content-type", "application/json")
@@ -8205,6 +8459,7 @@ impl ApiClient {
             crate::runtime::block_on(async move {
                 tokio::spawn(async move {
                     let client = AsyncClient::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(CONNECT_TIMEOUT)
                         .timeout(timeout)
                         .build();
@@ -8846,7 +9101,7 @@ fn is_advisor_block(block: &Value) -> bool {
 /// not count (`src/utils/messages.ts:5481-5495`).
 fn carries_sendable_content(block: &Value) -> bool {
     match block.get("type").and_then(Value::as_str) {
-        Some("thinking") | Some("redacted_thinking") => false,
+        Some("thinking" | "redacted_thinking") => false,
         Some("text") => block
             .get("text")
             .and_then(Value::as_str)
@@ -8932,6 +9187,126 @@ fn strip_advisor_blocks(messages: &mut [Value]) -> bool {
 /// call, and this transport has no equivalent schema-build step on that path.
 /// The once-only `logStripOnce` debug line (`:268-275`) has no sink here, as
 /// [`ApiClient`] records elsewhere.
+/// Temporarily moves unmodified heavy top-level JSON fields (`messages`,
+/// `tools`, `system`, `input`, `contents`, etc.) out of `original` into `wire`
+/// while cloning only small scalar/config fields. Preserves exact key insertion
+/// order in both maps under `serde_json`'s `preserve_order` feature and
+/// restores every moved field into its original slot on `Drop` so retry
+/// attempts always observe the untouched original body.
+struct WireBodyGuard<'a> {
+    original: &'a mut Value,
+    wire: Value,
+    moved_keys: [&'static str; 7],
+    moved_len: usize,
+}
+
+impl<'a> WireBodyGuard<'a> {
+    fn new(original: &'a mut Value, borrow_keys: &[&'static str]) -> Self {
+        let mut moved_keys: [&'static str; 7] = [""; 7];
+        let mut moved_len = 0usize;
+        let wire = match &mut *original {
+            Value::Object(orig_map) => {
+                let mut wire_map = serde_json::Map::with_capacity(orig_map.len());
+                for (key, value) in orig_map.iter_mut() {
+                    if let Some(&static_key) = borrow_keys
+                        .iter()
+                        .find(|&&candidate| candidate == key.as_str())
+                    {
+                        let taken = std::mem::replace(value, Value::Null);
+                        wire_map.insert(key.clone(), taken);
+                        moved_keys[moved_len] = static_key;
+                        moved_len += 1;
+                    } else {
+                        wire_map.insert(key.clone(), value.clone());
+                    }
+                }
+                Value::Object(wire_map)
+            }
+            other => other.clone(),
+        };
+        Self {
+            original,
+            wire,
+            moved_keys,
+            moved_len,
+        }
+    }
+}
+
+impl Drop for WireBodyGuard<'_> {
+    fn drop(&mut self) {
+        if let (Value::Object(orig_map), Value::Object(wire_map)) =
+            (&mut *self.original, &mut self.wire)
+        {
+            for &key in &self.moved_keys[..self.moved_len] {
+                if let (Some(orig_slot), Some(wire_slot)) =
+                    (orig_map.get_mut(key), wire_map.get_mut(key))
+                {
+                    *orig_slot = std::mem::take(wire_slot);
+                }
+            }
+        }
+    }
+}
+
+/// Single-pass read-only scan of serialized `messages` to detect whether
+/// `strip_advisor_blocks` (when `check_advisor` is true) or
+/// `strip_excess_media_items` (when media count exceeds `media_limit`) would
+/// mutate the array.
+fn inspect_messages_for_request(
+    messages: &[Value],
+    check_advisor: bool,
+    media_limit: usize,
+) -> (bool, bool) {
+    let mut has_advisor = false;
+    let mut media_count = 0usize;
+    let mut has_excess_media = false;
+    for message in messages {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let check_this_advisor = check_advisor
+            && !has_advisor
+            && message.get("role").and_then(Value::as_str) == Some("assistant");
+        for block in blocks {
+            if check_this_advisor && is_advisor_block(block) {
+                has_advisor = true;
+            }
+            if !has_excess_media {
+                if is_media_block(block) {
+                    media_count += 1;
+                    if media_count > media_limit {
+                        has_excess_media = true;
+                    }
+                }
+                if !has_excess_media && is_tool_result_block(block) {
+                    if let Some(nested) = block.get("content").and_then(Value::as_array) {
+                        for value in nested {
+                            if is_media_block(value) {
+                                media_count += 1;
+                                if media_count > media_limit {
+                                    has_excess_media = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!check_advisor || has_advisor) && has_excess_media {
+            break;
+        }
+    }
+    (has_advisor, has_excess_media)
+}
+
+fn tool_schema_gates_may_mutate(kind: ProviderKind, first_party_base: bool) -> bool {
+    kind == ProviderKind::Anthropic
+        && ((first_party_base && env_truthy("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"))
+            || env_truthy("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"))
+}
+
 fn apply_tool_schema_gates(body: &mut Value, kind: ProviderKind, first_party_base: bool) {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return;
@@ -9093,10 +9468,9 @@ fn model_betas(
     betas
 }
 
-/// Build the blocking transport for one client with `timeout` as its
-/// per-request ceiling. Taking the value as a parameter (rather than reading
-/// the environment inside) is what lets [`ApiClient::timeout`] and the
-/// "Request timed out after Ns" message report the number actually enforced.
+/// Build the blocking transport with `timeout` as the client's per-wait budget.
+/// Aggregate callers also apply it as a request-level total deadline through
+/// [`send_request_cancelable`]; streaming callers retain these idle semantics.
 fn http_client_with_timeout(timeout: Duration, base: &Url) -> Result<Client> {
     http_client_builder(timeout, base)?
         .build()
@@ -9133,53 +9507,13 @@ fn http_client_builder(timeout: Duration, base: &Url) -> Result<reqwest::blockin
     } else if let Some(proxy) = explicit_proxy()? {
         builder = builder.proxy(proxy);
     }
-    if let Some(identity) = mtls_identity()? {
+    if let Some(identity) = mtls::mtls_identity()? {
         builder = builder.identity(identity);
     }
     for ca in extra_ca_certificates()?.into_iter().flatten() {
         builder = builder.add_root_certificate(ca);
     }
     Ok(builder)
-}
-
-/// Legacy `getMTLSConfig` (`src/utils/mtls.ts:17-64`): read the client cert
-/// and key named by `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` and
-/// hand them to the TLS stack. Returns `None` when neither is set.
-///
-/// rustls takes cert and key as one PEM blob; legacy's separate passphrase
-/// field has no rustls equivalent in this build, so an encrypted key fails the
-/// identity parse and the client falls back to the platform default (recorded,
-/// not hidden). A missing/unreadable file is also `None`.
-fn mtls_identity() -> Result<Option<Identity>> {
-    let cert = std::env::var("CLAUDE_CODE_CLIENT_CERT").ok();
-    let key = std::env::var("CLAUDE_CODE_CLIENT_KEY").ok();
-    mtls_identity_from_paths(cert.as_deref(), key.as_deref())
-}
-
-/// Pure file-reading half of [`mtls_identity`], testable without env mutation.
-fn mtls_identity_from_paths(
-    cert_path: Option<&str>,
-    key_path: Option<&str>,
-) -> Result<Option<Identity>> {
-    if cert_path.is_none() && key_path.is_none() {
-        return Ok(None);
-    }
-    let mut pem = Vec::new();
-    if let Some(path) = cert_path {
-        pem.extend(
-            std::fs::read(path)
-                .with_context(|| format!("could not read CLAUDE_CODE_CLIENT_CERT at {path}"))?,
-        );
-        pem.push(b'\n');
-    }
-    if let Some(path) = key_path {
-        pem.extend(
-            std::fs::read(path)
-                .with_context(|| format!("could not read CLAUDE_CODE_CLIENT_KEY at {path}"))?,
-        );
-        pem.push(b'\n');
-    }
-    Ok(Identity::from_pem(&pem).ok())
 }
 
 /// Legacy `getCACertificates` (`src/utils/caCerts.ts:30-95`) for the one
@@ -9319,6 +9653,42 @@ impl std::fmt::Display for StreamIdleTimeout {
 
 impl std::error::Error for StreamIdleTimeout {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProviderResponseTooLarge {
+    limit: usize,
+}
+
+impl std::fmt::Display for ProviderResponseTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "provider response body exceeds {} bytes",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for ProviderResponseTooLarge {}
+
+fn record_provider_response_chunk(
+    total: &mut usize,
+    chunk_bytes: usize,
+    limit: usize,
+) -> Result<()> {
+    let Some(next) = total.checked_add(chunk_bytes) else {
+        return Err(ProviderResponseTooLarge { limit }.into());
+    };
+    if next > limit {
+        return Err(ProviderResponseTooLarge { limit }.into());
+    }
+    *total = next;
+    Ok(())
+}
+
+fn response_content_length_exceeds_limit(length: Option<u64>, limit: usize) -> bool {
+    length.is_some_and(|length| length > limit as u64)
+}
+
 /// The transport ended before the provider signalled that this turn was final.
 #[derive(Debug)]
 pub(crate) struct IncompleteProviderStream;
@@ -9395,7 +9765,11 @@ impl InvalidProviderToolArguments {
 
 impl std::fmt::Display for InvalidProviderToolArguments {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "invalid provider tool arguments: {}", self.reason)
+        write!(
+            formatter,
+            "invalid provider tool arguments: {}",
+            self.reason
+        )
     }
 }
 
@@ -9625,50 +9999,6 @@ fn no_proxy_env_var(env: impl Fn(&str) -> Option<String>) -> Option<String> {
         .find_map(|name| env(name).filter(|value| !value.is_empty()))
 }
 
-/// `shouldBypassProxy` (`src/utils/proxy.ts:101-144`).
-///
-/// Entries are comma/whitespace separated. `*` bypasses everything; an entry
-/// containing `:` matches `host:port` exactly; a leading `.` matches the bare
-/// domain and its subdomains; anything else is an exact host match. A URL that
-/// cannot be parsed does not bypass (except for the whole-string `*`, which
-/// legacy checks before parsing).
-fn should_bypass_proxy(url_string: &str, no_proxy: Option<&str>) -> bool {
-    let Some(no_proxy) = no_proxy else {
-        return false;
-    };
-    if no_proxy == "*" {
-        return true;
-    }
-    let Ok(url) = Url::parse(url_string) else {
-        return false;
-    };
-    let hostname = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let port = url.port().map_or_else(
-        || {
-            if url.scheme() == "https" {
-                "443".to_owned()
-            } else {
-                "80".to_owned()
-            }
-        },
-        |port| port.to_string(),
-    );
-    let host_with_port = format!("{hostname}:{port}");
-    no_proxy
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .filter(|pattern| !pattern.is_empty())
-        .any(|pattern| {
-            let pattern = pattern.trim().to_ascii_lowercase();
-            if pattern.contains(':') {
-                return host_with_port == pattern;
-            }
-            if let Some(suffix) = pattern.strip_prefix('.') {
-                return hostname == suffix || hostname.ends_with(&pattern);
-            }
-            hostname == pattern
-        })
-}
-
 /// Explicit proxy override. Without one, reqwest's own system-proxy detection
 /// honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. With one, the custom
 /// interceptor applies legacy's `NO_PROXY` matcher per request, which reqwest's
@@ -9680,11 +10010,7 @@ fn explicit_proxy() -> Result<Option<Proxy>> {
     let proxy_url = Url::parse(&value).with_context(|| format!("invalid proxy URL in {name}"))?;
     let no_proxy = no_proxy_env_var(|name| std::env::var(name).ok());
     Ok(Some(Proxy::custom(move |url| {
-        if should_bypass_proxy(url.as_str(), no_proxy.as_deref()) {
-            None
-        } else {
-            Some(proxy_url.clone())
-        }
+        crate::proxy_bypass::proxy_url_for_target(&proxy_url, url, no_proxy.as_deref())
     })))
 }
 
@@ -9861,13 +10187,16 @@ impl Drop for TransportWorkerPermit {
 fn send_request_cancelable(
     request: reqwest::blocking::RequestBuilder,
     cancel: &CancellationToken,
+    deadline: crate::transport_deadline::BlockingResponseDeadline,
 ) -> Result<std::result::Result<reqwest::blocking::Response, reqwest::Error>> {
     cancel.check()?;
     let permit = TransportWorkerPermit::acquire()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _permit = permit;
-        let _ = sender.send(request.send());
+        let _ = sender.send(crate::transport_deadline::send_with_response_deadline(
+            request, deadline,
+        ));
     });
     loop {
         cancel.check()?;
@@ -9899,13 +10228,15 @@ fn is_json_response_content_type(content_type: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
     media_type == "application/json"
-        || media_type.strip_prefix("application/").is_some_and(|subtype| {
-            subtype.len() > "+json".len()
-                && subtype.ends_with("+json")
-                && subtype.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-                })
-        })
+        || media_type
+            .strip_prefix("application/")
+            .is_some_and(|subtype| {
+                subtype.len() > "+json".len()
+                    && subtype.ends_with("+json")
+                    && subtype.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+                    })
+            })
 }
 
 /// Read a response body off the caller thread. The worker checks the shared
@@ -10072,19 +10403,26 @@ impl StreamIdleGuard {
 ///
 /// The abort is *not* silent: the caller sees [`StreamIdleTimeout`], and
 /// `try_stream` decides retryability from it exactly as it already does for a
-/// stream that died before producing any output.
+/// stream that died before producing any output. A declared body over `limit`
+/// is rejected before the worker starts; an unknown-length body is stopped
+/// before any over-limit bytes are queued for parsing.
 fn for_each_response_chunk_cancelable(
     mut response: Response,
     cancel: &CancellationToken,
     idle: StreamIdleGuard,
+    limit: usize,
     mut visit: impl FnMut(&[u8]) -> Result<ChunkFlow>,
 ) -> Result<()> {
     cancel.check()?;
+    if response_content_length_exceeds_limit(response.content_length(), limit) {
+        return Err(ProviderResponseTooLarge { limit }.into());
+    }
     let permit = TransportWorkerPermit::acquire()?;
-    let (sender, receiver) = mpsc::sync_channel(4);
+    let (sender, receiver) = mpsc::sync_channel::<Result<Vec<u8>>>(4);
     let worker_cancel = cancel.clone();
     thread::spawn(move || {
         let _permit = permit;
+        let mut response_bytes = 0usize;
         let mut buffer = [0u8; 4096];
         loop {
             // Stop reading once the caller cancelled: dropping the response here
@@ -10092,19 +10430,29 @@ fn for_each_response_chunk_cancelable(
             if worker_cancel.is_cancelled() {
                 return;
             }
-            let result = response.read(&mut buffer);
+            let read_capacity = limit
+                .saturating_sub(response_bytes)
+                .saturating_add(1)
+                .min(buffer.len());
+            let result = response.read(&mut buffer[..read_capacity]);
             match result {
                 Ok(0) => {
                     let _ = sender.send(Ok(Vec::new()));
                     break;
                 }
                 Ok(size) => {
+                    if let Err(error) =
+                        record_provider_response_chunk(&mut response_bytes, size, limit)
+                    {
+                        let _ = sender.send(Err(error));
+                        break;
+                    }
                     if sender.send(Ok(buffer[..size].to_vec())).is_err() {
                         break;
                     }
                 }
                 Err(error) => {
-                    let _ = sender.send(Err(error.to_string()));
+                    let _ = sender.send(Err(anyhow::Error::new(error)));
                     break;
                 }
             }
@@ -10142,7 +10490,7 @@ fn for_each_response_chunk_cancelable(
                     warned = false;
                 }
             }
-            Ok(Err(error)) => bail!("provider stream read failed or timed out: {error}"),
+            Ok(Err(error)) => return Err(error.context("provider stream read failed or timed out")),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 match idle.watchdog.observe(last_event.elapsed(), &mut warned) {
                     Some(StreamIdleSignal::Warn) => {
@@ -10423,28 +10771,21 @@ impl SseFrame {
         };
         let error = match value.get("error") {
             Some(error) => error,
-            None if named_error => &value,
+            None if named_error || value["type"] == "error" => &value,
             None => return false,
         };
-        match error["type"].as_str().or_else(|| error["code"].as_str()) {
+        let kind = if value.get("error").is_none() && value["type"] == "error" {
+            error["code"].as_str()
+        } else {
+            error["type"].as_str().or_else(|| error["code"].as_str())
+        };
+        match kind {
             Some(kind) => kind == "overloaded_error",
             None => {
                 error.as_str().or_else(|| error["message"].as_str()) == Some("overloaded_error")
             }
         }
     }
-
-    
-
-
-
-
-
-
-
-
-
-     
 
     /// Classify one committed event, using the name the decoder preserves.
     ///
@@ -11144,10 +11485,15 @@ pub trait SessionIngressTransport: Send + Sync {
 pub struct ReqwestIngressTransport;
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+const MAX_INGRESS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ingress_client() -> &'static Client {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|e| {
@@ -11161,6 +11507,8 @@ fn async_ingress_client() -> &'static AsyncClient {
     static CLIENT: std::sync::OnceLock<AsyncClient> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         AsyncClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|e| {
@@ -11171,6 +11519,14 @@ fn async_ingress_client() -> &'static AsyncClient {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_ingress_response(response: Response) -> std::result::Result<IngressResponse, String> {
+    read_ingress_response_with_limit(response, MAX_INGRESS_RESPONSE_BYTES)
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn read_ingress_response_with_limit(
+    response: Response,
+    limit: usize,
+) -> std::result::Result<IngressResponse, String> {
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -11182,7 +11538,21 @@ fn read_ingress_response(response: Response) -> std::result::Result<IngressRespo
             )
         })
         .collect();
-    let text = response.text().map_err(|error| error.to_string())?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("session ingress response exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("session ingress response exceeds {limit} bytes"));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let body = if text.trim().is_empty() {
         Value::Null
     } else {
@@ -11199,6 +11569,14 @@ fn read_ingress_response(response: Response) -> std::result::Result<IngressRespo
 async fn read_ingress_response_async(
     response: reqwest::Response,
 ) -> std::result::Result<IngressResponse, String> {
+    read_ingress_response_async_with_limit(response, MAX_INGRESS_RESPONSE_BYTES).await
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+async fn read_ingress_response_async_with_limit(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<IngressResponse, String> {
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -11210,7 +11588,20 @@ async fn read_ingress_response_async(
             )
         })
         .collect();
-    let text = response.text().await.map_err(|error| error.to_string())?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("session ingress response exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("session ingress response exceeds {limit} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let body = if text.trim().is_empty() {
         Value::Null
     } else {
@@ -11772,12505 +12163,6 @@ pub fn cached_passes_entry<'a>(config: &'a Value, organization_uuid: &str) -> Op
     config.get("passesEligibilityCache")?.get(organization_uuid)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 // ---------------------------------------------------------------------------
 // services/api/adminRequests.ts — Team/Enterprise admin requests
 // ---------------------------------------------------------------------------
@@ -24323,11 +12215,33 @@ pub trait AdminRequestTransport: Send + Sync {
     ) -> Result<Value, String>;
 }
 
+const MAX_ADMIN_API_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_json(response: Response, limit: usize) -> std::result::Result<Value, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
 pub struct ReqwestAdminRequestTransport;
 
 impl AdminRequestTransport for ReqwestAdminRequestTransport {
     fn get_json(&self, url: &str, headers: &BTreeMap<String, String>) -> Result<Value, String> {
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|error| error.to_string())?;
@@ -24342,7 +12256,7 @@ impl AdminRequestTransport for ReqwestAdminRequestTransport {
                 response.status().as_u16()
             ));
         }
-        response.json().map_err(|error| error.to_string())
+        read_bounded_json(response, MAX_ADMIN_API_RESPONSE_BYTES)
     }
 
     fn post_json(
@@ -24352,6 +12266,8 @@ impl AdminRequestTransport for ReqwestAdminRequestTransport {
         body: &Value,
     ) -> Result<Value, String> {
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|error| error.to_string())?;
@@ -24369,7 +12285,7 @@ impl AdminRequestTransport for ReqwestAdminRequestTransport {
                 response.status().as_u16()
             ));
         }
-        response.json().map_err(|error| error.to_string())
+        read_bounded_json(response, MAX_ADMIN_API_RESPONSE_BYTES)
     }
 }
 
@@ -24436,6 +12352,8 @@ pub struct ReqwestUtilizationTransport;
 impl UtilizationTransport for ReqwestUtilizationTransport {
     fn get_json(&self, url: &str, headers: &BTreeMap<String, String>) -> Result<Value, String> {
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())?;
@@ -24450,7 +12368,7 @@ impl UtilizationTransport for ReqwestUtilizationTransport {
                 response.status().as_u16()
             ));
         }
-        response.json().map_err(|error| error.to_string())
+        read_bounded_json(response, MAX_ADMIN_API_RESPONSE_BYTES)
     }
 }
 
@@ -24478,839 +12396,2008 @@ impl<T: UtilizationTransport + ?Sized> UtilizationClient<'_, T> {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod effort_wire_regressions {
+    use super::*;
+
+    fn environment(capabilities: &str) -> crate::env_guard::EnvGuard {
+        let guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_CLIENT_CERT", ""),
+            ("CLAUDE_CODE_CLIENT_KEY", ""),
+            ("NODE_EXTRA_CA_CERTS", ""),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_MODEL_CAPABILITIES", capabilities),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        // EnvGuard holds the process-wide lock and restores the prior values.
+        // The production mTLS reader treats an empty path as a real file, so
+        // remove these variables instead of ever opening host TLS credentials.
+        for name in [
+            "CLAUDE_CODE_CLIENT_CERT",
+            "CLAUDE_CODE_CLIENT_KEY",
+            "NODE_EXTRA_CA_CERTS",
+        ] {
+            unsafe { std::env::remove_var(name) };
+        }
+        guard
+    }
+
+    fn client(model: &str, kind: ProviderKind, base: &str) -> ApiClient {
+        ApiClient::new_for_provider(
+            Settings {
+                api_format: match kind {
+                    ProviderKind::OpenAiChat => ApiFormat::Openai,
+                    ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
+                    _ => ApiFormat::Anthropic,
+                },
+                provider: Some(kind),
+                base_url: base.into(),
+                model: model.into(),
+                max_tokens: Some(4096),
+                api_key: "synthetic-effort-key".into(),
+                bearer_auth: false,
+                headers: Default::default(),
+                config_dir: "nonexistent-effort-config".into(),
+                state_dir: "nonexistent-effort-state".into(),
+                data_dir: "nonexistent-effort-data".into(),
+            },
+            kind,
+        )
+        .unwrap()
+    }
+
+    fn options(level: Option<&str>) -> RichOptions {
+        RichOptions {
+            reasoning_effort: level.map(str::to_owned),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        }
+    }
+
+    fn wire(client: &ApiClient, options: &RichOptions) -> Value {
+        let mut body = client
+            .rich_request_body(&[RichMessage::user("test")], options, false)
+            .unwrap();
+        let (request, _, _) = client
+            .request_with_source(&mut body, false, true, Some(options), None)
+            .unwrap();
+        let built = request.build().unwrap();
+        serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+
+    /// A bounded loopback-only provider. Closing it after the expected replies
+    /// makes an accidental third replay fail immediately instead of hanging.
+    fn provider(replies: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        _ => return requests,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let length = length.unwrap();
+                assert!(length < 1024 * 1024);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                requests.push(serde_json::from_slice(&bytes).unwrap());
+                drop(reader);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        (base, worker)
+    }
+
+    fn send(client: &ApiClient, options: &RichOptions) -> Result<()> {
+        let body = client.rich_request_body(&[RichMessage::user("test")], options, false)?;
+        client.retry_attempts(
+            body,
+            false,
+            &CancellationToken::new(),
+            true,
+            Some(options),
+            None,
+            &mut RequestTiming::default(),
+            |_, _, _| Ok(Attempt::Done(())),
+        )
+    }
+
+    fn loopback_client(base: &str, kind: ProviderKind) -> ApiClient {
+        let mut client = client("connected-model", kind, base);
+        client.http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        client.retry.max_retries = 0;
+        client
+    }
+
+    #[test]
+    fn gateway_model_listing_is_authenticated_deduplicated_and_cached() {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut request = String::new();
+            let mut headers = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let body = json!({"data": [
+                {"id": "fixture/model-one", "display_name": "Display One", "magpie_label": "Magpie One", "owned_by": "fixture-owner"},
+                {"id": "fixture/model-two", "display_name": "Display Two", "owned_by": "fixture-owner"},
+                {"id": "fixture/model-two", "display_name": "Duplicate Label"},
+                {"id": ""}
+            ]})
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            (request, headers)
+        });
+        let client = loopback_client(&base, ProviderKind::Anthropic);
+        let models = client.list_models().unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture/model-one", "fixture/model-two"]
+        );
+        assert_eq!(models[0].label, "Magpie One");
+        assert_eq!(models[0].description, "fixture-owner · via magpie");
+        assert_eq!(models[1].label, "Display Two");
+        assert_eq!(models[1].description, "fixture-owner · listed by gateway");
+        assert_eq!(client.list_models().unwrap(), models);
+        assert_eq!(client.model_display_label(), "connected-model");
+        client.set_model("fixture/model-one").unwrap();
+        assert_eq!(client.model_display_label(), "Magpie One");
+        let (request, headers) = server.join().unwrap();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("x-api-key: synthetic-effort-key")
+        );
+        assert!(headers.to_ascii_lowercase().contains(&format!(
+            "user-agent: codeness/{}",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+
+    #[test]
+    fn gateway_context_lookup_requires_the_complete_model_id() {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = json!({"data": [{
+                "id": "anthropic/magpie-7246516040",
+                "context_window": 1000000,
+                "max_output_tokens": 128000
+            }]})
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = loopback_client(&base, ProviderKind::Anthropic);
+        let origin = client.deployment_origin();
+        let requested = "raccoon/magpie-7246516040";
+        client.warm_deployment_limits(requested);
+        assert_eq!(
+            crate::deployment_limits::context_window_for(Some(&origin), requested),
+            None
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gateway_context_lookup_uses_the_connected_model_id() {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = json!({"data": [{
+                "id": "raccoon/sn-deepseek-v4-1-flash-1017",
+                "display_name": "DeepSeek-V4.1-Flash-1017",
+                "context_window": 1000000,
+                "max_output_tokens": 128000
+            }]})
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = loopback_client(&base, ProviderKind::Anthropic);
+        let model = "raccoon/sn-deepseek-v4-1-flash-1017";
+        let origin = client.deployment_origin();
+        client.warm_deployment_limits(model);
+        assert_eq!(
+            crate::deployment_limits::context_window_for(Some(&origin), model),
+            Some(1_000_000)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn effort_field_rejection_replays_once_and_is_remembered_only_after_success() {
+        let _env = environment("");
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+        ] {
+            let field = chat_effort::effort_field(kind).unwrap();
+            let rejected = json!({"error":{"code":"unsupported_parameter","param":field,"message":"unsupported parameter"}});
+            let (base, server) =
+                provider(vec![(400, rejected), (200, json!({})), (200, json!({}))]);
+            let client = loopback_client(&base, kind);
+            let options = options(Some("max"));
+            send(&client, &options).unwrap();
+            send(&client, &options).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3, "{kind:?}");
+            assert_eq!(chat_effort::effort_value(&requests[0], field), Some("max"));
+            for request in &requests[1..] {
+                assert!(
+                    chat_effort::effort_value(request, field).is_none(),
+                    "{request}"
+                );
+                assert_eq!(request["model"], "connected-model");
+            }
+            assert!(
+                client
+                    .effort_report(&options)
+                    .compact_label()
+                    .starts_with("max→")
+            );
+        }
+    }
+
+    #[test]
+    fn effort_value_rejection_replays_with_the_provider_declared_level() {
+        let _env = environment("");
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+        ] {
+            let field = chat_effort::effort_field(kind).unwrap();
+            let rejected = json!({"error":{"code":"invalid_value","param":field,"message":"Unsupported value: 'max'. Supported values are: 'low', 'medium', and 'high'."}});
+            let (base, server) =
+                provider(vec![(400, rejected), (200, json!({})), (200, json!({}))]);
+            let client = loopback_client(&base, kind);
+            let options = options(Some("max"));
+            send(&client, &options).unwrap();
+            send(&client, &options).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3, "{kind:?}");
+            assert_eq!(chat_effort::effort_value(&requests[0], field), Some("max"));
+            assert_eq!(chat_effort::effort_value(&requests[1], field), Some("high"));
+            assert_eq!(chat_effort::effort_value(&requests[2], field), Some("high"));
+            assert_eq!(client.effort_report(&options).compact_label(), "max→high");
+        }
+    }
+
+    #[test]
+    fn unsuccessful_effort_replay_is_not_repeated_or_cached() {
+        let _env = environment("");
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+        ] {
+            let field = chat_effort::effort_field(kind).unwrap();
+            let rejected = json!({"error":{"code":"invalid_value","param":field,"message":"Supported values are: 'high'."}});
+            let rejected_again = json!({"error":{"code":"unsupported_parameter","param":field}});
+            let (base, server) = provider(vec![(400, rejected), (400, rejected_again)]);
+            let client = loopback_client(&base, kind);
+            assert!(send(&client, &options(Some("max"))).is_err());
+            assert_eq!(server.join().unwrap().len(), 2, "{kind:?}");
+            assert_eq!(client.chat_effort.rejection("connected-model"), None);
+        }
+    }
+
+    #[test]
+    fn pinned_effort_and_unrelated_errors_are_never_replayed() {
+        let _env = environment("");
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+        ] {
+            let field = chat_effort::effort_field(kind).unwrap();
+            let pinned = match kind {
+                ProviderKind::Anthropic => json!({"output_config":{"effort":"low"}}),
+                ProviderKind::OpenAiChat => json!({"reasoning_effort":"low"}),
+                _ => json!({"reasoning":{"effort":"low"}}),
+            };
+            for (extra, error, expected) in [
+                (
+                    pinned,
+                    json!({"error":{"code":"unsupported_parameter","param":field}}),
+                    "low",
+                ),
+                (
+                    json!({}),
+                    json!({"error":{"code":"unsupported_parameter","param":"tools"}}),
+                    "max",
+                ),
+            ] {
+                unsafe { std::env::set_var("CLAUDE_CODE_EXTRA_BODY", extra.to_string()) };
+                let (base, server) = provider(vec![(400, error)]);
+                let client = loopback_client(&base, kind);
+                assert!(send(&client, &options(Some("max"))).is_err());
+                let requests = server.join().unwrap();
+                assert_eq!(requests.len(), 1, "{kind:?}");
+                assert_eq!(
+                    chat_effort::effort_value(&requests[0], field),
+                    Some(expected)
+                );
+                assert_eq!(client.chat_effort.rejection("connected-model"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn effort_capture_uses_the_final_wire_model_and_cached_value() {
+        let _env = environment("");
+        unsafe { std::env::set_var("CLAUDE_CODE_EXTRA_BODY", r#"{"model":"wire-deployment"}"#) };
+        let client = client(
+            "configured-model",
+            ProviderKind::Anthropic,
+            "https://gateway.example.test",
+        );
+        client.chat_effort.record_rejection(
+            "wire-deployment",
+            chat_effort::EffortRejection::LevelAs {
+                rejected: "max",
+                alternative: "high",
+            },
+        );
+        let options = options(Some("max"));
+        let mut body = client
+            .rich_request_body(&[RichMessage::user("test")], &options, false)
+            .unwrap();
+        let (_, _, attempted) = client
+            .request_with_source(&mut body, false, true, Some(&options), None)
+            .unwrap();
+        let attempted = attempted.unwrap();
+        assert_eq!(attempted.model, "wire-deployment");
+        assert_eq!(attempted.level, "high");
+    }
+
+    #[test]
+    fn connected_model_ids_keep_selected_effort_without_changing_output_cap() {
+        let _env = environment("");
+        for model in [
+            "gateway/connected-model",
+            "opaque-production-deployment",
+            "vendor/current-reasoner",
+            "my-model-alias",
+            // An explicit vendor ID is literal input too, not a built-in default.
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+        ] {
+            let client = client(model, ProviderKind::Anthropic, "https://api.anthropic.com");
+            for level in ["low", "medium", "high", "xhigh", "max"] {
+                let options = options(Some(level));
+                let body = wire(&client, &options);
+                assert_eq!(
+                    body.pointer("/output_config/effort"),
+                    Some(&json!(level)),
+                    "{model}/{level}"
+                );
+                assert_eq!(
+                    body["thinking"],
+                    json!({"type":"adaptive"}),
+                    "{model}/{level}"
+                );
+                assert_eq!(body["max_tokens"], 4096);
+                assert_eq!(body["model"], model);
+                assert_eq!(
+                    client.effort_report(&options),
+                    EffortReport::Requested(level.into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_anthropic_deployment_requests_128k_output_by_default() {
+        let _env = environment("");
+        let model = "raccoon/sn-deepseek-v4-1-flash-1017";
+        let mut client = client(model, ProviderKind::Anthropic, "http://127.0.0.1");
+        client.settings.max_tokens = None;
+
+        let body = wire(&client, &options(Some("max")));
+
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], 128_000);
+        assert_eq!(body.pointer("/output_config/effort"), Some(&json!("max")));
+
+        client.settings.max_tokens = Some(128_000);
+        assert_eq!(wire(&client, &options(Some("max")))["max_tokens"], 128_000);
+    }
+
+    #[test]
+    fn connected_chat_gateway_keeps_model_id_and_max_effort_on_wire() {
+        let _env = environment("");
+        let model = "scnet/SCNet-Max";
+        let client = client(model, ProviderKind::OpenAiChat, "http://127.0.0.1");
+        let options = options(Some("max"));
+
+        let body = wire(&client, &options);
+
+        assert_eq!(body["model"], model);
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(
+            client.effort_report(&options),
+            EffortReport::Requested("max".into())
+        );
+    }
+
+    #[test]
+    fn custom_chat_defaults_to_standard_effort_and_preserves_toggle_override() {
+        let _env = environment("");
+        for (host, mode, standard) in [
+            ("http://127.0.0.1", None, true),
+            ("https://gateway.example.test", None, true),
+            ("https://gateway.example.test", Some("toggle-only"), false),
+            ("https://gateway.example.test", Some("standard"), true),
+        ] {
+            unsafe {
+                match mode {
+                    Some(mode) => std::env::set_var("CODENESS_CHAT_EFFORT_MODE", mode),
+                    None => std::env::remove_var("CODENESS_CHAT_EFFORT_MODE"),
+                }
+            }
+            let client = client("vendor/deployment", ProviderKind::OpenAiChat, host);
+            assert_eq!(client.standard_effort(), standard, "{host}/{mode:?}");
+            let options = options(Some("high"));
+            let mut body = client
+                .rich_request_body(&[RichMessage::user("test")], &options, false)
+                .unwrap();
+            let (request, _, _) = client
+                .request_with_source(&mut body, false, true, Some(&options), None)
+                .unwrap();
+            let built = request.build().unwrap();
+            let body: Value =
+                serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["model"], "vendor/deployment");
+            if standard {
+                assert_eq!(body["reasoning_effort"], "high", "{host}/{mode:?}: {body}");
+                assert!(body.get("enable_thinking").is_none());
+            } else {
+                assert!(body.get("reasoning_effort").is_none());
+                assert_eq!(body["enable_thinking"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn deployment_capabilities_not_model_names_control_mappings() {
+        let _env = environment(
+            "only-high=thinking,adaptive_thinking,effort;only-xhigh=thinking,adaptive_thinking,effort,xhigh_effort;no-effort=thinking,adaptive_thinking",
+        );
+        for (model, level, expected) in [
+            ("opaque", "max", Some("max")),
+            ("vendor/opaque", "xhigh", Some("xhigh")),
+            ("only-high", "max", Some("high")),
+            ("only-high", "xhigh", Some("high")),
+            ("only-xhigh", "max", Some("xhigh")),
+            ("no-effort", "max", None),
+        ] {
+            let client = client(model, ProviderKind::Anthropic, "https://api.anthropic.com");
+            let options = options(Some(level));
+            let body = wire(&client, &options);
+            assert_eq!(
+                body.pointer("/output_config/effort")
+                    .and_then(Value::as_str),
+                expected,
+                "{model}"
+            );
+            if expected != Some(level) {
+                let report = client.effort_report(&options);
+                assert!(
+                    report.label().starts_with(&format!("{level}→")),
+                    "{report:?}"
+                );
+                assert_eq!(report.requested_level(), expected);
+                assert!(report.description().contains("Selected effort:"));
+            }
+        }
+    }
+
+    #[test]
+    fn declared_standard_max_is_not_mistranslated_to_xhigh() {
+        let _env = environment(
+            "gateway-max=effort,max_effort;gateway-xhigh=effort,xhigh_effort;gateway-high=effort;gpt-5.4=effort",
+        );
+        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+            for (model, base, expected) in [
+                ("gateway-max", "https://gateway.example.test", "max"),
+                ("gateway-xhigh", "https://gateway.example.test", "xhigh"),
+                ("gateway-high", "https://gateway.example.test", "high"),
+                ("gpt-5.4", "https://api.openai.com", "high"),
+            ] {
+                // Responses is always standard; Chat uses the public host or
+                // the explicit standard-mode override configured below.
+                unsafe { std::env::set_var("CODENESS_CHAT_EFFORT_MODE", "standard") };
+                let client = client(model, kind, base);
+                let options = options(Some("max"));
+                let body = wire(&client, &options);
+                let field = if kind == ProviderKind::OpenAiChat {
+                    "/reasoning_effort"
+                } else {
+                    "/reasoning/effort"
+                };
+                assert_eq!(
+                    body.pointer(field),
+                    Some(&json!(expected)),
+                    "{kind:?}/{model}"
+                );
+                assert_eq!(
+                    client.effort_report(&options).requested_level(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_fields_preserve_max_and_auto_remains_absent() {
+        let _env = environment("");
+        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+            let client = client("gpt-5.4", kind, "https://api.openai.com");
+            let body = wire(&client, &options(Some("max")));
+            let field = if kind == ProviderKind::OpenAiChat {
+                "/reasoning_effort"
+            } else {
+                "/reasoning/effort"
+            };
+            assert_eq!(body.pointer(field), Some(&json!("max")));
+            assert_eq!(
+                client.effort_report(&options(Some("max"))).compact_label(),
+                "max"
+            );
+            let auto = wire(&client, &options(None));
+            assert!(auto.pointer(field).is_none());
+            assert_eq!(client.effort_report(&options(None)), EffortReport::Auto);
+        }
+        let client = client(
+            "claude-opus-5-5",
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+        );
+        let auto = wire(&client, &options(None));
+        assert!(auto.pointer("/output_config/effort").is_none());
+    }
+
+    #[test]
+    fn explicit_disable_is_not_overridden_by_max() {
+        let _env = environment("");
+        let client = client(
+            "claude-opus-4-6",
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+        );
+        let options = RichOptions {
+            thinking_mode: Some("disabled".into()),
+            ..options(Some("max"))
+        };
+        let body = wire(&client, &options);
+        assert!(body.get("thinking").is_none());
+        assert!(body.pointer("/output_config/effort").is_none());
+        assert_eq!(client.effort_report(&options), EffortReport::Off);
+    }
+
+    #[test]
+    fn messages_deployment_declarations_remain_authoritative() {
+        let _env = environment(
+            "opaque=thinking,adaptive_thinking,effort,max_effort;limited=thinking,adaptive_thinking,effort,xhigh_effort;claude-opus-5-5=thinking,adaptive_thinking,effort;disabled=thinking,adaptive_thinking,max_effort",
+        );
+        for (model, expected) in [
+            ("opaque", Some("max")),
+            ("limited", Some("xhigh")),
+            ("claude-opus-5-5", Some("high")),
+            ("disabled", None),
+        ] {
+            let client = client(
+                model,
+                ProviderKind::Anthropic,
+                "https://gateway.example.test",
+            );
+            let body = wire(&client, &options(Some("max")));
+            assert_eq!(
+                body.pointer("/output_config/effort")
+                    .and_then(Value::as_str),
+                expected,
+                "{model}"
+            );
+            assert_eq!(
+                providers::max_effort_reaches_the_wire(
+                    model,
+                    ProviderKind::Anthropic,
+                    "https://gateway.example.test"
+                ),
+                matches!(expected, Some("max" | "xhigh"))
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_intent_never_invents_a_model_specific_legacy_budget() {
+        let _env = environment("");
+        let client = client(
+            "connected-model",
+            ProviderKind::Anthropic,
+            "https://gateway.example.test",
+        );
+        assert_eq!(
+            wire(&client, &options(Some("max")))["thinking"],
+            json!({"type":"adaptive"})
+        );
+        unsafe { std::env::set_var("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1") };
+        let error = client
+            .rich_request_body(&[RichMessage::user("test")], &options(Some("max")), false)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("explicitly configure a thinking budget")
+        );
+        let budget_options = RichOptions {
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(2048),
+            ..options(Some("max"))
+        };
+        assert_eq!(
+            wire(&client, &budget_options)["thinking"],
+            json!({"type":"enabled", "budget_tokens":2048})
+        );
+    }
+
+    #[test]
+    fn remembered_gateway_rejection_preserves_selected_and_request_values() {
+        let _env = environment("");
+        let client = client(
+            "opaque",
+            ProviderKind::OpenAiChat,
+            "https://gateway.example.test",
+        );
+        client.chat_effort.record_rejection(
+            "opaque",
+            chat_effort::EffortRejection::LevelAs {
+                rejected: "max",
+                alternative: "high",
+            },
+        );
+        assert_eq!(
+            client.effort_report(&options(Some("max"))).compact_label(),
+            "max→high"
+        );
+        client
+            .chat_effort
+            .record_rejection("opaque", chat_effort::EffortRejection::Field);
+        let report = client.effort_report(&options(Some("max")));
+        assert_eq!(report.compact_label(), "max→provider-set");
+        assert!(report.description().contains("No level is sent"));
+        client.clear_effort_rejections();
+        assert_eq!(
+            client.effort_report(&options(Some("max"))),
+            EffortReport::Requested("max".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod model_cost_tests {
+    use super::*;
+
+    #[test]
+    fn fast_mode_tier_is_gated_on_the_disable_env_var() {
+        let model = "us.anthropic.claude-opus-4-6-v1:0";
+        let mut usage = json!({
+            "speed": "fast",
+            "input_tokens": 1_000_000,
+            "output_tokens": 100_000,
+            "cache_read_input_tokens": 10_000,
+            "cache_creation_input_tokens": 1_000,
+            "server_tool_use": {"web_search_requests": 2}
+        });
+        let enabled = CostEnvironment::default();
+        let disabled = CostEnvironment {
+            fast_mode_disabled: true,
+            ..Default::default()
+        };
+        // The two searches cost $0.02 in both tiers.
+        let fast = usd_cost_for_model_with(&enabled, model, &usage);
+        let regular = usd_cost_for_model_with(&disabled, model, &usage);
+        assert!((fast - 45.0875).abs() < 1e-12, "{fast}");
+        assert!((regular - 7.53125).abs() < 1e-12, "{regular}");
+        usage["speed"] = json!("standard");
+        assert_eq!(usd_cost_for_model_with(&enabled, model, &usage), regular);
+    }
+
+    #[test]
+    fn unknown_model_uses_default_tier_and_usage_aliases_even_at_fast_speed() {
+        let usage = json!({
+            "speed": "fast",
+            "prompt_tokens": 1_000_000,
+            "completion_tokens": 250_000,
+            "cached_tokens": 500_000
+        });
+        for (model, expected) in [
+            (None, 6.90),
+            (Some("claude-haiku-4-5"), 2.30),
+            (Some("unknown-default"), 11.50),
+        ] {
+            let env = CostEnvironment {
+                default_sonnet_model: model.map(str::to_owned),
+                ..Default::default()
+            };
+            let cost = usd_cost_for_model_with(&env, "my-opus-4-6-clone", &usage);
+            assert!((cost - expected).abs() < 1e-12, "{model:?}: {cost}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_response_limit_tests {
+    use super::*;
+    use std::{
+        io::Write as _,
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    fn response(chunks: &[&[u8]], chunked: bool) -> Response {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let chunks: Vec<Vec<u8>> = chunks.iter().map(|chunk| chunk.to_vec()).collect();
+        let body_length: usize = chunks.iter().map(Vec::len).sum();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let mut reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\n".to_vec();
+            if chunked {
+                reply.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                for chunk in chunks {
+                    reply.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+                    reply.extend_from_slice(&chunk);
+                    reply.extend_from_slice(b"\r\n");
+                }
+                reply.extend_from_slice(b"0\r\n\r\n");
+            } else {
+                reply
+                    .extend_from_slice(format!("Content-Length: {body_length}\r\n\r\n").as_bytes());
+                for chunk in chunks {
+                    reply.extend_from_slice(&chunk);
+                }
+            }
+            stream.write_all(&reply).unwrap();
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/synthetic"))
+            .send()
+            .unwrap();
+        server.join().unwrap();
+        response
+    }
+
+    fn stream_idle_guard() -> StreamIdleGuard {
+        StreamIdleGuard::new(
+            Arc::new(StreamIdleWatchdog::new(None)),
+            Arc::new(Mutex::new(StreamIdleStats::default())),
+        )
+    }
+
+    #[test]
+    fn bounded_response_reader_stops_between_reads_after_cancellation() {
+        let cancel = CancellationToken::new();
+        let mut reader = std::io::Cursor::new(b"partial response".to_vec());
+        let checks = std::cell::Cell::new(0);
+
+        let result = read_body_bounded(&mut reader, 64, || {
+            let check = checks.get();
+            checks.set(check + 1);
+            if check == 1 {
+                cancel.cancel();
+            }
+            cancel.is_cancelled()
+        })
+        .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(checks.get(), 2);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn chunked_stream_cancellation_returns_promptly_after_a_visited_chunk() {
+        let cancel = CancellationToken::new();
+        let provider_response = response(&[b"first".as_slice(), b"second".as_slice()], true);
+        let mut visited_bytes = 0;
+        let started = Instant::now();
+
+        let error = for_each_response_chunk_cancelable(
+            provider_response,
+            &cancel,
+            stream_idle_guard(),
+            64,
+            |chunk| {
+                visited_bytes += chunk.len();
+                cancel.cancel();
+                Ok(ChunkFlow::Continue)
+            },
+        )
+        .unwrap_err();
+
+        assert!(find_typed::<ProviderCancelled>(&error).is_some());
+        assert!(cancel.is_cancelled());
+        assert!(visited_bytes > 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn chunked_stream_accepts_exact_response_limit() {
+        let first = vec![b'a'; 4096];
+        let second = vec![b'b'; 4096];
+        let mut received = Vec::new();
+        let cancel = CancellationToken::new();
+        for_each_response_chunk_cancelable(
+            response(&[first.as_slice(), second.as_slice()], true),
+            &cancel,
+            stream_idle_guard(),
+            8192,
+            |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(ChunkFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(received.len(), 8192);
+        assert!(received[..4096].iter().all(|byte| *byte == b'a'));
+        assert!(received[4096..].iter().all(|byte| *byte == b'b'));
+    }
+
+    #[test]
+    fn chunked_stream_rejects_cumulative_response_overflow() {
+        let first = vec![b'a'; 4096];
+        let second = vec![b'b'; 4097];
+        let mut visited_bytes = 0;
+        let cancel = CancellationToken::new();
+        let error = for_each_response_chunk_cancelable(
+            response(&[first.as_slice(), second.as_slice()], true),
+            &cancel,
+            stream_idle_guard(),
+            8192,
+            |chunk| {
+                visited_bytes += chunk.len();
+                Ok(ChunkFlow::Continue)
+            },
+        )
+        .unwrap_err();
+        assert!(find_typed::<ProviderResponseTooLarge>(&error).is_some());
+        assert!(visited_bytes <= 8192);
+        assert!(visited_bytes > 0);
+        assert!(skip_stream_fallback(&error));
+    }
+
+    #[test]
+    fn oversized_declared_stream_response_is_rejected_before_chunk_visits() {
+        let mut visited = false;
+        let cancel = CancellationToken::new();
+        let error = for_each_response_chunk_cancelable(
+            response(&[b"12345".as_slice()], false),
+            &cancel,
+            stream_idle_guard(),
+            4,
+            |_| {
+                visited = true;
+                Ok(ChunkFlow::Continue)
+            },
+        )
+        .unwrap_err();
+        assert!(find_typed::<ProviderResponseTooLarge>(&error).is_some());
+        assert!(!visited);
+    }
+}
+
+#[cfg(test)]
+mod tool_input_normalization_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn public_normalizer_preserves_legacy_presence_and_serialization_semantics() {
+        let exit_plan = json!({
+            "allowedPrompts": ["inspect"],
+            "plan": null,
+            "planFilePath": "plan.md",
+            "middle": 1,
+            "after": {"emoji": "🙂"},
+        });
+        assert_eq!(
+            serde_json::to_string(&normalize_tool_input_for_api("ExitPlanMode", &exit_plan))
+                .unwrap(),
+            r#"{"allowedPrompts":["inspect"],"middle":1,"after":{"emoji":"🙂"}}"#
+        );
+
+        let edit = json!({
+            "file_path": "src/lib.rs",
+            "old_string": null,
+            "new_string": "replacement",
+            "replace_all": false,
+            "edits": [{"start": 1, "end": 2}],
+            "tail": "🙂",
+        });
+        assert_eq!(
+            serde_json::to_string(&normalize_tool_input_for_api("Edit", &edit)).unwrap(),
+            r#"{"file_path":"src/lib.rs","edits":[{"start":1,"end":2}],"tail":"🙂"}"#
+        );
+
+        let edit_null_edits = json!({
+            "file_path": "src/lib.rs",
+            "old_string": "legacy",
+            "edits": null,
+            "tail": 2,
+        });
+        assert_eq!(
+            serde_json::to_string(&normalize_tool_input_for_api("Edit", &edit_null_edits)).unwrap(),
+            r#"{"file_path":"src/lib.rs","edits":null,"tail":2}"#
+        );
+
+        for (tool_name, input) in [
+            ("Read", json!({"plan": null, "old_string": "keep"})),
+            ("ExitPlanMode", json!({"planFile": "different-key"})),
+            ("Edit", json!({"old_string": "keep"})),
+            ("Edit", json!({"file_path": "src/lib.rs", "edits": []})),
+            ("Edit", json!(["array", null, 1])),
+        ] {
+            let before = serde_json::to_string(&input).unwrap();
+            let normalized = normalize_tool_input_for_api(tool_name, &input);
+            assert_eq!(serde_json::to_string(&normalized).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn in_place_normalizer_matches_public_output_and_reports_only_changes() {
+        for (tool_name, input, expected_changed) in [
+            (
+                "ExitPlanMode",
+                json!({"allowedPrompts": [], "plan": "remove", "keep": true}),
+                true,
+            ),
+            (
+                "ExitPlanMode",
+                json!({"allowedPrompts": [], "keep": true}),
+                false,
+            ),
+            (
+                "Edit",
+                json!({
+                    "file_path": "fixture.rs",
+                    "old_string": "remove",
+                    "edits": [],
+                    "keep": true,
+                }),
+                true,
+            ),
+            (
+                "Edit",
+                json!({
+                    "file_path": "fixture.rs",
+                    "edits": [{"start": 1}],
+                    "keep": true,
+                }),
+                false,
+            ),
+            ("Read", json!({"file_path": "fixture.rs"}), false),
+            ("Edit", json!(["not an object"]), false),
+        ] {
+            let expected = normalize_tool_input_for_api(tool_name, &input);
+            let mut actual = input.clone();
+            let changed = normalize_tool_input_for_api_in_place(tool_name, &mut actual);
+            assert_eq!(
+                serde_json::to_string(&actual).unwrap(),
+                serde_json::to_string(&expected).unwrap()
+            );
+            assert_eq!(changed, expected_changed);
+        }
+    }
+
+    #[test]
+    fn batch_normalizer_only_changes_assistant_tool_inputs() {
+        let mut messages = vec![
+            RichMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "user-call".into(),
+                    name: "Edit".into(),
+                    input: json!({
+                        "old_string": "keep-in-user-turn",
+                        "edits": [],
+                    }),
+                })],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "edit-call".into(),
+                        name: "Edit".into(),
+                        input: json!({
+                            "file_path": "fixture.rs",
+                            "old_string": "remove",
+                            "new_string": "remove",
+                            "replace_all": true,
+                            "edits": [],
+                            "tail": "🙂",
+                        }),
+                    }),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "read-call".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path": "keep.rs", "offset": 4}),
+                    }),
+                    ContentBlock::Text("unchanged".into()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        normalize_tool_inputs_for_api(&mut messages);
+
+        let ContentBlock::ToolUse(user_call) = &messages[0].content[0] else {
+            panic!("expected user tool call")
+        };
+        assert_eq!(
+            serde_json::to_string(&user_call.input).unwrap(),
+            r#"{"old_string":"keep-in-user-turn","edits":[]}"#
+        );
+        let ContentBlock::ToolUse(edit_call) = &messages[1].content[0] else {
+            panic!("expected edit tool call")
+        };
+        assert_eq!(
+            serde_json::to_string(&edit_call.input).unwrap(),
+            r#"{"file_path":"fixture.rs","edits":[],"tail":"🙂"}"#
+        );
+        let ContentBlock::ToolUse(read_call) = &messages[1].content[1] else {
+            panic!("expected read tool call")
+        };
+        assert_eq!(
+            serde_json::to_string(&read_call.input).unwrap(),
+            r#"{"file_path":"keep.rs","offset":4}"#
+        );
+        assert!(
+            matches!(messages[1].content[2], ContentBlock::Text(ref text) if text == "unchanged")
+        );
+    }
+}
+
+#[cfg(test)]
+impl ApiClient {
+    pub(crate) fn with_test_signer(mut self, signer: Arc<dyn RequestSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Production end-to-end rich request preparation hot path, returning the
+    /// exact HTTP wire JSON bytes and optional `authorization` header.
+    pub(crate) fn prepare_rich_wire_bytes_fast(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let prepared = prepare_rich_messages(messages)?;
+        let mut body = self.rich_request_body(&prepared, options, stream)?;
+        let (builder, _, _) =
+            self.request_with_source(&mut body, stream, true, Some(options), None)?;
+        let built = builder.build().context("failed to build HTTP request")?;
+        let bytes = built
+            .body()
+            .and_then(|body| body.as_bytes())
+            .unwrap_or_default()
+            .to_vec();
+        let auth = built
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok((bytes, auth))
+    }
+
+    /// Faithful pre-optimization clone-heavy baseline for A/B benchmarking and
+    /// byte-for-byte wire JSON parity verification:
+    /// 1) unconditional clone in `instruction_context::request_history`
+    /// 2) unconditional `Vec` rebuild in `merge_adjacent_user_messages`
+    /// 3) un-short-circuited `ensure_tool_result_pairing` with per-turn String/HashSet allocs
+    /// 4) full `body.clone()` in `request_with_source`
+    /// 5) `body["input"].clone()` on OpenAI Responses
+    /// 6) double `to_string_js(&wire_body)` on Bedrock `AuthScheme::Signed`
+    pub(crate) fn prepare_rich_wire_bytes_old(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        // Stage 1: old unconditional cloning request_history
+        let mut cloned_history: Vec<RichMessage> = Vec::with_capacity(messages.len());
+        for message in messages {
+            let has_attachments = message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::InstructionAttachment { .. }));
+            if has_attachments {
+                cloned_history = crate::instruction_context::request_history(messages)?;
+                break;
+            }
+            let mut normalized = message.clone();
+            if normalized.role == "user"
+                && normalized
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolReferences { .. }))
+                && !normalized
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text(text) if text.starts_with("Tool loaded.")))
+            {
+                normalized
+                    .content
+                    .push(ContentBlock::Text("Tool loaded.".into()));
+            }
+            cloned_history.push(normalized);
+        }
+        // Stage 2: old normalize + unconditional Vec rebuild in adjacent-user merge
+        let mut normalized = crate::messages::normalize_history_for_api(cloned_history);
+        let mut rebuilt: Vec<RichMessage> = Vec::with_capacity(normalized.len());
+        for message in normalized.drain(..) {
+            rebuilt.push(message);
+        }
+        // Stage 3: tool input normalization
+        normalize_tool_inputs_for_api(&mut rebuilt);
+        // Stage 4: old un-short-circuited tool_pairing scan (VecDeque + String HashSets)
+        let repaired = old_ensure_tool_result_pairing_baseline(rebuilt);
+        // Stage 5: adapter rich_request_body
+        let body = self.rich_request_body(&repaired, options, stream)?;
+        // Stage 6: old request_with_source (full body.clone() + double to_string_js on Signed)
+        let endpoint = self.endpoint(stream)?;
+        let mut wire_body = body.clone();
+        apply_tool_schema_gates(
+            &mut wire_body,
+            self.kind,
+            is_first_party_base_url(&self.base),
+        );
+        let credential = self.credential();
+        let mut request = self.http.post(endpoint.clone());
+        let gates = BetaGates::from_env();
+        let advisor = advisor_request(
+            &self.settings.config_dir,
+            include_first_party_only_betas(self.kind, &gates),
+            &self.model_owned(),
+            self.query_source(),
+            true,
+        );
+        let mut betas: Vec<String> = Vec::new();
+        if matches!(
+            self.kind,
+            ProviderKind::Anthropic | ProviderKind::Vertex | ProviderKind::Bedrock
+        ) {
+            betas = model_betas(
+                &self.model_owned(),
+                self.kind,
+                credential.bearer_auth,
+                true,
+                &gates,
+            );
+            if advisor.header && !betas.iter().any(|beta| beta == ADVISOR_BETA_HEADER) {
+                betas.push(ADVISOR_BETA_HEADER.to_owned());
+            }
+            if self.kind != ProviderKind::Bedrock
+                && providers::model_supports_effort_for_provider(&self.model_owned(), self.kind)
+                && !betas.iter().any(|beta| beta == "effort-2025-11-24")
+            {
+                betas.push("effort-2025-11-24".to_owned());
+            }
+            if wire_body.pointer("/output_config/task_budget").is_some()
+                && include_first_party_only_betas(self.kind, &gates)
+                && !betas.iter().any(|beta| beta == TASK_BUDGETS_BETA_HEADER)
+            {
+                betas.push(TASK_BUDGETS_BETA_HEADER.to_owned());
+            }
+            if !std::env::var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                && wire_body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "ToolSearch"))
+            {
+                let beta = match self.kind {
+                    ProviderKind::Vertex => Some(TOOL_SEARCH_BETA_HEADER),
+                    ProviderKind::Anthropic => Some("advanced-tool-use-2025-11-20"),
+                    _ => None,
+                };
+                if let Some(beta) = beta
+                    && !betas.iter().any(|value| value == beta)
+                {
+                    betas.push(beta.to_owned());
+                }
+            }
+            let disable_thinking_env = std::env::var("CLAUDE_CODE_DISABLE_THINKING").ok();
+            let max_thinking_env = std::env::var("MAX_THINKING_TOKENS").ok();
+            if self.kind == ProviderKind::Anthropic {
+                if let Some(context_management) = request_context_management(
+                    &betas,
+                    has_thinking_for_context_management(
+                        options.thinking_mode.as_deref(),
+                        options.reasoning_effort.as_deref(),
+                        disable_thinking_env.as_deref(),
+                        max_thinking_env.as_deref(),
+                    ),
+                    None,
+                    (),
+                ) {
+                    wire_body["context_management"] = context_management;
+                }
+            }
+            if self.kind == ProviderKind::Anthropic && self.is_fast_mode_active() {
+                let _ = self.fast_mode_header_latched.swap(true, Ordering::Relaxed);
+                wire_body["speed"] = json!("fast");
+            }
+            if self.kind == ProviderKind::Anthropic
+                && self.fast_mode_header_latched()
+                && !betas.iter().any(|beta| beta == FAST_MODE_BETA_HEADER)
+            {
+                betas.push(FAST_MODE_BETA_HEADER.to_owned());
+            }
+            if self.kind == ProviderKind::Bedrock {
+                let (body_betas, header_betas) = split_bedrock_body_betas(betas);
+                betas = header_betas;
+                merge_bedrock_body_betas(&mut wire_body, body_betas);
+            }
+            if !betas.is_empty() {
+                request = request.header("anthropic-beta", betas.join(","));
+            }
+        }
+        if let Some(model) = &advisor.model {
+            append_advisor_tool(&mut wire_body, model);
+        }
+        if !betas.iter().any(|beta| beta == ADVISOR_BETA_HEADER)
+            && let Some(messages) = wire_body.get_mut("messages").and_then(Value::as_array_mut)
+        {
+            strip_advisor_blocks(messages);
+        }
+        if let Some(messages) = wire_body.get_mut("messages").and_then(Value::as_array_mut) {
+            strip_excess_media_items(messages, API_MAX_MEDIA_PER_REQUEST);
+        }
+        let extra_beta_headers: Vec<String> = if self.kind == ProviderKind::Bedrock {
+            wire_body
+                .get("anthropic_beta")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let extra = extra_body_params(&extra_beta_headers);
+        merge_extra_body_params(&mut wire_body, &extra);
+        if self.kind == ProviderKind::OpenAiResponses {
+            responses_reasoning::prepare_request(&mut wire_body)?;
+            if extra.contains_key("input") {
+                bail!(
+                    "Responses input is managed by the conversation; remove the conflicting extra-body input override"
+                );
+            }
+            let expected = body["input"]
+                .as_array()
+                .context("Responses input must be a history array")?
+                .clone();
+            responses_reasoning::verify_final_input(&wire_body, &expected)?;
+            if expected.iter().any(|item| item["type"] == "reasoning")
+                && wire_body["model"] != body["model"]
+            {
+                bail!("Responses wire model changed after native reasoning history validation");
+            }
+            let _ = ResponsesReasoningSource::new(
+                &endpoint,
+                wire_body["model"]
+                    .as_str()
+                    .context("Responses wire model is missing")?,
+            )?;
+        }
+        apply_max_tokens_override(&mut wire_body, self, None);
+        chat_effort::limit_generated_budget(
+            self.kind,
+            &mut wire_body,
+            &extra,
+            self.minimum_thinking_budget(),
+        )?;
+        let request = self.authorize(request, &endpoint, &wire_body, &credential)?;
+        let payload = crate::json::to_string_js(&wire_body)
+            .context("could not encode provider request body")?;
+        let built = self
+            .decorate(
+                request
+                    .header("content-type", "application/json")
+                    .body(payload),
+            )
+            .build()
+            .context("failed to build HTTP request")?;
+        let bytes = built
+            .body()
+            .and_then(|body| body.as_bytes())
+            .unwrap_or_default()
+            .to_vec();
+        let auth = built
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok((bytes, auth))
+    }
+}
+
+#[cfg(test)]
+fn old_ensure_tool_result_pairing_baseline(messages: Vec<RichMessage>) -> Vec<RichMessage> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut result: Vec<RichMessage> = Vec::with_capacity(messages.len());
+    let mut seen_tool_use_ids: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<RichMessage> = messages.into();
+    while let Some(message) = queue.pop_front() {
+        if message.role != "assistant" {
+            let last_was_assistant = result.last().is_some_and(|m| m.role == "assistant");
+            let has_results = message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+                )
+            });
+            if message.role == "user" && has_results && !last_was_assistant {
+                // Fall back to canonical repair if input is actually dirty.
+                let mut full = result;
+                full.push(message);
+                full.extend(queue);
+                return crate::tool_pairing::repair_history(full);
+            }
+            result.push(message);
+            continue;
+        }
+        let mut per_message: Vec<String> = Vec::new();
+        let mut kept: Vec<ContentBlock> = Vec::with_capacity(message.content.len());
+        for block in message.content {
+            if let ContentBlock::ToolUse(call) = &block {
+                if !seen_tool_use_ids.insert(call.id.clone()) {
+                    continue;
+                }
+                per_message.push(call.id.clone());
+            }
+            kept.push(block);
+        }
+        result.push(RichMessage {
+            role: message.role,
+            content: kept,
+            is_meta: message.is_meta,
+        });
+        let next_is_user = queue.front().is_some_and(|m| m.role == "user");
+        let existing: Vec<String> = if next_is_user {
+            queue
+                .front()
+                .expect("checked")
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult(r) => Some(r.id.clone()),
+                    ContentBlock::ToolReferences { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut unique_existing: Vec<String> = Vec::with_capacity(existing.len());
+        let mut unique_existing_set: HashSet<String> = HashSet::with_capacity(existing.len());
+        let mut saw_dup = false;
+        for id in &existing {
+            if !unique_existing_set.insert(id.clone()) {
+                saw_dup = true;
+                continue;
+            }
+            unique_existing.push(id.clone());
+        }
+        let per_message_set: HashSet<&str> = per_message.iter().map(String::as_str).collect();
+        let missing: Vec<String> = per_message
+            .iter()
+            .filter(|id| !unique_existing_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let orphaned: HashSet<String> = unique_existing
+            .iter()
+            .filter(|id| !per_message_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if !missing.is_empty() || !orphaned.is_empty() || saw_dup {
+            let mut full = result;
+            full.extend(queue);
+            return crate::tool_pairing::repair_history(full);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod request_prep_hot_path_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct CountingHashSigner {
+        calls: AtomicUsize,
+    }
+
+    impl RequestSigner for CountingHashSigner {
+        fn name(&self) -> &'static str {
+            "counting-hash-signer"
+        }
+
+        fn authorization(&self, request: &SigningRequest<'_>, payload: &[u8]) -> Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let digest = format!("{:x}", Sha256::digest(payload));
+            Ok(format!(
+                "SIGV4-TEST {}:{} {}",
+                request.host, request.path, digest
+            ))
+        }
+    }
+
+    fn test_settings(format: ApiFormat, base_url: &str, model: &str) -> Settings {
+        Settings {
+            api_format: format,
+            provider: None,
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            max_tokens: Some(4096),
+            api_key: "sk-test-fixture-not-a-secret".to_owned(),
+            bearer_auth: false,
+            headers: BTreeMap::new(),
+            config_dir: PathBuf::from("nonexistent-codeness-test-config"),
+            state_dir: PathBuf::from("nonexistent-codeness-test-state"),
+            data_dir: PathBuf::from("nonexistent-codeness-test-data"),
+        }
+    }
+
+    fn sample_clean_history() -> Vec<RichMessage> {
+        vec![
+            RichMessage::user("Inspect the workspace"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Text("Reading file.".into()),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "toolu_1".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path": "/workspace/src/main.rs", "offset": 1}),
+                    }),
+                ],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("toolu_1", "fn main() {}")]),
+        ]
+    }
+
+    #[test]
+    fn count_tokens_request_matches_legacy_js_wire_bytes() {
+        let client = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-5",
+            ),
+            ProviderKind::Anthropic,
+        )
+        .unwrap();
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "文字\n\"quote\""}],
+            "tools": [{"input_schema": {"properties": {
+                "z": {"enum": [2.0, -0.0, 9_007_199_254_740_993_u64, true, null]},
+                "10": {}, "2": {}
+            }}}]
+        });
+        let expected = crate::json::to_string_js(&body).unwrap();
+        let request = client
+            .count_tokens_request(
+                &client.count_tokens_endpoint().unwrap(),
+                &body,
+                &client.credential(),
+                &[TOKEN_COUNTING_BETA.to_owned()],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.body().unwrap().as_bytes().unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn wire_body_guard_restores_body_and_key_order_across_retries() {
+        let client = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-5",
+            ),
+            ProviderKind::Anthropic,
+        )
+        .unwrap();
+        let history = sample_clean_history();
+        let options = RichOptions::default();
+        let mut body = client.rich_request_body(&history, &options, true).unwrap();
+        let before = crate::json::to_string_js(&body).unwrap();
+
+        // Attempt 1: default
+        let (req1, _, _) = client
+            .request_with_source(&mut body, true, true, Some(&options), None)
+            .unwrap();
+        assert_eq!(
+            crate::json::to_string_js(&body).unwrap(),
+            before,
+            "body must be restored bit-for-bit after attempt 1"
+        );
+        let built1 = req1.build().unwrap();
+        let bytes1 = built1.body().unwrap().as_bytes().unwrap();
+        assert!(
+            bytes1
+                .windows(b"\"max_tokens\":4096".len())
+                .any(|w| w == b"\"max_tokens\":4096")
+        );
+
+        // Attempt 2: retry with lowered max_tokens_override
+        let (req2, _, _) = client
+            .request_with_source(&mut body, true, true, Some(&options), Some(1024))
+            .unwrap();
+        assert_eq!(
+            crate::json::to_string_js(&body).unwrap(),
+            before,
+            "body must remain untouched after retry attempt with max_tokens_override"
+        );
+        let built2 = req2.build().unwrap();
+        let bytes2 = built2.body().unwrap().as_bytes().unwrap();
+        assert!(
+            bytes2
+                .windows(b"\"max_tokens\":1024".len())
+                .any(|w| w == b"\"max_tokens\":1024")
+        );
+    }
+
+    #[test]
+    fn wire_body_guard_preserves_original_when_mutating_advisor_blocks() {
+        let client = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-5",
+            ),
+            ProviderKind::Anthropic,
+        )
+        .unwrap();
+        let mut body = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 4096,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "server_tool_use", "name": "advisor", "id": "srv_1", "input": {}},
+                        {"type": "text", "text": "keep me"}
+                    ]
+                }
+            ]
+        });
+        let before = crate::json::to_string_js(&body).unwrap();
+        let (req, _, _) = client
+            .request_with_source(&mut body, true, true, None, None)
+            .unwrap();
+        assert_eq!(
+            crate::json::to_string_js(&body).unwrap(),
+            before,
+            "advisor stripping must not mutate original body"
+        );
+        let built = req.build().unwrap();
+        let wire = std::str::from_utf8(built.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(!wire.contains("server_tool_use"));
+        assert!(wire.contains("keep me"));
+    }
+
+    #[test]
+    fn bedrock_single_serialization_signs_and_sends_identical_bytes() {
+        let signer = Arc::new(CountingHashSigner {
+            calls: AtomicUsize::new(0),
+        });
+        let client = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            ),
+            ProviderKind::Bedrock,
+        )
+        .unwrap()
+        .with_test_signer(signer.clone());
+        let history = sample_clean_history();
+        let options = RichOptions::default();
+
+        let (old_bytes, old_auth) = client
+            .prepare_rich_wire_bytes_old(&history, &options, true)
+            .unwrap();
+        signer.calls.store(0, Ordering::SeqCst);
+        let (fast_bytes, fast_auth) = client
+            .prepare_rich_wire_bytes_fast(&history, &options, true)
+            .unwrap();
+
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fast_bytes, old_bytes);
+        assert_eq!(fast_auth, old_auth);
+        let expected_digest = format!("{:x}", Sha256::digest(&fast_bytes));
+        assert!(
+            fast_auth
+                .as_deref()
+                .is_some_and(|h| h.ends_with(&expected_digest)),
+            "signed bytes must match transmitted wire body"
+        );
+    }
+
+    #[test]
+    fn anthropic_and_responses_fast_match_old_byte_for_byte() {
+        let history = sample_clean_history();
+        let options = RichOptions::default();
+        assert!(matches!(
+            prepare_rich_messages(&history).unwrap(),
+            Cow::Borrowed(_)
+        ));
+
+        let anthropic = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-5",
+            ),
+            ProviderKind::Anthropic,
+        )
+        .unwrap();
+        assert_eq!(
+            anthropic
+                .prepare_rich_wire_bytes_fast(&history, &options, true)
+                .unwrap(),
+            anthropic
+                .prepare_rich_wire_bytes_old(&history, &options, true)
+                .unwrap()
+        );
+
+        let responses = ApiClient::new_for_provider(
+            test_settings(
+                ApiFormat::OpenaiResponses,
+                "https://api.openai.com",
+                "gpt-5",
+            ),
+            ProviderKind::OpenAiResponses,
+        )
+        .unwrap();
+        assert_eq!(
+            responses
+                .prepare_rich_wire_bytes_fast(&history, &options, true)
+                .unwrap(),
+            responses
+                .prepare_rich_wire_bytes_old(&history, &options, true)
+                .unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ingress_security_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    fn spawn_single_response_server(
+        raw_reply: Vec<u8>,
+    ) -> (std::net::SocketAddr, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = stream.write_all(&raw_reply);
+            let _ = stream.flush();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn ingress_client_refuses_http_302_redirect_without_forwarding_credentials() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let stop_bg = Arc::clone(&stop);
+        let target_server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let redirect_reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (origin_addr, origin_handle) =
+            spawn_single_response_server(redirect_reply.into_bytes());
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer synthetic-ingress-secret".to_owned(),
+        );
+        let transport = ReqwestIngressTransport;
+        let outcome = transport
+            .get_json(
+                &format!("http://{origin_addr}/v1/session_ingress"),
+                &headers,
+                &[],
+            )
+            .expect("302 response should be returned without following redirect");
+
+        stop.store(true, Ordering::SeqCst);
+        let origin_req = origin_handle.join().unwrap();
+        target_server.join().unwrap();
+
+        assert_eq!(outcome.status, 302);
+        assert!(origin_req.contains("synthetic-ingress-secret"));
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive a request or forwarded credentials"
+        );
+    }
+
+    #[test]
+    fn read_ingress_response_rejects_oversized_body_blocking_and_async() {
+        let oversized_body = "x".repeat(128);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{oversized_body}\r\n0\r\n\r\n",
+            oversized_body.len()
+        );
+        let (addr, server) = spawn_single_response_server(reply.clone().into_bytes());
+        let response = ingress_client()
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .unwrap();
+        let err = read_ingress_response_with_limit(response, 64)
+            .expect_err("chunked ingress body over cap must fail");
+        server.join().unwrap();
+        assert!(err.contains("exceeds 64 bytes"), "unexpected error: {err}");
+
+        let (async_addr, async_server) = spawn_single_response_server(reply.into_bytes());
+        let async_err = crate::runtime::block_on(async move {
+            let response = async_ingress_client()
+                .get(format!("http://{async_addr}/chunked-async"))
+                .send()
+                .await
+                .unwrap();
+            read_ingress_response_async_with_limit(response, 64).await
+        })
+        .expect_err("async chunked ingress body over cap must fail");
+        async_server.join().unwrap();
+        assert!(
+            async_err.contains("exceeds 64 bytes"),
+            "unexpected async error: {async_err}"
+        );
+
+        let exact_body = r#"{"ok":true}"#;
+        let ok_reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{exact_body}",
+            exact_body.len()
+        );
+        let (ok_addr, ok_server) = spawn_single_response_server(ok_reply.into_bytes());
+        let response = ingress_client()
+            .get(format!("http://{ok_addr}/ok"))
+            .send()
+            .unwrap();
+        let parsed = read_ingress_response_with_limit(response, exact_body.len())
+            .expect("ingress body at exact cap should succeed");
+        ok_server.join().unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body, json!({"ok": true}));
+    }
+
+    #[test]
+    fn wire_body_guard_restores_each_borrowed_field_combination() {
+        let all_keys: [&'static str; 5] = ["messages", "tools", "system", "input", "contents"];
+        for mask in 0u8..(1 << all_keys.len()) {
+            let borrow_keys: Vec<&'static str> = all_keys
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &key)| ((mask & (1 << index)) != 0).then_some(key))
+                .collect();
+            let mut body = json!({
+                "model": "synthetic-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"name": "Read"}],
+                "system": "synthetic-system",
+                "input": {"value": 1},
+                "contents": ["synthetic-content"],
+                "metadata": {"unchanged": true}
+            });
+            let before = crate::json::to_string_js(&body).unwrap();
+            {
+                let guard = WireBodyGuard::new(&mut body, &borrow_keys);
+                let wire = crate::json::to_string_js(&guard.wire).unwrap();
+                assert!(!wire.is_empty(), "wire body must remain serializable");
+            }
+            assert_eq!(
+                crate::json::to_string_js(&body).unwrap(),
+                before,
+                "guard must restore exact bytes for mask {mask:#07b}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sse_overload_frame_tests {
+    use super::SseFrame;
+    use serde_json::json;
+
+    #[test]
+    fn response_error_codes_preserve_nested_error_priority() {
+        let cases = [
+            (json!({"type": "error", "code": "overloaded_error"}), true),
+            (json!({"error": {"type": "overloaded_error"}}), true),
+            (json!({"error": {"code": "overloaded_error"}}), true),
+            (
+                json!({
+                    "type": "error",
+                    "code": "invalid_request_error",
+                    "error": {"type": "overloaded_error"},
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "code": "overloaded_error",
+                    "error": {"type": "invalid_request_error"},
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "error": {"type": "invalid_request_error", "code": "overloaded_error"},
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "error": {"type": "error", "code": "overloaded_error"},
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "code": "invalid_request_error",
+                    "message": "overloaded_error",
+                }),
+                false,
+            ),
+            (
+                json!({"type": "response.output_text.delta", "delta": "overloaded_error"}),
+                false,
+            ),
+        ];
+        for event in [None, Some("error")] {
+            for (value, expected) in &cases {
+                let frame = SseFrame {
+                    event: event.map(str::to_owned),
+                    data: value.to_string(),
+                };
+                assert_eq!(frame.is_overload(), *expected, "{event:?}: {value}");
+            }
+        }
+    }
+}

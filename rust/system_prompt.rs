@@ -1,5 +1,6 @@
 //! Section ordering and text from `src/constants/prompts.ts`.
-//! Text assets are measured by `tests/system_prompt_oracle.ts`, not paraphrased.
+//! Text assets are loaded from `prompts/source_sections.json`; focused tests
+//! below cover conditional section inclusion and transport-boundary behavior.
 //!
 //! The legacy file's public surface is carried here under the same names in
 //! snake case where Rust convention requires it. `compute_env_info`,
@@ -585,783 +586,181 @@ pub fn wire_text_with_boundary(sections: &[String], append: Option<&str>) -> Str
         .join("\n\n")
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input_with_tools(names: &[&str]) -> PromptInput {
+        PromptInput {
+            tools: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..PromptInput::default()
+        }
+    }
+
+    #[test]
+    fn bare_prompt_uses_only_identity_and_request_context() {
+        let input = PromptInput {
+            bare: true,
+            compatible_provider: true,
+            cwd: r"E:\work".to_owned(),
+            date: "2026-12-16".to_owned(),
+            ..PromptInput::default()
+        };
+
+        let rendered = sections(&input, &[("server".into(), "must not appear".into())]);
+
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].starts_with(CODENESS_IDENTITY));
+        assert!(rendered[0].contains(r"CWD: E:\work"));
+        assert!(rendered[0].contains("Date: 2026-12-16"));
+        assert!(!wire_text(&rendered, None).contains("must not appear"));
+    }
+
+    #[test]
+    fn compatible_provider_identity_and_issue_guidance_are_rebranded() {
+        let input = PromptInput {
+            compatible_provider: true,
+            tools: ["Write".to_owned()].into_iter().collect(),
+            ..PromptInput::default()
+        };
+
+        let rendered = sections(&input, &[]).join("\n");
+
+        assert!(rendered.contains(CODENESS_IDENTITY));
+        assert!(rendered.contains("Get help with using CodeNess"));
+        assert!(rendered.contains("https://github.com/amgsense626-dev/codeness/issues"));
+        assert!(!rendered.contains("anthropics/claude-code/issues"));
+        assert!(rendered.contains(ARTIFACT_GUIDANCE));
+    }
+
+    #[test]
+    fn deferred_task_tools_get_search_guidance_only_when_search_is_active() {
+        let mut input = input_with_tools(&["ToolSearch", "TaskCreate", "TaskUpdate"]);
+        input.deferred_tools = ["TaskCreate".to_owned(), "TaskUpdate".to_owned()]
+            .into_iter()
+            .collect();
+
+        let rendered = sections(&input, &[]).join("\n");
+        assert!(rendered.contains("`TaskCreate`, `TaskUpdate` tool schemas are deferred"));
+        assert!(rendered.contains("do not call a deferred task tool before it is loaded"));
+
+        input.tool_search_enabled = Some(false);
+        let disabled = sections(&input, &[]).join("\n");
+        assert!(!disabled.contains("tool schemas are deferred"));
+    }
+
+    #[test]
+    fn explore_guidance_requires_agent_tool_and_non_fork_session() {
+        let mut input = input_with_tools(&["Agent"]);
+        input.explore = true;
+        let normal = sections(&input, &[]).join("\n");
+        assert!(normal.contains("subagent_type=Explore"));
+        assert!(normal.contains("# Session-specific guidance"));
+
+        input.fork = true;
+        let fork = sections(&input, &[]).join("\n");
+        assert!(!fork.contains("subagent_type=Explore"));
+
+        input.tools.clear();
+        input.fork = false;
+        assert!(
+            !sections(&input, &[])
+                .join("\n")
+                .contains("subagent_type=Explore")
+        );
+    }
+
+    #[test]
+    fn output_style_can_suppress_coding_guidance_and_mcp_delta_suppresses_instructions() {
+        let style = OutputStyle {
+            name: "Concise".to_owned(),
+            prompt: "Use concise answers.".to_owned(),
+            keep_coding_instructions: false,
+        };
+        let input = PromptInput {
+            output_style: Some(style),
+            ..PromptInput::default()
+        };
+        let mcp = [("docs".to_owned(), "Read the docs server.".to_owned())];
+
+        let ordinary = sections(&input, &mcp).join("\n");
+        assert!(!ordinary.contains("# Doing tasks"));
+        assert!(ordinary.contains("# Output Style: Concise"));
+        assert!(ordinary.contains("# MCP Server Instructions"));
+
+        let delta_input = PromptInput {
+            mcp_delta: true,
+            ..input
+        };
+        let delta = sections(&delta_input, &mcp).join("\n");
+        assert!(!delta.contains("# MCP Server Instructions"));
+    }
+
+    #[test]
+    fn cache_boundary_is_transport_metadata_and_empty_sections_are_filtered() {
+        let input = PromptInput {
+            global_cache: true,
+            ..PromptInput::default()
+        };
+        let rendered = sections(&input, &[]);
+        assert!(rendered.contains(&SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_owned()));
+        assert!(!wire_text(&rendered, None).contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        assert!(wire_text_with_boundary(&rendered, None).contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+
+        let values = vec![
+            String::new(),
+            "first".into(),
+            String::new(),
+            "second".into(),
+        ];
+        assert_eq!(wire_text(&values, Some("")), "first\n\nsecond");
+        assert_eq!(
+            wire_text_with_boundary(&values, Some("tail")),
+            "first\n\nsecond\n\ntail"
+        );
+    }
+
+    #[test]
+    fn rich_wire_round_trips_cache_boundary_into_static_and_dynamic_blocks() {
+        let prefix = cli_sysprompt_prefix(false, false).to_owned();
+        let sections = vec![
+            prefix.clone(),
+            "static section one".to_owned(),
+            "static section two".to_owned(),
+            SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_owned(),
+            "dynamic section one".to_owned(),
+            "dynamic section two".to_owned(),
+        ];
+        let wire = wire_text_with_boundary(&sections, Some("request append"));
+
+        let expanded = crate::api::expand_system_prompt_text(&wire);
+        assert_eq!(
+            expanded,
+            [
+                prefix,
+                "static section one\n\nstatic section two".to_owned(),
+                SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_owned(),
+                "dynamic section one\n\ndynamic section two\n\nrequest append".to_owned(),
+            ]
+        );
+
+        let blocks = crate::api::split_sys_prompt_prefix(&expanded, false, true);
+        assert_eq!(
+            blocks,
+            [
+                crate::api::SystemPromptBlock {
+                    text: cli_sysprompt_prefix(false, false).to_owned(),
+                    cache_scope: None,
+                },
+                crate::api::SystemPromptBlock {
+                    text: "static section one\n\nstatic section two".to_owned(),
+                    cache_scope: Some(crate::api::CacheScope::Global),
+                },
+                crate::api::SystemPromptBlock {
+                    text: "dynamic section one\n\ndynamic section two\n\nrequest append".to_owned(),
+                    cache_scope: None,
+                },
+            ]
+        );
+    }
+}

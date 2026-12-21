@@ -18,7 +18,8 @@ use crate::agents::{AgentDefinition, AgentSource};
 use crate::model_tiers::ModelTier;
 
 /// `formatAgentAsMarkdown` (`agentFileUtils.ts:30-65`): field order and
-/// escaping are byte-visible, so they follow the legacy writer literally.
+/// ordinary values stay byte-compatible with the legacy writer. Frontmatter
+/// scalars are validated before rendering; description line breaks are escaped.
 pub fn format_agent_as_markdown(
     agent_type: &str,
     when_to_use: &str,
@@ -29,10 +30,21 @@ pub fn format_agent_as_markdown(
     model_tier: Option<ModelTier>,
     memory: Option<&str>,
     effort: Option<&str>,
-) -> String {
+) -> Result<String> {
+    validate_agent_frontmatter(
+        agent_type,
+        when_to_use,
+        tools,
+        color,
+        model,
+        model_tier,
+        memory,
+        effort,
+    )?;
     let escaped = when_to_use
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+        .replace('\r', "\\r")
         .replace('\n', "\\n");
     let mut output = format!("---\nname: {agent_type}\ndescription: \"{escaped}\"\n");
     if let Some(tools) = tools {
@@ -73,7 +85,52 @@ pub fn format_agent_as_markdown(
     output.push_str("---\n\n");
     output.push_str(system_prompt);
     output.push('\n');
-    output
+    Ok(output)
+}
+
+fn validate_frontmatter_scalar(field: &str, value: &str, multiline: bool) -> Result<()> {
+    if let Some(character) = value.chars().find(|character| {
+        matches!(character, '\u{2028}' | '\u{2029}')
+            || character.is_control() && !(multiline && matches!(character, '\r' | '\n'))
+    }) {
+        bail!(
+            "Agent {field} contains disallowed control character U+{:04X}",
+            character as u32
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_agent_frontmatter(
+    agent_type: &str,
+    when_to_use: &str,
+    tools: Option<&[String]>,
+    color: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<ModelTier>,
+    memory: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    validate_frontmatter_scalar("name", agent_type, false)?;
+    validate_frontmatter_scalar("description", when_to_use, true)?;
+    if let Some(tools) = tools {
+        for tool in tools {
+            validate_frontmatter_scalar("tools", tool, false)?;
+        }
+    }
+    for (field, value) in [
+        ("color", color),
+        ("model", model),
+        ("memory", memory),
+        ("effort", effort),
+    ]
+    .into_iter()
+    .filter_map(|(field, value)| value.map(|value| (field, value)))
+    {
+        validate_frontmatter_scalar(field, value, false)?;
+    }
+    validate_selector(model, model_tier)
 }
 
 /// `getAgentDirectory` (`agentFileUtils.ts:70-83`) for the two writable
@@ -114,7 +171,7 @@ pub fn validate_agent_type(name: &str) -> Result<()> {
         bail!("Agent type must be at least 3 characters long");
     }
     if name.chars().count() > 50 {
-        bail!("Agent type must be less than 50 characters");
+        bail!("Agent type must be at most 50 characters long");
     }
     Ok(())
 }
@@ -142,17 +199,12 @@ pub fn save_agent_to_file(
     force: bool,
 ) -> Result<PathBuf> {
     validate_agent_type(agent_type)?;
-    validate_selector(model, model_tier)?;
     if when_to_use.trim().is_empty() {
         bail!("Description is required");
     }
     if system_prompt.trim().is_empty() {
         bail!("System prompt is required");
     }
-    let directory = agent_directory(source, cwd)?;
-    std::fs::create_dir_all(&directory)
-        .with_context(|| format!("could not create {}", directory.display()))?;
-    let path = agent_file_path(&directory, agent_type);
     let contents = format_agent_as_markdown(
         agent_type,
         when_to_use,
@@ -163,7 +215,11 @@ pub fn save_agent_to_file(
         model_tier,
         memory,
         effort,
-    );
+    )?;
+    let directory = agent_directory(source, cwd)?;
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let path = agent_file_path(&directory, agent_type);
     let mut options = std::fs::OpenOptions::new();
     // `create` is required on BOTH arms: `create_new` implies it, but the
     // `force` arm only truncates. Without it `--force` on a path that does not
@@ -209,7 +265,6 @@ pub fn update_agent_file(
     ) {
         bail!("cannot edit {} agents", agent.source.label());
     }
-    validate_selector(model, model_tier)?;
     let directory = agent
         .base_dir
         .as_ref()
@@ -230,7 +285,7 @@ pub fn update_agent_file(
         model_tier,
         memory,
         effort,
-    );
+    )?;
     crate::fs_operations::write_file_sync_and_flush(
         &path,
         &contents,
@@ -296,231 +351,75 @@ pub fn delete_agent_file(agent: &AgentDefinition) -> Result<()> {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{format_agent_as_markdown, validate_agent_type, validate_frontmatter_scalar};
+
+    #[test]
+    fn agent_type_length_is_between_three_and_fifty_characters_inclusive() {
+        assert!(validate_agent_type(&"a".repeat(2)).is_err());
+        for length in 3..=50 {
+            let agent_type = "a".repeat(length);
+            assert!(
+                validate_agent_type(&agent_type).is_ok(),
+                "length {length} should be accepted"
+            );
+        }
+
+        let too_long = "a".repeat(51);
+        let error = validate_agent_type(&too_long).unwrap_err().to_string();
+        assert_eq!(error, "Agent type must be at most 50 characters long");
+    }
+
+    #[test]
+    fn frontmatter_control_characters_are_rejected_at_the_render_boundary() {
+        let controls = (0..=0x9f)
+            .filter_map(char::from_u32)
+            .filter(|character| character.is_control())
+            .chain(['\u{2028}', '\u{2029}']);
+        for character in controls {
+            let value = format!("safe{character}suffix");
+            assert!(
+                validate_frontmatter_scalar("name", &value, false).is_err(),
+                "single-line scalar accepted U+{:04X}",
+                character as u32
+            );
+            let rendered = format_agent_as_markdown(
+                "test-agent",
+                &value,
+                None,
+                "Prompt",
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                rendered.is_ok(),
+                matches!(character, '\r' | '\n'),
+                "description boundary for U+{:04X}",
+                character as u32
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_description_escapes_carriage_returns_and_newlines() {
+        let rendered = format_agent_as_markdown(
+            "test-agent",
+            "First\r\nSecond",
+            None,
+            "Prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered.contains("description: \"First\\r\\nSecond\"\n"));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.ends_with("Prompt\n"));
+    }
+}

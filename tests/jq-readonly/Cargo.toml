@@ -1,0 +1,27 @@
+[package]
+name = "codeness-jq-readonly-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# Development-only: this standalone harness compiles production path-tested
+# modules without rebuilding the root binary test target. Do not export it.
+[lib]
+path = "harness.rs"
+doctest = false
+
+[dependencies]
+# Exact versions already selected by the root Cargo.lock; parent owns resolution.
+regex = { version = "=1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+
+[profile.dev]
+debug = 1
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = 1
+[profile.test.package."*"]
+debug = false

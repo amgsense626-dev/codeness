@@ -274,203 +274,229 @@ pub fn rows_with(
     ]
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+/// Build the persistent, two-row session header. Both rows share a fixed
+/// two-cell left rail so the identity and working directory align with the
+/// transcript without printing role labels beside every message.
+pub(crate) fn session_header_rows(
+    version: &str,
+    model: &str,
+    provider: Option<&str>,
+    cwd: &str,
+    width: u16,
+    theme: &crate::tty::theme::Theme,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::{Line, Span};
+
+    let gutter_width = super::ui::design::composer_outer_inset(width);
+    let width = usize::from(width);
+    let content_width = width;
+    let gutter = Span::raw(" ".repeat(gutter_width));
+    let brand_style = theme.style("suggestion").unwrap_or_default();
+    let text_style = theme.style("text").unwrap_or_default();
+    let subtle_style = theme.style("subtle").unwrap_or_default();
+
+    let wanted_brand = if width < 30 || version.trim().is_empty() {
+        "CodeNess".to_owned()
+    } else {
+        title(version)
+    };
+    let min_model_width = if model.is_empty() {
+        0
+    } else {
+        8.min(content_width)
+    };
+    let brand_budget = content_width.saturating_sub(3 + min_model_width);
+    let brand = super::truncate_to_width(&wanted_brand, brand_budget);
+    let brand_width = Span::raw(&brand).width();
+    let identity_budget = content_width.saturating_sub(brand_width);
+    let (model_text, provider_text) =
+        identity_parts(model, provider, identity_budget.saturating_sub(3));
+
+    let mut identity = vec![gutter.clone()];
+    let mut has_identity = false;
+    if !brand.is_empty() {
+        identity.push(Span::styled(brand, brand_style));
+        has_identity = true;
+    }
+    if !model_text.is_empty() {
+        if has_identity {
+            identity.push(Span::styled(" · ", subtle_style));
+        }
+        identity.push(Span::styled(model_text, text_style));
+        has_identity = true;
+    }
+    if !provider_text.is_empty() {
+        if has_identity {
+            identity.push(Span::styled(" · ", subtle_style));
+        }
+        identity.push(Span::styled(provider_text, subtle_style));
+    }
+
+    let path_prefix = "in ";
+    let path_width = content_width.saturating_sub(Span::raw(path_prefix).width());
+    let path = fit_path(cwd, path_width);
+    let location = Line::from(vec![
+        gutter,
+        Span::styled(path_prefix.to_owned(), subtle_style),
+        Span::styled(path, text_style),
+    ]);
+
+    vec![Line::from(identity), location]
+}
+
+fn identity_parts(model: &str, provider: Option<&str>, width: usize) -> (String, String) {
+    use ratatui::text::Span;
+    if width == 0 {
+        return (String::new(), String::new());
+    }
+    let provider = provider.map(str::trim).filter(|label| !label.is_empty());
+    if model.is_empty() {
+        let Some(provider) = provider else {
+            return (String::new(), String::new());
+        };
+        let provider_label = format!("via {provider}");
+        return (
+            String::new(),
+            if Span::raw(&provider_label).width() > width {
+                elide_middle(&provider_label, width)
+            } else {
+                provider_label
+            },
+        );
+    }
+    let model_width = Span::raw(model).width();
+    if model_width > width {
+        return (elide_middle(model, width), String::new());
+    }
+    let Some(provider) = provider else {
+        return (model.to_owned(), String::new());
+    };
+    let remaining = width.saturating_sub(model_width + 3);
+    if remaining < 4 {
+        return (model.to_owned(), String::new());
+    }
+    let provider_label = format!("via {provider}");
+    let provider_text = if Span::raw(&provider_label).width() > remaining {
+        elide_middle(&provider_label, remaining)
+    } else {
+        provider_label
+    };
+    (model.to_owned(), provider_text)
+}
+
+fn fit_path(path: &str, max_width: usize) -> String {
+    use ratatui::text::Span;
+    if Span::raw(path).width() <= max_width {
+        return path.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+
+    let separator = if path.contains('\\') { '\\' } else { '/' };
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let basename_width = Span::raw(basename).width();
+    let ellipsis_prefix = format!("…{separator}");
+    if Span::raw(&ellipsis_prefix).width() + basename_width <= max_width {
+        return format!("{ellipsis_prefix}{basename}");
+    }
+    if basename_width + 1 <= max_width {
+        return format!("…{basename}");
+    }
+    format!("…{}", tail_to_width(basename, max_width - 1))
+}
+
+fn tail_to_width(text: &str, max_width: usize) -> String {
+    use ratatui::{style::Style, text::Span};
+    let source = Span::raw(text);
+    let glyphs: Vec<&str> = source
+        .styled_graphemes(Style::default())
+        .map(|glyph| glyph.symbol)
+        .collect();
+    let mut result = String::new();
+    let mut used = 0;
+    for glyph in glyphs.iter().rev() {
+        let glyph_width = Span::raw(*glyph).width();
+        if used + glyph_width > max_width {
+            break;
+        }
+        result.insert_str(0, glyph);
+        used += glyph_width;
+    }
+    result
+}
+
+#[cfg(test)]
+mod session_header_tests {
+    use super::session_header_rows;
+    use ratatui::text::Span;
+
+    fn line_width(line: &ratatui::text::Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .map(|span| Span::raw(span.content.as_ref()).width())
+            .sum()
+    }
+
+    #[test]
+    fn session_header_stays_in_bounds_and_keeps_a_shared_left_rail() {
+        let theme = crate::tty::theme::Theme::from_name("dark");
+        let cwd = r"E:\Users\dev\projects\codeness-rust-main";
+        let model = "racoon/sn-deepseek-v4-1-flash-1017";
+
+        for width in [16, 17, 18, 39, 40, 80, 120] {
+            let rows = session_header_rows("0.2.0", model, Some("Magpie"), cwd, width, &theme);
+            assert_eq!(rows.len(), 2, "width={width}");
+            for row in &rows {
+                assert!(
+                    line_width(row) <= usize::from(width),
+                    "width={width}: {row:?}"
+                );
+                let gutter_width = Span::raw(row.spans[0].content.as_ref()).width();
+                assert_eq!(
+                    gutter_width,
+                    crate::tty::ui::design::composer_outer_inset(width),
+                    "width={width}: {row:?}"
+                );
+            }
+            assert!(rows[0].spans.iter().any(|span| !span.content.is_empty()));
+            assert!(rows[1].spans.iter().any(|span| !span.content.is_empty()));
+            if width >= 24 {
+                assert!(
+                    rows[0]
+                        .spans
+                        .iter()
+                        .any(|span| span.content.contains("CodeNess"))
+                );
+                assert!(
+                    rows[1]
+                        .spans
+                        .iter()
+                        .any(|span| span.content.contains("codeness-rust-main"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_model_elision_keeps_the_deployment_suffix() {
+        let theme = crate::tty::theme::Theme::from_name("dark");
+        let rows = session_header_rows(
+            "0.2.0",
+            "racoon/sn-deepseek-v4-1-flash-1017",
+            None,
+            r"E:\test",
+            24,
+            &theme,
+        );
+        let model_line = rows[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref().to_owned())
+            .collect::<String>();
+        assert!(model_line.contains("1017"), "{model_line}");
+    }
+}

@@ -1,4 +1,4 @@
-﻿//! Port of `src/tools/PowerShellTool/commonParameters.ts` (27 lines) — the
+//! Port of `src/tools/PowerShellTool/commonParameters.ts` (27 lines) — the
 //! PowerShell Common Parameters available on every `[CmdletBinding()]` cmdlet.
 //!
 //! Legacy stores them lowercase WITH the leading dash and expects callers to
@@ -44,54 +44,3 @@ pub fn common_parameters() -> Vec<&'static str> {
 pub fn is_common_parameter(lower_name: &str) -> bool {
     COMMON_SWITCHES.contains(&lower_name) || COMMON_VALUE_PARAMS.contains(&lower_name)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
