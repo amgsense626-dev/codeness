@@ -324,7 +324,7 @@
     "rust/tty/keybindings_presets.rs": "9c37bbbe001619897ffe5db97a3fddbc77ebe0075ae7fc8351c001194caae056",
     "rust/tty/keybindings_watch.rs": "6d571a10fca0b01c81e53d472a373366c45e3de9771f4da6f8322fd27046b1d2",
     "rust/tty/kill_ring.rs": "b3d0c145b4b4e8ea5739f4ecd5e21806af3b9f1d6789ea8b7c84ff802a249cc2",
-    "rust/tty/live_band_layout.rs": "900011a6ee392bc50677f31287aa5ba02dbf6eeb5bddf07c3bd1db5a9a6c167d",
+    "rust/tty/live_band_layout.rs": "513b3ea1c37032d7614e1fde24833421fad65da1393603362d6a8581a0e0b515",
     "rust/tty/live_controls.rs": "bc1f4d00d21bc2f28ec4a6d21102363ccbf668e0d43b7c0cb345771596444a16",
     "rust/tty/live_review.rs": "c7d2626ee08a013941d9ad4cdb7ce24fb8cae2ac6377bf48dfa13885e292b85a",
     "rust/tty/log_selector.rs": "3fd93abd85642f5847a6d0bfc5bfd8148ba9a5c3bc42cdfa3052b737355e67c2",
