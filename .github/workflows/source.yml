@@ -139,7 +139,7 @@ jobs:
           }
           production_tracked = {
               name for name in tracked
-              if name not in development_inputs and not name.startswith("tests/") and name != "SOURCE-MANIFEST.json"
+              if name not in development_inputs and not name.startswith("tests/")
           }
           archive.validate_file_set(production_tracked, set(files) | {"SOURCE-MANIFEST.json"}, "production tracked files differ from the manifest")
           root_inputs = {
