@@ -4834,9 +4834,12 @@ pub fn get_max_budget_usd_attachment(
 /// `CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT` (`:3809`).
 pub fn get_token_usage_attachment(
     used_tokens: u64,
-    context_window: u64,
+    context_window: Option<u64>,
     enabled: bool,
 ) -> Vec<Attachment> {
+    let Some(context_window) = context_window else {
+        return Vec::new();
+    };
     if !enabled {
         return Vec::new();
     }
@@ -4955,10 +4958,13 @@ pub fn get_verify_plan_reminder_attachment(
 pub fn get_compaction_reminder_attachment(
     gate_enabled: bool,
     auto_compact_enabled: bool,
-    context_window: u64,
-    effective_window: u64,
+    context_window: Option<u64>,
+    effective_window: Option<u64>,
     used_tokens: u64,
 ) -> Vec<Attachment> {
+    let (Some(context_window), Some(effective_window)) = (context_window, effective_window) else {
+        return Vec::new();
+    };
     if !gate_enabled || !auto_compact_enabled || context_window < 1_000_000 {
         return Vec::new();
     }
@@ -6865,10 +6871,10 @@ pub struct PromptTurnState<'a> {
     /// (`:3943`), and nothing else: `token_usage`'s denominator is
     /// [`Self::effective_window`], because legacy builds that attachment with
     /// `getEffectiveContextWindowSize` (`:3813`), not this.
-    pub context_window: u64,
+    pub context_window: Option<u64>,
     /// The effective (post-reserve) window. Two readers: the compaction
     /// reminder's 25% test (`:3949`) and `token_usage`'s `total` (`:3813`).
-    pub effective_window: u64,
+    pub effective_window: Option<u64>,
     /// Tokens used in the current context. Both readers take it from the last
     /// response's usage, but not by the same function: `token_usage` uses
     /// `tokenCountFromLastAPIResponse` (`:3814`, no estimation) and the
@@ -7037,8 +7043,8 @@ impl Default for PromptTurnState<'_> {
             verify_plan: None,
             compaction_enabled: false,
             auto_compact_enabled: false,
-            context_window: 0,
-            effective_window: 0,
+            context_window: None,
+            effective_window: None,
             used_tokens: 0,
             token_usage_enabled: false,
             max_budget_usd: None,

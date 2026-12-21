@@ -914,10 +914,30 @@ mod reasoning_layout_tests {
         let _viewport = super::super::session_viewport::Guard::enter(&mut output, 80, 12)
             .expect("owned viewport for busy layout");
         let now = std::time::Instant::now();
-        let state = InteractiveState::with_history(
-            HistoryStore::in_memory("busy-context-position", Some("busy-context".into())),
+        let model = format!("provider/busy-context-model-{}", std::process::id());
+        crate::deployment_limits::register(
+            &format!("gateway-busy-context-{}", std::process::id()),
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(128_000),
+            },
+        );
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("busy-context-position", Some(model)),
             (80, 24),
         );
+        let model = format!("provider/busy-context-model-{}", std::process::id());
+        state.identity.apply_client(super::super::ClientIdentity {
+            model: "Busy gateway model".into(),
+            model_id: model.clone(),
+            usage: None,
+            wire: crate::api::ProviderKind::Anthropic,
+            profile: None,
+            credential: super::super::CredentialStatus::ApiKey,
+            account_route: false,
+            effort: crate::api::EffortReport::Auto,
+        });
         let theme = super::super::theme::Theme::default();
         let terminal_height = 12usize;
         let mut band = LiveBand::with_rows(80, terminal_height);
@@ -951,11 +971,19 @@ mod reasoning_layout_tests {
             .map(Line::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!before_usage.contains("%"), "{before_usage:?}");
+        assert_eq!(
+            before_usage.matches("1M").count(),
+            1,
+            "known capacity is shown once before the first response: {before_usage:?}"
+        );
+        assert!(
+            !before_usage.contains('%'),
+            "usage percentage requires a provider usage observation: {before_usage:?}"
+        );
         let compact_rows = band.block_parts().rows;
         let identity = compact_rows
             .iter()
-            .find(|row| row.to_string().contains("Balance auto"))
+            .find(|row| row.to_string().contains(&format!("{model} auto")))
             .map(Line::to_string);
         assert_eq!(compact_rows.last().map(Line::to_string), identity);
         let idle_rows = band.block_parts().rows;
@@ -966,7 +994,7 @@ mod reasoning_layout_tests {
             .unwrap();
         let idle_identity_row = idle_rows
             .iter()
-            .position(|row| row.to_string().contains("Balance auto"))
+            .position(|row| row.to_string().contains(&format!("{model} auto")))
             .unwrap();
 
         band.apply(
@@ -981,16 +1009,13 @@ mod reasoning_layout_tests {
         let rows = band.block_parts().rows;
         let rendered = rows.iter().map(Line::to_string).collect::<Vec<_>>();
         assert_eq!(
-            rendered
-                .iter()
-                .filter(|row| row.contains("% ~200k"))
-                .count(),
+            rendered.iter().filter(|row| row.contains("% 1M")).count(),
             1,
             "{rendered:?}"
         );
         let context_row = rows
             .iter()
-            .position(|row| row.to_string().contains("% ~200k"))
+            .position(|row| row.to_string().contains("% 1M"))
             .expect("context usage row");
         let composer_row = rows
             .iter()
@@ -1000,7 +1025,7 @@ mod reasoning_layout_tests {
         assert_eq!(context_row + 1, rows.len(), "{rendered:?}");
         let identity_row = rows
             .iter()
-            .position(|row| row.to_string().contains("Balance auto"))
+            .position(|row| row.to_string().contains(&format!("{model} auto")))
             .unwrap();
         assert_eq!(
             rows.last().map(Line::to_string),
@@ -1017,7 +1042,7 @@ mod reasoning_layout_tests {
         let busy_identity_row = busy_frame
             .rows
             .iter()
-            .position(|row| row.to_string().contains("Balance auto"))
+            .position(|row| row.to_string().contains(&format!("{model} auto")))
             .unwrap();
         assert_eq!(
             busy_caret_row - busy_composer_top,

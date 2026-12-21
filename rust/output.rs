@@ -2884,10 +2884,9 @@ fn with_model_limits(usage: &Value, model: &str) -> Value {
         value.is_none_or(|value| value.as_u64().is_none_or(|number| number == 0))
     };
     if missing_or_zero(object.get("contextWindow")) {
-        object.insert(
-            "contextWindow".into(),
-            json!(crate::compact::model_context_window(model)),
-        );
+        if let Some(context_window) = crate::compact::model_context_window(model) {
+            object.insert("contextWindow".into(), json!(context_window));
+        }
     }
     if missing_or_zero(object.get("maxOutputTokens")) {
         object.insert(

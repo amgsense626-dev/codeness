@@ -156,7 +156,9 @@ fn enabled_with_mode(
                         + tool.input_schema.to_string().encode_utf16().count()
                 })
                 .sum();
-            chars as u64 >= context_window(&client.model()).saturating_mul(percent) / 100 * 5 / 2
+            crate::compact::model_context_window(&client.model()).is_some_and(|context_window| {
+                chars as u64 >= context_window.max(0) as u64 * percent / 100 * 5 / 2
+            })
         }
     }
 }
@@ -177,14 +179,6 @@ fn model_supports_tool_search(model: &str, provider: ProviderKind) -> bool {
 /// Retained as the unknown-id fallback and the differential-test oracle.
 fn legacy_model_supports_tool_search(model: &str) -> bool {
     !model.to_ascii_lowercase().contains("haiku")
-}
-
-fn context_window(model: &str) -> u64 {
-    // One resolver for the footer, the context panel and tool-search
-    // budgeting. The previous local copy mirrored the env override and the
-    // `[1m]` suffix but omitted deployment discovery, so a gateway that
-    // published 1M still budgeted tool search against 200k.
-    crate::compact::model_context_window(model).max(0) as u64
 }
 
 /// The effective `isDeferredTool` verdict: the caller's runtime set (MCP, LSP,

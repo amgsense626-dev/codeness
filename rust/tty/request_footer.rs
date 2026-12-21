@@ -161,7 +161,7 @@ impl RequestUsage {
 pub(super) struct RequestFooter {
     model: String,
     wire: ProviderKind,
-    pub(super) capacity: String,
+    pub(super) capacity: Option<String>,
     pub(super) usage: RequestUsage,
 }
 
@@ -171,8 +171,8 @@ pub(super) fn footer_model_label(model: &str) -> String {
 }
 
 impl RequestFooter {
-    fn capacity_for_model(model: &str) -> String {
-        let local = crate::compact::model_context_window(model).max(0) as u64;
+    fn capacity_for_model(model: &str) -> Option<String> {
+        let local = crate::compact::model_context_window(model)?;
         // An explicit `[<n>k]`/`[<n>m]` suffix is the user's own number and wins
         // over the table. It is read from the marker itself, NOT from
         // `model_context_window`: that helper keeps legacy's
@@ -193,11 +193,11 @@ impl RequestFooter {
             .and_then(|s| crate::compact::js_parse_int_radix10(&s))
             .is_some_and(|n| n > 0);
         if has_override {
-            local.to_string()
+            Some(local.to_string())
         } else if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
             // The marker is the user's own number and stays authoritative even
             // when `CLAUDE_CODE_DISABLE_1M_CONTEXT` suppresses the beta gate.
-            tokens.to_string()
+            Some(tokens.to_string())
         } else if local > 0 {
             // `model_context_window` already applied deployment discovery,
             // router-qualified ids and the catalog. Re-reading the descriptor
@@ -209,12 +209,12 @@ impl RequestFooter {
                 .is_some()
                 || crate::deployment_limits::context_window_for(None, model).is_some();
             if known {
-                local.to_string()
+                Some(local.to_string())
             } else {
-                format!("~{local}")
+                Some(format!("~{local}"))
             }
         } else {
-            format!("~{local}")
+            None
         }
     }
 
@@ -323,18 +323,19 @@ impl RequestFooter {
     }
 
     fn context_text(&self, now: Instant) -> Option<String> {
+        let capacity_label = self.capacity.as_deref()?;
         let (used, _) = self.usage.snapshot(now);
-        let used = used.filter(|used| *used > 0)?;
-        let capacity = self.capacity.trim_start_matches('~').parse::<u64>().ok()?;
+        let capacity = capacity_label.trim_start_matches('~').parse::<u64>().ok()?;
         if capacity == 0 {
             return None;
         }
+        let capacity_label = compact_capacity(capacity_label);
+        let used = used.unwrap_or(0);
         let percentage = (u128::from(used) * 100 + u128::from(capacity) / 2) / u128::from(capacity);
-        Some(format!(
-            "{}% {}",
-            if used == 0 { 0 } else { percentage.max(1) },
-            compact_capacity(&self.capacity),
-        ))
+        if used == 0 {
+            return Some(capacity_label);
+        }
+        Some(format!("{}% {}", percentage.max(1), capacity_label,))
     }
 
     pub(super) fn context_line(
@@ -404,19 +405,30 @@ impl RequestFooter {
         let room = usize::from(width).saturating_sub(inset.saturating_mul(2));
         let (used, _) = self.usage.snapshot(now);
         let model = footer_model_label(&self.model);
-        let capacity = compact_capacity(&self.capacity);
+        let capacity = self
+            .capacity
+            .as_deref()
+            .map(compact_capacity)
+            .unwrap_or_else(|| "unknown".to_owned());
         let percentage = used
-            .zip(self.capacity.trim_start_matches('~').parse::<u64>().ok())
+            .zip(
+                self.capacity
+                    .as_deref()
+                    .and_then(|capacity| capacity.trim_start_matches('~').parse::<u64>().ok()),
+            )
             .filter(|(_, capacity)| *capacity > 0)
             .map_or_else(
-                || "—%".into(),
+                || "—%".to_owned(),
                 |(used, capacity)| {
                     let capacity = u128::from(capacity);
                     let percent = (u128::from(used) * 100 + capacity / 2) / capacity;
                     format!("{}%", if used == 0 { 0 } else { percent.max(1) })
                 },
             );
-        let context = format!("{percentage} {capacity}");
+        let context = self
+            .capacity
+            .as_ref()
+            .map(|_| format!("{percentage} {capacity}"));
         let effort = match effort {
             EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
                 level.clone()
@@ -450,29 +462,33 @@ impl RequestFooter {
         // not a control, so it is hidden here rather than given a row of its
         // own — that row used to push the composer down on the narrowest window
         // a user can actually work in.
-        let hide_context = !include_context
-            || super::ui::design::is_compact_width(width)
-            || used.is_none_or(|value| value == 0);
+        let hide_context =
+            !include_context || super::ui::design::is_compact_width(width) || context.is_none();
         // The cells the context group occupies ahead of the identity. Zero when
         // it is hidden, so every width below resolves through the same rules
         // with the identity alone.
         let lead = if hide_context {
             0
         } else {
-            band_width(&context) + 2
+            context
+                .as_ref()
+                .map_or(0, |context| band_width(context) + 2)
         };
         let group = |right: &str| {
             if hide_context {
                 right.to_owned()
             } else {
-                format!("{context}  {right}")
+                format!("{}  {right}", context.as_deref().unwrap_or_default())
             }
         };
         let rows = if lead + band_width(&full_identity) <= room {
             vec![right_aligned(group(&full_identity))]
         } else if !hide_context && budget >= 2 && band_width(&full_identity) <= room {
             vec![
-                right_aligned(truncate_to_width(&context, room)),
+                right_aligned(truncate_to_width(
+                    context.as_deref().unwrap_or_default(),
+                    room,
+                )),
                 right_aligned(full_identity),
             ]
         } else if budget >= 2 {
@@ -536,7 +552,10 @@ impl RequestFooter {
             } else if hide_context {
                 vec![right_aligned(truncate_to_width(&effort, room))]
             } else {
-                vec![right_aligned(truncate_to_width(&context, room))]
+                vec![right_aligned(truncate_to_width(
+                    context.as_deref().unwrap_or_default(),
+                    room,
+                ))]
             }
         };
         rows.into_iter()
@@ -594,13 +613,26 @@ impl RequestFooter {
 mod compact_line_tests {
     use super::*;
 
+    fn footer_with_one_million_window() -> RequestFooter {
+        let model = format!("provider/footer-model-{}", std::process::id());
+        crate::deployment_limits::register(
+            &format!("gateway-request-footer-{}", std::process::id()),
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(128_000),
+            },
+        );
+        RequestFooter::new(&model, ProviderKind::Anthropic)
+    }
+
     fn footer(model: &str) -> RequestFooter {
         RequestFooter::new(model, ProviderKind::Anthropic)
     }
 
     #[test]
     fn compact_line_keeps_only_identity_at_sixty_columns() {
-        let footer = footer("provider/model-x");
+        let footer = footer_with_one_million_window();
         let line = footer
             .compact_line(
                 &EffortReport::Requested("max".into()),
@@ -610,12 +642,13 @@ mod compact_line_tests {
             )
             .unwrap();
 
-        assert_eq!(line.to_string(), "provider/model-x max");
+        assert_eq!(line.to_string(), format!("1M  {} max", footer.model()));
     }
 
     #[test]
     fn compact_line_keeps_context_beside_the_model_identity() {
-        let footer = footer("provider/model-x");
+        let footer = footer_with_one_million_window();
+        let model = footer.model().to_owned();
         footer.usage.observe(
             &serde_json::json!({"input_tokens": 3, "output_tokens": 12}),
             ProviderKind::Anthropic,
@@ -631,16 +664,18 @@ mod compact_line_tests {
             .unwrap();
         let text = line.to_string();
 
-        assert!(text.contains("provider/model-x max"), "{text:?}");
-        assert!(text.contains("1% ~200k"), "{text:?}");
+        assert!(text.contains(&format!("{model} max")), "{text:?}");
+        assert_eq!(footer.capacity.as_deref(), Some("1000000"));
+        assert!(text.contains("1% 1M"), "{text:?}");
+        assert!(!text.contains("unknown"), "{text:?}");
         assert!(!text.starts_with("  "));
         assert!(line.width() <= 80);
         assert_eq!(text.matches("provider/").count(), 1);
     }
 
     #[test]
-    fn compact_line_hides_context_until_usage_exists() {
-        let footer = footer("provider/model-x");
+    fn compact_line_shows_known_capacity_before_usage_exists() {
+        let footer = footer_with_one_million_window();
         let line = footer
             .compact_line(
                 &EffortReport::Requested("max".into()),
@@ -650,16 +685,53 @@ mod compact_line_tests {
             )
             .unwrap();
         let text = line.to_string();
-        assert_eq!(text, "provider/model-x max");
-        assert!(!text.contains("—%"));
+        assert_eq!(text, format!("1M  {} max", footer.model()));
         assert!(!text.contains("200k"));
     }
 
     #[test]
-    fn context_line_hides_without_usage_and_right_aligns_after_usage() {
+    fn unknown_model_capacity_is_not_displayed_or_used_for_percentages() {
+        let footer = footer(&format!("unknown-model-{}", std::process::id()));
+        footer.usage.observe(
+            &serde_json::json!({"input_tokens": 20_000, "output_tokens": 500}),
+            ProviderKind::Anthropic,
+            Instant::now(),
+        );
+
+        assert_eq!(footer.capacity, None);
+        let compact = footer
+            .compact_line(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                100,
+                &Theme::from_name("dark"),
+            )
+            .unwrap()
+            .to_string();
+        assert!(!compact.contains("200k"), "{compact:?}");
+        assert!(!compact.contains('%'), "{compact:?}");
+
+        let rows = footer.rows(
+            &EffortReport::Requested("max".into()),
+            Instant::now(),
+            100,
+            2,
+            &Theme::from_name("dark"),
+        );
+        let text = rows
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("200k"), "{text:?}");
+        assert!(!text.contains("20%"), "{text:?}");
+    }
+
+    #[test]
+    fn context_line_shows_known_capacity_before_usage() {
         let theme = Theme::from_name("dark");
-        let footer = footer("provider/model-x");
-        assert!(footer.context_line(Instant::now(), 80, 2, &theme).is_none());
+        let footer = footer_with_one_million_window();
+        assert!(footer.context_line(Instant::now(), 80, 2, &theme).is_some());
 
         footer.usage.observe(
             &serde_json::json!({"input_tokens": 1200, "output_tokens": 800}),
@@ -667,14 +739,14 @@ mod compact_line_tests {
             Instant::now(),
         );
         let line = footer.context_line(Instant::now(), 80, 2, &theme).unwrap();
-        assert_eq!(line.to_string().trim(), "1% ~200k");
+        assert_eq!(line.to_string().trim(), "1% 1M");
         assert_eq!(line.width(), 80);
         assert!(line.to_string().ends_with("  "));
     }
 
     #[test]
-    fn rows_hide_context_until_usage_exists() {
-        let footer = footer("provider/model-x");
+    fn rows_show_known_capacity_before_usage_exists() {
+        let footer = footer_with_one_million_window();
         let rows = footer.rows(
             &EffortReport::Requested("max".into()),
             Instant::now(),
@@ -687,9 +759,12 @@ mod compact_line_tests {
             .map(Line::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!text.contains("—%"), "{text:?}");
-        assert!(!text.contains("922k"), "{text:?}");
-        assert!(text.contains("provider/model-x max"), "{text:?}");
+        assert!(text.contains("1M"), "{text:?}");
+        assert!(!text.contains("200k"), "{text:?}");
+        assert!(
+            text.contains(&format!("{} max", footer.model())),
+            "{text:?}"
+        );
     }
 
     #[test]

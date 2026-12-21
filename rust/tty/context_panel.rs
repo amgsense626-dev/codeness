@@ -410,11 +410,20 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
         Line::from(Span::styled(
             truncate(
                 &format!(
-                    "{} · {}/{} tokens ({}%)",
+                    "{} · {}",
                     data.model,
-                    format_tokens(data.total_tokens),
-                    format_tokens(data.raw_max_tokens),
-                    data.percentage
+                    data.raw_max_tokens.map_or_else(
+                        || format!(
+                            "{} estimated tokens · capacity unknown",
+                            format_tokens(data.total_tokens)
+                        ),
+                        |capacity| format!(
+                            "{}/{} tokens ({}%)",
+                            format_tokens(data.total_tokens),
+                            format_tokens(capacity),
+                            data.percentage
+                        ),
+                    )
                 ),
                 width,
             ),
@@ -426,20 +435,22 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
             dim.add_modifier(Modifier::ITALIC),
         )),
     ];
-    let raw_max = data.raw_max_tokens.max(1);
+    let raw_max = data.raw_max_tokens.unwrap_or(1).max(1);
     for category in data.categories.iter().filter(|category| {
-        category.tokens > 0
-            && category.name != FREE_SPACE_CATEGORY_NAME
-            && category.name != RESERVED_CATEGORY_NAME
-            && !category.is_deferred
+        data.raw_max_tokens.is_some() && {
+            category.tokens > 0
+                && category.name != FREE_SPACE_CATEGORY_NAME
+                && category.name != RESERVED_CATEGORY_NAME
+                && !category.is_deferred
+        }
     }) {
         lines.push(legend_line(category, raw_max, width, theme));
     }
-    if let Some(free) = data
-        .categories
-        .iter()
-        .find(|category| category.name == FREE_SPACE_CATEGORY_NAME && category.tokens > 0)
-    {
+    if let Some(free) = data.categories.iter().find(|category| {
+        data.raw_max_tokens.is_some()
+            && category.name == FREE_SPACE_CATEGORY_NAME
+            && category.tokens > 0
+    }) {
         lines.push(Line::from(vec![
             Span::styled("⛶".to_owned(), dim),
             Span::styled(
@@ -455,11 +466,11 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
             ),
         ]));
     }
-    if let Some(reserved) = data
-        .categories
-        .iter()
-        .find(|category| category.name == RESERVED_CATEGORY_NAME && category.tokens > 0)
-    {
+    if let Some(reserved) = data.categories.iter().find(|category| {
+        data.raw_max_tokens.is_some()
+            && category.name == RESERVED_CATEGORY_NAME
+            && category.tokens > 0
+    }) {
         lines.push(Line::from(vec![
             Span::styled("⛝".to_owned(), category_style(theme, &reserved.color)),
             Span::styled(

@@ -2465,7 +2465,7 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
 /// (unknown to the catalog, so the 200k conservative default applied) read
 /// as 200k no matter what the user configured. The `[<n>]`/`[<n>k]`/`[<n>m]`
 /// suffix remains the per-model spelling of the same declaration.
-pub fn model_context_window(model: &str) -> i64 {
+pub fn model_context_window(model: &str) -> Option<i64> {
     // (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` is read in the unknown-id fallback
     // below; it is a clamp for known models and a declaration for unknown
     // ones.)
@@ -2510,32 +2510,19 @@ pub fn model_context_window(model: &str) -> i64 {
             .lookup_any_known(model)
             .map(|descriptor| descriptor.context_window as i64)
     });
-    let published = known_published.unwrap_or_else(|| {
-        // Nothing published this id: no suffix, no `/models` row and no
-        // catalogue entry. A gateway deployment (`raccoon/…`, `scnet/…`) lands
-        // here, and the 200k conservative default then made the footer, the
-        // context panel and auto-compact all believe a 1M deployment had a
-        // fifth of its real room — the exact "reads 200k, the model is 1M"
-        // defect. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is the one number such a
-        // user already writes down; for an otherwise unknown id it is the only
-        // evidence of the real window, so it becomes the capacity instead of a
-        // silent clamp over a guessed default.
-        auto_compact_declared_window().unwrap_or_else(|| {
-            crate::model_catalog::catalog()
-                .lookup_any(model)
-                .context_window as i64
-        })
-    });
-    match declared {
+    let published = known_published.or_else(auto_compact_declared_window);
+    match (declared, published) {
+        (Some(declared), None) => Some(declared),
+        (None, None) => None,
         // `200000` is the conservative default that hosts and stale global
         // profiles export. When the model publishes any other window, the
         // published fact wins: a 1M model must not read 200k, and a 128k
         // model (gpt-4o) must not be inflated to 200k either.
-        Some(200_000) if published != 200_000 => published,
+        (Some(200_000), Some(published)) if published != 200_000 => Some(published),
         // Any other explicit declaration is the user's real-window override,
         // including raising an unknown gateway model to 1M.
-        Some(declared) => declared,
-        None => published,
+        (Some(declared), Some(_)) => Some(declared),
+        (None, Some(published)) => Some(published),
     }
 }
 
@@ -2636,7 +2623,15 @@ pub fn warning_state_for_process(
     model: &str,
     auto_compact_enabled: bool,
 ) -> TokenWarningState {
-    let context_window = model_context_window(model);
+    let Some(context_window) = model_context_window(model) else {
+        return TokenWarningState {
+            percent_left: f64::NAN,
+            is_above_warning_threshold: false,
+            is_above_error_threshold: false,
+            is_above_auto_compact_threshold: false,
+            is_at_blocking_limit: false,
+        };
+    };
     let max_output_tokens = model_max_output_tokens(model);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
@@ -3835,7 +3830,7 @@ impl CompactFeatureGates {
 pub struct AutoCompactInputs<'a> {
     pub token_count: i64,
     pub snip_tokens_freed: i64,
-    pub auto_compact_threshold: i64,
+    pub auto_compact_threshold: Option<i64>,
     pub auto_compact_enabled: bool,
     pub query_source: Option<&'a str>,
     pub gates: CompactFeatureGates,
@@ -3911,8 +3906,9 @@ fn auto_compact_skip_reason(inputs: &AutoCompactInputs<'_>) -> Option<AutoCompac
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_auto_compact(inputs: &AutoCompactInputs<'_>) -> bool {
     auto_compact_skip_reason(inputs).is_none()
-        && inputs.token_count.saturating_sub(inputs.snip_tokens_freed)
-            >= inputs.auto_compact_threshold
+        && inputs.auto_compact_threshold.is_some_and(|threshold| {
+            inputs.token_count.saturating_sub(inputs.snip_tokens_freed) >= threshold
+        })
 }
 
 /// `autoCompactIfNeeded`'s decision, without performing the compaction.
@@ -3935,7 +3931,10 @@ pub fn auto_compact_decision(
     if let Some(reason) = auto_compact_skip_reason(inputs) {
         return AutoCompactDecision::Skip(reason);
     }
-    if inputs.token_count.saturating_sub(inputs.snip_tokens_freed) < inputs.auto_compact_threshold {
+    let Some(auto_compact_threshold) = inputs.auto_compact_threshold else {
+        return AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold);
+    };
+    if inputs.token_count.saturating_sub(inputs.snip_tokens_freed) < auto_compact_threshold {
         return AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold);
     }
     AutoCompactDecision::Compact(RecompactionInfo {
@@ -3944,26 +3943,28 @@ pub fn auto_compact_decision(
         previous_compact_turn_id: tracking
             .filter(|state| !state.turn_id.is_empty())
             .map(|state| state.turn_id.clone()),
-        auto_compact_threshold: inputs.auto_compact_threshold,
+        auto_compact_threshold,
         query_source: inputs.query_source.map(str::to_owned),
     })
 }
 
 /// Process-level [`auto_compact_threshold`], reading the same two env
 /// overrides as [`warning_state_for_process`].
-pub fn auto_compact_threshold_for_process(model: &str) -> i64 {
-    let context_window = model_context_window(model);
+pub fn auto_compact_threshold_for_process(model: &str) -> Option<i64> {
+    let Some(context_window) = model_context_window(model) else {
+        return None;
+    };
     let max_output_tokens = model_max_output_tokens(model);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
         .and_then(|raw| js_parse_int_radix10(&raw));
     let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
-    auto_compact_threshold(
+    Some(auto_compact_threshold(
         context_window,
         max_output_tokens,
         window_override,
         percent_override.as_deref(),
-    )
+    ))
 }
 
 // ===========================================================================
@@ -4217,3 +4218,174 @@ pub fn strip_images_from_messages(
 // ===========================================================================
 // Tests — every expectation is a number quoted from an oracle file
 // ===========================================================================
+
+#[cfg(test)]
+mod model_context_window_option_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_MODEL_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn opaque_model(label: &str) -> String {
+        let sequence = NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed);
+        format!("codeness-test/{label}-{}-{sequence}", std::process::id())
+    }
+
+    #[test]
+    fn context_window_sources_follow_the_declared_precedence() {
+        struct Case {
+            name: &'static str,
+            model: String,
+            max_context: Option<&'static str>,
+            auto_compact_window: Option<&'static str>,
+            disable_1m: Option<&'static str>,
+            deployment_window: Option<i64>,
+            expected: Option<i64>,
+        }
+
+        let deployment_model = opaque_model("deployment");
+        let cases = [
+            Case {
+                name: "unknown without a declaration has no capacity",
+                model: opaque_model("unknown"),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: None,
+            },
+            Case {
+                name: "explicit max context declares an unknown model window",
+                model: opaque_model("max-context"),
+                max_context: Some("64000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(64_000),
+            },
+            Case {
+                name: "auto compact window declares only an unknown model window",
+                model: opaque_model("auto-window"),
+                max_context: None,
+                auto_compact_window: Some("90000"),
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(90_000),
+            },
+            Case {
+                name: "known catalog capacity beats a stale conservative default",
+                model: "gpt-4o".to_owned(),
+                max_context: Some("200000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(128_000),
+            },
+            Case {
+                name: "non-default explicit declaration overrides catalog capacity",
+                model: "gpt-4o".to_owned(),
+                max_context: Some("96000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(96_000),
+            },
+            Case {
+                name: "published deployment capacity beats a stale conservative default",
+                model: deployment_model.clone(),
+                max_context: Some("200000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: Some(1_000_000),
+                expected: Some(1_000_000),
+            },
+            Case {
+                name: "numeric context suffix declares the unknown model capacity",
+                model: format!("{}[2m]", opaque_model("suffix")),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(2_000_000),
+            },
+            Case {
+                name: "disabling one-million context suppresses an opaque suffix",
+                model: format!("{}[1m]", opaque_model("disabled-suffix")),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: Some("1"),
+                deployment_window: None,
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                (
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+                    case.max_context.unwrap_or_default(),
+                ),
+                (
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    case.auto_compact_window.unwrap_or_default(),
+                ),
+                (
+                    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+                    case.disable_1m.unwrap_or_default(),
+                ),
+            ]);
+            if let Some(context_window) = case.deployment_window {
+                let origin = format!("https://{}.gateway.invalid", case.model.replace('/', "-"));
+                crate::deployment_limits::register(
+                    &origin,
+                    &case.model,
+                    crate::deployment_limits::DeploymentLimits {
+                        context_window: Some(context_window as u64),
+                        max_output: None,
+                    },
+                );
+            }
+            assert_eq!(
+                model_context_window(&case.model),
+                case.expected,
+                "case: {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_capacity_disables_warning_percentages_and_auto_compaction() {
+        let model = opaque_model("uncalibrated");
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+        ]);
+
+        let warning = warning_state_for_process(500_000, &model, true);
+        assert!(warning.percent_left.is_nan());
+        assert!(!warning.is_above_warning_threshold);
+        assert!(!warning.is_above_error_threshold);
+        assert!(!warning.is_above_auto_compact_threshold);
+        assert!(!warning.is_at_blocking_limit);
+        assert_eq!(auto_compact_threshold_for_process(&model), None);
+
+        let decision = auto_compact_decision(
+            &AutoCompactInputs {
+                token_count: 500_000,
+                snip_tokens_freed: 0,
+                auto_compact_threshold: None,
+                auto_compact_enabled: true,
+                query_source: None,
+                gates: CompactFeatureGates::default(),
+            },
+            None,
+            false,
+        );
+        assert!(matches!(
+            decision,
+            AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold)
+        ));
+    }
+}

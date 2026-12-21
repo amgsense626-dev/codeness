@@ -5647,12 +5647,14 @@ pub(crate) fn context_panel_for_session_with_counter(
     let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
     let auto_compact_enabled = crate::compact::is_auto_compact_enabled_for_process();
     let auto_compact_threshold = if auto_compact_enabled {
-        Some(crate::compact::auto_compact_threshold(
-            context_window,
-            crate::compact::model_max_output_tokens(model),
-            window_override,
-            percent_override.as_deref(),
-        ))
+        context_window.map(|context_window| {
+            crate::compact::auto_compact_threshold(
+                context_window,
+                crate::compact::model_max_output_tokens(model),
+                window_override,
+                percent_override.as_deref(),
+            )
+        })
     } else {
         None
     };

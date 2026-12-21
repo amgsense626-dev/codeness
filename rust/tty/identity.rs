@@ -483,7 +483,7 @@ mod effort_display_tests {
         let footer = identity.request_footer();
         assert_eq!(footer.model(), model_id);
         assert_eq!(identity.concrete_model(), model_id);
-        assert_eq!(footer.capacity, "1000000");
+        assert_eq!(footer.capacity.as_deref(), Some("1000000"));
     }
 
     #[test]

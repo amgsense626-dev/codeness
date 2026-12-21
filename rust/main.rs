@@ -5377,12 +5377,14 @@ fn context_breakdown_data(
     let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
     let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
     let auto_compact_threshold = if auto_compact_enabled {
-        Some(compact::auto_compact_threshold(
-            context_window,
-            compact::model_max_output_tokens(model),
-            window_override,
-            percent_override.as_deref(),
-        ))
+        context_window.map(|context_window| {
+            compact::auto_compact_threshold(
+                context_window,
+                compact::model_max_output_tokens(model),
+                window_override,
+                percent_override.as_deref(),
+            )
+        })
     } else {
         None
     };
@@ -16912,14 +16914,16 @@ fn tasks_as_json(tasks: &[(String, tools::TaskData)]) -> Vec<serde_json::Value> 
 /// `min(maxOutputTokens, MAX_OUTPUT_TOKENS_FOR_SUMMARY)` — NOT the raw window the
 /// `compaction_reminder` producer tests against, which is why that producer takes
 /// two separate window fields.
-fn effective_window_for_model(model: &str) -> u64 {
-    let context_window = compact::model_context_window(model);
+fn effective_window_for_model(model: &str) -> Option<u64> {
+    let context_window = compact::model_context_window(model)?;
     let max_output_tokens = compact::model_max_output_tokens(model);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
         .and_then(|raw| compact::js_parse_int_radix10(&raw));
-    compact::effective_context_window_size(context_window, max_output_tokens, window_override)
-        .max(0) as u64
+    Some(
+        compact::effective_context_window_size(context_window, max_output_tokens, window_override)
+            .max(0) as u64,
+    )
 }
 
 /// `getTokenCountFromUsage` (`tokens.ts:46-53`): `input + cache_creation +
@@ -18085,7 +18089,8 @@ fn ask_rich(
         .map(crate::attachments::token_count_from_usage)
         .unwrap_or(0);
     let live_model = client.model();
-    let context_window = compact::model_context_window(&live_model).max(0) as u64;
+    let context_window =
+        compact::model_context_window(&live_model).map(|window| window.max(0) as u64);
     let effective_window = effective_window_for_model(&live_model);
     turn_state.used_tokens = used_tokens;
     turn_state.context_window = context_window;
@@ -18123,7 +18128,7 @@ fn ask_rich(
     turn_state = attachments::with_skill_listing(
         turn_state,
         crate::skills::skill_tool_commands_with_plugin_dirs(&skill_cwd, &registry.plugin_dirs),
-        Some(context_window),
+        context_window,
         skill_tool_available,
     );
     // The two feature-gated producers that share this main-thread block.

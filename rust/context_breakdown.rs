@@ -687,7 +687,7 @@ pub struct BreakdownInputs<'a> {
     /// caller. Drives the *local* breakdown only.
     pub messages: Vec<BreakdownMessage>,
     /// `getContextWindowForModel(runtimeModel, getSdkBetas())` (`:935`).
-    pub context_window: i64,
+    pub context_window: Option<i64>,
     /// `isAutoCompactEnabled()` (`:1002`).
     pub auto_compact_enabled: bool,
     /// `getEffectiveContextWindowSize(model) - AUTOCOMPACT_BUFFER_TOKENS`
@@ -884,8 +884,8 @@ pub struct GridSquare {
 pub struct ContextData {
     pub categories: Vec<ContextCategory>,
     pub total_tokens: i64,
-    pub max_tokens: i64,
-    pub raw_max_tokens: i64,
+    pub max_tokens: Option<i64>,
+    pub raw_max_tokens: Option<i64>,
     pub percentage: i64,
     pub grid_rows: Vec<Vec<GridSquare>>,
     pub model: String,
@@ -1832,11 +1832,17 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
 
     // :1112-1147 reserved buffer
     let mut reserved_tokens = 0i64;
-    if inputs.skip_reserved_buffer {
+    if inputs.context_window.is_none() {
+        // No measured model capacity: never invent a reserve or free-space
+        // estimate from a guessed default.
+    } else if inputs.skip_reserved_buffer {
         // :1128 no buffer row at all — reactive compaction is transparent.
     } else if inputs.auto_compact_enabled {
         if let Some(threshold) = inputs.auto_compact_threshold {
-            reserved_tokens = inputs.context_window.saturating_sub(threshold);
+            reserved_tokens = inputs
+                .context_window
+                .unwrap_or_default()
+                .saturating_sub(threshold);
             cats.push(ContextCategory {
                 name: RESERVED_CATEGORY_NAME.to_owned(),
                 tokens: reserved_tokens,
@@ -1855,17 +1861,20 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
     }
 
     // :1150 Free space
-    let free_tokens = inputs
-        .context_window
-        .saturating_sub(usage)
-        .saturating_sub(reserved_tokens)
-        .max(0);
-    cats.push(ContextCategory {
-        name: FREE_SPACE_CATEGORY_NAME.to_owned(),
-        tokens: free_tokens,
-        color: "promptBorder".to_owned(),
-        is_deferred: false,
+    let free_tokens = inputs.context_window.map(|window| {
+        window
+            .saturating_sub(usage)
+            .saturating_sub(reserved_tokens)
+            .max(0)
     });
+    if let Some(free_tokens) = free_tokens {
+        cats.push(ContextCategory {
+            name: FREE_SPACE_CATEGORY_NAME.to_owned(),
+            tokens: free_tokens,
+            color: "promptBorder".to_owned(),
+            is_deferred: false,
+        });
+    }
 
     // :1163-1174 real API usage beats the estimate for the displayed total
     let total_tokens = match &inputs.api_usage {
@@ -1876,15 +1885,21 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
         None => usage,
     };
 
-    let grid_rows = build_grid(
-        &cats,
-        inputs.context_window,
-        inputs.terminal_width,
-        free_tokens,
-    );
+    let grid_rows = inputs
+        .context_window
+        .map_or_else(Vec::new, |context_window| {
+            build_grid(
+                &cats,
+                context_window,
+                inputs.terminal_width,
+                free_tokens.unwrap_or_default(),
+            )
+        });
 
     ContextData {
-        percentage: js_round(total_tokens as f64 / inputs.context_window as f64 * 100.0),
+        percentage: inputs.context_window.map_or(0, |context_window| {
+            js_round(total_tokens as f64 / context_window as f64 * 100.0)
+        }),
         categories: cats,
         total_tokens,
         max_tokens: inputs.context_window,
@@ -2087,12 +2102,19 @@ pub fn format_token_count(count: i64) -> String {
 pub fn context_breakdown_render(data: &ContextData) -> String {
     let mut out = String::from("## Context Usage\n\n");
     out += &format!("**Model:** {}  \n", data.model);
-    out += &format!(
-        "**Tokens:** {} / {} ({}%)\n\n",
-        format_token_count(data.total_tokens),
-        format_token_count(data.raw_max_tokens),
-        data.percentage
-    );
+    if let Some(raw_max_tokens) = data.raw_max_tokens {
+        out += &format!(
+            "**Tokens:** {} / {} ({}%)\n\n",
+            format_token_count(data.total_tokens),
+            format_token_count(raw_max_tokens),
+            data.percentage
+        );
+    } else {
+        out += &format!(
+            "**Estimated tokens:** {} (model capacity unavailable)\n\n",
+            format_token_count(data.total_tokens)
+        );
+    }
     let visible: Vec<&ContextCategory> = data
         .categories
         .iter()
@@ -2103,26 +2125,20 @@ pub fn context_breakdown_render(data: &ContextData) -> String {
         })
         .collect();
     if !visible.is_empty() {
-        out += "### Estimated usage by category\n\n";
-        out += "| Category | Tokens | Percentage |\n|----------|--------|------------|\n";
-        for cat in &visible {
-            // legacy: `((cat.tokens / rawMaxTokens) * 100).toFixed(1)`
-            // (`context-noninteractive.ts:164`) — unclamped, no NaN guard.
-            let percent = cat.tokens as f64 / data.raw_max_tokens as f64 * 100.0;
-            out += &format!(
-                "| {} | {} | {:.1}% |\n",
-                cat.name,
-                format_token_count(cat.tokens),
-                percent
-            );
-        }
-        for name in [FREE_SPACE_CATEGORY_NAME, RESERVED_CATEGORY_NAME] {
-            if let Some(cat) = data
-                .categories
-                .iter()
-                .find(|cat| cat.name == name && cat.tokens > 0)
-            {
-                let percent = cat.tokens as f64 / data.raw_max_tokens as f64 * 100.0;
+        if data.raw_max_tokens.is_none() {
+            out += "### Estimated usage by category (percentages unavailable)\n\n";
+            out += "| Category | Estimated tokens |\n|----------|------------------|\n";
+            for cat in visible {
+                out += &format!("| {} | {} |\n", cat.name, format_token_count(cat.tokens));
+            }
+            out += "\n";
+        } else {
+            out += "### Estimated usage by category\n\n";
+            out += "| Category | Tokens | Percentage |\n|----------|--------|------------|\n";
+            for cat in &visible {
+                // legacy: `((cat.tokens / rawMaxTokens) * 100).toFixed(1)`
+                // (`context-noninteractive.ts:164`) — unclamped, no NaN guard.
+                let percent = cat.tokens as f64 / data.raw_max_tokens.unwrap_or(1) as f64 * 100.0;
                 out += &format!(
                     "| {} | {} | {:.1}% |\n",
                     cat.name,
@@ -2130,8 +2146,24 @@ pub fn context_breakdown_render(data: &ContextData) -> String {
                     percent
                 );
             }
+            for name in [FREE_SPACE_CATEGORY_NAME, RESERVED_CATEGORY_NAME] {
+                if let Some(cat) = data
+                    .categories
+                    .iter()
+                    .find(|cat| cat.name == name && cat.tokens > 0)
+                {
+                    let percent =
+                        cat.tokens as f64 / data.raw_max_tokens.unwrap_or(1) as f64 * 100.0;
+                    out += &format!(
+                        "| {} | {} | {:.1}% |\n",
+                        cat.name,
+                        format_token_count(cat.tokens),
+                        percent
+                    );
+                }
+            }
+            out += "\n";
         }
-        out += "\n";
     }
     if !data.mcp_tools.is_empty() {
         out += "### MCP Tools\n\n| Tool | Server | Tokens |\n|------|--------|--------|\n";
@@ -2274,8 +2306,8 @@ mod tests {
         ContextData {
             categories: Vec::new(),
             total_tokens: 196,
-            max_tokens: 200_000,
-            raw_max_tokens: 200_000,
+            max_tokens: Some(200_000),
+            raw_max_tokens: Some(200_000),
             percentage: 0,
             grid_rows: Vec::new(),
             model: "claude-sonnet-4-5".to_owned(),
@@ -2370,6 +2402,21 @@ mod tests {
             rendered,
             "## Context Usage\n\n**Model:** claude-sonnet-4-5  \n**Tokens:** 196 / 200k (0%)\n\n"
         );
+    }
+
+    #[test]
+    fn unknown_window_context_report_never_fabricates_200k() {
+        let mut data = minimal_context_data();
+        data.model = "gateway/model-without-published-window".into();
+        data.total_tokens = 20_500;
+        data.max_tokens = None;
+        data.raw_max_tokens = None;
+        data.percentage = 0;
+        data.categories.clear();
+
+        let rendered = context_breakdown_render(&data);
+        assert!(rendered.contains("**Estimated tokens:** 20.5k (model capacity unavailable)"));
+        assert!(!rendered.contains("200k"));
     }
 
     #[test]
