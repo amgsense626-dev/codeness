@@ -50,6 +50,7 @@ DEVELOPMENT_ONLY_INPUTS = frozenset({
     "scripts/check_storage_receipt.py",
     "scripts/verify_ablation_inputs.py",
     "rust/attachments_corpus.rs",
+    "rust/tty/busy_command_tests.rs",
     "rust/bridge_api/tests.rs",
     "rust/command_history/tests.rs",
     "rust/computer_use/golden.rs",
@@ -512,7 +513,7 @@ class WorkflowStaticTests(unittest.TestCase):
         self.assertRegex(
             self.source,
             r"(?s)production_tracked\s*=\s*\{\s*name\s+for\s+name\s+in\s+tracked\s+"
-            r"if\s+name\s+not\s+in\s+development_inputs\s+and\s+not\s+name\.startswith\(\"tests/\"\)\s*\}",
+            r"if\s+name\s+not\s+in\s+development_inputs\s+and\s+not\s+name\.startswith\(\"tests/\"\)\s+and\s+name\s*!=\s*\"SOURCE-MANIFEST\.json\"\s*\}",
         )
         self.assertRegex(
             self.source,

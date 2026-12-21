@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 
 
-STORAGE_ROOT = Path(r"E:\claudex")
+STORAGE_ROOT = Path(r"E:\claudex\test")
 ROOT_INPUTS = frozenset({"Cargo.toml", "Cargo.lock", "build.rs", "package.json", "rust-toolchain.toml", "LICENSE"})
 PUBLISHED_SCRIPTS = frozenset({
     "scripts/archive-source.py", "scripts/disk.ps1", "scripts/export-source.py",
@@ -30,6 +30,7 @@ ASSETS = frozenset(
 # This is a reviewed file allowlist, not a recursive copy of a dirty checkout.
 # Adding a production module requires reviewing its source/export dependencies.
 RUNTIME_RS = frozenset("""
+rust/async_host.rs
 rust/agent_diagnostics.rs
 rust/agent_execution.rs
 rust/agent_health.rs
@@ -70,6 +71,8 @@ rust/command_history/statistics.rs
 rust/command_queue.rs
 rust/command_registry.rs
 rust/commands.rs
+rust/commands_completion.rs
+rust/commands_sandbox.rs
 rust/commit_attribution.rs
 rust/compact.rs
 rust/computer_use/app_names.rs
@@ -117,6 +120,7 @@ rust/git_diff.rs
 rust/git_operation.rs
 rust/git_state.rs
 rust/github_oauth.rs
+rust/headless_policy.rs
 rust/hooks.rs
 rust/i18n/config.rs
 rust/i18n/formatter.rs
@@ -135,6 +139,7 @@ rust/install_github_app.rs
 rust/instruction_context.rs
 rust/iteration.rs
 rust/json.rs
+rust/jsonc.rs
 rust/legacy_config.rs
 rust/legacy_sidecar.rs
 rust/lib.rs
@@ -144,6 +149,7 @@ rust/logging.rs
 rust/lsp_diagnostics.rs
 rust/main.rs
 rust/markdown_config.rs
+rust/mcp/elicitation_validation.rs
 rust/mcp/legacy.rs
 rust/mcp/mod.rs
 rust/mcp_claudeai.rs
@@ -155,14 +161,18 @@ rust/model_catalog.rs
 rust/model_runtime.rs
 rust/model_tiers.rs
 rust/model_tiers/routes.rs
+rust/mtls.rs
 rust/native_installer.rs
 rust/output.rs
 rust/output_styles.rs
 rust/perf/mod.rs
+rust/permission_mode.rs
 rust/permission_prompt.rs
+rust/permission_rules.rs
 rust/permission_updates.rs
 rust/permissions.rs
 rust/plan_file.rs
+rust/plan_mode_state.rs
 rust/plans.rs
 rust/platform.rs
 rust/plugin_grammar.rs
@@ -173,6 +183,7 @@ rust/prompt_environment.rs
 rust/prompt_memory.rs
 rust/prompt_shell.rs
 rust/prompt_suggestion.rs
+rust/proxy_bypass.rs
 rust/provider_types.rs
 rust/providers.rs
 rust/pty.rs
@@ -193,13 +204,17 @@ rust/session_log.rs
 rust/session_memory.rs
 rust/session_runner.rs
 rust/settings_sync.rs
+rust/skill_source.rs
 rust/skills.rs
 rust/slash.rs
 rust/startup_settings.rs
+rust/startup_environment.rs
+rust/startup_dispatch.rs
 rust/stats_aggregate.rs
 rust/streaming_tool_executor.rs
 rust/structured_io.rs
 rust/subagent_runner.rs
+rust/subprocess_env.rs
 rust/swarm/mod.rs
 rust/swarm/permission_bridge.rs
 rust/swarm/runner.rs
@@ -236,6 +251,7 @@ rust/tools/bash_sandbox_gate.rs
 rust/tools/bash_security.rs
 rust/tools/bash_semantics.rs
 rust/tools/brief_tool.rs
+rust/tools/call_scheduling.rs
 rust/tools/config_tool.rs
 rust/tools/cron.rs
 rust/tools/discover_skills.rs
@@ -281,6 +297,7 @@ rust/tools/web_search.rs
 rust/tools/workspace.rs
 rust/tools/worktree_safety.rs
 rust/tools/worktree_session.rs
+rust/transport_deadline.rs
 rust/trusted_device.rs
 rust/tty.rs
 rust/tty/add_dir.rs
@@ -305,6 +322,7 @@ rust/tty/feedback_dialog.rs
 rust/tty/file_suggestions.rs
 rust/tty/global_search.rs
 rust/tty/hooks_dialog.rs
+rust/tty/hyperlinks.rs
 rust/tty/identity.rs
 rust/tty/ink.rs
 rust/tty/input_mode.rs
@@ -331,12 +349,14 @@ rust/tty/memory_dialog.rs
 rust/tty/message_selector.rs
 rust/tty/model_picker.rs
 rust/tty/model_tier.rs
+rust/tty/mouse_gate.rs
 rust/tty/multiline.rs
 rust/tty/pending_effort.rs
 rust/tty/permissions_dialog.rs
 rust/tty/plugin_manager.rs
 rust/tty/preview_display.rs
 rust/tty/preview_text.rs
+rust/tty/progress_throttle.rs
 rust/tty/prompt_editor.rs
 rust/tty/prompt_suggestion.rs
 rust/tty/provider_manager.rs
@@ -391,6 +411,7 @@ rust/voice/stt.rs
 rust/web_setup.rs
 rust/windows_process.rs
 rust/words.rs
+rust/worktree_git.rs
 rust/workspace_trust.rs
 rust/workspaces.rs
 """.split())
@@ -399,6 +420,8 @@ rust/workspaces.rs
 # or README that can silently overwrite a reviewed change on the next export.
 PUBLICATION_INPUTS = frozenset({
     "README.md", ".gitignore", ".gitattributes", ".github/workflows/source.yml",
+    "CONTRIBUTING.md", "docs/licensing-options.md", "docs/product-capabilities.md",
+    "docs/developer-architecture.md",
 })
 
 
