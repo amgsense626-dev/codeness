@@ -1467,7 +1467,7 @@ pub(super) fn wrap_document_line(
         wrap_line(line, source_line, width, level, rows);
         return;
     }
-    let inset = 0;
+    let inset = super::ui::design::conversation_rail_inset(width) as u16;
     let reading_width = super::ui::design::conversation_width(usize::from(width));
     let prefix = line.spans.first().filter(|span| {
         let text = span.content.as_ref();
@@ -1502,7 +1502,10 @@ pub(super) fn wrap_document_line(
     let prefix_width = role_width + code_rail.map_or(0, Span::width);
     let prefix_glyphs = prefix.map_or(0, |span| span.styled_graphemes(line.style).count())
         + code_rail.map_or(0, |span| span.styled_graphemes(line.style).count());
-    let room = reading_width.saturating_sub(prefix_width).max(1);
+    let room = reading_width
+        .saturating_sub(usize::from(inset))
+        .saturating_sub(prefix_width)
+        .max(1);
     let repeat_rail = prefix.is_some_and(|span| span.content.contains(['┆', '▎', '│']));
     let literal = user_card_background.is_none()
         && (line.style.bg.is_some() || line.spans.iter().any(|span| span.style.bg.is_some()));
@@ -1542,7 +1545,7 @@ pub(super) fn wrap_document_line(
                 end = gap + 1;
             }
         }
-        let mut spans = vec![Span::raw(" ".repeat(inset))];
+        let mut spans = vec![Span::raw(" ".repeat(usize::from(inset)))];
         if let Some(prefix) = prefix {
             spans.push(if at == 0 || repeat_rail {
                 prefix.clone()

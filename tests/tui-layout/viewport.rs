@@ -10,7 +10,7 @@ fn retained_user_continuations_keep_the_same_reading_rail() {
         let mut rows = Vec::new();
         wrap_document_line(&logical[0], 0, width, 0, &mut rows);
         assert!(rows.len() > 1);
-        let inset = 0;
+        let inset = ui::design::conversation_rail_inset(width);
         let first_prefix = format!("{}{}", " ".repeat(inset), ui::design::USER_MARKER);
         let theme = Theme::default();
         let surface = theme.color("userMessageBackground").unwrap();
@@ -66,7 +66,7 @@ fn retained_assistant_uses_the_same_measure_after_a_resize() {
     for width in [12, 48, 80, 140] {
         let mut rows = Vec::new();
         wrap_document_line(&logical[0], 0, width, 0, &mut rows);
-        let inset = 0;
+        let inset = ui::design::conversation_rail_inset(width);
         let measure = ui::design::conversation_width(usize::from(width).saturating_sub(inset));
         assert!(rows.iter().all(|row| row.line.width() <= measure + inset));
         assert!(
@@ -89,7 +89,7 @@ fn retained_tool_label_keeps_the_shared_body_inset() {
     for width in [40, 80, 120] {
         let mut rows = Vec::new();
         wrap_document_line(&logical, 0, width, 0, &mut rows);
-        let inset = 0;
+        let inset = ui::design::conversation_rail_inset(width);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].line.to_string(),
@@ -126,7 +126,7 @@ fn retained_reasoning_continuations_stay_in_the_body_column() {
         let mut rows = Vec::new();
         wrap_document_line(&logical, 0, width, 0, &mut rows);
         assert!(rows.len() > 1, "width={width}");
-        let inset = 0;
+        let inset = ui::design::conversation_rail_inset(width);
         let marker_width = Span::raw("∴ ").width();
         let first = format!("{}∴ ", " ".repeat(inset));
         let continuation = " ".repeat(inset + marker_width);
@@ -164,8 +164,9 @@ fn short_conversation_keeps_the_composer_close_to_latest_content() {
     let (rows, caret) = view.document_visible_rows();
 
     assert_eq!(rows[0].unwrap().line.to_string(), "CodeNess v0.2.0 · model");
-    assert_eq!(rows[1].unwrap().line.to_string(), "❯ hi");
-    assert_eq!(rows[2].unwrap().line.to_string(), "✦ hello");
+    let rail = " ".repeat(ui::design::conversation_rail_inset(80));
+    assert_eq!(rows[1].unwrap().line.to_string(), format!("{rail}❯ hi"));
+    assert_eq!(rows[2].unwrap().line.to_string(), format!("{rail}✦ hello"));
     assert!(rows[3..9].iter().all(Option::is_none));
     assert_eq!(rows[9].unwrap().line.to_string(), "────────────");
     assert_eq!(rows[10].unwrap().line.to_string(), "❯ ");
@@ -181,7 +182,10 @@ fn short_conversation_keeps_the_composer_close_to_latest_content() {
         review_rows[0].unwrap().line.to_string(),
         "CodeNess v0.2.0 · model"
     );
-    assert_eq!(review_rows[1].unwrap().line.to_string(), "❯ hi");
+    assert_eq!(
+        review_rows[1].unwrap().line.to_string(),
+        format!("{rail}❯ hi")
+    );
 }
 
 #[test]
@@ -207,8 +211,15 @@ fn composer_returns_to_the_bottom_when_the_conversation_fills_the_view() {
         visible[0].unwrap().line.to_string(),
         "CodeNess v0.2.0 · model"
     );
-    assert_eq!(visible[1].unwrap().line.to_string(), "message 2");
-    assert_eq!(visible[8].unwrap().line.to_string(), "message 9");
+    let rail = " ".repeat(ui::design::conversation_rail_inset(80));
+    assert_eq!(
+        visible[1].unwrap().line.to_string(),
+        format!("{rail}message 2")
+    );
+    assert_eq!(
+        visible[8].unwrap().line.to_string(),
+        format!("{rail}message 9")
+    );
     assert_eq!(visible[9].unwrap().line.to_string(), "────────────");
     assert_eq!(visible[10].unwrap().line.to_string(), "❯ ");
     assert_eq!(visible[11].unwrap().line.to_string(), "Ready · shortcuts");
@@ -326,8 +337,20 @@ fn idle_live_and_completed_documents_keep_one_bottom_dock_after_resize() {
     view.ensure_wrapped();
     let (visible, caret) = view.document_visible_rows();
     assert_eq!(visible.len(), 12);
-    assert_eq!(visible[2].unwrap().line.to_string(), "previous turn");
-    assert_eq!(visible[3].unwrap().line.to_string(), "live answer");
+    assert_eq!(
+        visible[2].unwrap().line.to_string(),
+        format!(
+            "{}previous turn",
+            " ".repeat(ui::design::conversation_rail_inset(80))
+        )
+    );
+    assert_eq!(
+        visible[3].unwrap().line.to_string(),
+        format!(
+            "{}live answer",
+            " ".repeat(ui::design::conversation_rail_inset(80))
+        )
+    );
     assert_eq!(view.overlay_origin(), Some(8));
     assert_eq!(caret, Some((2, 9)));
 

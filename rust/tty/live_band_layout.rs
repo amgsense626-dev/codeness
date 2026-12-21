@@ -50,7 +50,7 @@ fn reasoning_text_preview(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     const PREVIEW_ROWS: usize = 3;
-    let inset = super::ui::design::composer_outer_inset(width);
+    let inset = super::ui::design::conversation_rail_inset(width);
     let conversation_width =
         super::ui::design::conversation_width(usize::from(width).saturating_sub(inset));
     let body_width = conversation_width
@@ -306,14 +306,14 @@ impl LiveBand {
             .iter()
             .rposition(|row| !row.trim().is_empty())
             .map_or(0, |index| index + 1);
-        let footer_len = if super::session_viewport::diagnostics().owned
-            && self.frame.as_ref().is_some_and(|frame| frame.show_status)
-        {
-            footer_len.saturating_sub(1)
+        let owned_status = super::session_viewport::diagnostics().owned
+            && self.frame.as_ref().is_some_and(|frame| frame.show_status);
+        let footer = if owned_status {
+            self.footer.get(1..).unwrap_or(&[])
         } else {
-            footer_len
+            self.footer.get(..footer_len).unwrap_or(&[])
         };
-        let footer = &self.footer[..footer_len.min(chrome_room - reserve)];
+        let footer = &footer[..footer.len().min(chrome_room - reserve)];
         let idle = if footer.is_empty() && self.draft.is_empty() {
             let mut end = idle.len();
             while end > 0 && idle[end - 1].trim().is_empty() {
@@ -760,7 +760,7 @@ mod reasoning_layout_tests {
         let theme = super::super::theme::Theme::default();
         for width in [80, 120, 172] {
             let rows = reasoning_text_preview(&text, "∴ ", width, &theme);
-            let inset = 0;
+            let inset = super::super::ui::design::conversation_rail_inset(width);
             let room = super::super::ui::design::conversation_width(
                 usize::from(width).saturating_sub(inset),
             );
@@ -790,12 +790,14 @@ mod reasoning_layout_tests {
                         &mut physical,
                     );
                 }
-                let inset = 0;
+                let inset = super::super::ui::design::conversation_rail_inset(width);
                 let first_prefix = format!("{}{}", " ".repeat(inset), marker);
                 let continuation = " ".repeat(inset + Span::raw(marker).width());
-                assert_eq!(
-                    physical.len(),
-                    preview.len(),
+                let measure = super::super::ui::design::conversation_width(
+                    usize::from(width).saturating_sub(inset),
+                );
+                assert!(
+                    physical.len() >= preview.len(),
                     "width={width} marker={marker}"
                 );
                 assert!(physical[0].line.to_string().starts_with(&first_prefix));

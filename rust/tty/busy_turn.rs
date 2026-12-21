@@ -1664,17 +1664,23 @@ impl DraftSnapshot {
         let suggestion_rows = suggestion_count.min(max_rows.saturating_sub(1));
         let mut cursor = None;
         let width_cells = usize::from(width.max(1));
-        let status_inset = super::ui::design::composer_outer_inset(width);
+        let status_inset = super::ui::design::conversation_rail_inset(width);
         let status_room = width_cells.saturating_sub(status_inset);
         let status = self
             .status
             .as_deref()
             .filter(|status| !status.is_empty())
             .map(|status| {
+                let queue_status = status.starts_with("Queued for next turn:")
+                    || status.starts_with("queue full")
+                    || status.starts_with("already queued");
+                let prefix = if queue_status { "↳ " } else { "" };
+                let available = status_room.saturating_sub(super::band_width(prefix));
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     " ".repeat(status_inset),
-                    super::truncate_to_width(status, status_room)
+                    prefix,
+                    super::truncate_to_width(status, available)
                 )
             });
         let minimum_text_rows = if self.multiline { max_rows.min(2) } else { 1 };
@@ -1686,7 +1692,6 @@ impl DraftSnapshot {
             } else {
                 0
             };
-        let forced_status = status_rows == 0 && status.is_some() && self.text.is_empty();
         let mut rows = Vec::new();
         if hint_rows > 0 {
             let inset = super::ui::design::composer_outer_inset(width as u16);
@@ -1791,14 +1796,6 @@ impl DraftSnapshot {
                     super::truncate_to_width(&text, available)
                 ));
             }
-        }
-        if forced_status && let Some(status) = self.status.as_deref() {
-            let status = super::truncate_to_width(status, width_cells);
-            if rows.len() >= max_rows {
-                rows.pop();
-            }
-            rows.insert(0, status);
-            cursor = None;
         }
         (rows, cursor)
     }
@@ -2161,7 +2158,7 @@ mod draft_layout_tests {
     }
 
     #[test]
-    fn busy_status_is_retained_when_only_one_row_is_available() {
+    fn busy_status_never_replaces_the_composer_when_one_row_is_available() {
         let snapshot = DraftSnapshot {
             caret: 0,
             text: String::new(),
@@ -2172,8 +2169,9 @@ mod draft_layout_tests {
         };
         let (rows, caret) = snapshot.layout_with_budget(30, 1, false);
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].contains("/effort max"));
-        assert_eq!(caret, None);
+        assert!(rows[0].contains('❯'));
+        assert!(!rows[0].contains("/effort max"));
+        assert!(caret.is_some());
     }
 
     #[test]
@@ -2254,6 +2252,39 @@ mod draft_layout_tests {
                     as u16
             )
         );
+    }
+
+    #[test]
+    fn queued_prompt_status_has_its_own_row_above_the_composer() {
+        for width in [40, 80, 120] {
+            let status = "Queued for next turn: follow-up text that can be clipped to the rail";
+            let snapshot = DraftSnapshot {
+                text: String::new(),
+                caret: 0,
+                status: Some(status.to_owned()),
+                multiline: false,
+                suggestions: Vec::new(),
+                selected_suggestion: None,
+            };
+            let (rows, caret) = snapshot.layout_with_budget(width, 3, true);
+            let inset = super::super::ui::design::conversation_rail_inset(width);
+
+            assert_eq!(rows.len(), 2, "width={width} rows={rows:?}");
+            assert!(
+                rows[0].starts_with(&format!("{}↳ ", " ".repeat(inset))),
+                "{rows:?}"
+            );
+            assert!(rows[0].contains("Queued for next turn:"), "{rows:?}");
+            assert!(
+                rows[1].starts_with("│") && rows[1].ends_with("│"),
+                "{rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| super::super::band_width(row) <= usize::from(width))
+            );
+            assert_eq!(caret.map(|(_, row)| row), Some(1));
+        }
     }
 
     #[test]

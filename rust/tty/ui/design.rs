@@ -171,6 +171,13 @@ pub(in crate::tty) fn composer_outer_inset(width: u16) -> usize {
     content_inset(width).saturating_sub(2)
 }
 
+/// The visual rail shared by persistent session content and permission badges.
+/// Wide framed composers put their border and input marker one cell inside the
+/// left edge while the unframed transcript starts at column zero.
+pub(in crate::tty) fn conversation_rail_inset(width: u16) -> usize {
+    composer_outer_inset(width) + usize::from(width >= 40)
+}
+
 pub(in crate::tty) fn composer_right_edge(width: u16) -> usize {
     usize::from(width).saturating_sub(composer_outer_inset(width) + 1)
 }

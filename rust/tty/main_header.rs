@@ -287,9 +287,9 @@ pub(crate) fn session_header_rows(
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
 
-    let gutter_width = super::ui::design::composer_outer_inset(width);
+    let gutter_width = super::ui::design::conversation_rail_inset(width);
     let width = usize::from(width);
-    let content_width = width;
+    let content_width = width.saturating_sub(gutter_width);
     let gutter = Span::raw(" ".repeat(gutter_width));
     let brand_style = theme.style("suggestion").unwrap_or_default();
     let text_style = theme.style("text").unwrap_or_default();
@@ -455,10 +455,14 @@ mod session_header_tests {
                     line_width(row) <= usize::from(width),
                     "width={width}: {row:?}"
                 );
-                let gutter_width = Span::raw(row.spans[0].content.as_ref()).width();
+                let rendered = row.to_string();
+                let gutter_width = rendered
+                    .chars()
+                    .take_while(|character| *character == ' ')
+                    .count();
                 assert_eq!(
                     gutter_width,
-                    crate::tty::ui::design::composer_outer_inset(width),
+                    crate::tty::ui::design::conversation_rail_inset(width),
                     "width={width}: {row:?}"
                 );
             }
