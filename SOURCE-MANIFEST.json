@@ -1,13 +1,13 @@
 {
   "files": {
     ".gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
-    ".github/workflows/source.yml": "1c483125b789b5d1b568b3a2b351442dd6af6fa5cea0773457de34210fa52ff6",
+    ".github/workflows/source.yml": "196050591556b8cd214f7553e9bf3af6a6613563c07a2cd5ecf167f4c967ca0e",
     ".gitignore": "05e0d860707046f0f43fd6007f8fa1aeeebbf04eb1defa8624fd5ba71c641034",
     "CONTRIBUTING.md": "e2f1f5908604706a800e0d213d40d682b7d3f95a0ecf3b9d97b7ca269b7be97e",
     "Cargo.lock": "dc7009b8ad68ffdcca5feb7a02271c88b211956a468ee3c15a5a7c5ea0195e56",
     "Cargo.toml": "741805dfa5aedd3dbe5e5d7ad3dfebbd9eff5d8a37b0f7877b88ca0e2ddd98ee",
     "LICENSE": "563e3388ca67b67d1678a69842bb7718ba073dedd7008aa1a2b2903097ddb086",
-    "README.md": "1a85e162f22931e01dfe752a2569247c97ce8b9acb8080efbcec10c0052e8326",
+    "README.md": "8670adba4d88a40b0cbc03730e7798fa7535501118ebc1cf3d0496d7f8bdce0f",
     "build.rs": "d11276b7d1e8647bfeb8ba7a581f130be452fae71670c7a781127b267a81cb3b",
     "docs/developer-architecture.md": "9d7aa433283ccb70563628da568e6ebc9432428cd20595ba46f42716b7284ae4",
     "docs/licensing-options.md": "7ce64e8ceb514c81b84c5e1a8bf5f17349f51c9f2a2ad14ab8b86de1c524edff",
@@ -407,10 +407,10 @@
     "rust/workspaces.rs": "e14393295d657ebdccf5b3355faa9ab58ddc7f037bbb633319c9bd8947a77dbd",
     "rust/worktree_git.rs": "e3eb389500a1f783a64af92c4464c946043dece55ceb477e24e41197f022c191",
     "scripts/archive-source.py": "75237f0f750932ba6a87ea3a7b2c968dc122e85a7bb8c78cea1cf81e7b4425d3",
-    "scripts/check_security_review.py": "7b71ee38021b4eb2576fe730f80c90920c29e5ed99f0cbfd5d15bfe1538c65a9",
+    "scripts/check_security_review.py": "0159bb4c3ddafd5729977cad13ea4a689955a412bf304ae2d02687f35afc4524",
     "scripts/disk.ps1": "c64a044527743562767b3bd9e045b93a61dea504ae66fdb2819158f1396a7529",
     "scripts/export-source.py": "997ef0a6b896fa1e5cc6cc463fd62f885af9083f0ee0b9d753ef4978db5829ad",
-    "scripts/tracked_doc_inventory.py": "785e02139bcba0c6fd141c5e7a01cfb10f9def9114f856909b573352e52a7b0a"
+    "scripts/tracked_doc_inventory.py": "9864790a1085247c27300d59ad6043711b5c31f6e83f5c9b87094fbbfac45027"
   },
   "schema_version": 1,
   "transformations": [
