@@ -308,11 +308,9 @@ impl LiveBand {
             .map_or(0, |index| index + 1);
         let owned_status = super::session_viewport::diagnostics().owned
             && self.frame.as_ref().is_some_and(|frame| frame.show_status);
-        let footer = if owned_status {
-            self.footer.get(1..).unwrap_or(&[])
-        } else {
-            self.footer.get(..footer_len).unwrap_or(&[])
-        };
+        let footer_end = footer_len.min(self.footer.len());
+        let footer_start = usize::from(owned_status && footer_end > 0);
+        let footer = &self.footer[footer_start..footer_end];
         let footer = &footer[..footer.len().min(chrome_room - reserve)];
         let idle = if footer.is_empty() && self.draft.is_empty() {
             let mut end = idle.len();
