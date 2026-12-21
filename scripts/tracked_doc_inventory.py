@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -130,10 +131,27 @@ def verify_boundary(root: Path, tracked: set[str], manifest: dict[str, str]) -> 
         missing = sorted(expected - tracked)
         extra = sorted(tracked - expected)
         raise ValueError(f"tracked source boundary differs from manifest (missing={missing}, extra={extra})")
+    payload = publication_payload(root)
+    if payload is not None and set(payload) != set(manifest):
+        payload = None
     for name, digest in manifest.items():
         path = checked_path(root, name)
-        if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
+        data = payload[name] if payload is not None else path.read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"manifest hash mismatch: {name}")
+
+
+def publication_payload(root: Path) -> dict[str, bytes] | None:
+    exporter_path = root / "scripts/export-source.py"
+    if not exporter_path.is_file():
+        return None
+    checked_path(root, "scripts/export-source.py")
+    spec = importlib.util.spec_from_file_location("source_export_inventory", exporter_path)
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load source exporter")
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    return exporter.prepare_payload(root)
 
 
 def classify(name: str) -> tuple[str, str] | None:
@@ -228,6 +246,7 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
         raise ValueError(f"unknown inventory scope: {scope}")
     if scope == "publication":
         verify_boundary(root, tracked, manifest)
+    payload = publication_payload(root) if scope == "publication" else None
     local, skipped = local_agent_files(root) if scope == "working-tree" else (set(), [])
     expected = set(manifest) | {MANIFEST}
     rows = []
@@ -235,12 +254,13 @@ def inventory(root: Path, tracked: set[str] | None = None, scope: str = "publica
         kind = classify(name)
         if kind is None:
             continue
-        data = checked_path(root, name).read_bytes()
+        raw = checked_path(root, name).read_bytes()
+        data = payload[name] if payload is not None and name in payload else raw
         digest = hashlib.sha256(data).hexdigest()
-        rows.append({"path": name, "bytes": len(data), "sha256": digest,
+        rows.append({"path": name, "bytes": len(raw), "sha256": digest,
                      "class": kind[0], "basis": kind[1], "tracked": name in tracked,
                      "publication_member": name in manifest,
-                     "manifest_hash_matches": (hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == manifest[name] if name in manifest else None),
+                     "manifest_hash_matches": (hashlib.sha256(data).hexdigest() == manifest[name] if name in manifest else None),
                      "agent_facing": local_agent_file(name), "claim_review": claim_review(data, kind[0], name)})
     return {"schema_version": 1, "manifest_file_count": len(manifest),
             "tracked_file_count": len(tracked), "inventory_scope": scope,

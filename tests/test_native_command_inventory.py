@@ -36,7 +36,9 @@ class NativeCommandInventoryTests(unittest.TestCase):
         manifest = {
             "schema_version": 1,
             "files": {
-                "README.md": hashlib.sha256((self.root / "README.md").read_bytes()).hexdigest(),
+                "README.md": hashlib.sha256(
+                    (self.root / "README.md").read_bytes().replace(b"\r\n", b"\n")
+                ).hexdigest(),
             },
         }
         self.write_fixture(inventory.MANIFEST, json.dumps(manifest))
