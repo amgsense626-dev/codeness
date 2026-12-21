@@ -2631,7 +2631,7 @@ pub const CONTINUATION_PREFIX: &str = "......> ";
 /// The interactive prompt's legacy marker (`PromptInput.tsx`'s `❯`). The
 /// `codeness> ` prefix above stays for the non-TTY line REPL and for hermetic
 /// fixtures; a real TUI paints this one, which is what the legacy frames show.
-pub const TUI_PROMPT_PREFIX: &str = "  \u{276f}\u{a0}";
+pub const TUI_PROMPT_PREFIX: &str = "\u{276f}\u{a0}";
 const TUI_PROMPT_PREFIX_COMPACT: &str = " \u{276f}\u{a0}";
 const TUI_PROMPT_PREFIX_NARROW: &str = "\u{276f}\u{a0}";
 

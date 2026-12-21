@@ -2064,7 +2064,7 @@ mod draft_layout_tests {
         let (rows, caret) = snapshot.layout_with_budget(80, 4, false);
         assert!(rows[0].contains("/e"));
         assert!(rows.iter().any(|row| row.contains("/effort")));
-        assert_eq!(caret, Some((6, 0)));
+        assert_eq!(caret, Some((4, 0)));
 
         keyboard.handle(InputEvent::Tab, true);
         assert_eq!(keyboard.input().text(), "/effort ");

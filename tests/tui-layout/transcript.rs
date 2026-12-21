@@ -468,7 +468,11 @@ fn owned_permission_status_keeps_model_metadata_on_the_right_edge() {
         let expected_metadata = expected_metadata.trim();
 
         assert!(joined.width() <= right_edge, "width={width}: {text:?}");
-        assert!(text.starts_with("● Bypass"), "width={width}: {text:?}");
+        let rail = " ".repeat(crate::tty::ui::design::conversation_rail_inset(width));
+        assert!(
+            text.starts_with(&format!("{rail}● Bypass")),
+            "width={width}: {text:?}"
+        );
         assert!(text.ends_with(expected_metadata), "width={width}: {text:?}");
         assert_eq!(
             ratatui::text::Span::raw(text.as_str()).width(),
@@ -524,8 +528,49 @@ fn owned_permission_footer_shares_the_composer_left_rail() {
     let rendered = render(&state, 100, Instant::now());
     let rows = plain_rows(&rendered.buffer);
     let footer = rows.iter().find(|row| row.contains("Plan")).unwrap();
-    assert!(footer.starts_with("◷ Plan"), "{rows:?}");
+    assert_eq!(
+        footer
+            .chars()
+            .take_while(|character| *character == ' ')
+            .count(),
+        crate::tty::ui::design::conversation_rail_inset(100),
+        "{rows:?}"
+    );
+    assert!(footer.contains("◷ Plan"), "{rows:?}");
     assert!(footer.trim_end().ends_with("auto"), "{footer:?}");
+}
+
+#[test]
+fn composer_marker_aligns_with_owned_permission_icons_at_wide_width() {
+    use crate::permissions::PermissionMode as Mode;
+
+    let _serial = super::super::session_viewport::render_test_lock();
+    let mut output = Vec::new();
+    let _viewport =
+        super::super::session_viewport::Guard::enter(&mut output, 100, 35).expect("owned session");
+    for (mode, icon, title) in [
+        (Mode::BypassPermissions, "⚡", "Bypass"),
+        (Mode::AcceptEdits, "✎", "Edits"),
+        (Mode::Plan, "◷", "Plan"),
+    ] {
+        let mut state = empty_prompt(100);
+        state.permission_mode = mode;
+        let rows = plain_rows(&render(&state, 100, Instant::now()).buffer);
+        let input = rows
+            .iter()
+            .find(|row| row.contains('❯'))
+            .expect("composer row");
+        let badge = rows
+            .iter()
+            .find(|row| row.contains(title))
+            .expect("permission badge");
+        let marker_byte = input.find('❯').expect("prompt marker");
+        let icon_byte = badge.find(icon).expect("permission icon");
+        let marker_column = ratatui::text::Span::raw(&input[..marker_byte]).width();
+        let icon_column = ratatui::text::Span::raw(&badge[..icon_byte]).width();
+        assert_eq!(marker_column, icon_column, "mode={mode:?} rows={rows:?}");
+        assert_eq!(marker_column, 1, "mode={mode:?} rows={rows:?}");
+    }
 }
 
 #[test]

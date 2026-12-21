@@ -28,10 +28,12 @@ fn composer_prefix_uses_the_same_responsive_left_inset_as_its_dock() {
     for (width, inset) in [(12, 0), (32, 1), (40, 2), (47, 2), (80, 2)] {
         let prefix = super::input_prefix(width, true);
         let marker_width = ratatui::text::Span::raw("❯ ").width();
-        assert_eq!(
-            ratatui::text::Span::raw(prefix).width(),
+        let expected_width = if width >= 40 {
+            marker_width
+        } else {
             inset + marker_width
-        );
+        };
+        assert_eq!(ratatui::text::Span::raw(prefix).width(), expected_width);
         assert_eq!(super::ui::design::content_inset(width), inset);
     }
 }

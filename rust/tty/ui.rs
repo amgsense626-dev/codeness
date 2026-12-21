@@ -1377,17 +1377,20 @@ pub(super) fn join_owned_footer_status(
 ) -> Option<Line<'static>> {
     let metadata = right.to_string().trim().to_owned();
     let right_edge = design::composer_right_edge(width);
-    let left_width = left.width() + design::composer_outer_inset(width);
+    let leading_space = left
+        .to_string()
+        .chars()
+        .take_while(|character| *character == ' ')
+        .count();
+    let left_inset = design::conversation_rail_inset(width).saturating_sub(leading_space);
+    let left_width = left.width() + left_inset;
     let metadata_width = Span::raw(&metadata).width();
     if metadata.is_empty()
         || left_width.saturating_add(metadata_width).saturating_add(2) > right_edge
     {
         return None;
     }
-    left.spans.insert(
-        0,
-        Span::raw(" ".repeat(design::composer_outer_inset(width))),
-    );
+    left.spans.insert(0, Span::raw(" ".repeat(left_inset)));
     left.spans.push(Span::raw(
         " ".repeat(right_edge - left_width - metadata_width),
     ));
@@ -1397,14 +1400,13 @@ pub(super) fn join_owned_footer_status(
 
 pub(in crate::tty) fn align_metadata_right(line: &mut Line<'static>, width: u16, theme: &Theme) {
     let right_edge = design::composer_right_edge(width);
-    let room = right_edge.saturating_sub(design::composer_outer_inset(width)) + 1;
+    let left_inset = design::conversation_rail_inset(width);
+    let room = right_edge.saturating_sub(left_inset) + 1;
     let clipped = trim_line_with_style(line, room, ellipsis_style_for(theme));
     line.spans = clipped.spans;
     let right_padding = room.saturating_sub(line.width());
-    line.spans.insert(
-        0,
-        Span::raw(" ".repeat(design::composer_outer_inset(width) + right_padding)),
-    );
+    line.spans
+        .insert(0, Span::raw(" ".repeat(left_inset + right_padding)));
 }
 
 /// Hide the optional bypass badge when it would need a row of its own beside
@@ -1443,7 +1445,11 @@ fn status_rows(
     }
     let room = usize::from(width);
     let padding = if state.chrome {
-        design::composer_outer_inset(width)
+        if super::session_viewport::diagnostics().owned {
+            design::conversation_rail_inset(width)
+        } else {
+            design::composer_outer_inset(width)
+        }
     } else {
         0
     };
