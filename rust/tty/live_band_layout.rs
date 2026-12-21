@@ -648,6 +648,14 @@ impl LiveBand {
                 rows.push(joined);
                 metrics.clear();
             } else {
+                if super::session_viewport::diagnostics().owned {
+                    line.spans.insert(
+                        0,
+                        Span::raw(
+                            " ".repeat(super::ui::design::conversation_rail_inset(self.width)),
+                        ),
+                    );
+                }
                 rows.push(line);
             }
         }
@@ -1316,5 +1324,69 @@ mod reasoning_layout_tests {
         assert_eq!(text.iter().filter(|row| row.contains("Honking")).count(), 1);
         assert!(!text[bypass].contains("Honking"), "{text:?}");
         assert!(text.last().is_some_and(|row| row.contains("raccoon/")));
+    }
+
+    #[test]
+    fn busy_mode_fallback_aligns_with_composer_when_metadata_does_not_fit() {
+        let _serial = super::super::session_viewport::render_test_lock();
+        let mut output = Vec::new();
+        let width = 48;
+        let _viewport = super::super::session_viewport::Guard::enter(&mut output, width, 12)
+            .expect("owned viewport for busy mode fallback");
+        let now = std::time::Instant::now();
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("busy-mode-fallback", Some("busy-mode-fallback".into())),
+            (width, 24),
+        );
+        state.permission_mode = crate::permissions::PermissionMode::Plan;
+        state.identity.model = format!("provider/{}", "long-model-name".repeat(8));
+        state.identity.effort = crate::api::EffortReport::Requested("max".to_owned());
+
+        let mut band = LiveBand::with_rows(width, 12);
+        band.turn_chrome = Some(super::super::turn_chrome::TurnChrome::new(&state, now));
+        let frame = super::super::TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Thinking".to_owned(),
+            started_at: now,
+            ticked_at: now,
+        };
+        band.composer = Some((frame.clone(), Vec::new()));
+        band.tail = vec![
+            super::super::ui::composer_separator(width, &band.theme).to_string(),
+            super::super::ui::composer_frame_input(
+                Line::from(super::super::ui::composer_input_prefix(width, true)),
+                width,
+                &band.theme,
+            )
+            .to_string(),
+            super::super::ui::composer_bottom_rule(width, &band.theme).to_string(),
+        ];
+        band.set_frame(frame);
+        band.refresh_footer(now);
+
+        let rows = band.block_parts().rows;
+        let text = rows.iter().map(Line::to_string).collect::<Vec<_>>();
+        let input = text
+            .iter()
+            .find(|row| row.contains('❯'))
+            .expect("busy composer");
+        let mode = text
+            .iter()
+            .find(|row| row.contains("Plan"))
+            .expect("busy mode badge");
+        let rail = super::super::ui::design::conversation_rail_inset(width);
+        assert_eq!(
+            super::super::band_width(&input[..input.find('❯').unwrap()]),
+            rail,
+            "{text:?}"
+        );
+        assert_eq!(
+            super::super::band_width(&mode[..mode.find('◷').unwrap()]),
+            rail,
+            "{text:?}"
+        );
+        assert!(mode.contains("Plan"), "{text:?}");
     }
 }

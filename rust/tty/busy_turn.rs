@@ -1693,12 +1693,16 @@ impl DraftSnapshot {
                 0
             };
         let mut rows = Vec::new();
+        let content_inset = if framed {
+            super::ui::design::conversation_rail_inset(width as u16)
+        } else {
+            super::ui::design::composer_outer_inset(width as u16)
+        };
         if hint_rows > 0 {
-            let inset = super::ui::design::composer_outer_inset(width as u16);
-            let available = width_cells.saturating_sub(inset).max(1);
+            let available = width_cells.saturating_sub(content_inset).max(1);
             rows.push(format!(
                 "{}{}",
-                " ".repeat(inset),
+                " ".repeat(content_inset),
                 multiline::hint(available)
             ));
         }
@@ -1772,8 +1776,7 @@ impl DraftSnapshot {
             }
         }
         if !self.multiline {
-            let inset = super::ui::design::composer_outer_inset(width);
-            let available = width_cells.saturating_sub(inset);
+            let available = width_cells.saturating_sub(content_inset);
             let available_rows = max_rows.saturating_sub(rows.len() + 1);
             for (index, suggestion) in self
                 .suggestions
@@ -1792,7 +1795,7 @@ impl DraftSnapshot {
                 );
                 rows.push(format!(
                     "{}{}",
-                    " ".repeat(inset),
+                    " ".repeat(content_inset),
                     super::truncate_to_width(&text, available)
                 ));
             }
@@ -2072,6 +2075,37 @@ mod draft_layout_tests {
     }
 
     #[test]
+    fn busy_suggestion_rows_share_the_framed_composer_rail() {
+        let mut keyboard = BusyKeyboard::new(TurnQueue::default());
+        keyboard.set_command_catalog(vec![crate::command_registry::DiscoveredCommand {
+            name: "effort".to_owned(),
+            aliases: Vec::new(),
+            description: "Set effort level".to_owned(),
+            source: "builtin".to_owned(),
+            kind: crate::commands::CommandType::Local,
+            availability: crate::command_registry::Availability::Ready,
+            argument_hint: None,
+        }]);
+        for character in "/e".chars() {
+            keyboard.handle(InputEvent::Char(character), true);
+        }
+
+        let (framed, _) = keyboard.draft_snapshot().layout_with_budget(100, 4, true);
+        let (standalone, _) = keyboard.draft_snapshot().layout_with_budget(100, 4, false);
+        let framed_suggestion = framed
+            .iter()
+            .find(|row| row.contains("/effort"))
+            .expect("busy slash suggestion");
+        let standalone_suggestion = standalone
+            .iter()
+            .find(|row| row.contains("/effort"))
+            .expect("standalone slash suggestion");
+        let rail = super::super::ui::design::conversation_rail_inset(100);
+        assert!(framed_suggestion.starts_with(&format!("{}› ", " ".repeat(rail))));
+        assert!(standalone_suggestion.starts_with("› "));
+    }
+
+    #[test]
     fn busy_enter_on_selected_slash_suggestion_queues_command() {
         let mut keyboard = BusyKeyboard::new(TurnQueue::default());
         keyboard.set_command_catalog(vec![crate::command_registry::DiscoveredCommand {
@@ -2220,6 +2254,31 @@ mod draft_layout_tests {
                 ),)
             );
         }
+    }
+
+    #[test]
+    fn busy_multiline_hint_shares_the_framed_composer_rail() {
+        let snapshot = DraftSnapshot {
+            text: String::new(),
+            caret: 0,
+            status: None,
+            multiline: true,
+            suggestions: Vec::new(),
+            selected_suggestion: None,
+        };
+        let (framed, _) = snapshot.layout_with_budget(100, 6, true);
+        let (standalone, _) = snapshot.layout_with_budget(100, 6, false);
+        let framed_hint = framed
+            .iter()
+            .find(|row| row.contains("Multiline"))
+            .expect("busy multiline hint");
+        let standalone_hint = standalone
+            .iter()
+            .find(|row| row.contains("Multiline"))
+            .expect("standalone multiline hint");
+        let rail = super::super::ui::design::conversation_rail_inset(100);
+        assert!(framed_hint.starts_with(&" ".repeat(rail)));
+        assert!(standalone_hint.starts_with("Multiline"));
     }
 
     #[test]
