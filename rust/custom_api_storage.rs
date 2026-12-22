@@ -102,6 +102,13 @@ fn js_truthy(value: &Value) -> bool {
     }
 }
 
+/// Public config holds only legacy API-key suffixes. A suffix at most 20
+/// characters long may be the complete short credential, so callers must not
+/// append it; writes may remove an exact matching legacy entry instead.
+fn is_short_api_key_approval(value: &str) -> bool {
+    value.chars().count() <= 20
+}
+
 /// Legacy `normalizeSavedModels` (`:100-103`): string-filter, trim, drop
 /// blanks. No dedupe - that is `finalizeProviders`' job.
 fn normalize_saved_models(value: Option<&Value>) -> Vec<String> {
@@ -791,21 +798,27 @@ fn entry_from_raw(value: &Value) -> ProviderEntry {
 ///   once (`:295`) — a caller's blank name becomes `Provider N`, and
 ///   `savedModels` is trimmed/deduped — and the secure store receives that same
 ///   finalized list, not the caller's raw input (`:323`).
-/// * The fingerprint is `normalizeApiKeyForConfig(apiKey)` = `apiKey.slice(-20)`
-///   (`authPortable.ts:17-19`), taken from the CURRENT provider's key. A
+/// * The legacy fingerprint is `normalizeApiKeyForConfig(apiKey)` =
+///   `apiKey.slice(-20)` (`authPortable.ts:17-19`), taken from the CURRENT
+///   provider's key. For keys of 20 characters or fewer that would persist the
+///   entire credential in the public config, so this port now fails closed: it
+///   removes an exact matching legacy entry but does not add a replacement.
+///   Existing legacy entries remain readable until this provider is saved. A
 ///   missing/empty key leaves `customApiKeyResponses` untouched entirely
 ///   (`:309` ternary), it does not clear it.
-/// * `approved` is de-duplicated keeping first-insertion order and APPENDS the
-///   new fingerprint; `rejected` drops only the new fingerprint and keeps the
-///   rest. The whole `customApiKeyResponses` object is REPLACED, so any other
-///   key on it (a hand-added one) is dropped — that is the legacy spread.
+/// * For a key longer than 20 characters, `approved` is de-duplicated keeping
+///   first-insertion order and APPENDS the legacy suffix; `rejected` drops only
+///   that suffix. For a short key, both lists drop the exact legacy raw-key
+///   entry and no approval is added. The whole `customApiKeyResponses` object
+///   is REPLACED, so any other key on it (a hand-added one) is dropped — that is
+///   the legacy spread.
 pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> PersistedProviders {
     let preferred = next.get("currentProviderId").and_then(Value::as_str);
     let finalized = finalize_providers(raw_providers(next.get("providers")), preferred);
     let secure_document = finalized.to_value();
 
     // `:296-301`: the current provider's key, `slice(-20)`.
-    let normalized_key = finalized
+    let current_api_key = finalized
         .current_provider_id
         .as_ref()
         .and_then(Value::as_str)
@@ -819,13 +832,13 @@ pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> Per
         .and_then(Value::as_str)
         // `currentProvider?.apiKey ? ... : undefined` - an EMPTY key is falsy
         // in JS, so it takes the "leave responses alone" arm.
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            // `slice(-20)` over UTF-16 units; char-based is equivalent for the
-            // ASCII keys the API uses (same note as `auth.rs`).
-            let tail: Vec<char> = key.chars().rev().take(20).collect();
-            tail.into_iter().rev().collect::<String>()
-        });
+        .filter(|key| !key.is_empty());
+    let normalized_key = current_api_key.map(|key| {
+        // `slice(-20)` over UTF-16 units; char-based is equivalent for the
+        // ASCII keys the API uses (same note as `auth.rs`).
+        let tail: Vec<char> = key.chars().rev().take(20).collect();
+        tail.into_iter().rev().collect::<String>()
+    });
 
     // `:304-307`: `{...provider, apiKey: undefined}` — the spread keeps unknown
     // keys, only the secret goes.
@@ -861,20 +874,30 @@ pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> Per
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // `[...new Set([...approved, normalizedKey])]`
+        // For short keys, remove the exact raw value being saved. Other entries
+        // may be legitimate suffixes of longer keys and cannot be classified
+        // as raw secrets without the full key.
+        let short_key = current_api_key.is_some_and(is_short_api_key_approval);
+        // A <=20-character API key would be fully disclosed by the legacy
+        // suffix. Remove an exact matching old entry, but never persist this
+        // credential in a general-purpose config file. Long-key suffixes keep
+        // the compatibility behavior.
         let mut approved: Vec<Value> = Vec::with_capacity(existing_approved.len() + 1);
-        for value in existing_approved
+        let candidates = existing_approved
             .into_iter()
-            .chain(std::iter::once(Value::String(normalized_key.clone())))
-        {
+            .chain((!short_key).then(|| Value::String(normalized_key.clone())));
+        for value in candidates {
+            if short_key && value.as_str() == Some(normalized_key.as_str()) {
+                continue;
+            }
             if !approved.iter().any(|seen| seen == &value) {
                 approved.push(value);
             }
         }
-        // `rejected.filter(key => key !== normalizedKey)`
+        // `rejected.filter(key => key !== normalizedKey)`.
         let rejected: Vec<Value> = existing_rejected
             .into_iter()
-            .filter(|key| key.as_str() != Some(normalized_key.as_str()))
+            .filter(|value| value.as_str() != Some(normalized_key.as_str()))
             .collect();
         patch.insert(
             "customApiKeyResponses".to_owned(),

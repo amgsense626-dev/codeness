@@ -385,6 +385,16 @@ fn read_legacy_credentials(root: &Path) -> anyhow::Result<Value> {
     }
 }
 
+fn parse_legacy_public_document(read_result: anyhow::Result<Option<Vec<u8>>>) -> Value {
+    match read_result {
+        // `.claude.json` keeps the legacy lenient parse contract: corruption
+        // behaves like an absent document. The filesystem reader itself is
+        // bounded, so oversize/read failures take the same fallback.
+        Ok(Some(contents)) => serde_json::from_slice(&contents).unwrap_or(Value::Null),
+        Ok(None) | Err(_) => Value::Null,
+    }
+}
+
 pub fn read_legacy_documents(root: &Path) -> (Value, Value) {
     match read_legacy_documents_checked(root) {
         Ok(documents) => documents,
@@ -400,11 +410,38 @@ pub fn read_legacy_documents(root: &Path) -> (Value, Value) {
 /// as an absent document.
 pub fn read_legacy_documents_checked(root: &Path) -> anyhow::Result<(Value, Value)> {
     let credentials = read_legacy_credentials(root)?;
-    let global = match std::fs::read_to_string(root.join(".claude.json")) {
-        Ok(contents) => serde_json::from_str(&contents).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
-    };
+    let global_path = root.join(".claude.json");
+    // The shared reader checks metadata and reads cap+1 bytes from the same
+    // opened handle, so concurrent growth cannot bypass the allocation cap.
+    let global =
+        parse_legacy_public_document(crate::config::read_public_config_bytes(&global_path));
     Ok((credentials, global))
+}
+
+#[cfg(test)]
+mod public_document_read_tests {
+    use super::parse_legacy_public_document;
+    use serde_json::json;
+
+    #[test]
+    fn public_document_reader_preserves_lenient_legacy_fallbacks() {
+        assert_eq!(
+            parse_legacy_public_document(Ok(Some(br#"{"keep":true}"#.to_vec()))),
+            json!({"keep": true})
+        );
+        assert_eq!(
+            parse_legacy_public_document(Ok(None)),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            parse_legacy_public_document(Ok(Some(b"not json".to_vec()))),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            parse_legacy_public_document(Err(anyhow::anyhow!("configuration exceeds size limit"))),
+            serde_json::Value::Null
+        );
+    }
 }
 
 /// Write the secure sidecar document (`~/.codeness/.credentials.json`) in the

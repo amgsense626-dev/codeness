@@ -19,7 +19,10 @@ const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 /// Bound each public snapshot and the complete protected transaction journal.
 /// A provider update fails before either document changes when its recovery
 /// record would exceed this bound.
-const MAX_PROVIDER_TRANSACTION_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_PROVIDER_TRANSACTION_BYTES: u64 = 4 * 1024 * 1024;
+/// Public provider metadata can grow beyond a transaction snapshot, but must
+/// never become an unbounded allocation target.
+pub(super) const MAX_PUBLIC_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 const PROVIDER_TRANSACTION_VERSION: u32 = 1;
 const PROVIDER_TRANSACTION_FILE: &str = ".codeness-provider-transaction.json";
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -424,11 +427,20 @@ fn merge(global: &Value, secure: &Value) -> Providers {
     )
 }
 
-fn read_json(path: &Path) -> Value {
-    fs::read_to_string(path)
+pub(super) fn read_json(path: &Path) -> Value {
+    read_public_document(path)
         .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
+        .flatten()
+        .and_then(|contents| serde_json::from_slice(&contents).ok())
         .unwrap_or(Value::Null)
+}
+
+pub(super) fn read_public_document(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_bounded_public_document(
+        path,
+        MAX_PUBLIC_CONFIG_BYTES,
+        "public provider configuration",
+    )
 }
 
 /// Read the protected provider sidecar bytes. A missing file is the legacy
@@ -764,22 +776,20 @@ fn remove_provider_transaction(path: &Path) -> Result<()> {
     }
 }
 
-fn current_public_snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_PROVIDER_TRANSACTION_BYTES => {
-            bail!("Codeness provider transaction snapshot exceeded its size limit")
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()));
-        }
-    }
-    let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    if bytes.len() as u64 > MAX_PROVIDER_TRANSACTION_BYTES {
-        bail!("Codeness provider transaction snapshot exceeded its size limit");
-    }
-    Ok(Some(bytes))
+pub(super) fn current_public_snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_bounded_public_document(
+        path,
+        MAX_PROVIDER_TRANSACTION_BYTES,
+        "provider transaction snapshot",
+    )
+}
+
+fn read_bounded_public_document(
+    path: &Path,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Option<Vec<u8>>> {
+    crate::config_transaction::read_bounded_document(path, max_bytes, &format!("Codeness {kind}"))
 }
 
 fn restore_public_snapshot(path: &Path, snapshot: Option<&[u8]>) -> Result<()> {
@@ -964,7 +974,7 @@ fn has_pending_provider_transaction(root: &Path) -> Result<bool> {
 /// (never while holding `.claude.json.lock`), so recovery acquires both locks in
 /// the same private-then-public order and cannot AB-BA deadlock with a concurrent
 /// provider update.
-pub(super) fn recover_pending_provider_transaction_if_present(file: &Path) -> Result<()> {
+pub(crate) fn recover_pending_provider_transaction_if_present(file: &Path) -> Result<()> {
     let Some(root) = provider_root_for_public_file(file)? else {
         return Ok(());
     };
@@ -986,7 +996,7 @@ pub(super) fn recover_pending_provider_transaction_if_present(file: &Path) -> Re
 /// the narrow window between `recover_pending_provider_transaction_if_present`
 /// and acquiring `.claude.json.lock`, fail closed before mutating `.claude.json`
 /// so a retry recovers it cleanly without wedging recovery.
-pub(super) fn ensure_no_pending_provider_transaction_under_public_lock(file: &Path) -> Result<()> {
+pub(crate) fn ensure_no_pending_provider_transaction_under_public_lock(file: &Path) -> Result<()> {
     let Some(root) = provider_root_for_public_file(file)? else {
         return Ok(());
     };
@@ -1105,7 +1115,36 @@ fn private_key_for_legacy_provider(credentials: &Value, id: &str) -> Option<Stri
 }
 
 pub(super) fn write_json_atomic(path: &Path, value: &Value, secure: bool) -> Result<()> {
-    write_bytes_atomic(path, &serde_json::to_vec_pretty(value)?, secure)
+    let contents = serde_json::to_vec_pretty(value)?;
+    if !secure {
+        ensure_public_document_size(path, contents.len())?;
+    }
+    write_bytes_atomic(path, &contents, secure)
+}
+
+fn ensure_public_document_size(path: &Path, size: usize) -> Result<()> {
+    if size as u64 > MAX_PUBLIC_CONFIG_BYTES {
+        bail!(
+            "configuration {} exceeds the {}-byte size limit",
+            path.display(),
+            MAX_PUBLIC_CONFIG_BYTES
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod public_document_write_bound_tests {
+    use super::*;
+
+    #[test]
+    fn public_document_writer_size_guard_accepts_exact_cap_and_rejects_one_byte_over() {
+        let path = Path::new("synthetic-config.json");
+        assert!(ensure_public_document_size(path, MAX_PUBLIC_CONFIG_BYTES as usize).is_ok());
+        let error = ensure_public_document_size(path, MAX_PUBLIC_CONFIG_BYTES as usize + 1)
+            .expect_err("one byte over the public cap must be rejected");
+        assert!(error.to_string().contains("size limit"));
+    }
 }
 
 fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> {
@@ -1130,13 +1169,7 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> 
 }
 
 fn selection_document(path: &Path) -> Result<(Option<Vec<u8>>, Value)> {
-    let original = match fs::read(path) {
-        Ok(contents) => Some(contents),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()));
-        }
-    };
+    let original = read_public_document(path)?;
     let value = original
         .as_ref()
         .map(|contents| serde_json::from_slice::<Value>(contents))

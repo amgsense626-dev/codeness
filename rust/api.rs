@@ -46,6 +46,9 @@ const MAX_529_RETRIES: usize = 3;
 /// Legacy `PERSISTENT_RESET_CAP_MS`: the ceiling on any server-directed wait.
 const MAX_SERVER_DIRECTED_WAIT: Duration = Duration::from_hours(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep operator-provided trust bundles bounded while allowing ordinary
+/// enterprise CA bundles.
+const MAX_EXTRA_CA_CERTIFICATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Legacy `getAnthropicClient` timeout: `parseInt(process.env.API_TIMEOUT_MS ||
 /// String(600 * 1000), 10)` — 10 minutes unless the environment overrides it.
 /// An invalid or non-positive value falls back to the legacy default, matching
@@ -1197,6 +1200,10 @@ pub struct ProviderAccountingSnapshot {
     pub total_cost_usd: f64,
     /// Legacy `getModelUsage()`.
     pub models: BTreeMap<String, ModelUsage>,
+    /// Internal deployment-aware limit consensus for the visible model keys.
+    /// This metadata is consumed by result envelope construction and is never
+    /// serialized as a field.
+    pub model_limits: BTreeMap<String, (Option<u64>, Option<u64>)>,
     /// Legacy `this.totalUsage`, in the wire's `snake_case` shape.
     pub cumulative_usage: Value,
 }
@@ -1239,7 +1246,7 @@ pub struct ProviderAccounting {
     /// Legacy `STATE.modelUsage`, keyed by the model string the request was made
     /// with. `src/cost-tracker.ts:250-276` accumulates one entry per model and
     /// `getModelUsage()` hands the whole map to the envelope.
-    models: Mutex<BTreeMap<String, ModelUsage>>,
+    models: Mutex<AccountingModels>,
     /// Legacy `STATE.hasUnknownModelCost` (`src/bootstrap/state.ts:65`), set by
     /// `setHasUnknownModelCost` (`:745`) from `trackUnknownModelCost`
     /// (`src/utils/modelCost.ts:167-175`).
@@ -1256,6 +1263,15 @@ pub struct ProviderAccounting {
     /// must be readable while a request is being recorded on another thread,
     /// and the mutex is only ever held for a few additions.
     has_unknown_model_cost: AtomicBool,
+}
+
+#[derive(Default)]
+struct AccountingModels {
+    usage: BTreeMap<String, ModelUsage>,
+    /// Latest observed limits per deployment and wire model. Keeping the
+    /// origin here prevents one gateway from silently changing another
+    /// gateway's limits for an identically named model.
+    deployment_limits: BTreeMap<(String, String), DispatchLimits>,
 }
 
 /// One entry of legacy `ModelUsage` (`src/entrypoints/sdk/coreSchemas.ts:17-27`).
@@ -1353,10 +1369,12 @@ impl ProviderAccounting {
         let global = Self::global();
         match global.models.lock() {
             Ok(models) => models
+                .usage
                 .values()
                 .fold(0.0_f64, |total, usage| total + usage.cost_usd),
             Err(poisoned) => poisoned
                 .into_inner()
+                .usage
                 .values()
                 .fold(0.0_f64, |total, usage| total + usage.cost_usd),
         }
@@ -1387,13 +1405,13 @@ impl ProviderAccounting {
     /// four are derived from that snapshot plus the two duration atomics.
     pub fn current() -> ProviderAccountingSnapshot {
         let global = Self::global();
-        let (models, cumulative, total_cost_usd) = match global.models.lock() {
+        let (models, model_limits, cumulative, total_cost_usd) = match global.models.lock() {
             Ok(models_guard) => {
                 let mut cumulative = empty_usage();
                 let (mut input, mut output, mut cache_read, mut cache_creation, mut web_search) =
                     (0u64, 0u64, 0u64, 0u64, 0u64);
                 let mut total_cost_usd = 0.0_f64;
-                for usage in models_guard.values() {
+                for usage in models_guard.usage.values() {
                     input += usage.input_tokens;
                     output += usage.output_tokens;
                     cache_read += usage.cache_read_input_tokens;
@@ -1413,7 +1431,10 @@ impl ProviderAccounting {
                         server_tool_use.insert("web_search_requests".into(), json!(web_search));
                     }
                 }
-                (models_guard.clone(), cumulative, total_cost_usd)
+                let mut models = models_guard.usage.clone();
+                let model_limits = consensus_model_limits(&models_guard.deployment_limits);
+                apply_limit_consensus(&mut models, &model_limits);
+                (models, model_limits, cumulative, total_cost_usd)
             }
             // A panic elsewhere while adding usage must not take the run down;
             // an empty map reports "no accounting", which the envelope renders
@@ -1422,7 +1443,10 @@ impl ProviderAccounting {
             Err(poisoned) => {
                 let models = poisoned.into_inner();
                 let cumulative = empty_usage();
-                (models.clone(), cumulative, 0.0)
+                let mut usage = models.usage.clone();
+                let model_limits = consensus_model_limits(&models.deployment_limits);
+                apply_limit_consensus(&mut usage, &model_limits);
+                (usage, model_limits, cumulative, 0.0)
             }
         };
         ProviderAccountingSnapshot {
@@ -1432,6 +1456,7 @@ impl ProviderAccounting {
                 .load(Ordering::Relaxed),
             total_cost_usd,
             models,
+            model_limits,
             cumulative_usage: cumulative,
         }
     }
@@ -1455,12 +1480,12 @@ impl ProviderAccounting {
     fn models_snapshot() -> BTreeMap<String, ModelUsage> {
         let global = Self::global();
         match global.models.lock() {
-            Ok(models) => models.clone(),
+            Ok(models) => models.usage.clone(),
             // A panic elsewhere while adding usage must not take the run down;
             // an empty map reports "no accounting", which the envelope renders
             // as `modelUsage: {}` — the same shape legacy emits before any
             // request has completed.
-            Err(poisoned) => poisoned.into_inner().clone(),
+            Err(poisoned) => poisoned.into_inner().usage.clone(),
         }
     }
 
@@ -1469,16 +1494,29 @@ impl ProviderAccounting {
     fn record(
         duration_including_retries: Duration,
         duration_final_attempt: Duration,
-        model: &str,
+        dispatch: &DispatchSnapshot,
         usage: Option<&Value>,
     ) {
-        let global = Self::global();
-        global.api_duration_ms.fetch_add(
+        Self::global().record_dispatch(
+            duration_including_retries,
+            duration_final_attempt,
+            dispatch,
+            usage,
+        );
+    }
+
+    fn record_dispatch(
+        &self,
+        duration_including_retries: Duration,
+        duration_final_attempt: Duration,
+        dispatch: &DispatchSnapshot,
+        usage: Option<&Value>,
+    ) {
+        self.api_duration_ms.fetch_add(
             duration_including_retries.as_millis() as u64,
             Ordering::Relaxed,
         );
-        global
-            .api_duration_without_retries_ms
+        self.api_duration_without_retries_ms
             .fetch_add(duration_final_attempt.as_millis() as u64, Ordering::Relaxed);
         let Some(usage) = usage else {
             return;
@@ -1487,16 +1525,21 @@ impl ProviderAccounting {
         // and only when a usage payload is actually priced, which is why this
         // sits below the `?` above: a request with no usage never reaches the
         // cost table at all.
-        if !has_listed_cost(model) {
-            global.has_unknown_model_cost.store(true, Ordering::Relaxed);
+        if !has_listed_cost(&dispatch.wire_model) {
+            self.has_unknown_model_cost.store(true, Ordering::Relaxed);
         }
-        let cost = usd_cost_for_model(model, usage);
-        let mut models = match global.models.lock() {
+        let cost = usd_cost_for_model(&dispatch.wire_model, usage);
+        let mut models = match self.models.lock() {
             Ok(models) => models,
             Err(poisoned) => poisoned.into_inner(),
         };
+        models.deployment_limits.insert(
+            (dispatch.origin.clone(), dispatch.wire_model.clone()),
+            dispatch.limits,
+        );
         models
-            .entry(model.to_owned())
+            .usage
+            .entry(dispatch.wire_model.clone())
             .or_default()
             .accumulate(usage, cost);
     }
@@ -1509,7 +1552,209 @@ impl ProviderAccounting {
 /// a malformed request (bad model name, unwritable URL) never spent API time at
 /// all, while a connection failure did. Legacy only ever arms its timers once the
 /// SDK call is made, so recording for the first case would invent duration.
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Default)]
+struct DispatchSnapshot {
+    /// The model after every request-body mutation, including operator extra
+    /// body overrides. This is the model actually sent on the wire.
+    wire_model: String,
+    origin: String,
+    limits: DispatchLimits,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DispatchLimits {
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+}
+
+fn consensus_model_limits(
+    observations: &BTreeMap<(String, String), DispatchLimits>,
+) -> BTreeMap<String, (Option<u64>, Option<u64>)> {
+    let mut grouped: BTreeMap<String, Vec<DispatchLimits>> = BTreeMap::new();
+    for ((_, model), limits) in observations {
+        grouped.entry(model.clone()).or_default().push(*limits);
+    }
+    grouped
+        .into_iter()
+        .map(|(model, limits)| {
+            let context = limits
+                .iter()
+                .map(|limits| limits.context_window)
+                .reduce(|left, right| (left == right).then_some(left).flatten());
+            let max_output = limits
+                .iter()
+                .map(|limits| limits.max_output_tokens)
+                .reduce(|left, right| (left == right).then_some(left).flatten());
+            (model, (context.flatten(), max_output.flatten()))
+        })
+        .collect()
+}
+
+fn apply_limit_consensus(
+    models: &mut BTreeMap<String, ModelUsage>,
+    consensus: &BTreeMap<String, (Option<u64>, Option<u64>)>,
+) {
+    for (model, (context_window, max_output_tokens)) in consensus {
+        let Some(usage) = models.get_mut(model) else {
+            continue;
+        };
+        usage.context_window = (*context_window).unwrap_or(0);
+        usage.max_output_tokens = (*max_output_tokens).unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod model_limit_consensus_tests {
+    use super::*;
+
+    const MODEL: &str = "fixture/shared-deployment-model";
+
+    #[derive(Clone, Copy)]
+    struct Observation {
+        origin: &'static str,
+        context_window: Option<u64>,
+        max_output_tokens: Option<u64>,
+        input_tokens: u64,
+        output_tokens: u64,
+    }
+
+    fn snapshot(
+        observations: impl IntoIterator<Item = Observation>,
+    ) -> (
+        BTreeMap<String, ModelUsage>,
+        BTreeMap<String, (Option<u64>, Option<u64>)>,
+    ) {
+        let accounting = ProviderAccounting::default();
+        for observation in observations {
+            let dispatch = DispatchSnapshot {
+                wire_model: MODEL.to_owned(),
+                origin: observation.origin.to_owned(),
+                limits: DispatchLimits {
+                    context_window: observation.context_window,
+                    max_output_tokens: observation.max_output_tokens,
+                },
+            };
+            accounting.record_dispatch(
+                Duration::ZERO,
+                Duration::ZERO,
+                &dispatch,
+                Some(&json!({
+                    "input_tokens": observation.input_tokens,
+                    "output_tokens": observation.output_tokens,
+                })),
+            );
+        }
+
+        let models = accounting.models.lock().unwrap();
+        let limits = consensus_model_limits(&models.deployment_limits);
+        let mut usage = models.usage.clone();
+        apply_limit_consensus(&mut usage, &limits);
+        (usage, limits)
+    }
+
+    #[test]
+    fn same_named_model_keeps_equal_limits_across_distinct_origins_and_sums_tokens() {
+        let observations = [
+            Observation {
+                origin: "https://gateway-a.example.test",
+                context_window: Some(65_536),
+                max_output_tokens: Some(16_384),
+                input_tokens: 11,
+                output_tokens: 7,
+            },
+            Observation {
+                origin: "https://gateway-b.example.test",
+                context_window: Some(65_536),
+                max_output_tokens: Some(16_384),
+                input_tokens: 17,
+                output_tokens: 5,
+            },
+        ];
+        let (usage, limits) = snapshot(observations);
+        let model = usage.get(MODEL).unwrap();
+        assert_eq!(model.input_tokens, 28);
+        assert_eq!(model.output_tokens, 12);
+        assert_eq!(model.context_window, 65_536);
+        assert_eq!(model.max_output_tokens, 16_384);
+        assert_eq!(limits.get(MODEL), Some(&(Some(65_536), Some(16_384))));
+    }
+
+    #[test]
+    fn known_limit_conflicts_are_order_independent_and_only_conflicting_fields_clear() {
+        let a = Observation {
+            origin: "https://gateway-a.example.test",
+            context_window: Some(65_536),
+            max_output_tokens: Some(16_384),
+            input_tokens: 3,
+            output_tokens: 2,
+        };
+        let b = Observation {
+            origin: "https://gateway-b.example.test",
+            context_window: Some(131_072),
+            max_output_tokens: Some(16_384),
+            input_tokens: 4,
+            output_tokens: 1,
+        };
+        let forward = snapshot([a, b]);
+        let reverse = snapshot([b, a]);
+        assert_eq!(forward, reverse);
+        let model = forward.0.get(MODEL).unwrap();
+        assert_eq!(model.input_tokens, 7);
+        assert_eq!(model.output_tokens, 3);
+        assert_eq!(model.context_window, 0);
+        assert_eq!(model.max_output_tokens, 16_384);
+        assert_eq!(forward.1.get(MODEL), Some(&(None, Some(16_384))));
+    }
+
+    #[test]
+    fn unknown_observation_clears_that_limit_and_all_unknown_limits_stay_zero() {
+        let known_and_unknown = snapshot([
+            Observation {
+                origin: "https://gateway-a.example.test",
+                context_window: Some(65_536),
+                max_output_tokens: Some(16_384),
+                input_tokens: 2,
+                output_tokens: 1,
+            },
+            Observation {
+                origin: "https://gateway-b.example.test",
+                context_window: None,
+                max_output_tokens: Some(16_384),
+                input_tokens: 5,
+                output_tokens: 3,
+            },
+        ]);
+        let model = known_and_unknown.0.get(MODEL).unwrap();
+        assert_eq!(model.input_tokens, 7);
+        assert_eq!(model.output_tokens, 4);
+        assert_eq!(model.context_window, 0);
+        assert_eq!(model.max_output_tokens, 16_384);
+        assert_eq!(known_and_unknown.1.get(MODEL), Some(&(None, Some(16_384))));
+
+        let fully_unknown = snapshot([
+            Observation {
+                origin: "https://gateway-a.example.test",
+                context_window: None,
+                max_output_tokens: None,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            Observation {
+                origin: "https://gateway-b.example.test",
+                context_window: None,
+                max_output_tokens: None,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ]);
+        let model = fully_unknown.0.get(MODEL).unwrap();
+        assert_eq!(model.context_window, 0);
+        assert_eq!(model.max_output_tokens, 0);
+        assert_eq!(fully_unknown.1.get(MODEL), Some(&(None, None)));
+    }
+}
+
+#[derive(Clone, Debug)]
 struct RequestTiming {
     /// Legacy `startIncludingRetries`: armed once, before the first attempt.
     run_started: Instant,
@@ -1517,6 +1762,8 @@ struct RequestTiming {
     attempt_started: Instant,
     /// True once a request reached the transport.
     dispatched: bool,
+    /// Final wire identity of the last dispatched attempt.
+    dispatch: DispatchSnapshot,
 }
 
 impl Default for RequestTiming {
@@ -1525,6 +1772,7 @@ impl Default for RequestTiming {
             run_started: Instant::now(),
             attempt_started: Instant::now(),
             dispatched: false,
+            dispatch: DispatchSnapshot::default(),
         }
     }
 }
@@ -2078,9 +2326,11 @@ fn strip_model_context_suffix(model: &str) -> &str {
     trimmed[..open].trim_end()
 }
 
-/// Cancellation stops waiting for the blocking transport worker promptly, including
-/// connection establishment and response reads. reqwest's 120-second request timeout
-/// bounds the transport worker itself; cancellation does not abort its OS socket.
+/// Cancellation lets the caller stop waiting for a blocking transport worker promptly,
+/// including during connection establishment and response reads. It does not interrupt
+/// an in-progress blocking socket operation, so the worker can remain alive until that
+/// operation returns or reqwest's request timeout expires. The default timeout is 600
+/// seconds and `API_TIMEOUT_MS` can override it.
 #[derive(Clone)]
 pub struct CancellationToken {
     cancelled: std::sync::Arc<AtomicBool>,
@@ -4785,15 +5035,15 @@ impl ApiClient {
             }
         }
         let path = self.output_limit_cache_path(model);
-        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        let file = std::fs::File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
         if !metadata.is_file()
-            || metadata.len() > 128
+            || metadata.len() > MAX_CACHED_OUTPUT_LIMIT_BYTES
             || metadata.modified().ok()?.elapsed().ok()? > Duration::from_hours(24)
         {
             return None;
         }
-        let limit: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
-        (limit > 0).then_some(limit)
+        parse_cached_output_limit(file, metadata.len())
     }
 
     fn known_output_limit(&self, model: &str) -> Option<u32> {
@@ -4841,13 +5091,25 @@ impl ApiClient {
     }
 
     fn remember_output_limit(&self, model: &str, limit: u32) -> Result<()> {
+        let origin = self.deployment_origin();
         // The deployment cache is the primary record now; the legacy single-value
         // file stays as a fallback for a config home that cannot be written.
         let _ = crate::deployment_limits::store(
             &self.settings.config_dir,
-            &self.deployment_origin(),
+            &origin,
             model,
             &crate::deployment_limits::DeploymentLimits {
+                context_window: None,
+                max_output: Some(u64::from(limit)),
+            },
+        );
+        // Keep live context/compaction consumers in sync with the per-origin
+        // cache. Without this, a learned 400-response cap changed subsequent
+        // wire requests but left model-only budget snapshots stale.
+        crate::deployment_limits::register(
+            &origin,
+            model,
+            crate::deployment_limits::DeploymentLimits {
                 context_window: None,
                 max_output: Some(u64::from(limit)),
             },
@@ -4861,8 +5123,10 @@ impl ApiClient {
         )
     }
 
-    fn compat_default_output_limit(model: &str, effort: Option<&str>) -> u32 {
-        let (default, upper) = crate::compact::model_output_token_limits(model);
+    fn compat_default_output_limit(&self, model: &str, effort: Option<&str>) -> u32 {
+        let origin = self.deployment_origin();
+        let (default, upper) =
+            crate::compact::model_output_token_limits_for_deployment(model, Some(&origin));
         // Both reasoning and the finished answer draw from this one allowance.
         // Use the larger allowance only when we have a trusted deployment cap.
         if matches!(effort, Some("high" | "xhigh" | "max")) {
@@ -4890,6 +5154,11 @@ impl ApiClient {
     }
 
     fn output_token_limit_for(&self, model: &str, effort: Option<&str>) -> u32 {
+        // Prime the exact `(origin, model)` cache before model-family defaults
+        // consult it. A client may reach this request builder without having
+        // run the explicit startup discovery hook (for example a direct
+        // subagent/test client), and model-only fallback can cross gateways.
+        let _ = self.prime_cached_deployment_limits(model);
         if matches!(
             self.kind,
             ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
@@ -4911,7 +5180,7 @@ impl ApiClient {
             let requested = self.configured_compat_output_limit().unwrap_or_else(|| {
                 official.unwrap_or_else(|| {
                     if limit.is_some() || window_limit.is_some() {
-                        Self::compat_default_output_limit(model, effort)
+                        self.compat_default_output_limit(model, effort)
                     } else {
                         self.adaptive_compat_output_limit(effort)
                     }
@@ -4921,7 +5190,10 @@ impl ApiClient {
                 .or(window_limit)
                 .map_or(requested, |upper| requested.min(upper));
         }
-        let cap = self.settings.max_tokens_for_model(model);
+        let origin = self.deployment_origin();
+        let cap = self
+            .settings
+            .max_tokens_for_model_at_origin(model, Some(&origin));
         if self.kind == ProviderKind::Gemini {
             providers::gemini_max_tokens(model, cap)
         } else {
@@ -5000,7 +5272,7 @@ impl ApiClient {
                     .or_else(|| body.pointer("/reasoning/effort"))
                     .and_then(Value::as_str);
                 let effort = self.output_limit_effort(model, generated, extra);
-                let default = Self::compat_default_output_limit(model, effort);
+                let default = self.compat_default_output_limit(model, effort);
                 default.max(current.saturating_mul(2)).min(limit)
             }
             None if matches!(
@@ -6763,12 +7035,8 @@ impl ApiClient {
         if timing.dispatched {
             ProviderAccounting::record(
                 timing.run_started.elapsed(),
-                // The final attempt's own wall time. Legacy re-arms `start` on
-                // every retry (`src/services/api/claude.ts:1795`), so
-                // `durationMs` is exactly this, while
-                // `durationMsIncludingRetries` spans the whole run.
                 timing.attempt_started.elapsed(),
-                &self.model_owned(),
+                &timing.dispatch,
                 outcome
                     .as_ref()
                     .ok()
@@ -6855,7 +7123,7 @@ impl ApiClient {
         while let Some(attempt) = same_attempt.take().or_else(|| attempts.next()) {
             cancel.check()?;
             let was_fast_mode_active = self.is_fast_mode_active();
-            let (request, response_source, attempted_effort) = self.request_with_source(
+            let (request, response_source, attempted_effort, dispatch) = self.request_with_source(
                 downgraded.as_mut().unwrap_or(&mut body),
                 stream,
                 agentic_query,
@@ -6866,6 +7134,7 @@ impl ApiClient {
             // connection failure spent wall-clock time against the provider,
             // which is what legacy bills (`logAPIError` records duration for an
             // aborted request too, `src/services/api/claude.ts:2858-2864`).
+            timing.dispatch = dispatch;
             timing.dispatched = true;
             timing.attempt_started = Instant::now();
             let response_deadline = if stream {
@@ -7776,6 +8045,7 @@ impl ApiClient {
         RequestBuilder,
         Option<ResponsesReasoningSource>,
         Option<AttemptedEffort>,
+        DispatchSnapshot,
     )> {
         let endpoint = self.endpoint(stream)?;
         let first_party_base = is_first_party_base_url(&self.base);
@@ -8153,6 +8423,27 @@ impl ApiClient {
         // `AuthScheme::Signed` (Bedrock), and transmit the identical payload.
         // The wire body is already a Value. Skip to_string_js's full to_value copy.
         let payload = crate::json::stringify_js(&wire_guard.wire);
+        let wire_model = wire_guard.wire["model"]
+            .as_str()
+            .unwrap_or(&model_owned)
+            .to_owned();
+        let origin = self.deployment_origin();
+        let limits = DispatchLimits {
+            context_window: crate::compact::model_context_window_for_deployment(
+                &wire_model,
+                Some(&origin),
+            )
+            .and_then(|value| u64::try_from(value).ok()),
+            max_output_tokens: u64::try_from(
+                crate::compact::model_max_output_tokens_for_deployment(&wire_model, Some(&origin)),
+            )
+            .ok(),
+        };
+        let dispatch = DispatchSnapshot {
+            wire_model,
+            origin,
+            limits,
+        };
         drop(wire_guard);
         let request =
             self.authorize_payload(request, &endpoint, payload.as_bytes(), &credential)?;
@@ -8164,6 +8455,7 @@ impl ApiClient {
             ),
             response_source,
             attempted_effort,
+            dispatch,
         ))
     }
 
@@ -8380,6 +8672,67 @@ impl ApiClient {
         url.set_path(&path);
         url.set_query(Some("beta=true"));
         Ok(url)
+    }
+}
+
+const MAX_CACHED_OUTPUT_LIMIT_BYTES: u64 = 128;
+
+fn parse_cached_output_limit(mut reader: impl Read, metadata_len: u64) -> Option<u32> {
+    if metadata_len > MAX_CACHED_OUTPUT_LIMIT_BYTES {
+        return None;
+    }
+    let mut contents = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_CACHED_OUTPUT_LIMIT_BYTES + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    if contents.len() as u64 > MAX_CACHED_OUTPUT_LIMIT_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&contents).ok()?;
+    let limit: u32 = text.trim().parse().ok()?;
+    (limit > 0).then_some(limit)
+}
+
+#[cfg(test)]
+mod cached_output_limit_read_bound_tests {
+    use super::{MAX_CACHED_OUTPUT_LIMIT_BYTES, parse_cached_output_limit};
+    use std::io::{self, Cursor, Read};
+
+    struct MustNotRead;
+
+    impl Read for MustNotRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("metadata-oversized cache must be rejected before reading");
+        }
+    }
+
+    #[test]
+    fn cached_output_limit_accepts_exact_bound_and_rejects_growth_after_metadata() {
+        let exact = format!(
+            "{}1",
+            "0".repeat(MAX_CACHED_OUTPUT_LIMIT_BYTES as usize - 1)
+        );
+        assert_eq!(
+            parse_cached_output_limit(Cursor::new(exact.as_bytes()), MAX_CACHED_OUTPUT_LIMIT_BYTES),
+            Some(1)
+        );
+
+        let grew = format!("{}1", "0".repeat(MAX_CACHED_OUTPUT_LIMIT_BYTES as usize));
+        assert_eq!(
+            parse_cached_output_limit(Cursor::new(grew.as_bytes()), MAX_CACHED_OUTPUT_LIMIT_BYTES),
+            None,
+            "one byte of growth past the metadata size must be rejected"
+        );
+    }
+
+    #[test]
+    fn metadata_oversized_cache_is_rejected_without_reading() {
+        assert_eq!(
+            parse_cached_output_limit(MustNotRead, MAX_CACHED_OUTPUT_LIMIT_BYTES + 1),
+            None
+        );
     }
 }
 
@@ -9527,11 +9880,52 @@ fn extra_ca_certificates() -> Result<Option<Vec<Certificate>>> {
     else {
         return Ok(None);
     };
-    let pem = std::fs::read(&path)
-        .with_context(|| format!("could not read NODE_EXTRA_CA_CERTS at {path}"))?;
+    extra_ca_certificates_from_path(std::path::Path::new(&path))
+}
+
+fn extra_ca_certificates_from_path(path: &std::path::Path) -> Result<Option<Vec<Certificate>>> {
+    extra_ca_certificates_from_path_with_limit(path, MAX_EXTRA_CA_CERTIFICATE_BYTES)
+}
+
+fn extra_ca_certificates_from_path_with_limit(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<Certificate>>> {
+    let pem = mtls::read_pem_file_bounded(path, max_bytes)
+        .with_context(|| format!("could not read NODE_EXTRA_CA_CERTS at {}", path.display()))?;
     Certificate::from_pem_bundle(&pem)
         .map(Some)
         .context("NODE_EXTRA_CA_CERTS did not contain a PEM certificate")
+}
+
+#[cfg(test)]
+mod pem_read_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn extra_ca_reader_rejects_one_byte_over_before_pem_parsing() {
+        let directory = tempfile::tempdir().expect("synthetic CA directory");
+        let path = directory.path().join("ca.pem");
+        std::fs::write(&path, b"synthetic-ca-body").unwrap();
+
+        let exact = extra_ca_certificates_from_path_with_limit(&path, 17);
+        assert!(
+            exact.is_ok(),
+            "the exact byte limit is accepted for parsing"
+        );
+        let over = extra_ca_certificates_from_path_with_limit(&path, 16).unwrap_err();
+        assert!(
+            over.to_string()
+                .contains("could not read NODE_EXTRA_CA_CERTS")
+        );
+        assert!(!format!("{over:#}").contains("synthetic-ca-body"));
+    }
+
+    #[test]
+    fn extra_ca_missing_file_fails_closed() {
+        let directory = tempfile::tempdir().expect("synthetic CA directory");
+        assert!(extra_ca_certificates_from_path(&directory.path().join("missing.pem")).is_err());
+    }
 }
 
 /// Legacy `timeout: parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10)`.
@@ -10156,7 +10550,8 @@ fn response_request_id(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-// A cancelled blocking operation may still own a reqwest socket until its timeout.
+// A cancelled blocking operation may still own a reqwest socket until it finishes or
+// its configured request timeout expires.
 // Bound concurrent orphaned workers so repeated cancellation cannot spawn unbounded
 // request/read threads. The permit is held by the worker, not by the caller.
 const MAX_TRANSPORT_WORKERS: usize = 32;
@@ -10182,8 +10577,9 @@ impl Drop for TransportWorkerPermit {
     }
 }
 
-/// Execute the blocking request off the caller thread. A cancellation returns
-/// immediately while the tracked worker remains alive until reqwest times out.
+/// Execute the blocking request off the caller thread. Cancellation returns promptly
+/// to the caller, while an in-progress blocking send can continue until it completes
+/// or reqwest's configured request timeout expires.
 fn send_request_cancelable(
     request: reqwest::blocking::RequestBuilder,
     cancel: &CancellationToken,
@@ -10240,8 +10636,9 @@ fn is_json_response_content_type(content_type: &str) -> bool {
 }
 
 /// Read a response body off the caller thread. The worker checks the shared
-/// cancellation flag between reads, so cancelling closes the socket at the next
-/// read boundary instead of waiting for the request timeout.
+/// cancellation flag between blocking reads. The caller can return promptly after
+/// cancellation, but a read already in progress can keep the worker and socket alive
+/// until that read returns or reqwest's configured request timeout expires.
 fn read_response_cancelable(mut response: Response, cancel: &CancellationToken) -> Result<Vec<u8>> {
     cancel.check()?;
     let permit = TransportWorkerPermit::acquire()?;
@@ -10264,8 +10661,8 @@ fn read_response_cancelable(mut response: Response, cancel: &CancellationToken) 
             Ok(Some(bytes)) => {
                 let _ = sender.send(Ok(bytes));
             }
-            // Cancellation drops the response without reporting a failure; the
-            // caller observes its own cancellation.
+            // Once cancellation is observed between reads, drop the response without
+            // reporting a failure; the caller observes its own cancellation.
             Ok(None) => {}
             Err(error) => {
                 let _ = sender.send(Err(error));
@@ -10425,8 +10822,9 @@ fn for_each_response_chunk_cancelable(
         let mut response_bytes = 0usize;
         let mut buffer = [0u8; 4096];
         loop {
-            // Stop reading once the caller cancelled: dropping the response here
-            // releases the socket instead of waiting for the request timeout.
+            // Stop before starting another read once the caller cancelled. A read
+            // already in progress cannot observe the flag and may retain the response
+            // until it returns or reqwest's configured request timeout expires.
             if worker_cancel.is_cancelled() {
                 return;
             }
@@ -10508,10 +10906,12 @@ fn for_each_response_chunk_cancelable(
                             "cli_streaming_idle_timeout",
                             json!({}),
                         );
-                        // Returning drops the receiver, so the worker's next send
-                        // fails and it drops the response — this is the port of
-                        // legacy's `releaseStreamResources()` (`claude.ts:1525`),
-                        // which the watchdog calls before throwing.
+                        // Returning drops the receiver. If the worker is blocked in
+                        // response.read, it retains the response until that read returns
+                        // or reqwest's configured request timeout expires; its next send
+                        // then fails and the worker drops the response. This is the
+                        // best-effort port of legacy's `releaseStreamResources()`
+                        // (`claude.ts:1525`), which the watchdog calls before throwing.
                         return Err(StreamIdleTimeout.into());
                     }
                     None => {}
@@ -12399,6 +12799,26 @@ impl<T: UtilizationTransport + ?Sized> UtilizationClient<'_, T> {
 #[cfg(test)]
 mod effort_wire_regressions {
     use super::*;
+    use std::ops::{Deref, DerefMut};
+
+    struct TestApiClient {
+        client: ApiClient,
+        _config_dir: tempfile::TempDir,
+    }
+
+    impl Deref for TestApiClient {
+        type Target = ApiClient;
+
+        fn deref(&self) -> &Self::Target {
+            &self.client
+        }
+    }
+
+    impl DerefMut for TestApiClient {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.client
+        }
+    }
 
     fn environment(capabilities: &str) -> crate::env_guard::EnvGuard {
         let guard = crate::env_guard::EnvGuard::set_multiple(&[
@@ -12426,8 +12846,9 @@ mod effort_wire_regressions {
         guard
     }
 
-    fn client(model: &str, kind: ProviderKind, base: &str) -> ApiClient {
-        ApiClient::new_for_provider(
+    fn client(model: &str, kind: ProviderKind, base: &str) -> TestApiClient {
+        let config_dir = tempfile::tempdir().expect("isolated provider cache directory");
+        let client = ApiClient::new_for_provider(
             Settings {
                 api_format: match kind {
                     ProviderKind::OpenAiChat => ApiFormat::Openai,
@@ -12441,13 +12862,17 @@ mod effort_wire_regressions {
                 api_key: "synthetic-effort-key".into(),
                 bearer_auth: false,
                 headers: Default::default(),
-                config_dir: "nonexistent-effort-config".into(),
+                config_dir: config_dir.path().to_path_buf(),
                 state_dir: "nonexistent-effort-state".into(),
                 data_dir: "nonexistent-effort-data".into(),
             },
             kind,
         )
-        .unwrap()
+        .unwrap();
+        TestApiClient {
+            client,
+            _config_dir: config_dir,
+        }
     }
 
     fn options(level: Option<&str>) -> RichOptions {
@@ -12462,7 +12887,7 @@ mod effort_wire_regressions {
         let mut body = client
             .rich_request_body(&[RichMessage::user("test")], options, false)
             .unwrap();
-        let (request, _, _) = client
+        let (request, _, _, _) = client
             .request_with_source(&mut body, false, true, Some(options), None)
             .unwrap();
         let built = request.build().unwrap();
@@ -12538,7 +12963,7 @@ mod effort_wire_regressions {
         )
     }
 
-    fn loopback_client(base: &str, kind: ProviderKind) -> ApiClient {
+    fn loopback_client(base: &str, kind: ProviderKind) -> TestApiClient {
         let mut client = client("connected-model", kind, base);
         client.http = Client::builder()
             .no_proxy()
@@ -12650,9 +13075,23 @@ mod effort_wire_regressions {
         use std::io::{BufRead, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("gateway context request was not received: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             let mut reader = std::io::BufReader::new(&mut stream);
             let mut line = String::new();
             loop {
@@ -12671,7 +13110,9 @@ mod effort_wire_regressions {
             .to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let client = loopback_client(&base, ProviderKind::Anthropic);
+        let mut client = loopback_client(&base, ProviderKind::Anthropic);
+        let config_dir = tempfile::tempdir().expect("gateway context cache directory");
+        client.settings.config_dir = config_dir.path().to_path_buf();
         let model = "raccoon/sn-deepseek-v4-1-flash-1017";
         let origin = client.deployment_origin();
         client.warm_deployment_limits(model);
@@ -12822,12 +13263,121 @@ mod effort_wire_regressions {
         let mut body = client
             .rich_request_body(&[RichMessage::user("test")], &options, false)
             .unwrap();
-        let (_, _, attempted) = client
+        let (_, _, attempted, _) = client
             .request_with_source(&mut body, false, true, Some(&options), None)
             .unwrap();
         let attempted = attempted.unwrap();
         assert_eq!(attempted.model, "wire-deployment");
         assert_eq!(attempted.level, "high");
+    }
+
+    #[test]
+    fn accounting_uses_final_wire_model_after_completion_model_change() {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::mpsc;
+
+        let _env = environment("");
+        let id = std::process::id();
+        let configured_model = format!("fixture/accounting-configured-{id}");
+        let wire_model = format!("fixture/accounting-wire-{id}");
+        let completion_model = format!("fixture/accounting-completion-{id}");
+        unsafe {
+            std::env::set_var(
+                "CLAUDE_CODE_EXTRA_BODY",
+                json!({"model": wire_model}).to_string(),
+            );
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, request_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut content_length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; content_length.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            request_tx.send(body).unwrap();
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("test did not release the provider response");
+            drop(reader);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+
+        let mut client = client(&configured_model, ProviderKind::Anthropic, &base);
+        client.http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        client.retry.max_retries = 0;
+        let client = Arc::new(client);
+        let before = ProviderAccounting::model_usage();
+        let send_client = Arc::clone(&client);
+        let request_model = configured_model.clone();
+        let sender = thread::spawn(move || {
+            send_client.send_with_retries(
+                json!({"model": request_model, "messages": [], "max_tokens": 8}),
+                false,
+                &CancellationToken::new(),
+                false,
+                None,
+                None,
+                |_, _, _| {
+                    Ok(Attempt::Done(ProviderTurn {
+                        content: Vec::new(),
+                        tool_calls: Vec::new(),
+                        usage: Some(json!({"input_tokens": 17, "output_tokens": 4})),
+                        stop_reason: Some("end_turn".into()),
+                        status: TurnStatus::Completed,
+                        message_id: Some("acct_fixture".into()),
+                    }))
+                },
+            )
+        });
+
+        let request_body = request_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("provider did not receive the request");
+        assert_eq!(request_body["model"], wire_model);
+        client.set_model(completion_model.clone()).unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            sender.join().unwrap().unwrap().usage.unwrap()["input_tokens"],
+            17
+        );
+        server.join().unwrap();
+
+        let after = ProviderAccounting::model_usage();
+        let before_wire_tokens = before
+            .get(&wire_model)
+            .map_or(0, |usage| usage.input_tokens);
+        assert_eq!(
+            after.get(&wire_model).map_or(0, |usage| usage.input_tokens),
+            before_wire_tokens + 17,
+            "usage must be priced and accumulated against the final model sent on the wire"
+        );
+        assert_eq!(after.get(&configured_model), before.get(&configured_model));
+        assert_eq!(after.get(&completion_model), before.get(&completion_model));
     }
 
     #[test]
@@ -12924,7 +13474,7 @@ mod effort_wire_regressions {
             let mut body = client
                 .rich_request_body(&[RichMessage::user("test")], &options, false)
                 .unwrap();
-            let (request, _, _) = client
+            let (request, _, _, _) = client
                 .request_with_source(&mut body, false, true, Some(&options), None)
                 .unwrap();
             let built = request.build().unwrap();
@@ -13215,9 +13765,13 @@ mod provider_response_limit_tests {
     use std::{
         io::Write as _,
         net::TcpListener,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, mpsc},
         thread,
     };
+
+    // These tests intentionally inspect the process-global transport permit
+    // count, so serialize the cases that hold and release real worker permits.
+    static TRANSPORT_WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn response(chunks: &[&[u8]], chunked: bool) -> Response {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -13262,6 +13816,580 @@ mod provider_response_limit_tests {
         )
     }
 
+    struct StalledBodyPeer {
+        release: Option<mpsc::Sender<()>>,
+        server: Option<thread::JoinHandle<()>>,
+    }
+
+    impl StalledBodyPeer {
+        fn release(&mut self) -> thread::Result<()> {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            self.server.take().map_or(Ok(()), thread::JoinHandle::join)
+        }
+    }
+
+    impl Drop for StalledBodyPeer {
+        fn drop(&mut self) {
+            // Also release the socket if a regression makes a test assertion
+            // fail, rather than leaving its reader alive for subsequent tests.
+            let _ = self.release();
+        }
+    }
+
+    /// Return a real HTTP response whose body has started but then stalls.
+    /// The peer guard completes the body on release, including during unwind.
+    fn stalled_body_response() -> (Response, StalledBodyPeer) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (body_ready_tx, body_ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "client closed before stalled response headers");
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            body_ready_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            // A future transport fix may already have closed this socket. Keep
+            // cleanup valid so the retained-permit assertion reports that change.
+            let _ = stream.write_all(b"5\r\nlater\r\n0\r\n\r\n");
+        });
+        let peer = StalledBodyPeer {
+            release: Some(release_tx),
+            server: Some(server),
+        };
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{address}/stalled"))
+            .send()
+            .unwrap();
+        body_ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("loopback peer did not send its first response body bytes");
+        (response, peer)
+    }
+
+    fn wait_for_worker_count(expected: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TRANSPORT_WORKERS.load(Ordering::Acquire) != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        TRANSPORT_WORKERS.load(Ordering::Acquire) == expected
+    }
+
+    fn assert_stream_reader_recovers() {
+        let mut received = Vec::new();
+        for_each_response_chunk_cancelable(
+            response(&[b"recovered".as_slice()], false),
+            &CancellationToken::new(),
+            stream_idle_guard(),
+            64,
+            |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(ChunkFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(received.as_slice(), b"recovered");
+        assert!(wait_for_worker_count(0));
+    }
+
+    #[test]
+    fn cancelled_stalled_stream_retains_worker_until_peer_release() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
+        assert!(wait_for_worker_count(0));
+        let baseline_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+
+        let (response, mut peer) = stalled_body_response();
+        let cancel = CancellationToken::new();
+        let visit_cancel = cancel.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let mut visited = Vec::new();
+            let mut cancelled_at = None;
+            let result = for_each_response_chunk_cancelable(
+                response,
+                &cancel,
+                stream_idle_guard(),
+                1024,
+                |chunk| {
+                    visited.extend_from_slice(chunk);
+                    if visited.len() == b"first".len() {
+                        // The complete first body segment has reached the
+                        // caller. Allow the worker to enter the next read while
+                        // the peer intentionally withholds the remaining bytes.
+                        thread::sleep(Duration::from_millis(250));
+                        cancelled_at = Some(Instant::now());
+                        visit_cancel.cancel();
+                    }
+                    Ok(ChunkFlow::Continue)
+                },
+            );
+            let cancelled = matches!(
+                result,
+                Err(error) if find_typed::<ProviderCancelled>(&error).is_some()
+            );
+            let latency = cancelled_at.map(|at| at.elapsed());
+            let _ = done_tx.send((cancelled, visited, latency));
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+        let retained_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+        // Complete cleanup before checking the observations so a failed
+        // assertion cannot strand a reader worker behind this serialized case.
+        let peer_result = peer.release();
+        let caller_result = caller.join();
+        let workers_recovered = wait_for_worker_count(baseline_workers);
+        peer_result.unwrap();
+        caller_result.unwrap();
+        let (cancelled, visited, latency) =
+            outcome.expect("cancelled streaming caller did not return promptly");
+        assert!(cancelled, "stream caller should observe typed cancellation");
+        assert_eq!(visited.as_slice(), b"first");
+        assert!(latency.is_some_and(|latency| latency < Duration::from_secs(1)));
+        assert!(
+            retained_workers > baseline_workers,
+            "caller cancellation should leave the blocked response reader permit alive"
+        );
+        assert!(
+            workers_recovered,
+            "the reader permit should return after the peer completes the body"
+        );
+        assert_stream_reader_recovers();
+    }
+
+    #[test]
+    fn idle_aborted_stalled_stream_retains_worker_until_peer_release() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
+        assert!(wait_for_worker_count(0));
+        let baseline_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+
+        let (response, mut peer) = stalled_body_response();
+        let stats = Arc::new(Mutex::new(StreamIdleStats::default()));
+        let idle = StreamIdleGuard::new(
+            Arc::new(StreamIdleWatchdog::new(Some(Duration::from_millis(250)))),
+            Arc::clone(&stats),
+        );
+        let visit_idle = idle.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let mut visited = Vec::new();
+            let result = for_each_response_chunk_cancelable(
+                response,
+                &CancellationToken::new(),
+                idle,
+                1024,
+                |chunk| {
+                    visited.extend_from_slice(chunk);
+                    visit_idle.touch();
+                    Ok(ChunkFlow::Continue)
+                },
+            );
+            let _ = done_tx.send((
+                matches!(
+                    result,
+                    Err(error) if find_typed::<StreamIdleTimeout>(&error).is_some()
+                ),
+                visited,
+            ));
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+        let retained_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+        let peer_result = peer.release();
+        let caller_result = caller.join();
+        let workers_recovered = wait_for_worker_count(baseline_workers);
+        peer_result.unwrap();
+        caller_result.unwrap();
+        let (idle_aborted, visited) =
+            outcome.expect("idle watchdog did not return its typed timeout");
+        assert!(
+            idle_aborted,
+            "stalled stream should terminate at its idle deadline"
+        );
+        assert_eq!(visited.as_slice(), b"first");
+        assert_eq!(stats.lock().unwrap().aborts, 1);
+        assert!(
+            retained_workers > baseline_workers,
+            "idle abort should leave a socket-blocked reader permit alive"
+        );
+        assert!(
+            workers_recovered,
+            "the reader permit should return after the peer completes the body"
+        );
+        assert_stream_reader_recovers();
+    }
+
+    #[test]
+    fn cancelled_blocking_send_returns_promptly_and_worker_capacity_recovers() {
+        use std::sync::mpsc;
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_accepted_tx, first_accepted_rx) = mpsc::channel();
+        let (first_still_open_tx, first_still_open_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut first_request = Vec::new();
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = first.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "client closed before the gated response");
+                first_request.extend_from_slice(&buffer[..read]);
+                if first_request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            first_accepted_tx.send(()).unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            let mut probe = [0u8; 1];
+            let remains_open = matches!(
+                first.read(&mut probe),
+                Err(ref error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            );
+            first_still_open_tx.send(remains_open).unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut second_request = Vec::new();
+            loop {
+                let read = second.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "second client closed before its response");
+                second_request.extend_from_slice(&buffer[..read]);
+                if second_request
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+                {
+                    break;
+                }
+            }
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+
+            release_first_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("test did not release the first response");
+            let _ = first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let baseline_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let first_cancel = cancel.clone();
+        let first_url = format!("http://{address}/held");
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let first_caller = thread::spawn(move || {
+            let result = send_request_cancelable(
+                client.get(first_url),
+                &first_cancel,
+                crate::transport_deadline::BlockingResponseDeadline::Aggregate(
+                    Duration::from_secs(5),
+                ),
+            );
+            let was_cancelled =
+                matches!(result, Err(error) if find_typed::<ProviderCancelled>(&error).is_some());
+            first_done_tx.send(was_cancelled).unwrap();
+        });
+
+        first_accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("provider did not accept the first request");
+        assert!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire) > baseline_workers,
+            "the gated request should hold a transport worker permit"
+        );
+
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        assert!(
+            first_done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("cancelled caller did not return promptly"),
+            "the first request should return the typed cancellation error"
+        );
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+        first_caller.join().unwrap();
+        assert!(
+            first_still_open_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("provider did not probe the cancelled socket"),
+            "caller cancellation should leave the blocking reqwest socket alive"
+        );
+        assert!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire) > baseline_workers,
+            "cancelling the caller should not pretend the blocked socket has exited"
+        );
+
+        // The caller has stopped waiting, while the peer still withholds response
+        // headers. A later request must remain usable despite that one bounded
+        // orphan worker; once the peer releases it, its permit must be returned.
+        let second = send_request_cancelable(
+            Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap()
+                .get(format!("http://{address}/next")),
+            &CancellationToken::new(),
+            crate::transport_deadline::BlockingResponseDeadline::Aggregate(Duration::from_secs(5)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(second.status().is_success());
+        drop(second);
+        assert!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire) > baseline_workers,
+            "the first transport permit should remain owned until its socket exits"
+        );
+
+        release_first_tx.send(()).unwrap();
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TRANSPORT_WORKERS.load(Ordering::Acquire) != baseline_workers
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire),
+            baseline_workers,
+            "finished loopback requests should return their worker permits"
+        );
+    }
+
+    #[test]
+    fn cancelled_blocking_sends_saturate_capacity_then_recover() {
+        use std::sync::mpsc;
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
+
+        let baseline_workers = TRANSPORT_WORKERS.load(Ordering::Acquire);
+        assert_eq!(
+            baseline_workers, 0,
+            "serialized transport tests should begin without orphan workers"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (check_extra_tx, check_extra_rx) = mpsc::channel();
+        let (extra_seen_tx, extra_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut held = Vec::with_capacity(MAX_TRANSPORT_WORKERS);
+            let mut buffer = [0u8; 1024];
+            for index in 0..MAX_TRANSPORT_WORKERS {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "client closed before response headers");
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                held.push(stream);
+                accepted_tx.send(index + 1).unwrap();
+            }
+
+            listener.set_nonblocking(true).unwrap();
+            check_extra_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut extra_seen = false;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut extra, _)) => {
+                        extra_seen = true;
+                        let _ = extra.write_all(
+                            b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("unexpected accept error: {error}"),
+                }
+            }
+            extra_seen_tx.send(extra_seen).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            for mut stream in held {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            listener
+                .set_nonblocking(false)
+                .expect("restore blocking accept mode");
+            let (mut recovered, _) = listener.accept().unwrap();
+            recovered
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            loop {
+                let read = recovered.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "recovery request closed before headers");
+                if buffer[..read]
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+                {
+                    break;
+                }
+            }
+            recovered
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut cancels = Vec::with_capacity(MAX_TRANSPORT_WORKERS);
+        let mut callers = Vec::with_capacity(MAX_TRANSPORT_WORKERS);
+        let (done_tx, done_rx) = mpsc::channel();
+        for index in 0..MAX_TRANSPORT_WORKERS {
+            let cancel = CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let worker_client = client.clone();
+            let url = format!("http://{address}/held/{index}");
+            let done_tx = done_tx.clone();
+            callers.push(thread::spawn(move || {
+                let result = send_request_cancelable(
+                    worker_client.get(url),
+                    &worker_cancel,
+                    crate::transport_deadline::BlockingResponseDeadline::Aggregate(
+                        Duration::from_secs(10),
+                    ),
+                );
+                done_tx
+                    .send(matches!(
+                        result,
+                        Err(error) if find_typed::<ProviderCancelled>(&error).is_some()
+                    ))
+                    .unwrap();
+            }));
+            cancels.push(cancel);
+        }
+        drop(done_tx);
+
+        for expected in 1..=MAX_TRANSPORT_WORKERS {
+            assert_eq!(
+                accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire),
+            MAX_TRANSPORT_WORKERS,
+            "all available permits should be held by blocked loopback requests"
+        );
+        for cancel in &cancels {
+            cancel.cancel();
+        }
+        let cancellation_deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..MAX_TRANSPORT_WORKERS {
+            let remaining = cancellation_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                done_rx.recv_timeout(remaining).unwrap(),
+                "each caller should return a typed cancellation"
+            );
+        }
+        for caller in callers {
+            caller.join().unwrap();
+        }
+
+        let capacity_error = send_request_cancelable(
+            client.get(format!("http://{address}/must-not-connect")),
+            &CancellationToken::new(),
+            crate::transport_deadline::BlockingResponseDeadline::Aggregate(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(
+            capacity_error
+                .to_string()
+                .contains("provider transport worker capacity exceeded")
+        );
+        check_extra_tx.send(()).unwrap();
+        assert!(
+            !extra_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "capacity rejection must happen before the 33rd TCP socket is accepted"
+        );
+        assert_eq!(
+            TRANSPORT_WORKERS.load(Ordering::Acquire),
+            MAX_TRANSPORT_WORKERS,
+            "cancelled callers do not release workers while reads remain blocked"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TRANSPORT_WORKERS.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(TRANSPORT_WORKERS.load(Ordering::Acquire), 0);
+
+        let recovered = send_request_cancelable(
+            client.get(format!("http://{address}/recovered")),
+            &CancellationToken::new(),
+            crate::transport_deadline::BlockingResponseDeadline::Aggregate(Duration::from_secs(3)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(recovered.status().is_success());
+        drop(recovered);
+        server.join().unwrap();
+    }
+
     #[test]
     fn bounded_response_reader_stops_between_reads_after_cancellation() {
         let cancel = CancellationToken::new();
@@ -13285,6 +14413,7 @@ mod provider_response_limit_tests {
 
     #[test]
     fn chunked_stream_cancellation_returns_promptly_after_a_visited_chunk() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
         let cancel = CancellationToken::new();
         let provider_response = response(&[b"first".as_slice(), b"second".as_slice()], true);
         let mut visited_bytes = 0;
@@ -13311,6 +14440,7 @@ mod provider_response_limit_tests {
 
     #[test]
     fn chunked_stream_accepts_exact_response_limit() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
         let first = vec![b'a'; 4096];
         let second = vec![b'b'; 4096];
         let mut received = Vec::new();
@@ -13333,6 +14463,7 @@ mod provider_response_limit_tests {
 
     #[test]
     fn chunked_stream_rejects_cumulative_response_overflow() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
         let first = vec![b'a'; 4096];
         let second = vec![b'b'; 4097];
         let mut visited_bytes = 0;
@@ -13356,6 +14487,7 @@ mod provider_response_limit_tests {
 
     #[test]
     fn oversized_declared_stream_response_is_rejected_before_chunk_visits() {
+        let _worker_test = TRANSPORT_WORKER_TEST_LOCK.lock().unwrap();
         let mut visited = false;
         let cancel = CancellationToken::new();
         let error = for_each_response_chunk_cancelable(
@@ -13564,7 +14696,7 @@ impl ApiClient {
     ) -> Result<(Vec<u8>, Option<String>)> {
         let prepared = prepare_rich_messages(messages)?;
         let mut body = self.rich_request_body(&prepared, options, stream)?;
-        let (builder, _, _) =
+        let (builder, _, _, _) =
             self.request_with_source(&mut body, stream, true, Some(options), None)?;
         let built = builder.build().context("failed to build HTTP request")?;
         let bytes = built
@@ -14022,7 +15154,7 @@ mod request_prep_hot_path_tests {
         let before = crate::json::to_string_js(&body).unwrap();
 
         // Attempt 1: default
-        let (req1, _, _) = client
+        let (req1, _, _, _) = client
             .request_with_source(&mut body, true, true, Some(&options), None)
             .unwrap();
         assert_eq!(
@@ -14039,7 +15171,7 @@ mod request_prep_hot_path_tests {
         );
 
         // Attempt 2: retry with lowered max_tokens_override
-        let (req2, _, _) = client
+        let (req2, _, _, _) = client
             .request_with_source(&mut body, true, true, Some(&options), Some(1024))
             .unwrap();
         assert_eq!(
@@ -14081,7 +15213,7 @@ mod request_prep_hot_path_tests {
             ]
         });
         let before = crate::json::to_string_js(&body).unwrap();
-        let (req, _, _) = client
+        let (req, _, _, _) = client
             .request_with_source(&mut body, true, true, None, None)
             .unwrap();
         assert_eq!(

@@ -2466,6 +2466,18 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
 /// as 200k no matter what the user configured. The `[<n>]`/`[<n>k]`/`[<n>m]`
 /// suffix remains the per-model spelling of the same declaration.
 pub fn model_context_window(model: &str) -> Option<i64> {
+    model_context_window_for_deployment(model, None)
+}
+
+/// Resolve a context window in the context of the selected provider deployment.
+///
+/// Live sessions must pass their origin here: two gateways can expose the same
+/// model id with different limits, so a process-wide model-only lookup is only
+/// a compatibility fallback for callers without a resolved deployment.
+pub(crate) fn model_context_window_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> Option<i64> {
     // (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` is read in the unknown-id fallback
     // below; it is a clamp for known models and a declaration for unknown
     // ones.)
@@ -2494,7 +2506,7 @@ pub fn model_context_window(model: &str) -> Option<i64> {
             .and_then(|tokens| i64::try_from(tokens).ok())
     }
     .or_else(|| {
-        crate::deployment_limits::context_window_for(None, model)
+        crate::deployment_limits::context_window_for(origin, model)
             .and_then(|tokens| i64::try_from(tokens).ok())
     })
     // Provider-agnostic: the caller only has a model id, and the table knows
@@ -2550,6 +2562,15 @@ fn auto_compact_declared_window() -> Option<i64> {
 /// retained under `cfg(test)` as the differential oracle; production no longer
 /// re-derives a family from the id's spelling.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
+    model_output_token_limits_for_deployment(model, None)
+}
+
+/// Resolve output limits for one selected deployment, avoiding model-id-only
+/// global state when multiple gateways serve the same id concurrently.
+pub(crate) fn model_output_token_limits_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> (i64, i64) {
     // Provider-agnostic for the same reason as [`model_context_window`]: the
     // caller only has an id, and an id is unambiguous within the table. This
     // also lets a router-qualified (`anthropic/claude-opus-4-6`) spelling reach
@@ -2559,7 +2580,7 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
     // more than the gateway accepts is a hard 400 on every turn, so the smaller
     // of the two wins. The default stays the family value unless the
     // deployment publishes an even smaller one.
-    let published = crate::deployment_limits::max_output_for(None, model)
+    let published = crate::deployment_limits::max_output_for(origin, model)
         .and_then(|tokens| i64::try_from(tokens).ok())
         .filter(|tokens| *tokens > 0);
     let default = descriptor.max_output_default as i64;
@@ -2590,11 +2611,16 @@ pub fn model_thinking_budget_upper(model: &str) -> u64 {
 /// GrowthBook `tengu_otk_slot_v1`, default `false` (`claude.ts:3494-3497`) — so
 /// it does not apply and the default is the model's own.
 pub fn model_max_output_tokens(model: &str) -> i64 {
-    max_output_tokens_with_env(
+    model_max_output_tokens_for_deployment(model, None)
+}
+
+pub(crate) fn model_max_output_tokens_for_deployment(model: &str, origin: Option<&str>) -> i64 {
+    max_output_tokens_with_env_for_deployment(
         model,
         std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
             .ok()
             .as_deref(),
+        origin,
     )
 }
 
@@ -2604,7 +2630,15 @@ pub fn model_max_output_tokens(model: &str) -> i64 {
 /// is `<= 0` is the default, and one above the model's upper limit is capped to
 /// it.
 pub fn max_output_tokens_with_env(model: &str, env: Option<&str>) -> i64 {
-    let (default, upper_limit) = model_output_token_limits(model);
+    max_output_tokens_with_env_for_deployment(model, env, None)
+}
+
+pub(crate) fn max_output_tokens_with_env_for_deployment(
+    model: &str,
+    env: Option<&str>,
+    origin: Option<&str>,
+) -> i64 {
+    let (default, upper_limit) = model_output_token_limits_for_deployment(model, origin);
     match env {
         None | Some("") => default,
         Some(raw) => match js_parse_int_radix10(raw) {
@@ -3951,10 +3985,17 @@ pub fn auto_compact_decision(
 /// Process-level [`auto_compact_threshold`], reading the same two env
 /// overrides as [`warning_state_for_process`].
 pub fn auto_compact_threshold_for_process(model: &str) -> Option<i64> {
-    let Some(context_window) = model_context_window(model) else {
+    auto_compact_threshold_for_deployment(model, None)
+}
+
+pub(crate) fn auto_compact_threshold_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> Option<i64> {
+    let Some(context_window) = model_context_window_for_deployment(model, origin) else {
         return None;
     };
-    let max_output_tokens = model_max_output_tokens(model);
+    let max_output_tokens = model_max_output_tokens_for_deployment(model, origin);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
         .and_then(|raw| js_parse_int_radix10(&raw));
@@ -4387,5 +4428,56 @@ mod model_context_window_option_tests {
             decision,
             AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold)
         ));
+    }
+
+    #[test]
+    fn deployment_scoped_limits_do_not_cross_between_gateways_with_same_model_id() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", ""),
+        ]);
+        let model = format!("provider/shared-session-model-{}", std::process::id());
+        let gateway_a = format!("https://a-{}.gateway.invalid", std::process::id());
+        let gateway_b = format!("https://b-{}.gateway.invalid", std::process::id());
+        crate::deployment_limits::register(
+            &gateway_a,
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(100_000),
+            },
+        );
+        crate::deployment_limits::register(
+            &gateway_b,
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(64_000),
+                max_output: Some(8_192),
+            },
+        );
+
+        assert_eq!(
+            model_context_window_for_deployment(&model, Some(&gateway_a)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            model_context_window_for_deployment(&model, Some(&gateway_b)),
+            Some(64_000)
+        );
+        assert_eq!(
+            model_output_token_limits_for_deployment(&model, Some(&gateway_a)).1,
+            100_000
+        );
+        assert_eq!(
+            model_output_token_limits_for_deployment(&model, Some(&gateway_b)).1,
+            8_192
+        );
+        assert!(
+            auto_compact_threshold_for_deployment(&model, Some(&gateway_a)).unwrap()
+                > auto_compact_threshold_for_deployment(&model, Some(&gateway_b)).unwrap()
+        );
     }
 }

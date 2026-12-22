@@ -866,6 +866,48 @@ pub trait NativeHostManifestFs {
     fn write(&mut self, path: &Path, content: &str) -> std::io::Result<()>;
 }
 
+/// Native-host manifests and wrapper scripts are generated locally and are
+/// small documents. Keep a generous limit so a damaged file cannot cause an
+/// unbounded allocation during Chrome startup/setup.
+const MAX_CHROME_NATIVE_HOST_FILE_BYTES: u64 = 1024 * 1024;
+
+fn read_chrome_native_host_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    read_chrome_native_host_text_from_reader(file, metadata.len(), max_bytes).ok()
+}
+
+fn read_chrome_native_host_text_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Chrome native-host file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Chrome native-host file grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// The `isChromeExtensionInstalled()` + `openInChrome()` seam
 /// (`setup.ts:251-265`). Both methods are reached only when a manifest changed.
 pub trait NativeHostReconnect {
@@ -991,7 +1033,7 @@ pub struct LiveNativeHostManifestFs;
 
 impl NativeHostManifestFs for LiveNativeHostManifestFs {
     fn read_to_string(&mut self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
+        read_chrome_native_host_file(path, MAX_CHROME_NATIVE_HOST_FILE_BYTES)
     }
 
     fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
@@ -1287,7 +1329,7 @@ pub struct LiveNativeHostWrapperFs;
 
 impl NativeHostWrapperFs for LiveNativeHostWrapperFs {
     fn read_to_string(&mut self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
+        read_chrome_native_host_file(path, MAX_CHROME_NATIVE_HOST_FILE_BYTES)
     }
 
     fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
@@ -1296,6 +1338,69 @@ impl NativeHostWrapperFs for LiveNativeHostWrapperFs {
 
     fn write(&mut self, path: &Path, content: &str) -> std::io::Result<()> {
         std::fs::write(path, content)
+    }
+}
+
+#[cfg(test)]
+mod native_host_file_bounds_tests {
+    use super::{
+        LiveNativeHostManifestFs, LiveNativeHostWrapperFs, MAX_CHROME_NATIVE_HOST_FILE_BYTES,
+        NativeHostManifestFs, NativeHostWrapperFs, read_chrome_native_host_text_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.consumed += read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn native_host_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        assert_eq!(
+            read_chrome_native_host_text_from_reader(Cursor::new(b"safe"), 4, 4).unwrap(),
+            "safe"
+        );
+        assert!(read_chrome_native_host_text_from_reader(Cursor::new(b"large"), 5, 4).is_err());
+        assert!(read_chrome_native_host_text_from_reader(Cursor::new(b"large"), 4, 4).is_err());
+    }
+
+    #[test]
+    fn native_host_reader_stops_at_cap_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 128]),
+            consumed: 0,
+        };
+        assert!(read_chrome_native_host_text_from_reader(&mut reader, 1, 64).is_err());
+        assert_eq!(reader.consumed, 65);
+    }
+
+    #[test]
+    fn live_manifest_and_wrapper_readers_keep_oversized_files_as_misses() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native-host.json");
+        std::fs::write(&path, b"small").unwrap();
+        assert_eq!(
+            LiveNativeHostManifestFs.read_to_string(&path).as_deref(),
+            Some("small")
+        );
+        assert_eq!(
+            LiveNativeHostWrapperFs.read_to_string(&path).as_deref(),
+            Some("small")
+        );
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_CHROME_NATIVE_HOST_FILE_BYTES + 1).unwrap();
+        assert!(LiveNativeHostManifestFs.read_to_string(&path).is_none());
+        assert!(LiveNativeHostWrapperFs.read_to_string(&path).is_none());
+        assert!(path.exists());
     }
 }
 

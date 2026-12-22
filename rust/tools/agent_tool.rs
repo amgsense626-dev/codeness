@@ -40,7 +40,10 @@ use crate::api::subagent_runner::{AgentResumePlan, ResumeBudget};
 use crate::tools::background_tasks::RunningTask;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::{ToolCall, ToolDefinition, ToolResult};
 
@@ -1285,10 +1288,10 @@ fn looks_like_agent_id(value: &str) -> bool {
 /// `Some(empty)` is a readable session that recorded no replacement — the
 /// feature was on but nothing needed replacing.
 fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>> {
-    if session_path.trim().is_empty() {
-        return None;
-    }
-    let contents = std::fs::read_to_string(session_path).ok()?;
+    let contents = read_parent_session_file(
+        Path::new(session_path),
+        crate::session::MAX_NATIVE_SESSION_BYTES,
+    )?;
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     let session: crate::session::Session = serde_json::from_str(stripped).ok()?;
     Some(
@@ -1299,6 +1302,14 @@ fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>
             .map(|record| (record.tool_use_id, record.replacement))
             .collect(),
     )
+}
+
+fn read_parent_session_file(path: &Path, max_bytes: u64) -> Option<String> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    let bytes = crate::session::read_bounded_document(path, max_bytes, "Rust session").ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// `SendMessageTool.ts:790-885`'s in-process branch, executed at the point the
@@ -1455,6 +1466,35 @@ impl super::LocalTools {
 fn send_message_json(success: bool, message: &str) -> String {
     let quoted = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_owned());
     format!("{{\"success\":{success},\"message\":{quoted}}}")
+}
+
+#[cfg(test)]
+mod parent_replacement_read_bounds_tests {
+    use super::read_parent_session_file;
+    use std::fs;
+
+    #[test]
+    fn parent_session_reader_accepts_exact_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        fs::write(&path, b"small session payload").unwrap();
+        assert_eq!(
+            read_parent_session_file(&path, b"small session payload".len() as u64).as_deref(),
+            Some("small session payload")
+        );
+    }
+
+    #[test]
+    fn parent_session_reader_falls_back_for_oversized_documents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let bytes =
+            br#"{"contentReplacementRecords":[{"toolUseId":"tool-1","replacement":"short"}]}"#;
+        fs::write(&path, bytes).unwrap();
+        assert!(read_parent_session_file(&path, bytes.len() as u64 - 1).is_none());
+        assert!(path.exists(), "oversized source session is not modified");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
 }
 
 // --------------------------------------------------------------------------------

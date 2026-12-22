@@ -51,6 +51,7 @@
 //!   is not (no descriptor transport in this crate).
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -543,16 +544,120 @@ impl SyncPaths {
 /// replaces invalid bytes; `from_utf8_lossy` matches that instead of failing
 /// the whole sync.
 pub fn try_read_file_for_sync(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > MAX_FILE_SIZE_BYTES as u64 {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_sync_file_bytes(file, metadata.len(), MAX_FILE_SIZE_BYTES)?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
     if content.trim().is_empty() {
         return None;
     }
     Some(content)
+}
+
+/// Read from the same opened file handle used for the metadata precheck. The
+/// extra byte detects replacement/growth after metadata was observed without
+/// allowing an over-limit document to be fully allocated.
+fn read_sync_file_bytes(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let max_bytes_u64 = u64::try_from(max_bytes).ok()?;
+    if metadata_len > max_bytes_u64 {
+        return None;
+    }
+    let capacity = usize::try_from(metadata_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod bounded_sync_file_read_tests {
+    use super::{MAX_FILE_SIZE_BYTES, read_sync_file_bytes, try_read_file_for_sync};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn reader_accepts_exact_limit_and_rejects_metadata_or_read_growth_over_limit() {
+        assert_eq!(
+            read_sync_file_bytes(Cursor::new(b"four"), 4, 4).unwrap(),
+            b"four"
+        );
+        assert!(read_sync_file_bytes(Cursor::new(b"large"), 5, 4).is_none());
+        assert!(read_sync_file_bytes(Cursor::new(b"large"), 4, 4).is_none());
+    }
+
+    #[test]
+    fn reader_rejects_oversized_metadata_without_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        assert!(read_sync_file_bytes(NoRead, 5, 4).is_none());
+    }
+
+    #[test]
+    fn reader_stops_after_one_growth_sentinel_byte() {
+        let mut reader = CountingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        assert!(read_sync_file_bytes(&mut reader, 1, 16).is_none());
+        assert_eq!(reader.bytes_read, 17);
+    }
+
+    #[test]
+    fn path_reader_preserves_missing_blank_and_oversized_fallbacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-settings.json");
+        assert!(try_read_file_for_sync(&missing).is_none());
+        let blank = directory.path().join("blank-settings.json");
+        std::fs::write(&blank, b" \n\t").unwrap();
+        assert!(try_read_file_for_sync(&blank).is_none());
+        let oversized = directory.path().join("oversized-settings.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_FILE_SIZE_BYTES as u64 + 1).unwrap();
+        assert!(try_read_file_for_sync(&oversized).is_none());
+        assert_eq!(
+            std::fs::metadata(&oversized).unwrap().len(),
+            MAX_FILE_SIZE_BYTES as u64 + 1
+        );
+    }
+
+    #[test]
+    fn path_reader_keeps_node_lossy_utf8_decoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lossy-settings.json");
+        std::fs::write(&path, [b'a', 0xff, b'b']).unwrap();
+        assert_eq!(try_read_file_for_sync(&path).as_deref(), Some("a\u{fffd}b"));
+    }
 }
 
 /// `buildEntriesFromLocalFiles` (`index.ts:418-459`). Project keys exist only

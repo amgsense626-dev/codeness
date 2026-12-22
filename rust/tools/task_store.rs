@@ -35,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::AtomicBool,
@@ -59,6 +60,83 @@ pub const DEFAULT_TASKS_MODE_TASK_LIST_ID: &str = "tasklist";
 
 const HIGH_WATER_MARK_FILE: &str = ".highwatermark";
 const LOCK_FILE: &str = ".lock";
+const MAX_TASK_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HIGH_WATER_MARK_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn read_bounded_task_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document is not a regular file",
+        ));
+    }
+    read_bounded_task_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_bounded_task_reader(
+    reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod task_document_bounds_tests {
+    use super::read_bounded_task_reader;
+    use std::io::{self, Read};
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let end = (self.pos + out.len()).min(self.bytes.len());
+            let n = end - self.pos;
+            out[..n].copy_from_slice(&self.bytes[self.pos..end]);
+            self.pos = end;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn task_reader_accepts_exact_limit_and_rejects_one_over() {
+        assert_eq!(
+            read_bounded_task_reader(std::io::Cursor::new(b"1234"), 4, 4).unwrap(),
+            b"1234"
+        );
+        assert!(read_bounded_task_reader(std::io::Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn task_reader_growth_consumes_only_cap_plus_one() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 9],
+            pos: 0,
+        };
+        assert!(read_bounded_task_reader(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.pos, 5);
+    }
+}
 /// How long to wait for another process to release a task-list lock.
 ///
 /// Legacy's `proper-lockfile` config is 30 retries at 5-100 ms backoff, and its
@@ -525,13 +603,18 @@ impl TaskStore {
 
     fn read_high_water_mark(&self) -> Result<u64> {
         let path = self.high_water_mark_path();
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {}", path.display()));
-            }
-        };
+        let content =
+            match read_bounded_task_file(&path, MAX_HIGH_WATER_MARK_BYTES).and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            }) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not read {}", path.display()));
+                }
+            };
         content
             .trim()
             .parse::<u64>()
@@ -617,7 +700,8 @@ impl TaskStore {
     /// (legacy logs and returns null in both cases).
     pub fn get(&self, task_id: &str) -> Option<(String, TaskData)> {
         let path = self.task_path(task_id);
-        let content = fs::read_to_string(path).ok()?;
+        let bytes = read_bounded_task_file(&path, MAX_TASK_DOCUMENT_BYTES).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
         let value: Value = serde_json::from_str(&content).ok()?;
         let object = value.as_object()?;
         let string_field = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -1283,7 +1367,9 @@ impl TaskStore {
         // config.json`, and EVERY error — ENOENT, bad JSON, missing members —
         // is `null` at this layer.
         let team_file = super::team::TeamStore::new(self.home.clone()).team_file(team_name);
-        let content = fs::read_to_string(team_file).ok()?;
+        let bytes =
+            super::task_store::read_bounded_task_file(&team_file, MAX_TASK_DOCUMENT_BYTES).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
         let value: Value = serde_json::from_str(&content).ok()?;
         let members = value.get("members")?.as_array()?;
 

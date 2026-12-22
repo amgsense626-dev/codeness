@@ -25,6 +25,10 @@ use std::{
 static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 static READ_REVISION: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum file size that the Edit/Write paths will decode or compare as a
+/// whole. Read has its own much smaller public response limit.
+pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Prune dead registry entries once the table grows past this size.
 const PATH_LOCK_PRUNE_THRESHOLD: usize = 4096;
 
@@ -981,14 +985,13 @@ impl Workspace {
     ///   and dropping it here would make every UTF-16 file compare stale against
     ///   its own snapshot.
     pub fn read_utf8(path: &Path, limit_bytes: u64, what: &str) -> Result<String> {
-        let metadata = path.metadata()?;
-        if !metadata.is_file() || metadata.len() > limit_bytes {
+        let (metadata, bytes) = read_bounded_file(path, limit_bytes)?;
+        let Some(bytes) = bytes.filter(|_| metadata.is_file()) else {
             bail!(
                 "{what} requires a file of at most {} MiB",
                 limit_bytes / (1024 * 1024)
             );
-        }
-        let bytes = fs::read(path).with_context(|| format!("{what} requires UTF-8 text"))?;
+        };
         let encoding = TextEncoding::detect(&bytes);
         encoding
             .decode(&bytes)
@@ -1029,9 +1032,19 @@ impl Workspace {
     /// deletion after Read and a creation before a new-file Write are both
     /// stale. Only a missing file with no snapshot remains a valid creation.
     pub fn verify_unchanged(&self, path: &Path, tool: &str) -> Result<()> {
+        self.verify_unchanged_with_limit(path, tool, MAX_EDIT_FILE_BYTES)
+    }
+
+    fn verify_unchanged_with_limit(
+        &self,
+        path: &Path,
+        tool: &str,
+        maximum_bytes: u64,
+    ) -> Result<()> {
         let expected = self.reads.get(&Self::read_key(path));
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let bytes = match read_bounded_file(path, maximum_bytes) {
+            Ok((metadata, Some(bytes))) if metadata.is_file() => bytes,
+            Ok(_) => return Err(stale_error(tool)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return if expected.is_some() {
                     Err(stale_error(tool))
@@ -1064,6 +1077,27 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// Read a file only when its opened size is within `maximum_bytes`. The extra
+/// byte read catches growth between the metadata check and EOF; callers decide
+/// whether an oversized file is a user-facing size error or a stale snapshot.
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    maximum_bytes: u64,
+) -> std::io::Result<(fs::Metadata, Option<Vec<u8>>)> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > maximum_bytes {
+        return Ok((metadata, None));
+    }
+    let mut bytes = Vec::new();
+    file.take(maximum_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Ok((metadata, None));
+    }
+    Ok((metadata, Some(bytes)))
 }
 
 /// Resolve the final symlink chain while permitting a missing target leaf.
@@ -1487,5 +1521,31 @@ mod read_snapshot_existence_tests {
                 "was_read={was_read}, current_content={current_content:?}"
             );
         }
+    }
+
+    #[test]
+    fn verify_unchanged_rejects_a_snapshot_that_grew_past_the_read_bound() {
+        let directory = tempfile::tempdir().expect("create workspace fixture");
+        let path = directory.path().join("read.txt");
+        fs::write(&path, "original").expect("write original content");
+        let mut workspace = Workspace::default();
+        workspace.record_read(path.clone(), "original".to_owned());
+        fs::write(&path, "original content grew").expect("replace with oversized content");
+
+        let error = workspace
+            .verify_unchanged_with_limit(&path, "Write", 8)
+            .expect_err("an oversized replacement must be stale");
+        assert!(error.to_string().contains("modified"), "{error}");
+    }
+
+    #[test]
+    fn bounded_read_rejects_a_file_above_the_configured_limit() {
+        let directory = tempfile::tempdir().expect("create file fixture");
+        let path = directory.path().join("large.txt");
+        fs::write(&path, "12345").expect("write oversized fixture");
+
+        let (metadata, bytes) = super::read_bounded_file(&path, 4).expect("bounded file stat");
+        assert_eq!(metadata.len(), 5);
+        assert!(bytes.is_none(), "oversized content must not be read");
     }
 }

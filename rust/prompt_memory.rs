@@ -6,6 +6,7 @@
 
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -25,6 +26,9 @@ pub const ENTRYPOINT_NAME: &str = "MEMORY.md";
 pub const MAX_ENTRYPOINT_LINES: usize = 200;
 /// Maximum JavaScript UTF-16 code units retained from a memory index.
 pub const MAX_ENTRYPOINT_UTF16_UNITS: usize = 25_000;
+/// Byte ceiling applied before parsing frontmatter, comments, or truncating the
+/// index. The much smaller semantic limits above still decide what is retained.
+pub const MAX_ENTRYPOINT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryIndex {
@@ -394,7 +398,7 @@ fn load_with(
         if text.starts_with("\\\\") || text.starts_with("//") {
             continue;
         }
-        if let Ok(raw) = fs::read(&path) {
+        if let Ok(raw) = read_entrypoint_file_bounded(&path, MAX_ENTRYPOINT_BYTES) {
             let raw = String::from_utf8_lossy(&raw);
             let (_, body) = agents::parse_memory_frontmatter(&raw);
             let (body, _) = agents::strip_html_comments(&body);
@@ -444,6 +448,43 @@ fn load_with(
             )
         }),
     }))
+}
+
+pub(crate) fn read_entrypoint_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "auto-memory entrypoint is not a regular file",
+        ));
+    }
+    read_entrypoint_reader_bounded(&mut file, metadata.len(), max_bytes)
+}
+
+fn read_entrypoint_reader_bounded(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "auto-memory entrypoint exceeds its byte limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "auto-memory entrypoint grew beyond its byte limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -970,6 +1011,71 @@ mod tests {
         assert!(retained.is_char_boundary(retained.len()));
         assert!(result.content.contains("limit: 25000"));
         assert!(!retained.contains('😀'));
+    }
+
+    #[test]
+    fn memory_entrypoint_reader_accepts_exact_file_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("temporary memory root");
+        let path = directory.path().join(ENTRYPOINT_NAME);
+
+        std::fs::write(&path, b"four").expect("write exact-limit memory index");
+        assert_eq!(
+            read_entrypoint_file_bounded(&path, 4).expect("exact byte limit is accepted"),
+            b"four"
+        );
+
+        std::fs::write(&path, b"fives").expect("write over-limit memory index");
+        let error = read_entrypoint_file_bounded(&path, 4)
+            .expect_err("one byte over the limit is rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn memory_entrypoint_reader_stops_at_limit_plus_one_after_growth() {
+        struct CountingReader {
+            bytes: Vec<u8>,
+            position: usize,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let count = output.len().min(self.bytes.len() - self.position);
+                output[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+                self.position += count;
+                self.bytes_read += count;
+                Ok(count)
+            }
+        }
+
+        let mut exact = CountingReader {
+            bytes: b"four".to_vec(),
+            position: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(
+            read_entrypoint_reader_bounded(&mut exact, 4, 4).unwrap(),
+            b"four"
+        );
+        assert_eq!(exact.bytes_read, 4);
+
+        let mut grown = CountingReader {
+            bytes: b"five!".to_vec(),
+            position: 0,
+            bytes_read: 0,
+        };
+        let error = read_entrypoint_reader_bounded(&mut grown, 1, 4)
+            .expect_err("growth beyond the read budget is rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(grown.bytes_read, 5, "read at most cap plus one byte");
+
+        let mut already_oversized = CountingReader {
+            bytes: b"five!".to_vec(),
+            position: 0,
+            bytes_read: 0,
+        };
+        assert!(read_entrypoint_reader_bounded(&mut already_oversized, 5, 4).is_err());
+        assert_eq!(already_oversized.bytes_read, 0);
     }
 
     #[test]

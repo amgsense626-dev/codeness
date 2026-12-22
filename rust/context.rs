@@ -1,6 +1,5 @@
 //! Request-only conversation context from `src/context.ts` and `utils/api.ts`.
 use std::{
-    fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -314,7 +313,10 @@ fn user_context(memory: &str, date: &str) -> String {
 }
 
 fn external_includes_approved(paths: &SettingsPaths) -> bool {
-    let Ok(raw) = fs::read_to_string(paths.legacy_global_config_file()) else {
+    let Ok(Some(raw)) = config::read_public_config_bytes(&paths.legacy_global_config_file()) else {
+        return false;
+    };
+    let Ok(raw) = String::from_utf8(raw) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
@@ -576,5 +578,47 @@ mod request_history_tests {
                 text("user", "current"),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod external_includes_approved_tests {
+    use super::*;
+    use std::fs::File;
+
+    fn paths(home: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(home, home, home, home)
+    }
+
+    #[test]
+    fn external_include_approval_uses_the_bounded_global_config_reader() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join(".config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "projects": {
+                    "E:/workspace": {
+                        "hasClaudeMdExternalIncludesApproved": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write approved config");
+        let settings_paths = paths(directory.path());
+        let project_key =
+            config::project_path_for_config(&settings_paths.cwd, Some(&settings_paths.cwd));
+        let mut fixture = serde_json::json!({"projects": {}});
+        fixture["projects"][project_key] = serde_json::json!({
+            "hasClaudeMdExternalIncludesApproved": true
+        });
+        std::fs::write(&config_path, fixture.to_string()).expect("write matching project key");
+        assert!(external_includes_approved(&settings_paths));
+
+        let file = File::create(&config_path).expect("reopen config as sparse file");
+        file.set_len(config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("make config larger than the shared reader cap");
+        assert!(!external_includes_approved(&settings_paths));
     }
 }

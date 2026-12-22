@@ -27,6 +27,7 @@ pub enum PolicyOutcome {
 }
 
 impl PolicyOutcome {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Approved => "approved",
@@ -36,6 +37,7 @@ impl PolicyOutcome {
         }
     }
 
+    #[must_use]
     pub const fn is_approved(self) -> bool {
         matches!(self, Self::Approved)
     }
@@ -100,6 +102,7 @@ pub fn automation_mode_for_session(
     }
 }
 
+#[must_use]
 pub fn stream_json_input_is_non_interactive(
     stream_json_input: bool,
     stdin_is_terminal: bool,
@@ -117,6 +120,7 @@ pub enum StartupCapability {
 }
 
 impl StartupCapability {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProjectSettings => "project_settings",
@@ -139,6 +143,7 @@ pub struct StartupPlan {
 }
 
 impl StartupPlan {
+    #[must_use]
     pub const fn compatible() -> Self {
         Self {
             trusted_settings_only: false,
@@ -150,6 +155,7 @@ impl StartupPlan {
         }
     }
 
+    #[must_use]
     pub const fn decisions(&self) -> [(StartupCapability, PolicyOutcome); 5] {
         [
             (StartupCapability::ProjectSettings, self.project_settings),
@@ -178,6 +184,7 @@ pub enum SkillShellSource {
     Operator,
 }
 
+#[must_use]
 pub fn skill_shell_allowed(source: SkillShellSource, executable_extensions_approved: bool) -> bool {
     source == SkillShellSource::Operator || executable_extensions_approved
 }
@@ -215,6 +222,7 @@ pub enum McpSource {
 }
 
 impl McpSource {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CommandLine => "command_line",
@@ -259,6 +267,7 @@ pub struct McpServerDecision {
 }
 
 impl McpServerDecision {
+    #[must_use]
     pub fn load<T>(self, load: impl FnOnce() -> T) -> Option<T> {
         if self.outcome.is_approved() {
             Some(load())
@@ -268,6 +277,7 @@ impl McpServerDecision {
     }
 }
 
+#[must_use]
 pub fn evaluate_mcp_server(input: McpServerInput) -> McpServerDecision {
     let outcome = if input.configuration == McpConfiguration::Invalid {
         PolicyOutcome::ConfigurationError

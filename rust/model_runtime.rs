@@ -1,6 +1,6 @@
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 
-use std::{collections::BTreeMap, env, fs, path::Path};
+use std::{collections::BTreeMap, env, fs, io::Read, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -2520,13 +2520,49 @@ fn applied_effort(
 }
 
 fn read_original(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("could not read settings {}", path.display()))
+            return Err(error)
+                .with_context(|| format!("could not read settings {}", path.display()));
         }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not read settings {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("settings path is not a regular file: {}", path.display());
     }
+    read_original_from_reader(file, metadata.len(), config::MAX_PUBLIC_CONFIG_BYTES, path).map(Some)
+}
+
+fn read_original_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        bail!(
+            "settings {} exceeds the {max_bytes}-byte size limit",
+            path.display()
+        );
+    }
+    let capacity = usize::try_from(metadata_len).unwrap_or(0);
+    let mut contents = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut contents)
+        .with_context(|| format!("could not read settings {}", path.display()))?;
+    if contents.len() as u64 > max_bytes {
+        bail!(
+            "settings {} grew beyond the {max_bytes}-byte size limit while reading",
+            path.display()
+        );
+    }
+    Ok(contents)
 }
 /// A settings document read for a model-picker effect.
 ///
@@ -2577,6 +2613,84 @@ fn restore_original(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
     match bytes {
         Some(bytes) => write_bytes(path, bytes),
         None => fs::remove_file(path).map_err(anyhow::Error::from),
+    }
+}
+
+#[cfg(test)]
+mod bounded_settings_original_tests {
+    use super::{config, read_original, read_original_from_reader};
+    use std::io::{self, Cursor, Read};
+    use std::path::Path;
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn settings_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact =
+            read_original_from_reader(Cursor::new(b"four"), 4, 4, Path::new("settings.json"))
+                .unwrap();
+        assert_eq!(exact, b"four");
+
+        let error =
+            read_original_from_reader(Cursor::new(b"large"), 4, 4, Path::new("settings.json"))
+                .expect_err("a read growing past its metadata length must be rejected");
+        assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn oversized_settings_metadata_is_rejected_without_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+
+        let error = read_original_from_reader(NoRead, 5, 4, Path::new("settings.json"))
+            .expect_err("metadata beyond the cap must be rejected");
+        assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn settings_reader_stops_at_one_growth_sentinel_byte() {
+        let mut reader = CountingReader {
+            remaining: 128,
+            bytes_read: 0,
+        };
+        assert!(
+            read_original_from_reader(&mut reader, 1, 32, Path::new("settings.json"),).is_err()
+        );
+        assert_eq!(reader.bytes_read, 33);
+    }
+
+    #[test]
+    fn settings_path_preserves_missing_fallback_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-settings.json");
+        assert!(read_original(&missing).unwrap().is_none());
+
+        let oversized = directory.path().join("oversized-settings.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(config::MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+        let error = read_original(&oversized).expect_err("oversized settings must be rejected");
+        assert!(format!("{error:#}").contains("size limit"));
+        assert_eq!(
+            std::fs::metadata(oversized).unwrap().len(),
+            config::MAX_PUBLIC_CONFIG_BYTES + 1
+        );
     }
 }
 

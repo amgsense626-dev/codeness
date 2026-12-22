@@ -635,6 +635,16 @@ impl BackgroundTasks {
         })
     }
 
+    #[cfg(test)]
+    fn with_watchdog_interval(
+        tasks_dir: impl Into<PathBuf>,
+        watchdog_interval: Duration,
+    ) -> Result<Self> {
+        let mut tasks = Self::new(tasks_dir)?;
+        tasks.watchdog_interval = watchdog_interval;
+        Ok(tasks)
+    }
+
     pub(crate) fn new_ephemeral(task_list: &str) -> Result<(Self, EphemeralAgentSession)> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("codeness-agent-session-").rand_bytes(20);
@@ -925,20 +935,43 @@ impl BackgroundTasks {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = match builder.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = fs::remove_file(&output_path);
-                return Err(error).with_context(|| format!("could not start background task {id}"));
-            }
-        };
         #[cfg(windows)]
-        let job = {
-            use std::os::windows::io::AsRawHandle;
-            match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
-                Ok(job) if job.assign(child.as_raw_handle().cast()).is_ok() => Some(TaskJob(job)),
-                _ => None,
-            }
+        let (mut child, job) = {
+            // Create the child suspended, assign it to the kill-on-close job,
+            // and only then resume its initial thread. `Command::spawn` still
+            // creates the requested stdout/stderr pipes, so the pump threads
+            // below retain the same capture path while descendants cannot race
+            // ahead of job assignment. A job setup failure is a spawn failure:
+            // do not silently launch an uncontained background command.
+            let job = match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not create process job for task {id}"));
+                }
+            };
+            let child = match job.spawn_helper(&mut builder, 0) {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not start background task {id}"));
+                }
+            };
+            (child, Some(TaskJob(job)))
+        };
+        #[cfg(not(windows))]
+        let mut child = {
+            let child = match builder.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not start background task {id}"));
+                }
+            };
+            child
         };
         let cap = Arc::new(OutputCap::new(self.output_limit));
         let mut pumps = Vec::new();
@@ -1473,6 +1506,91 @@ impl BackgroundTasks {
             }
         }
         self.read_task_output(task)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod process_job_tests {
+    use super::*;
+    use crate::lifecycle::windows_process;
+
+    #[test]
+    fn background_task_captures_piped_output_and_stop_kills_early_descendant() {
+        let directory = tempfile::tempdir().expect("create background task fixture");
+        let descendant_pid_path = directory.path().join("descendant.pid");
+        let launcher_pid_path = directory.path().join("launcher.pid");
+        let output_dir = directory.path().join("tasks");
+        let script = format!(
+            "$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -PassThru; [IO.File]::WriteAllText('{}', [string]$child.Id); [IO.File]::WriteAllText('{}', [string]$PID); Write-Output 'background-pipe-probe'; Start-Sleep -Seconds 30",
+            descendant_pid_path.to_string_lossy().replace('\'', "''"),
+            launcher_pid_path.to_string_lossy().replace('\'', "''"),
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        let tasks = BackgroundTasks::with_watchdog_interval(&output_dir, Duration::from_millis(20))
+            .expect("create task registry");
+        let (task, _) = tasks
+            .spawn_shell_command(command, "process-tree-probe", "job ownership probe")
+            .expect("spawn suspended and job-owned background process");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (launcher_pid, descendant_pid) = loop {
+            let launcher_pid = fs::read_to_string(&launcher_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            let descendant_pid = fs::read_to_string(&descendant_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if let (Some(launcher_pid), Some(descendant_pid)) = (launcher_pid, descendant_pid) {
+                break (launcher_pid, descendant_pid);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "launcher did not publish both process ids"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            windows_process::presence(launcher_pid).expect("query launcher process"),
+            "launcher should still run before TaskStop"
+        );
+        assert!(
+            windows_process::presence(descendant_pid).expect("query descendant process"),
+            "descendant should still run before TaskStop"
+        );
+        let output_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read_to_string(&tasks.output_path(&task.id))
+                .is_ok_and(|output| output.contains("background-pipe-probe"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < output_deadline,
+                "background stdout pump did not capture the marker"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let settled = tasks.stop(&task.id).expect("stop background process tree");
+        assert_eq!(settled.status, "killed");
+        assert!(
+            tasks
+                .output_text(&settled)
+                .contains("background-pipe-probe"),
+            "stdout must remain piped through suspended job creation"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let launcher = windows_process::presence(launcher_pid);
+            let descendant = windows_process::presence(descendant_pid);
+            if matches!(launcher, Ok(false)) && matches!(descendant, Ok(false)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TaskStop left a process in the job: launcher={launcher:?}, descendant={descendant:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

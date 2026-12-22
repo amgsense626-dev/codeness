@@ -610,8 +610,12 @@ impl BridgeDeps for ProductionBridgeDeps {
             .map(|paths| paths.legacy_global_config_file())
             .filter(|path| path.is_file());
         let value = path
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            .and_then(|path| {
+                crate::config::read_public_config_bytes(&path)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
         GlobalConfig {
             bridge_oauth_dead_expires_at: value
                 .as_ref()
@@ -1778,6 +1782,33 @@ where
 }
 
 fn read_json_document(path: &std::path::Path) -> Option<serde_json::Value> {
-    let contents = std::fs::read_to_string(path).ok()?;
+    let contents = crate::config::read_public_config_bytes(path)
+        .ok()
+        .flatten()?;
+    let contents = String::from_utf8(contents).ok()?;
     serde_json::from_str(contents.strip_prefix('\u{feff}').unwrap_or(&contents)).ok()
+}
+
+#[cfg(test)]
+mod bounded_public_document_tests {
+    use super::read_json_document;
+    use std::fs;
+
+    #[test]
+    fn bridge_document_reader_preserves_valid_and_missing_fallbacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".claude.json");
+        fs::write(&path, br#"{"cachedGrowthBookFeatures":{"x":true}}"#).unwrap();
+        assert_eq!(
+            read_json_document(&path).unwrap()["cachedGrowthBookFeatures"]["x"],
+            true
+        );
+        assert!(read_json_document(&directory.path().join("missing.json")).is_none());
+
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .unwrap();
+        assert!(read_json_document(&path).is_none());
+        assert!(path.exists());
+    }
 }

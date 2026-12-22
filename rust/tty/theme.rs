@@ -1,4 +1,4 @@
-﻿//! Legacy's theme palettes (`src/utils/theme.ts`) as data, plus the read path that turns
+//! Legacy's theme palettes (`src/utils/theme.ts`) as data, plus the read path that turns
 //! the persisted `theme` setting into a colour.
 //!
 //! Two axes meet in this directory and must not be confused:
@@ -289,10 +289,13 @@ impl Theme {
     /// treated as unset (which is `'auto'`). So a theme set with `/theme` is what the next
     /// session resolves, and a hand-edited `"theme": 5` cannot wedge the renderer.
     pub fn from_settings() -> Self {
-        let config = crate::config::codeness_home()
-            .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        crate::config::codeness_home()
+            .map(|dir| Self::from_config_path(&dir.join("config.json")))
+            .unwrap_or_default()
+    }
+
+    fn from_config_path(path: &std::path::Path) -> Self {
+        let config = read_theme_config(path).unwrap_or_default();
         Self::from_config(&config)
     }
 
@@ -471,6 +474,53 @@ impl Theme {
         } else {
             Color::Rgb(255, 255, 255)
         }
+    }
+}
+
+/// Read the user-editable theme settings through the shared public-config
+/// reader. Missing, oversized, unreadable, and malformed documents all keep
+/// the renderer's existing default-theme fallback.
+fn read_theme_config(path: &std::path::Path) -> Option<serde_json::Value> {
+    let bytes = crate::config::read_public_config_bytes(path)
+        .ok()
+        .flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod settings_read_bounds_tests {
+    use super::{Theme, read_theme_config};
+
+    #[test]
+    fn theme_settings_keep_valid_config_and_default_for_missing_or_malformed_files() {
+        let directory = tempfile::tempdir().expect("create theme settings fixture");
+        let path = directory.path().join("config.json");
+
+        assert!(read_theme_config(&path).is_none());
+        std::fs::write(&path, r#"{"theme":"light"}"#).expect("write valid theme config");
+        assert_eq!(Theme::from_config_path(&path).setting, "light");
+
+        std::fs::write(&path, b"not json").expect("write malformed theme config");
+        assert!(read_theme_config(&path).is_none());
+        assert_eq!(Theme::from_config_path(&path).setting, "auto");
+    }
+
+    #[test]
+    fn oversized_theme_config_keeps_the_default_fallback_without_loading_it() {
+        let directory = tempfile::tempdir().expect("create oversized theme fixture");
+        let path = directory.path().join("config.json");
+        let file = std::fs::File::create(&path).expect("create sparse config");
+        file.set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("make config exceed public-config limit");
+
+        assert!(read_theme_config(&path).is_none());
+        assert_eq!(Theme::from_config_path(&path).setting, "auto");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("oversized config remains")
+                .len(),
+            crate::config::MAX_PUBLIC_CONFIG_BYTES + 1
+        );
     }
 }
 

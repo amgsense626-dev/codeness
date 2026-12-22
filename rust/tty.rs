@@ -19676,7 +19676,7 @@ pub(crate) enum TurnEvent {
     /// `ReasoningText`, this may be shown as a compact live progress line.
     ReasoningSummary(String),
     Usage(serde_json::Value),
-    ProviderModel(String),
+    ProviderModel(String, Option<String>),
     /// 新的 Provider 请求开始，只清除上一请求的临时正文。
     ProviderRequestStarted,
     /// The turn ended (committed, failed or cancelled): put the terminal back.
@@ -20574,9 +20574,11 @@ impl LiveBand {
                 self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
-            TurnEvent::ProviderModel(model) => {
+            TurnEvent::ProviderModel(model, origin) => {
                 if let Some(chrome) = self.turn_chrome.as_mut() {
-                    chrome.footer.set_model(model, chrome.footer.wire());
+                    chrome
+                        .footer
+                        .set_deployment(model, chrome.footer.wire(), origin.as_deref());
                 }
                 self.repaint(out)
             }

@@ -12,6 +12,10 @@ use sha2::{Digest, Sha256};
 
 pub type PastedContents = serde_json::Map<String, serde_json::Value>;
 
+/// A cached paste is optional history backing data. Bound the text loaded from
+/// disk so a forged or damaged history reference cannot allocate without limit.
+const MAX_PASTE_CACHE_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Editor {
     pub command: String,
@@ -680,9 +684,8 @@ pub fn hydrate_history_pastes(pasted: &mut PastedContents, config_dir: &Path) {
         if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return false;
         }
-        let Ok(content) =
-            std::fs::read_to_string(config_dir.join("paste-cache").join(format!("{hash}.txt")))
-        else {
+        let path = config_dir.join("paste-cache").join(format!("{hash}.txt"));
+        let Ok(content) = read_paste_cache_entry(&path) else {
             return false;
         };
         if content.is_empty() {
@@ -691,6 +694,112 @@ pub fn hydrate_history_pastes(pasted: &mut PastedContents, config_dir: &Path) {
         value["content"] = content.into();
         true
     });
+}
+
+fn read_paste_cache_entry(path: &Path) -> io::Result<String> {
+    read_paste_cache_entry_with_limit(path, MAX_PASTE_CACHE_ENTRY_BYTES)
+}
+
+fn read_paste_cache_entry_with_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry is not a regular file",
+        ));
+    }
+    read_paste_cache_entry_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_paste_cache_entry_from_reader(
+    mut reader: impl io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<String> {
+    use std::io::Read as _;
+
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod paste_cache_read_bounds_tests {
+    use super::{read_paste_cache_entry_from_reader, read_paste_cache_entry_with_limit};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    struct NoRead;
+
+    impl Read for NoRead {
+        fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+            panic!("oversized paste-cache metadata must reject before reading")
+        }
+    }
+
+    #[test]
+    fn paste_cache_file_reader_accepts_exact_limit_and_skips_oversize_entry() {
+        let directory = tempfile::tempdir().expect("paste cache directory");
+        assert!(read_paste_cache_entry_with_limit(directory.path(), 4).is_err());
+        let path = directory.path().join("entry.txt");
+        std::fs::write(&path, b"four").expect("write exact-limit entry");
+        assert_eq!(read_paste_cache_entry_with_limit(&path, 4).unwrap(), "four");
+
+        let file = std::fs::File::create(&path).expect("recreate oversized entry");
+        file.set_len(5).expect("expand entry past the limit");
+        assert!(read_paste_cache_entry_with_limit(&path, 4).is_err());
+    }
+
+    #[test]
+    fn paste_cache_reader_detects_growth_after_metadata_at_cap_plus_one() {
+        let mut reader = CountingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        assert!(read_paste_cache_entry_from_reader(&mut reader, 1, 8).is_err());
+        assert_eq!(reader.consumed, 9);
+    }
+
+    #[test]
+    fn paste_cache_reader_rejects_oversized_metadata_without_reading() {
+        assert!(read_paste_cache_entry_from_reader(NoRead, 9, 8).is_err());
+        assert_eq!(
+            read_paste_cache_entry_from_reader(Cursor::new(b"short"), 5, 8).unwrap(),
+            "short"
+        );
+    }
 }
 
 /// The paste-cache directory under `config_dir` (`pasteStore.ts:8`

@@ -93,6 +93,10 @@ use serde_json::Value;
 pub const STATS_CACHE_VERSION: u64 = 3;
 /// `STATS_CACHE_FILENAME` (`src/utils/statsCache.ts:16`).
 pub const STATS_CACHE_FILENAME: &str = "stats-cache.json";
+/// The persisted stats cache is a local aggregate, not a transcript. Keep an
+/// ample budget for long-lived histories while preventing a corrupt or
+/// replaced cache from causing an unbounded startup allocation.
+const MAX_STATS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// `MAX_JSONL_READ_BYTES` (`src/utils/json.ts:192`). Above this legacy reads
 /// the last 100 MiB and drops the first partial line.
 const MAX_JSONL_READ_BYTES: u64 = 100 * 1024 * 1024;
@@ -735,13 +739,129 @@ fn previous_day(date: &str) -> Option<String> {
 /// by `migrateStatsCache` (`:107-141`); the legacy migration write is not
 /// performed because the legacy home is read-only for this port.
 pub fn load_stats_cache(path: &Path) -> PersistedStatsCache {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = read_stats_cache_text(path, MAX_STATS_CACHE_BYTES) else {
         return empty_stats_cache();
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
         return empty_stats_cache();
     };
     cache_from_value(&parsed)
+}
+
+/// Read the cache from one opened regular-file handle. Metadata is only an
+/// early rejection: reading one extra byte catches growth after the check.
+fn read_stats_cache_text(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache is not a regular file",
+        ));
+    }
+    read_stats_cache_text_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_stats_cache_text_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    if metadata_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod stats_cache_read_bounds_tests {
+    use super::{
+        empty_stats_cache, load_stats_cache, read_stats_cache_text,
+        read_stats_cache_text_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b' ');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn stats_cache_reader_accepts_exact_limit_and_rejects_over_limit() {
+        assert_eq!(
+            read_stats_cache_text_from_reader(Cursor::new(b"1234"), 4, 4).unwrap(),
+            "1234"
+        );
+        assert!(read_stats_cache_text_from_reader(Cursor::new(b"12345"), 4, 4).is_err());
+        assert!(read_stats_cache_text_from_reader(Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn stats_cache_reader_stops_at_limit_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            remaining: 1_000,
+            consumed: 0,
+        };
+        assert!(read_stats_cache_text_from_reader(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+    }
+
+    #[test]
+    fn oversized_stats_cache_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        assert!(read_stats_cache_text_from_reader(NoRead, 5, 4).is_err());
+    }
+
+    #[test]
+    fn stats_cache_path_reader_uses_one_handle_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stats-cache.json");
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(read_stats_cache_text(&path, 4).unwrap(), "1234");
+        let sparse = std::fs::File::create(&path).unwrap();
+        sparse.set_len(5).unwrap();
+        assert!(read_stats_cache_text(&path, 4).is_err());
+    }
+
+    #[test]
+    fn missing_and_invalid_stats_cache_keep_empty_cache_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.json");
+        assert_eq!(load_stats_cache(&missing), empty_stats_cache());
+        let invalid = directory.path().join("invalid.json");
+        std::fs::write(&invalid, b"not-json").unwrap();
+        assert_eq!(load_stats_cache(&invalid), empty_stats_cache());
+    }
 }
 
 fn cache_from_value(parsed: &Value) -> PersistedStatsCache {

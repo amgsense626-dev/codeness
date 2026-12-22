@@ -20,10 +20,14 @@ pub fn editor_mode_is_vim() -> bool {
     let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve() else {
         return false;
     };
-    let Ok(contents) = std::fs::read_to_string(paths.config_dir.join("config.json")) else {
+    editor_mode_is_vim_at(&paths.config_dir.join("config.json"))
+}
+
+fn editor_mode_is_vim_at(path: &std::path::Path) -> bool {
+    let Ok(Some(contents)) = crate::config::read_public_config_bytes(path) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&contents)
+    serde_json::from_slice::<serde_json::Value>(&contents)
         .ok()
         .and_then(|value| {
             value
@@ -32,4 +36,29 @@ pub fn editor_mode_is_vim() -> bool {
                 .map(|mode| mode == "vim")
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod editor_mode_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_global_config_keeps_editor_mode_at_compatibility_default() {
+        let directory = tempfile::tempdir().expect("temporary editor config directory");
+        let path = directory.path().join("config.json");
+        let file = std::fs::File::create(&path).expect("create sparse config");
+        file.set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("extend sparse config");
+
+        assert!(!editor_mode_is_vim_at(&path));
+    }
+
+    #[test]
+    fn editor_mode_reads_valid_bounded_global_config() {
+        let directory = tempfile::tempdir().expect("temporary editor config directory");
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, br#"{"editorMode":"vim"}"#).expect("write config");
+
+        assert!(editor_mode_is_vim_at(&path));
+    }
 }

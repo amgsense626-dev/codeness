@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -586,6 +587,9 @@ pub struct RunStats {
     pub usage: Option<Value>,
     /// Legacy `modelUsage: getModelUsage()`.
     pub model_usage: Option<Map<String, Value>>,
+    /// Private per-model limit consensus from provider accounting. This map is
+    /// merged internally and is never written to the public result envelope.
+    pub(crate) provider_model_limits: Option<BTreeMap<String, (Option<u64>, Option<u64>)>>,
     /// Legacy `permission_denials: this.permissionDenials`, pushed for every
     /// non-`allow` decision (`QueryEngine.ts:261-268`). `None` omits the field
     /// because the caller has no denial list to hand over; `Some(vec![])` is the
@@ -632,10 +636,13 @@ impl RunStats {
         }
         if self.model_usage.is_none() {
             let mut object = Map::new();
-            for (model, usage) in accounting.models {
-                object.insert(model, usage.to_legacy_json());
+            for (model, usage) in &accounting.models {
+                object.insert(model.clone(), usage.to_legacy_json());
             }
             self.model_usage = Some(object);
+        }
+        if self.provider_model_limits.is_none() {
+            self.provider_model_limits = Some(accounting.model_limits);
         }
         if self.usage.is_none() {
             self.usage = Some(accounting.cumulative_usage);
@@ -680,13 +687,16 @@ impl RunStats {
             insert(object, "usage", value.clone());
         }
         if let Some(value) = &self.model_usage {
-            // Legacy's `getModelUsage()` reports the model's own limits
-            // (`cost-tracker.ts:272-274`). The transport records token counts but
-            // leaves `contextWindow`/`maxOutputTokens` at 0 (`api.rs:1097-1113`),
-            // so fill them here from the same model table legacy reads.
+            // Only use limits observed for a single deployment, or when every
+            // observed deployment agreed. A same-named model across gateways
+            // must not inherit whichever gateway happened to register last.
             let mut models = Map::new();
             for (model, usage) in value {
-                models.insert(model.clone(), with_model_limits(usage, model));
+                let limits = self
+                    .provider_model_limits
+                    .as_ref()
+                    .and_then(|limits| limits.get(model));
+                models.insert(model.clone(), with_model_limits(model, usage, limits));
             }
             insert(object, "modelUsage", Value::Object(models));
         }
@@ -2113,6 +2123,9 @@ impl OutputWriter {
             if merged.model_usage.is_none() {
                 merged.model_usage = base.model_usage;
             }
+            if merged.provider_model_limits.is_none() {
+                merged.provider_model_limits = base.provider_model_limits;
+            }
             if merged.permission_denials.is_none() {
                 merged.permission_denials = base.permission_denials;
             }
@@ -2875,7 +2888,11 @@ fn legacy_user_content(content: &[Value]) -> Vec<Value> {
 /// [`crate::compact::model_max_output_tokens`] are the port's transcriptions of
 /// the two legacy lookups, so an override (`[1m]`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`)
 /// is honoured. Key position is preserved because the key already exists.
-fn with_model_limits(usage: &Value, model: &str) -> Value {
+fn with_model_limits(
+    model: &str,
+    usage: &Value,
+    limits: Option<&(Option<u64>, Option<u64>)>,
+) -> Value {
     let mut usage = usage.clone();
     let Some(object) = usage.as_object_mut() else {
         return usage;
@@ -2884,17 +2901,135 @@ fn with_model_limits(usage: &Value, model: &str) -> Value {
         value.is_none_or(|value| value.as_u64().is_none_or(|number| number == 0))
     };
     if missing_or_zero(object.get("contextWindow")) {
-        if let Some(context_window) = crate::compact::model_context_window(model) {
+        // No dispatch observation means this caller-provided usage entry has
+        // no deployment-scoped limit to apply. Preserve the historical
+        // model-catalog fallback for that case. An observed tuple with a
+        // missing value is different: it represents unknown or conflicting
+        // deployment data and must not be guessed from the model name alone.
+        let context_window = match limits {
+            Some((context_window, _)) => *context_window,
+            None => crate::compact::model_context_window(model)
+                .and_then(|value| u64::try_from(value).ok()),
+        };
+        if let Some(context_window) = context_window {
             object.insert("contextWindow".into(), json!(context_window));
         }
     }
     if missing_or_zero(object.get("maxOutputTokens")) {
-        object.insert(
-            "maxOutputTokens".into(),
-            json!(crate::compact::model_max_output_tokens(model)),
-        );
+        let max_output_tokens = match limits {
+            Some((_, max_output_tokens)) => *max_output_tokens,
+            None => u64::try_from(crate::compact::model_max_output_tokens(model)).ok(),
+        };
+        if let Some(max_output_tokens) = max_output_tokens {
+            object.insert("maxOutputTokens".into(), json!(max_output_tokens));
+        }
     }
     usage
+}
+
+#[cfg(test)]
+mod model_usage_limit_consensus_tests {
+    use super::*;
+
+    const MODEL: &str = "vendor/same-model";
+
+    fn model_usage() -> Map<String, Value> {
+        Map::from_iter([(
+            MODEL.to_owned(),
+            json!({
+                "inputTokens": 11,
+                "outputTokens": 7,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.25,
+                "contextWindow": 0,
+                "maxOutputTokens": 0
+            }),
+        )])
+    }
+
+    fn stats_with_limits(limits: Option<(Option<u64>, Option<u64>)>) -> RunStats {
+        RunStats {
+            model_usage: Some(model_usage()),
+            provider_model_limits: Some(
+                limits
+                    .into_iter()
+                    .map(|limits| (MODEL.to_owned(), limits))
+                    .collect(),
+            ),
+            ..RunStats::default()
+        }
+    }
+
+    fn envelope(stats: RunStats) -> Value {
+        let mut result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "done"
+        });
+        stats.merge_into(&mut result);
+        result
+    }
+
+    #[test]
+    fn result_envelope_emits_matching_gateway_limits_without_internal_fields() {
+        let result = envelope(stats_with_limits(Some((Some(65_536), Some(16_384)))));
+        let model = &result["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 65_536);
+        assert_eq!(model["maxOutputTokens"], 16_384);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(result.as_object().unwrap().len(), 5);
+        assert!(!result.to_string().contains("provider_model_limits"));
+        assert!(!result.to_string().contains("deployment_origin"));
+    }
+
+    #[test]
+    fn result_envelope_omits_explicitly_unknown_gateway_limits() {
+        let unknown = envelope(stats_with_limits(Some((None, None))));
+        let model = &unknown["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 0);
+        assert_eq!(model["maxOutputTokens"], 0);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(model.as_object().unwrap().len(), 8);
+        assert_eq!(unknown.as_object().unwrap().len(), 5);
+        assert!(!unknown.to_string().contains("provider_model_limits"));
+        assert!(!unknown.to_string().contains("deployment_origin"));
+    }
+
+    #[test]
+    fn no_observed_deployment_uses_legacy_model_only_fallback() {
+        // Some(empty map) is produced when a caller supplies modelUsage but
+        // the current process has not dispatched a provider request. That is
+        // lack of an observation, so keep the historical model-only lookup.
+        let result = envelope(stats_with_limits(None));
+        let model = &result["modelUsage"][MODEL];
+        let expected_context = crate::compact::model_context_window(MODEL)
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0);
+        let expected_output =
+            u64::try_from(crate::compact::model_max_output_tokens(MODEL)).unwrap_or(0);
+        assert_eq!(model["contextWindow"], expected_context);
+        assert_eq!(model["maxOutputTokens"], expected_output);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+    }
+
+    #[test]
+    fn partial_observation_does_not_fill_unknown_field_from_model_name() {
+        let result = envelope(stats_with_limits(Some((Some(98_765), None))));
+        let model = &result["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 98_765);
+        assert_eq!(model["maxOutputTokens"], 0);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(result.as_object().unwrap().len(), 5);
+        assert!(!result.to_string().contains("provider_model_limits"));
+        assert!(!result.to_string().contains("deployment_origin"));
+    }
 }
 
 fn add_metadata(value: &mut Value, metadata: &OutputMetadata) {

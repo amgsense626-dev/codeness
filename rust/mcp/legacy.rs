@@ -73,6 +73,25 @@ pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
 /// (60s, `:459`-adjacent const). Collapsing them would make a wedged server hang
 /// startup for a minute.
 pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Configuration JSON is kept below the session payload cap. Reads use an
+/// opened handle and one extra byte so concurrent growth cannot bypass this
+/// limit after a metadata check.
+const MAX_MCP_CONFIG_BYTES: u64 = crate::config::MAX_PUBLIC_CONFIG_BYTES;
+
+fn read_mcp_config_text(path: &Path) -> Result<Option<String>> {
+    let Some(bytes) = crate::config_transaction::read_bounded_document(
+        path,
+        MAX_MCP_CONFIG_BYTES,
+        "MCP configuration",
+    )?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("MCP configuration {} is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
 /// Deadline for one remote (HTTP / SSE / WS) request. Legacy wraps every
 /// non-GET fetch with the same 60s `wrapFetchWithTimeout`
 /// (`src/services/mcp/client.ts:469-530`, `MCP_REQUEST_TIMEOUT_MS = 60000`), so
@@ -104,7 +123,11 @@ const MCP_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// `WouldBlock`/`TimedOut` as a poll tick, exactly as
 /// [`WsMcpClient::note_socket_error`] already documents.
 const MCP_WS_READ_POLL: Duration = Duration::from_millis(50);
-
+/// Bound each blocking WebSocket write so its owner can enforce the absolute
+/// request deadline and cancellation flag between partial writes. A write
+/// failure leaves tungstenite's frame buffer live, so timed-out/cancelled
+/// requests shut down and permanently discard that connection.
+const MCP_WS_WRITE_POLL: Duration = Duration::from_millis(50);
 /// Default deadline for one MCP *tool* call, matching
 /// `DEFAULT_MCP_TOOL_TIMEOUT_MS` (effectively infinite -- ~27.8 hours). A tool
 /// call is a long-running unit of work, so it deliberately does not share the
@@ -1229,6 +1252,30 @@ pub trait McpClient: Send {
         let result = self.call_tool_normalized(call_id, name, arguments)?;
         if cancelled.load(Ordering::Acquire) {
             return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
+        }
+        Ok(result)
+    }
+    /// Execute a cancellation-aware tool call with an explicit wall-clock
+    /// deadline. The default provides a late-result guard for compatibility
+    /// clients; transports with timeout-aware I/O should override this method.
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
+        }
+        let deadline = Instant::now() + timeout;
+        let result = self.call_tool_cancelable(call_id, name, arguments, cancelled)?;
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
         }
         Ok(result)
     }
@@ -6709,13 +6756,19 @@ pub fn mcp_config_item_document(item: &str) -> Result<Value> {
             return Ok(value);
         }
     }
-    let text = std::fs::read_to_string(item).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("MCP config file not found: {item}")
-        } else {
-            anyhow::anyhow!("Failed to read file: {error}")
-        }
-    })?;
+    let path = Path::new(item);
+    let text = read_mcp_config_text(path)
+        .map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+            {
+                anyhow::anyhow!("MCP config file not found: {item}")
+            } else {
+                anyhow::anyhow!("Failed to read file: {error}")
+            }
+        })?
+        .ok_or_else(|| anyhow::anyhow!("MCP config file not found: {item}"))?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| anyhow::anyhow!("MCP config is not a valid JSON"))
 }
@@ -7674,11 +7727,26 @@ impl HeadersHelperContext {
 /// (`headersHelper.ts:63`).
 pub const HEADERS_HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// execa's `maxBuffer` default (100 MB), which is what legacy gets because it
-/// passes no `maxBuffer` to `execFileNoThrowWithCwd`. A helper that floods
-/// stdout fails to parse in legacy instead of being buffered without bound
-/// here.
-const HEADERS_HELPER_MAX_OUTPUT: u64 = 100_000_000;
+/// Dynamic HTTP headers should be small. Keep a generous compatibility margin
+/// for large bearer tokens and custom metadata, while preventing a helper from
+/// allocating execa's 100 MB default buffer for data that must parse as one
+/// JSON object of header strings.
+const HEADERS_HELPER_MAX_OUTPUT: usize = 1024 * 1024;
+
+fn read_headers_helper_output(mut stdout: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    stdout
+        .by_ref()
+        .take((HEADERS_HELPER_MAX_OUTPUT + 1) as u64)
+        .read_to_end(&mut buffer)?;
+    if buffer.len() > HEADERS_HELPER_MAX_OUTPUT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "headersHelper output exceeded the 1 MiB limit",
+        ));
+    }
+    Ok(buffer)
+}
 
 /// The shell Node's `shell: true` resolves to: `process.env.ComSpec` on
 /// Windows, falling back to `cmd.exe`.
@@ -7731,17 +7799,21 @@ fn run_headers_helper_with_timeout(
     #[cfg(windows)]
     let job = crate::lifecycle::windows_process::JobHandle::kill_on_close().ok()?;
     #[cfg(windows)]
-    let mut child = job.spawn_helper(&mut command).ok()?;
+    // Preserve the shell's windowsHide flag alongside the helper's required
+    // suspended/no-window flags. `CommandExt` cannot read previously set flags,
+    // so call sites pass this value explicitly.
+    let mut child = job
+        .spawn_helper(
+            &mut command,
+            crate::lifecycle::windows_process::PROCESS_CREATE_NO_WINDOW,
+        )
+        .ok()?;
     #[cfg(not(windows))]
     let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
+    let (output_sender, output_receiver) = std::sync::mpsc::sync_channel(1);
     let reader = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout
-            .by_ref()
-            .take(HEADERS_HELPER_MAX_OUTPUT)
-            .read_to_end(&mut buffer);
-        buffer
+        let _ = output_sender.send(read_headers_helper_output(stdout));
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -7771,7 +7843,15 @@ fn run_headers_helper_with_timeout(
         return None;
     }
     let status = status?;
-    let stdout = reader.join().ok()?;
+    // Waiting for EOF must share the helper's deadline. A shell can exit while
+    // a descendant still owns its inherited stdout pipe; joining the reader
+    // without a deadline would then hang this startup path forever. On Windows
+    // the job above closes that tree first. Elsewhere we stop waiting at the
+    // same deadline and detach the blocked reader, so the caller remains
+    // bounded even when the platform cannot reap the descendant as a tree.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = output_receiver.recv_timeout(remaining).ok()?.ok()?;
+    let _ = reader.join();
     if !status.success() {
         return None;
     }
@@ -8610,6 +8690,11 @@ enum StdioWriteCommand {
 pub struct StdioMcpClient {
     name: String,
     child: Child,
+    /// Owns the complete MCP server process tree on Windows. The launcher is
+    /// created suspended and assigned before it can start descendants, and
+    /// closing this handle reaps any process that inherited the stdio pipes.
+    #[cfg(windows)]
+    process_job: Option<crate::lifecycle::windows_process::JobHandle>,
     write_sender: Option<mpsc::SyncSender<StdioWriteCommand>>,
     writer: Option<thread::JoinHandle<()>>,
     responses: mpsc::Receiver<io::Result<String>>,
@@ -8649,6 +8734,18 @@ impl StdioMcpClient {
             command.envs(proxy_env);
         }
         command.envs(&config.transport.env);
+        #[cfg(windows)]
+        let (mut child, process_job) = {
+            use crate::lifecycle::windows_process::JobHandle;
+            let job = JobHandle::kill_on_close().with_context(|| {
+                format!("MCP server {} failed to create a process job", config.name)
+            })?;
+            let child = job
+                .spawn_helper(&mut command, 0)
+                .with_context(|| format!("could not start MCP server {}", config.name))?;
+            (child, Some(job))
+        };
+        #[cfg(not(windows))]
         let mut child = command
             .spawn()
             .with_context(|| format!("could not start MCP server {}", config.name))?;
@@ -8702,6 +8799,8 @@ impl StdioMcpClient {
         Ok(Self {
             name: config.name.clone(),
             child,
+            #[cfg(windows)]
+            process_job,
             write_sender: Some(write_sender),
             writer: Some(writer),
             responses,
@@ -8736,15 +8835,13 @@ impl StdioMcpClient {
         // unblocks one that is already stuck inside a pipe write.
         self.write_sender.take();
         #[cfg(windows)]
-        {
-            // MCP stdio servers often launch a shell or interpreter which then
-            // spawns helpers. Kill the tree so inherited stdout/stderr handles
-            // do not keep the reader thread (and the user's tool call) alive.
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(job) = self.process_job.take() {
+            // Terminate all descendants before waiting for the launcher: one
+            // may have inherited stdout and otherwise keep the reader open.
+            // Dropping the kill-on-close job remains the fallback if explicit
+            // termination races with a process exiting on its own.
+            let _ = job.terminate(1);
+            drop(job);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -8999,9 +9096,27 @@ impl StdioMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         if cancelled.load(Ordering::Acquire) {
             return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
         }
+        let deadline = Instant::now() + timeout;
         // Legacy's tool deadline, not the short per-request one: `tools/call` is
         // the ONE request wrapped in `getMcpToolTimeoutMs()` (`client.ts:3064`).
         // `expect`/`finish` add and drop the `_meta.progressToken` the way the
@@ -9010,13 +9125,16 @@ impl StdioMcpClient {
         let result = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
             self.terminate();
-            return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
         }
         // `and_then`, not `map`: the transform can itself reject a malformed reply
         // (legacy's `unexpected response format` throw, `client.ts:2693-2698`), so a
@@ -9206,6 +9324,18 @@ impl McpClient for StdioMcpClient {
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         StdioMcpClient::call_tool_cancelable(self, call_id, name, arguments, cancelled)
+    }
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        StdioMcpClient::call_tool_cancelable_with_timeout(
+            self, call_id, name, arguments, timeout, cancelled,
+        )
     }
     fn take_list_changed(&mut self) -> Vec<ListChangedKind> {
         declared_list_changes(self.list_changed.take(), &self.capabilities)
@@ -9640,17 +9770,38 @@ impl HttpMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
-        // `getMcpToolTimeoutMs()`, not the per-request `MCP_REQUEST_TIMEOUT_MS`:
-        // a long-running tool outlives a discovery request by design
-        // (`client.ts:3062-3111`).
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         self.progress.expect(name);
+        let deadline = Instant::now() + timeout;
         let value = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
         tool_result_from_reply(&self.name, call_id, name, value?)
     }
 }
@@ -9779,6 +9930,18 @@ impl McpClient for HttpMcpClient {
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         HttpMcpClient::call_tool_cancelable(self, call_id, name, arguments, cancelled)
+    }
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        HttpMcpClient::call_tool_cancelable_with_timeout(
+            self, call_id, name, arguments, timeout, cancelled,
+        )
     }
     fn take_list_changed(&mut self) -> Vec<ListChangedKind> {
         declared_list_changes(self.list_changed.take(), &self.capabilities)
@@ -10234,24 +10397,71 @@ impl SseMcpClient {
         }
     }
 
+    /// Send one frame through tungstenite's blocking `write` + `flush` path.
+    ///
+    /// The per-call deadline/cancellation loop in `request_with_cancel` starts
+    /// only after this returns, and tungstenite exposes no per-write deadline
+    /// or interruptible send API. A socket write timeout alone is not a safe
+    /// workaround: tungstenite can retain a partially written frame in its
+    /// internal output buffer, so returning to normal requests after a timed
+    /// out write could append another message to an incomplete frame. A real
+    /// bounded write needs a single-owner nonblocking/async write pump that
+    /// selects on the deadline/cancel signal and drops/poisons the socket if a
+    /// frame was only partly sent. Until then, a backpressured peer can hold
+    /// this call past its advertised request deadline.
     fn send(&mut self, message: &Value) -> Result<()> {
+        self.send_with_timeout(message, MCP_REMOTE_REQUEST_TIMEOUT, None)
+    }
+
+    /// Send one SSE POST with a request-scoped wall-clock bound. The request
+    /// builder timeout covers connection, response headers, and response body;
+    /// in particular, it must not inherit only the transport's 60 second
+    /// default when a permission prompt supplied a shorter deadline.
+    fn send_with_timeout(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Err(error(McpErrorKind::Transport, "MCP server is closed"));
         }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(McpErrorKind::Cancelled, "MCP SSE request cancelled"));
+        }
+        if timeout.is_zero() {
+            return Err(error(McpErrorKind::Transport, "MCP SSE request timed out"));
+        }
+        let deadline = Instant::now() + timeout;
         let body = crate::json::to_string_js(message)?.into_bytes();
         let mut request = self
             .client
             .post(&self.endpoint)
             .header("content-type", "application/json")
-            .timeout(MCP_REMOTE_REQUEST_TIMEOUT)
+            .timeout(timeout)
             .body(body);
         request = apply_headers(request, &self.headers)?;
-        let response = request.send().with_context(|| {
-            format!(
-                "MCP SSE message POST to {} failed",
-                redact_url_for_error(&self.endpoint)
-            )
+        let response = request.send().map_err(|send_error| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                error(McpErrorKind::Cancelled, "MCP SSE request cancelled")
+            } else if send_error.is_timeout() || Instant::now() >= deadline {
+                error(McpErrorKind::Transport, "MCP SSE request timed out")
+            } else {
+                error(
+                    McpErrorKind::Transport,
+                    format!(
+                        "MCP SSE message POST to {} failed: {send_error}",
+                        redact_url_for_error(&self.endpoint)
+                    ),
+                )
+            }
         })?;
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(McpErrorKind::Cancelled, "MCP SSE request cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(error(McpErrorKind::Transport, "MCP SSE request timed out"));
+        }
         if !response.status().is_success() {
             return Err(error(
                 McpErrorKind::Transport,
@@ -10268,17 +10478,33 @@ impl SseMcpClient {
         timeout: Duration,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(error(
                 McpErrorKind::Cancelled,
                 format!("MCP {method} cancelled"),
             ));
         }
+        if timeout.is_zero() {
+            return Err(error(
+                McpErrorKind::Transport,
+                format!("MCP {method} timed out"),
+            ));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
-        self.send(&request)?;
-        let deadline = Instant::now() + timeout;
+        self.send_with_timeout(
+            &request,
+            deadline.saturating_duration_since(Instant::now()),
+            cancelled,
+        )?;
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                format!("MCP {method} cancelled"),
+            ));
+        }
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(error(
@@ -10334,7 +10560,11 @@ impl SseMcpClient {
                 },
             );
             for pending in pending_replies {
-                self.send(&pending)?;
+                self.send_with_timeout(
+                    &pending,
+                    deadline.saturating_duration_since(Instant::now()),
+                    cancelled,
+                )?;
             }
             match routed {
                 Ok(Some(result)) => return Ok(result),
@@ -10370,17 +10600,38 @@ impl SseMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
-        // `getMcpToolTimeoutMs()`, not the per-request `MCP_REQUEST_TIMEOUT_MS`:
-        // a long-running tool outlives a discovery request by design
-        // (`client.ts:3062-3111`).
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         self.progress.expect(name);
+        let deadline = Instant::now() + timeout;
         let value = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
         tool_result_from_reply(&self.name, call_id, name, value?)
     }
 }
@@ -10671,6 +10922,35 @@ fn set_ws_read_poll_timeout(
     }
 }
 
+fn set_ws_write_poll_timeout(
+    socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    timeout: Duration,
+) {
+    use tungstenite::stream::MaybeTlsStream;
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_write_timeout(Some(timeout));
+        }
+        MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_write_timeout(Some(timeout));
+        }
+        _ => {}
+    }
+}
+
+fn is_ws_write_poll_error(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted
+            )
+    )
+}
+
 /// One newline-delimited JSON-RPC WebSocket transport, matching the legacy
 /// `ws` server type: text frames carry one JSON-RPC message each, and the
 /// client answers server-initiated requests.
@@ -10814,6 +11094,7 @@ impl WsMcpClient {
         // arm the stream so a silent peer cannot block past it (see
         // [`MCP_WS_READ_POLL`]).
         set_ws_read_poll_timeout(&socket, MCP_WS_READ_POLL);
+        set_ws_write_poll_timeout(&socket, MCP_WS_WRITE_POLL);
         Ok(Self {
             name,
             socket,
@@ -10856,17 +11137,91 @@ impl WsMcpClient {
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        self.send_frame_with_deadline(
+            tungstenite::Message::Text(message.to_string().into()),
+            Instant::now() + MCP_REMOTE_REQUEST_TIMEOUT,
+            None,
+        )
+    }
+
+    fn abort_connection(&mut self) {
+        self.closed = true;
+        use std::net::Shutdown;
+        use tungstenite::stream::MaybeTlsStream;
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            MaybeTlsStream::Rustls(stream) => {
+                let _ = stream.sock.shutdown(Shutdown::Both);
+            }
+            _ => {}
+        }
+    }
+
+    fn send_frame_with_deadline(
+        &mut self,
+        message: tungstenite::Message,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Err(error(McpErrorKind::Transport, "MCP server is closed"));
         }
-        let sent = self
-            .socket
-            .send(tungstenite::Message::Text(message.to_string().into()));
-        if let Err(write_error) = sent {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            self.abort_connection();
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP WebSocket write cancelled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            self.abort_connection();
+            return Err(error(
+                McpErrorKind::Transport,
+                "MCP WebSocket write timed out",
+            ));
+        }
+
+        // Keep one tungstenite frame owner until it drains. A partial-write
+        // error leaves the frame buffered, so retries must never start a new
+        // frame or reuse the connection after timeout/cancellation.
+        if let Err(write_error) = self.socket.write(message)
+            && !is_ws_write_poll_error(&write_error)
+        {
             self.note_socket_error(&write_error);
+            self.abort_connection();
             return Err(anyhow::Error::new(write_error).context("MCP WebSocket write failed"));
         }
-        Ok(())
+        loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                self.abort_connection();
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP WebSocket write cancelled",
+                ));
+            }
+            if Instant::now() >= deadline {
+                self.abort_connection();
+                return Err(error(
+                    McpErrorKind::Transport,
+                    "MCP WebSocket write timed out",
+                ));
+            }
+            match self.socket.flush() {
+                Ok(()) => return Ok(()),
+                Err(write_error) if is_ws_write_poll_error(&write_error) => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(write_error) => {
+                    self.note_socket_error(&write_error);
+                    self.abort_connection();
+                    return Err(
+                        anyhow::Error::new(write_error).context("MCP WebSocket write failed")
+                    );
+                }
+            }
+        }
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -10894,20 +11249,31 @@ impl WsMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
-        self.send(&request)?;
         let deadline = Instant::now() + timeout;
+        self.send_frame_with_deadline(
+            tungstenite::Message::Text(request.to_string().into()),
+            deadline,
+            cancelled,
+        )?;
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                let _ = self.notify(
+                let notification = mcp_notification_frame(
                     "notifications/cancelled",
                     json!({"requestId": id, "reason": "client cancelled"}),
                 );
+                let _ = self.send_frame_with_deadline(
+                    tungstenite::Message::Text(notification.to_string().into()),
+                    Instant::now() + MCP_WS_WRITE_POLL,
+                    None,
+                );
+                self.abort_connection();
                 return Err(error(
                     McpErrorKind::Cancelled,
                     format!("MCP {method} cancelled"),
                 ));
             }
             if Instant::now() >= deadline {
+                self.abort_connection();
                 return Err(error(
                     McpErrorKind::Transport,
                     format!("MCP {method} timed out"),
@@ -10977,7 +11343,11 @@ impl WsMcpClient {
                 },
             );
             for pending in pending_replies {
-                self.send(&pending)?;
+                self.send_frame_with_deadline(
+                    tungstenite::Message::Text(pending.to_string().into()),
+                    deadline,
+                    cancelled,
+                )?;
             }
             match routed {
                 Ok(Some(result)) => return Ok(result),
@@ -11211,11 +11581,12 @@ impl McpClient for WsMcpClient {
         }
         // Legacy calls `ws.close()` with no arguments, which `ws` turns into
         // code 1000 with an empty reason.
-        let _ = self.socket.close(Some(tungstenite::protocol::CloseFrame {
+        let close = tungstenite::Message::Close(Some(tungstenite::protocol::CloseFrame {
             code: tungstenite::protocol::frame::coding::CloseCode::Normal,
             reason: String::new().into(),
         }));
-        self.closed = true;
+        let _ = self.send_frame_with_deadline(close, Instant::now() + MCP_SHUTDOWN_TIMEOUT, None);
+        self.abort_connection();
         Ok(())
     }
 }
@@ -11304,6 +11675,10 @@ pub struct McpAuthCache {
     entries: BTreeMap<String, i64>,
 }
 
+/// The needs-auth cache is a small map keyed by MCP server name. Bound the
+/// best-effort read so a damaged cache cannot force an unbounded allocation.
+const MAX_MCP_AUTH_CACHE_BYTES: u64 = 1024 * 1024;
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpAuthCache {
     pub fn new() -> Self {
@@ -11375,10 +11750,14 @@ impl McpAuthCache {
     /// Best-effort `getMcpAuthCache()` read (`client.ts:267-274`): a missing
     /// or unparsable file is the empty cache.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|data| Self::from_json(&serde_json::from_str(&data).unwrap_or(Value::Null)))
-            .unwrap_or_default()
+        let Ok(Some(bytes)) = crate::config_transaction::read_bounded_document(
+            path,
+            MAX_MCP_AUTH_CACHE_BYTES,
+            "MCP auth cache",
+        ) else {
+            return Self::default();
+        };
+        Self::from_json(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
     /// Best-effort `setMcpAuthCacheEntry` write (`client.ts:289-305`):
@@ -13229,18 +13608,38 @@ impl McpRegistry {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
+        self.call_cancelable_with_timeout(call_id, name, arguments, mcp_tool_timeout(), cancelled)
+    }
+
+    pub fn call_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        let deadline = Instant::now() + timeout;
         // Legacy's production tool path is `callMCPToolWithUrlElicitationRetry`
         // (`client.ts:2807-3020`), which wraps the call in the `-32042` loop.
         // The resolver installed by the TUI answers through the URL consent
         // dialog; a headless run answers `cancel`, whose legacy text the loop
         // already renders.
-        self.call_with_elicitation_source(
+        let result = self.call_with_elicitation_source(
             call_id,
             name,
             arguments,
             cancelled,
+            deadline,
             resolve_url_elicitation,
-        )
+        );
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
+        result
     }
 
     /// One registry tool call with the session-recovery retry, without the
@@ -13250,12 +13649,19 @@ impl McpRegistry {
         call_id: &str,
         name: &str,
         arguments: Value,
+        deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         self.poll_pending_auth();
         self.sync_list_changed();
         for session_attempt in 0..=MAX_SESSION_RETRIES {
-            match self.call_cancelable_once(call_id, name, arguments.clone(), cancelled) {
+            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP tool call cancelled or timed out",
+                ));
+            }
+            match self.call_cancelable_once(call_id, name, arguments.clone(), deadline, cancelled) {
                 Ok(result) => return Ok(result),
                 Err(call_error)
                     if error_kind(&call_error) == Some(McpErrorKind::SessionExpired)
@@ -13283,6 +13689,7 @@ impl McpRegistry {
         call_id: &str,
         name: &str,
         arguments: Value,
+        deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         let definition = self.tools.get(name).cloned().ok_or_else(|| {
@@ -13295,7 +13702,13 @@ impl McpRegistry {
             .clients
             .get_mut(&definition.server)
             .context("MCP server registry entry disappeared")?
-            .call_tool_cancelable(call_id, &definition.native_name, arguments, cancelled)?;
+            .call_tool_cancelable_with_timeout(
+                call_id,
+                &definition.native_name,
+                arguments,
+                deadline.saturating_duration_since(Instant::now()),
+                cancelled,
+            )?;
         result.server = definition.server;
         result.name = definition.name;
         result.call_id = call_id.to_owned();
@@ -13329,11 +13742,13 @@ impl McpRegistry {
     where
         F: FnMut(&str, &UrlElicitation) -> ElicitationAction,
     {
+        let deadline = Instant::now() + mcp_tool_timeout();
         self.call_with_elicitation_source(
             call_id,
             name,
             arguments,
             cancelled,
+            deadline,
             |server, elicitation| {
                 (
                     handle_elicitation(server, elicitation),
@@ -13349,16 +13764,24 @@ impl McpRegistry {
         name: &str,
         arguments: Value,
         cancelled: &AtomicBool,
+        deadline: Instant,
         mut handle_elicitation: F,
     ) -> Result<McpToolResult>
     where
         F: FnMut(&str, &UrlElicitation) -> (ElicitationAction, ElicitationSource),
     {
         for attempt in 0..=MAX_URL_ELICITATION_RETRIES {
+            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP tool call cancelled or timed out",
+                ));
+            }
             match self.call_cancelable_with_session_retry(
                 call_id,
                 name,
                 arguments.clone(),
+                deadline,
                 cancelled,
             ) {
                 Ok(result) => return Ok(result),
@@ -14883,8 +15306,10 @@ pub fn load_server_configs(path: &Path) -> Result<Vec<McpServerEntry>> {
 pub fn load_server_configs_with_missing_env(
     path: &Path,
 ) -> Result<(Vec<McpServerEntry>, Vec<MissingServerEnvVars>)> {
-    let text = std::fs::read_to_string(path)
+    let text = read_mcp_config_text(path)
         .with_context(|| format!("could not read MCP config {}", path.display()))?;
+    let text =
+        text.ok_or_else(|| anyhow::anyhow!("could not read MCP config {}", path.display()))?;
     let value: Value = serde_json::from_str(&text).context("MCP config must be JSON")?;
     parse_server_configs_with_missing_env(&value)
 }
@@ -15343,12 +15768,34 @@ pub fn server_config_matches_schema(name: &str, config: &Value) -> Result<()> {
 /// the two it got instead of appearing to have no servers at all.
 #[must_use]
 pub fn does_enterprise_mcp_config_exist(path: &Path) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-            Ok(value) => is_valid_enterprise_mcp_document(&value),
-            Err(_) => false,
-        },
-        Err(_) => false,
+    read_enterprise_mcp_document(path).is_some()
+}
+
+/// Read and validate one bounded enterprise document. The returned value is a
+/// startup snapshot: callers that need both the exclusivity decision and the
+/// server list should retain it rather than reopening `managed-mcp.json`.
+fn read_enterprise_mcp_document(path: &Path) -> Option<EnterpriseMcpDocument> {
+    let text = read_mcp_config_text(path).ok()??;
+    let value = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    is_valid_enterprise_mcp_document(&value).then_some(EnterpriseMcpDocument(value))
+}
+
+/// Validated enterprise MCP config retained for one startup decision. Its
+/// contents may include bearer tokens or helper configuration, so Debug
+/// intentionally redacts the document rather than exposing it through a gate
+/// snapshot's derived debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnterpriseMcpDocument(Value);
+
+impl std::fmt::Debug for EnterpriseMcpDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EnterpriseMcpDocument(<redacted>)")
+    }
+}
+
+impl EnterpriseMcpDocument {
+    fn value(&self) -> &Value {
+        &self.0
     }
 }
 
@@ -15363,18 +15810,21 @@ pub fn does_enterprise_mcp_config_exist(path: &Path) -> bool {
 /// and the call site has since landed, so the annotation became a false claim.
 #[must_use]
 pub fn enterprise_mcp_servers(path: &Path) -> Option<Vec<McpServerEntry>> {
-    if !does_enterprise_mcp_config_exist(path) {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    let value = read_enterprise_mcp_document(path)?;
+    Some(enterprise_mcp_servers_from_document(value.value()))
+}
+
+/// Decode one already-validated enterprise document. Keeping this separate
+/// from [`enterprise_mcp_servers`] lets startup carry the exact bounded read
+/// used for the exclusivity gate through discovery and diagnostics.
+fn enterprise_mcp_servers_from_document(value: &Value) -> Vec<McpServerEntry> {
     // Every server legacy accepts, only some of which the Rust registry can
     // drive. Unsupported arms are dropped rather than turning the whole file
     // into a load error: their absence must not be read as "no enterprise
     // config", or the exclusivity gate would vanish for a valid file.
     let mut entries = Vec::new();
     let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
-        return Some(entries);
+        return entries;
     };
     for (name, config) in servers {
         let kind = config
@@ -15392,7 +15842,39 @@ pub fn enterprise_mcp_servers(path: &Path) -> Option<Vec<McpServerEntry>> {
             entries.push(entry);
         }
     }
-    Some(entries)
+    entries
+}
+
+/// Decode the enterprise snapshot and retain the same missing-environment
+/// diagnostics used by startup discovery. Unsupported legacy transports are
+/// skipped just as [`enterprise_mcp_servers`] does.
+fn enterprise_mcp_snapshot_from_document(
+    value: &Value,
+) -> (Vec<McpServerEntry>, Vec<MissingServerEnvVars>) {
+    let mut entries = Vec::new();
+    let mut reports = Vec::new();
+    let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
+        return (entries, reports);
+    };
+    for (name, config) in servers {
+        let kind = config
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio");
+        if !matches!(kind, "stdio" | "http" | "sse" | "ws") {
+            continue;
+        }
+        let one = json!({"mcpServers": {name: config}});
+        let Ok((mut loaded, missing)) = parse_server_configs_with_missing_env(&one) else {
+            continue;
+        };
+        reports.extend(missing);
+        for mut entry in loaded.drain(..) {
+            entry.set_scope(McpScope::Enterprise);
+            entries.push(entry);
+        }
+    }
+    (entries, reports)
 }
 
 /// `areMcpConfigsAllowedWithEnterpriseMcpConfig` (`config.ts:1494-1504`):
@@ -16112,6 +16594,12 @@ pub struct McpGates {
     /// empty path, which only matters when `enterprise_locked` is true -- and a
     /// default `McpGates` has it false.
     pub enterprise_config_path: PathBuf,
+    /// The bounded, schema-validated enterprise document captured while the
+    /// gates were resolved. Startup discovery reuses this snapshot for the
+    /// exclusive server list and missing-environment diagnostics, so a file
+    /// replacement cannot mix the gate from one version with servers from
+    /// another. `None` means the enterprise lock was not active.
+    pub enterprise_config_document: Option<EnterpriseMcpDocument>,
 }
 
 /// What the gates decided about a set of candidate servers.
@@ -16364,7 +16852,8 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
     // load in [`discover_startup_servers`] must read the SAME file, so the
     // second must not re-derive the directory.
     let enterprise_config_path = enterprise_mcp_config_path(&paths.managed_dir);
-    let enterprise_locked = does_enterprise_mcp_config_exist(&enterprise_config_path);
+    let enterprise_config_document = read_enterprise_mcp_document(&enterprise_config_path);
+    let enterprise_locked = enterprise_config_document.is_some();
     Ok(McpGates {
         enablement: McpEnablement::from_project_config(&project),
         policy: McpPolicy::from_documents(&merged, policy_document.as_ref()),
@@ -16380,6 +16869,7 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
         ),
         enterprise_locked,
         enterprise_config_path,
+        enterprise_config_document,
     })
 }
 
@@ -16393,13 +16883,17 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
 /// servers stopped starting. Getting the key right is the difference between that
 /// gate working and it quietly denying everything.
 fn read_project_config(paths: &crate::config::SettingsPaths) -> Value {
-    let Ok(raw) = std::fs::read_to_string(paths.legacy_global_config_file()) else {
+    read_project_config_file(&paths.legacy_global_config_file(), &paths.cwd)
+}
+
+fn read_project_config_file(path: &Path, cwd: &Path) -> Value {
+    let Ok(Some(raw)) = read_mcp_config_text(path) else {
         return Value::Null;
     };
     let Ok(value) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
         return Value::Null;
     };
-    let cwd = paths.cwd.clone();
+    let cwd = cwd.to_path_buf();
     let key = crate::config::project_path_for_config(
         &cwd,
         Some(&crate::prompt_memory::canonical_git_root(&cwd)),
@@ -16994,22 +17488,14 @@ fn discover_startup_servers_with_reports_and_local(
     // and is the total lockout legacy produces, preserved by returning it
     // rather than falling through.
     if gates.enterprise_locked {
-        // `enterprise_mcp_servers` delegates to `parse_server_configs`, which
-        // expands env vars, but it discards the report; an admin file's unset
-        // `${VAR}` is the same warning as any other source's, so it is collected
-        // here from the same document rather than left silent.
-        let reports = std::fs::read_to_string(&gates.enterprise_config_path)
-            .ok()
-            .and_then(|text| {
-                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
-            })
-            .and_then(|document| parse_server_configs_with_missing_env(&document).ok())
-            .map(|(_, reports)| reports)
+        // Reuse the bounded, schema-validated snapshot captured by gate
+        // resolution. Reopening the path here could combine the lock decision
+        // from one file version with servers or diagnostics from another.
+        return gates
+            .enterprise_config_document
+            .as_ref()
+            .map(|snapshot| enterprise_mcp_snapshot_from_document(snapshot.value()))
             .unwrap_or_default();
-        return (
-            enterprise_mcp_servers(&gates.enterprise_config_path).unwrap_or_default(),
-            reports,
-        );
     }
     let mut taken: Vec<String> = manual_names.to_vec();
     let mut entries: Vec<McpServerEntry> = Vec::new();
@@ -19355,11 +19841,9 @@ pub fn global_config_file() -> Option<PathBuf> {
 pub fn read_global_document() -> Result<Value> {
     let path =
         global_config_file().context("cannot locate the CodeNess home directory for MCP config")?;
-    if !path.is_file() {
+    let Some(contents) = read_mcp_config_text(&path)? else {
         return Ok(Value::Object(serde_json::Map::new()));
-    }
-    let contents = std::fs::read_to_string(&path)
-        .with_context(|| format!("could not read MCP config {}", path.display()))?;
+    };
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     Ok(serde_json::from_str(stripped)
         .with_context(|| format!("invalid MCP config JSON {}", path.display()))?)
@@ -19375,19 +19859,25 @@ pub fn write_global_document(document: &Value) -> Result<PathBuf> {
 
 /// `writeFileSync` + rename, shared by the document and `.mcp.json` writers.
 pub fn write_json_document(path: &Path, document: &Value) -> Result<PathBuf> {
+    write_json_document_bounded(path, document, MAX_MCP_CONFIG_BYTES)
+}
+
+fn write_json_document_bounded(path: &Path, document: &Value, max_bytes: u64) -> Result<PathBuf> {
+    let contents = serialize_mcp_document(document, max_bytes)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    let temporary = path.with_extension("json.lane14tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(document, 2)?.into_bytes(),
-    )
-    .with_context(|| format!("could not write {}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .with_context(|| format!("could not commit {}", path.display()))?;
+    crate::fs_atomic::write_atomic(path, &contents, &crate::fs_atomic::WriteOptions::default())?;
     Ok(path.to_path_buf())
+}
+
+fn serialize_mcp_document(document: &Value, max_bytes: u64) -> Result<Vec<u8>> {
+    let contents = crate::json::to_string_pretty_js(document, 2)?.into_bytes();
+    if contents.len() as u64 > max_bytes {
+        bail!("MCP config document exceeds the {max_bytes}-byte size limit");
+    }
+    Ok(contents)
 }
 
 /// `getProjectPathForConfig()` — the GIT ROOT when there is one, else cwd, in
@@ -19476,11 +19966,9 @@ fn object_map(value: Option<&Value>) -> BTreeMap<String, Value> {
 }
 
 fn read_json_if_present(path: &Path) -> Result<Option<Value>> {
-    if !path.is_file() {
+    let Some(contents) = read_mcp_config_text(path)? else {
         return Ok(None);
-    }
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
+    };
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     Ok(Some(serde_json::from_str(stripped).with_context(|| {
         format!("invalid JSON in {}", path.display())
@@ -24402,6 +24890,247 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn oversized_sparse_mcp_auth_cache_uses_the_empty_cache_fallback() {
+        let directory = tempfile::tempdir().expect("create MCP auth cache fixture");
+        let path = directory.path().join("mcp-needs-auth-cache.json");
+        let file = std::fs::File::create(&path).expect("create sparse MCP auth cache");
+        file.set_len(MAX_MCP_AUTH_CACHE_BYTES + 1)
+            .expect("extend sparse MCP auth cache");
+
+        assert!(McpAuthCache::load(&path).is_empty());
+    }
+
+    #[test]
+    fn bounded_mcp_document_writer_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact = Value::String("x".repeat(16));
+        let encoded = serialize_mcp_document(&exact, u64::MAX).expect("encode exact fixture");
+        assert!(
+            serialize_mcp_document(&exact, encoded.len() as u64).is_ok(),
+            "document at the byte limit should be accepted"
+        );
+        assert!(
+            serialize_mcp_document(&exact, encoded.len() as u64 - 1).is_err(),
+            "document one byte above the limit should be rejected"
+        );
+    }
+
+    #[test]
+    fn oversized_mcp_document_write_preserves_existing_file() {
+        let directory = tempfile::tempdir().expect("create MCP write fixture");
+        let path = directory.path().join("mcp.json");
+        std::fs::write(&path, b"previous config").expect("write original file");
+        let result = write_json_document_bounded(&path, &Value::String("x".repeat(16)), 8);
+
+        assert!(result.is_err(), "oversized JSON should be rejected");
+        assert_eq!(
+            std::fs::read(&path).expect("read preserved original"),
+            b"previous config"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list directory")
+                .count(),
+            1,
+            "rejecting before mutation must not leave a temp file"
+        );
+    }
+
+    #[test]
+    fn oversized_mcp_config_file_is_rejected_by_startup_and_enterprise_loaders() {
+        let directory = tempfile::tempdir().expect("create MCP config fixture");
+        let path = directory.path().join("oversized.json");
+        let file = std::fs::File::create(&path).expect("create sparse MCP config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse MCP config");
+
+        let cli_error = mcp_config_item_document(path.to_str().expect("UTF-8 test path"))
+            .expect_err("oversized --mcp-config file should fail closed");
+        assert!(cli_error.to_string().contains("size limit"));
+
+        let startup_error = load_server_configs_with_missing_env(&path)
+            .expect_err("oversized startup MCP config should fail closed");
+        assert!(format!("{startup_error:#}").contains("size limit"));
+        assert!(!does_enterprise_mcp_config_exist(&path));
+        assert!(enterprise_mcp_servers(&path).is_none());
+    }
+
+    #[test]
+    fn enterprise_startup_discovery_uses_the_gate_snapshot_after_file_replacement() {
+        let directory = tempfile::tempdir().expect("create enterprise snapshot fixture");
+        let path = directory.path().join("managed-mcp.json");
+        let original = json!({
+            "mcpServers": {
+                "original": {"type": "stdio", "command": "original-command"}
+            }
+        });
+        let replacement = json!({
+            "mcpServers": {
+                "replacement": {"type": "stdio", "command": "replacement-command"}
+            }
+        });
+        std::fs::write(&path, original.to_string()).expect("write original enterprise config");
+        let root = directory.path();
+        let paths = crate::config::SettingsPaths::from_parts(
+            root.join("home"),
+            root.join("legacy"),
+            root.join("workspace"),
+            root,
+        );
+        let gates = resolve_mcp_gates_in(&paths).expect("resolve gates from original snapshot");
+        assert!(gates.enterprise_locked);
+        assert_eq!(
+            gates
+                .enterprise_config_document
+                .as_ref()
+                .map(EnterpriseMcpDocument::value),
+            Some(&original)
+        );
+
+        // Simulate an atomic admin replacement after gate resolution and before
+        // discovery. The startup operation must remain internally consistent
+        // and use the document that engaged the lock.
+        std::fs::write(&path, replacement.to_string())
+            .expect("replace enterprise config between startup phases");
+        let (entries, reports) = discover_startup_servers_with_reports(
+            Path::new("."),
+            &ProjectMcpApproval::default(),
+            &[],
+            &gates,
+        );
+        assert!(reports.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name(), "original");
+    }
+
+    #[test]
+    fn oversized_global_config_is_rejected_by_active_scope_reader() {
+        let directory = tempfile::tempdir().expect("create MCP global config fixture");
+        let _env = crate::env_guard::EnvGuard::set(
+            "CODENESS_CONFIG_DIR",
+            directory.path().to_string_lossy().as_ref(),
+        );
+        let path = directory.path().join("config.json");
+        let file = std::fs::File::create(&path).expect("create sparse global MCP config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse global MCP config");
+
+        let error =
+            read_global_document().expect_err("oversized global scope config must fail closed");
+        assert!(format!("{error:#}").contains("size limit"), "{error:#}");
+    }
+
+    #[test]
+    fn oversized_global_config_does_not_approve_project_mcp_servers() {
+        let directory = tempfile::tempdir().expect("create project config fixture");
+        let path = directory.path().join(".claude.json");
+        let file = std::fs::File::create(&path).expect("create sparse global config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse global config");
+
+        assert_eq!(read_project_config_file(&path, Path::new(".")), Value::Null);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_close_and_drop_reap_launcher_and_descendant_holding_pipes() {
+        const SERVER: &str = r##"
+import json, os, subprocess, sys
+pid_path = sys.argv[1]
+def read_message(stream):
+    line = stream.readline()
+    return json.loads(line.decode('utf-8')) if line else None
+def write(payload):
+    body = json.dumps(payload).encode('utf-8')
+    sys.stdout.buffer.write(body + b'\n')
+    sys.stdout.buffer.flush()
+while True:
+    message = read_message(sys.stdin.buffer)
+    if message is None: break
+    method = message.get('method')
+    if method == 'initialize':
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        with open(pid_path, 'w', encoding='ascii') as handle:
+            handle.write(str(os.getpid()) + ',' + str(child.pid))
+        write({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+            'protocolVersion': '2025-11-25', 'capabilities': {}}})
+    elif method == 'exit':
+        break
+    elif 'id' in message:
+        write({'jsonrpc': '2.0', 'id': message['id'], 'result': None})
+"##;
+        let root = tempfile::tempdir().expect("create MCP stdio fixture");
+        let script = root.path().join("stdio_descendant.py");
+        std::fs::write(&script, SERVER).expect("write MCP fixture server");
+
+        for explicitly_close in [true, false] {
+            let pid_path = root.path().join(if explicitly_close {
+                "close-pids.txt"
+            } else {
+                "drop-pids.txt"
+            });
+            let config = McpServerConfig {
+                name: "stdio-process-job-test".to_owned(),
+                transport: StdioConfig {
+                    command: "python".to_owned(),
+                    args: vec![
+                        script.to_string_lossy().into_owned(),
+                        pid_path.to_string_lossy().into_owned(),
+                    ],
+                    env: HashMap::new(),
+                },
+                scope: None,
+            };
+            let mut client = StdioMcpClient::connect(&config).expect("start MCP stdio server");
+            client
+                .initialize()
+                .expect("complete MCP initialize handshake");
+            let pids = std::fs::read_to_string(&pid_path).expect("server published process IDs");
+            let (launcher_pid, descendant_pid) = pids
+                .trim()
+                .split_once(',')
+                .expect("PID pair is comma separated");
+            let launcher_pid = launcher_pid
+                .parse::<u32>()
+                .expect("launcher PID is numeric");
+            let descendant_pid = descendant_pid
+                .parse::<u32>()
+                .expect("descendant PID is numeric");
+            assert!(
+                crate::lifecycle::windows_process::presence(launcher_pid)
+                    .expect("query MCP launcher"),
+                "launcher should be alive after stdio handshake"
+            );
+            assert!(
+                crate::lifecycle::windows_process::presence(descendant_pid)
+                    .expect("query MCP descendant"),
+                "descendant should be alive and holding inherited pipes"
+            );
+
+            if explicitly_close {
+                client.close().expect("close MCP stdio client");
+            } else {
+                drop(client);
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let launcher_alive = crate::lifecycle::windows_process::presence(launcher_pid)
+                    .expect("query MCP launcher after close");
+                let descendant_alive = crate::lifecycle::windows_process::presence(descendant_pid)
+                    .expect("query MCP descendant after close");
+                if !launcher_alive && !descendant_alive {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "MCP stdio teardown left processes alive: launcher={launcher_alive}, descendant={descendant_alive}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
     fn negotiated_protocol_version_accepts_only_supported_strings() {
         for version in MCP_SUPPORTED_PROTOCOL_VERSIONS {
             let response = json!({"protocolVersion": version});
@@ -24632,6 +25361,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn headers_helper_output_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let at_limit = vec![b'x'; HEADERS_HELPER_MAX_OUTPUT];
+        assert_eq!(
+            read_headers_helper_output(at_limit.as_slice())
+                .unwrap()
+                .len(),
+            HEADERS_HELPER_MAX_OUTPUT
+        );
+
+        let over_limit = vec![b'x'; HEADERS_HELPER_MAX_OUTPUT + 1];
+        let error = read_headers_helper_output(over_limit.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("1 MiB limit"));
     }
 
     fn read_http_request_head(stream: &mut std::net::TcpStream) -> String {
@@ -24948,5 +25693,212 @@ mod tests {
         );
 
         server.join().expect("join loopback server");
+    }
+
+    #[test]
+    fn http_mcp_cancelable_call_applies_prompt_deadline_to_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept MCP client");
+            let request = read_http_request_head(&mut stream);
+            assert!(request.starts_with("POST /mcp "));
+            let body = br#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"allow"}]}}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).expect("write headers");
+            // Keep the response body unavailable beyond the caller's short
+            // deadline. Reqwest's request timeout must cover body reading too.
+            thread::sleep(Duration::from_millis(250));
+            let _ = stream.write_all(body);
+        });
+
+        let config = HttpServerConfig {
+            name: "synthetic-mcp".to_owned(),
+            transport: HttpConfig {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                scope: Some(McpScope::User),
+            },
+        };
+        let client = HttpMcpClient::connect_with_headers(&config, BTreeMap::new())
+            .expect("connect HttpMcpClient");
+        let mut registry = McpRegistry::new();
+        registry
+            .clients
+            .insert("synthetic-mcp".to_owned(), Box::new(client));
+        let definition = normalize_tool(
+            "synthetic-mcp",
+            json!({"name":"prompt","inputSchema":{"type":"object"}}),
+        )
+        .expect("normalize synthetic prompt tool");
+        let public_name = definition.name.clone();
+        registry.tools.insert(public_name.clone(), definition);
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = registry.call_cancelable_with_timeout(
+            "permission-prompt",
+            &public_name,
+            json!({}),
+            Duration::from_millis(60),
+            &cancelled,
+        );
+        assert!(result.is_err(), "a late Allow response must be rejected");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "the short prompt deadline must cap HTTP response-body waiting"
+        );
+        server.join().expect("join loopback server");
+    }
+
+    #[test]
+    fn sse_mcp_cancelable_call_applies_prompt_deadline_to_post_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let server = thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept SSE event stream");
+            let stream_request = read_http_request_head(&mut event_stream);
+            assert!(stream_request.starts_with("GET /sse "));
+            event_stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\nevent: endpoint\ndata: /message\n\n",
+                )
+                .expect("announce SSE message endpoint");
+
+            let (mut post, _) = listener.accept().expect("accept SSE message POST");
+            post.set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("bound POST read");
+            let request = read_http_request_head(&mut post);
+            assert!(request.starts_with("POST /message "));
+            // Withhold response headers past the caller's short prompt deadline.
+            thread::sleep(Duration::from_millis(350));
+            drop(post);
+            drop(event_stream);
+        });
+
+        let started = Instant::now();
+        let mut client = SseMcpClient::connect_headers_with_timeout(
+            "synthetic-sse".to_owned(),
+            format!("http://127.0.0.1:{port}/sse"),
+            BTreeMap::new(),
+            Duration::from_secs(1),
+        )
+        .expect("connect synthetic SSE client");
+        let timeout = Duration::from_millis(100);
+        let result = client.exchange(
+            "tools/call",
+            json!({"name":"prompt","arguments":{}}),
+            timeout,
+            None,
+        );
+        assert!(result.is_err(), "held SSE POST must time out");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "SSE POST must use the caller deadline instead of the transport default"
+        );
+        client.shutdown();
+        server.join().expect("join SSE loopback server");
+    }
+
+    fn stalled_websocket_client() -> (WsMcpClient, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback WebSocket");
+        let address = listener.local_addr().expect("WebSocket listener address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept WebSocket connection");
+            let socket = tungstenite::accept_hdr(
+                stream,
+                |_: &tungstenite::http::Request<()>,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+                        tungstenite::http::HeaderValue::from_static("mcp"),
+                    );
+                    Ok(response)
+                },
+            )
+            .expect("accept WebSocket upgrade");
+            // Keep the upgraded peer alive without reading the frame. A large
+            // request then fills the local TCP send window before its payload
+            // reaches tungstenite's server-side frame decoder.
+            thread::sleep(Duration::from_secs(1));
+            drop(socket);
+        });
+        let client = WsMcpClient::connect_headers(
+            "synthetic-websocket".to_owned(),
+            format!("ws://{address}/mcp"),
+            BTreeMap::new(),
+        )
+        .expect("connect loopback WebSocket client");
+        (client, server)
+    }
+
+    fn large_websocket_frame() -> tungstenite::Message {
+        tungstenite::Message::Text(
+            Value::String("x".repeat(MCP_MAX_FRAME_BYTES - 1024))
+                .to_string()
+                .into(),
+        )
+    }
+
+    #[test]
+    fn websocket_write_timeout_covers_send_and_permanently_closes_connection() {
+        let (mut client, server) = stalled_websocket_client();
+        let started = Instant::now();
+        let result = client.send_frame_with_deadline(
+            large_websocket_frame(),
+            started + Duration::from_millis(120),
+            None,
+        );
+
+        let error = result.expect_err("a peer that does not read must hit the write deadline");
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            client.closed,
+            "a partially written frame invalidates its connection"
+        );
+        let follow_up = client.request("tools/list", Value::Null);
+        assert!(follow_up.is_err(), "timed-out WebSocket must not be reused");
+        assert!(format!("{}", follow_up.unwrap_err()).contains("closed"));
+        server.join().expect("join stalled WebSocket server");
+    }
+
+    #[test]
+    fn websocket_write_cancellation_closes_stalled_connection() {
+        let (mut client, server) = stalled_websocket_client();
+        let cancelled = AtomicBool::new(false);
+        let cancel_flag = &cancelled;
+        let cancel_thread = thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                cancel_flag.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let result = client.send_frame_with_deadline(
+                large_websocket_frame(),
+                started + Duration::from_secs(3),
+                Some(&cancelled),
+            );
+            let elapsed = started.elapsed();
+            handle.join().expect("join cancellation signal");
+            (result, elapsed)
+        });
+
+        let (result, elapsed) = cancel_thread;
+        let error = result.expect_err("cancelled WebSocket write must stop");
+        assert!(error.to_string().contains("cancelled"));
+        assert!(elapsed < Duration::from_secs(1));
+        assert!(
+            client.closed,
+            "cancelled partial frame invalidates its connection"
+        );
+        let follow_up = client.request("tools/list", Value::Null);
+        assert!(follow_up.is_err(), "cancelled WebSocket must not be reused");
+        assert!(format!("{}", follow_up.unwrap_err()).contains("closed"));
+        server.join().expect("join stalled WebSocket server");
     }
 }

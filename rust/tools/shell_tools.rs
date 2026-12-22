@@ -1109,7 +1109,7 @@ fn run_snapshot_command(
         .stderr(Stdio::null());
     let started = Instant::now();
     let job = JobHandle::create()?;
-    let mut child = job.spawn_helper(&mut command)?;
+    let mut child = job.spawn_helper(&mut command, 0)?;
     loop {
         let error = match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(status),
@@ -1227,9 +1227,6 @@ pub(crate) fn with_subprocess_env_scrub_policy<T>(
 fn current_subprocess_env_scrub_policy() -> SubprocessEnvScrubPolicy {
     SUBPROCESS_ENV_SCRUB_POLICY.with(std::cell::Cell::get)
 }
-
-#[cfg(test)]
-pub(crate) static SUBPROCESS_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn has_posix_shell() -> bool {
@@ -2098,6 +2095,31 @@ fn terminate_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Terminate a foreground process tree when the Windows job was installed.
+///
+/// The job is intentionally not configured with KILL_ON_JOB_CLOSE: legacy
+/// foreground commands may launch a service and then exit successfully, and
+/// that service is allowed to outlive the shell call. The owner explicitly
+/// terminates the job only on cancellation, timeout, or a failed pipe drain.
+fn terminate_child_tree(
+    child: &mut std::process::Child,
+    #[cfg(windows)] job: Option<&crate::lifecycle::windows_process::JobHandle>,
+) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        if job.terminate(1).is_err() {
+            // A job termination failure should not discard the existing
+            // best-effort process-tree fallback.
+            terminate_child(child);
+            return;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    terminate_child(child);
+}
+
 /// Run a prepared command with a hard wall-clock timeout and per-stream output
 /// caps, honouring cooperative cancellation.
 pub(crate) fn run_bounded(
@@ -2250,6 +2272,31 @@ fn run_bounded_inner_with_sink(
         .map(open_sink)
         .transpose()?
         .map(|sink| Arc::new(Mutex::new(sink)));
+    #[cfg(windows)]
+    let (mut child, process_job) = {
+        use crate::lifecycle::windows_process::JobHandle;
+        match JobHandle::create() {
+            Ok(job) => {
+                // spawn_helper creates the shell suspended, assigns it to the
+                // job, and resumes it only after assignment. This closes the
+                // window where a shell can start an untracked descendant.
+                // A job creation failure retains the old taskkill fallback;
+                // once a job was created, a failed contained spawn is surfaced
+                // rather than silently running without the requested boundary.
+                let child = job
+                    .spawn_helper(&mut command, 0)
+                    .with_context(|| format!("could not start tool process: {command:?}"))?;
+                (child, Some(job))
+            }
+            Err(_) => (
+                command
+                    .spawn()
+                    .with_context(|| format!("could not start tool process: {command:?}"))?,
+                None,
+            ),
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start tool process: {command:?}"))?;
@@ -2282,7 +2329,11 @@ fn run_bounded_inner_with_sink(
             } else {
                 "tool process timed out"
             };
-            terminate_child(&mut child);
+            terminate_child_tree(
+                &mut child,
+                #[cfg(windows)]
+                process_job.as_ref(),
+            );
             // Bounded reader threads can outlive the child: descendants may
             // still hold the pipe handles. Take what each already produced
             // within a short grace window and report it with the failure, so
@@ -2325,8 +2376,25 @@ fn run_bounded_inner_with_sink(
     };
     // A child can exit while a grandchild keeps its stdout/stderr handles open.
     // Bound the pipe wait too, rather than hanging forever after try_wait succeeds.
-    let (stdout, out_truncated) = receive_capture(out, started, timeout, cancelled)?;
-    let (stderr, err_truncated) = receive_capture(err, started, timeout, cancelled)?;
+    let capture_result =
+        receive_capture(out, started, timeout, cancelled).and_then(|(stdout, out_truncated)| {
+            receive_capture(err, started, timeout, cancelled)
+                .map(|(stderr, err_truncated)| (stdout, out_truncated, stderr, err_truncated))
+        });
+    let (stdout, out_truncated, stderr, err_truncated) = match capture_result {
+        Ok(captured) => captured,
+        Err(error) => {
+            // The shell may already have exited while a descendant still owns
+            // an inherited pipe. Reap the tracked tree before returning the
+            // pipe timeout/cancellation error.
+            terminate_child_tree(
+                &mut child,
+                #[cfg(windows)]
+                process_job.as_ref(),
+            );
+            return Err(error);
+        }
+    };
     let output_file = sink.map(|sink| {
         let mut sink = sink.lock().unwrap_or_else(|poisoned| {
             let mut sink = poisoned.into_inner();
@@ -4389,6 +4457,101 @@ pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompleti
     shell_completions_with(input, cursor_offset, shell_type, &run_completion_command)
 }
 
+#[cfg(all(test, windows))]
+mod process_tree_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cancellation_terminates_shell_descendants_in_the_windows_job() {
+        let directory = tempfile::tempdir().expect("create shell process fixture");
+        let pid_path = directory.path().join("processes.txt");
+        let error_path = directory.path().join("spawn-error.txt");
+        let escaped_path = pid_path.to_string_lossy().replace('\'', "''");
+        let escaped_error_path = error_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[IO.File]::WriteAllText('{escaped_error_path}', 'STARTED'); try {{ $child = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -PassThru -ErrorAction Stop }} catch {{ [IO.File]::WriteAllText('{escaped_error_path}', ('SPAWN ERROR: ' + $_.Exception.ToString())); exit 77 }}; [IO.File]::WriteAllText('{escaped_path}', [string]$PID + ',' + [string]$child.Id); Start-Sleep -Seconds 30"
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            run_bounded(
+                command,
+                &|| worker_cancelled.load(Ordering::Acquire),
+                Duration::from_secs(60),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let process_ids = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_path)
+                && let Some((launcher, descendant)) = raw.trim().split_once(',')
+                && let (Ok(launcher), Ok(descendant)) =
+                    (launcher.parse::<u32>(), descendant.parse::<u32>())
+            {
+                break Some((launcher, descendant));
+            }
+            if Instant::now() >= deadline {
+                cancelled.store(true, Ordering::Release);
+                let worker_result = worker.join().expect("join shell runner");
+                panic!(
+                    "shell did not publish its descendant PID; runner result: status={:?}, stdout={:?}, stderr={:?}, error={}; startup/spawn marker: {}",
+                    worker_result.as_ref().ok().map(|output| output.status),
+                    worker_result
+                        .as_ref()
+                        .map(|output| String::from_utf8_lossy(&output.stdout))
+                        .unwrap_or_default(),
+                    worker_result
+                        .as_ref()
+                        .map(|output| String::from_utf8_lossy(&output.stderr))
+                        .unwrap_or_default(),
+                    worker_result
+                        .as_ref()
+                        .err()
+                        .map(|error| format!("{error:#}"))
+                        .unwrap_or_else(|| "<runner returned output>".to_owned()),
+                    fs::read_to_string(&error_path)
+                        .unwrap_or_else(|_| "<no spawn error file>".to_owned())
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let (launcher_pid, descendant_pid) = process_ids.expect("PID pair was parsed");
+        let descendant_alive = crate::lifecycle::windows_process::identity(descendant_pid)
+            .expect("query descendant identity")
+            .is_some();
+        if !descendant_alive {
+            cancelled.store(true, Ordering::Release);
+            let _ = worker.join();
+            panic!("descendant should be running before shell cancellation");
+        }
+
+        cancelled.store(true, Ordering::Release);
+        let result = worker.join().expect("join shell runner");
+        assert!(
+            result.is_err(),
+            "cancelled foreground shell should return an error"
+        );
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let launcher = crate::lifecycle::windows_process::presence(launcher_pid)
+                .expect("query shell process presence");
+            let descendant = crate::lifecycle::windows_process::presence(descendant_pid)
+                .expect("query descendant process presence");
+            if !launcher && !descendant {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "cancelled shell left a process alive: launcher={launcher}, descendant={descendant}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[cfg(test)]
 mod env_scrub_tests {
     use super::*;
@@ -4591,9 +4754,7 @@ mod env_scrub_tests {
 
     #[test]
     fn interactive_shell_preserves_env_by_default_and_scrubs_when_opted_in() {
-        let _lock = SUBPROCESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = crate::test_support::lock_test_env();
         let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
         let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-key");
         let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-key");
@@ -4633,9 +4794,7 @@ mod env_scrub_tests {
 
     #[test]
     fn unified_scrubber_strips_cloud_profile_and_metadata_credential_vars() {
-        let _lock = SUBPROCESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = crate::test_support::lock_test_env();
         let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
         // Cloud profile/file/endpoint credential vars closed by unifying with `crate::security`.

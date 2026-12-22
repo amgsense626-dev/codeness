@@ -1,7 +1,8 @@
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;
 use super::workspace::{
-    TextEncoding as WorkspaceTextEncoding, Workspace, file_mtime_ms, path_lock,
+    MAX_EDIT_FILE_BYTES, TextEncoding as WorkspaceTextEncoding, Workspace, file_mtime_ms,
+    path_lock, read_bounded_file,
 };
 use crate::fs_operations::{TextEncoding, find_similar_file, write_file_sync_and_flush};
 use anyhow::{Context, Result, bail};
@@ -1080,6 +1081,39 @@ pub(crate) fn pdf_unsupported_error() -> String {
 /// `PDF_TARGET_RAW_SIZE` (`src/constants/apiLimits.ts:54`).
 pub(crate) const PDF_TARGET_RAW_SIZE: u64 = 20 * 1024 * 1024;
 
+/// Read exactly one opened PDF handle and reject both an initially oversized
+/// file and a file that grew after the metadata snapshot.
+fn read_pdf_bytes_from_reader(
+    mut reader: impl std::io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+    display_path: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if metadata_len == 0 {
+        bail!("PDF file is empty: {display_path}");
+    }
+    if metadata_len > max_bytes {
+        bail!(
+            "PDF file exceeds maximum allowed size of {}.",
+            format_file_size(max_bytes)
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "PDF file exceeds maximum allowed size of {}.",
+            format_file_size(max_bytes)
+        );
+    }
+    Ok(bytes)
+}
+
 /// `readPDF` (`src/utils/pdf.ts:34-105`) plus legacy's `case 'pdf'` halves.
 ///
 /// Returns `(text, block)`: the text is
@@ -1094,19 +1128,17 @@ pub(crate) const PDF_TARGET_RAW_SIZE: u64 = 20 * 1024 * 1024;
 pub(crate) fn read_pdf_document(path: &Path) -> Result<(String, crate::api::ContentBlock)> {
     use base64::Engine;
     let display_path = crate::commit_attribution::strip_verbatim(&path.display().to_string());
-    let original_size = fs::metadata(path)
-        .with_context(|| format!("PDF file is empty: {display_path}"))?
-        .len();
-    if original_size == 0 {
+    let file =
+        fs::File::open(path).with_context(|| format!("PDF file is empty: {display_path}"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("PDF file is empty: {display_path}"))?;
+    if !metadata.is_file() {
         bail!("PDF file is empty: {display_path}");
     }
-    if original_size > PDF_TARGET_RAW_SIZE {
-        bail!(
-            "PDF file exceeds maximum allowed size of {}.",
-            format_file_size(PDF_TARGET_RAW_SIZE)
-        );
-    }
-    let bytes = fs::read(path)?;
+    let original_size = metadata.len();
+    let bytes =
+        read_pdf_bytes_from_reader(file, original_size, PDF_TARGET_RAW_SIZE, &display_path)?;
     // `%PDF-` magic check (`pdf.ts:70-85`): an invalid document block poisons
     // every later request in the session, so legacy refuses it up front.
     if !bytes.starts_with(b"%PDF-") {
@@ -1122,6 +1154,83 @@ pub(crate) fn read_pdf_document(path: &Path) -> Result<(String, crate::api::Cont
         data,
     };
     Ok((text, block))
+}
+
+#[cfg(test)]
+mod pdf_read_bounds_tests {
+    use super::{PDF_TARGET_RAW_SIZE, read_pdf_bytes_from_reader};
+    use std::io::{self, Cursor, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn pdf_reader_accepts_exact_limit_and_rejects_oversized_metadata() {
+        assert_eq!(
+            read_pdf_bytes_from_reader(Cursor::new(b"%PDF"), 4, 4, "test.pdf").unwrap(),
+            b"%PDF"
+        );
+        let error = read_pdf_bytes_from_reader(Cursor::new(b"%PDFx"), 5, 4, "test.pdf")
+            .expect_err("metadata past cap should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+    }
+
+    #[test]
+    fn pdf_reader_detects_growth_and_reads_at_most_cap_plus_one() {
+        let mut reader = GrowingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        let error = read_pdf_bytes_from_reader(&mut reader, 1, 16, "test.pdf")
+            .expect_err("growth after metadata should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert_eq!(reader.consumed, 17);
+    }
+
+    #[test]
+    fn pdf_path_reader_keeps_valid_pdf_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.pdf");
+        std::fs::write(&valid, b"%PDF-1.7\nfixture").unwrap();
+        assert!(
+            read_pdf_bytes_from_reader(
+                std::fs::File::open(&valid).unwrap(),
+                std::fs::metadata(&valid).unwrap().len(),
+                PDF_TARGET_RAW_SIZE,
+                "valid.pdf",
+            )
+            .unwrap()
+            .starts_with(b"%PDF-")
+        );
+
+        let oversized = directory.path().join("large.pdf");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(PDF_TARGET_RAW_SIZE + 1).unwrap();
+        let error = read_pdf_bytes_from_reader(
+            std::fs::File::open(&oversized).unwrap(),
+            std::fs::metadata(&oversized).unwrap().len(),
+            PDF_TARGET_RAW_SIZE,
+            "large.pdf",
+        )
+        .expect_err("sparse over-limit PDF should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert_eq!(
+            std::fs::metadata(&oversized).unwrap().len(),
+            PDF_TARGET_RAW_SIZE + 1
+        );
+    }
 }
 
 /// `Read` on a `.pdf` WITHOUT `pages` (`FileReadTool.ts:948-1016`), in legacy's
@@ -2044,9 +2153,8 @@ fn require_fresh_read(
     Ok(())
 }
 
-/// `MAX_EDIT_FILE_SIZE` (`FileEditTool.ts:84`), a 1 GiB stat-byte guard against
+/// `MAX_EDIT_FILE_BYTES` (`FileEditTool.ts:84`), a 1 GiB stat-byte guard against
 /// OOM — not Read's 1 MiB text cap.
-const MAX_EDIT_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// `BufferEncoding` as far as the two writers care (`detectEncodingForResolvedPath`,
 /// `src/utils/fileRead.ts:20-49`): UTF-16LE only when the file opens with `FF FE`,
@@ -2125,7 +2233,14 @@ impl FileEncoding {
 /// wrapper is local, so the sentences the tool has always shown keep their
 /// shape (`write requires UTF-8 text: …`).
 fn read_editable_file(path: &Path) -> Result<EditableFile> {
-    let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let (_, bytes) = read_bounded_file(path, MAX_EDIT_FILE_BYTES)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let Some(bytes) = bytes else {
+        bail!(
+            "File is too large to edit. Maximum editable file size is {}.",
+            format_file_size(MAX_EDIT_FILE_BYTES)
+        );
+    };
     let encoding = FileEncoding::from_bytes(&bytes);
     let text = encoding.shared().decode(&bytes).with_context(|| {
         let reason = match encoding {
@@ -2660,11 +2775,11 @@ pub(crate) fn execute_capturing_blocks(
             // file uneditable although legacy edits it.
             if name == "Edit" {
                 if let Ok(metadata) = fs::metadata(&path) {
-                    if metadata.is_file() && metadata.len() > MAX_EDIT_FILE_SIZE {
+                    if metadata.is_file() && metadata.len() > MAX_EDIT_FILE_BYTES {
                         bail!(
                             "File is too large to edit ({}). Maximum editable file size is {}.",
                             format_file_size(metadata.len()),
-                            format_file_size(MAX_EDIT_FILE_SIZE)
+                            format_file_size(MAX_EDIT_FILE_BYTES)
                         );
                     }
                 }

@@ -4819,8 +4819,9 @@ fn auto_compact_subagent_if_needed(
             // Snip compaction is a legacy stub; the child has no freed-token
             // delta to subtract (same as the parent's call site).
             snip_tokens_freed: 0,
-            auto_compact_threshold: crate::compact::auto_compact_threshold_for_process(
+            auto_compact_threshold: crate::compact::auto_compact_threshold_for_deployment(
                 &client.model(),
+                Some(&client.deployment_origin()),
             ),
             auto_compact_enabled: crate::compact::is_auto_compact_enabled_for_process(),
             // `agent:custom` — a child `query()` fork, not the main thread, but

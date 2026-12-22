@@ -39,6 +39,8 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
+
 use sha2::{Digest, Sha256};
 
 /// `INTERNAL_MODEL_REPOS` (`src/utils/commitAttribution.ts:30-75`) — 44
@@ -1396,7 +1398,7 @@ fn resolve_git_dir(start_path: &str, sep: char) -> Option<String> {
     let meta = std::fs::metadata(&git_path).ok()?;
     if meta.is_file() {
         // :58-67 — worktree/submodule pointer file.
-        let Ok(content) = std::fs::read_to_string(&git_path) else {
+        let Ok(content) = read_gitdir_pointer(std::path::Path::new(&git_path)) else {
             // A read throw is NOT caught by legacy's `try` either — legacy's
             // `stat` succeeded, so only the stat is guarded there; but a failed
             // read cannot produce a directory, so `null` is the only honest
@@ -1423,6 +1425,50 @@ fn resolve_git_dir(start_path: &str, sep: char) -> Option<String> {
     }
     // :70-71 — regular repo, and the file-without-a-gitdir-pointer case too.
     Some(git_path)
+}
+
+/// Read a gitdir pointer through a single handle. These files should be tiny;
+/// cap+1 detects growth after metadata inspection without allocating the full
+/// replacement. Invalid UTF-8 and read failures keep the caller fallback.
+fn read_gitdir_pointer(path: &std::path::Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gitdir pointer is not a regular file",
+        ));
+    }
+    read_gitdir_pointer_from_reader(file, metadata.len(), MAX_GITDIR_POINTER_BYTES)
+}
+
+fn read_gitdir_pointer_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gitdir pointer exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gitdir pointer grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// `isGitTransientState()` (`src/utils/commitAttribution.ts:843-867`) — are we
@@ -2272,5 +2318,46 @@ fn js_extname(file_path: &str, sep: char) -> &str {
     match base.rfind('.') {
         Some(at) if at > 0 => &base[at..],
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod gitdir_pointer_read_bounds_tests {
+    use super::read_gitdir_pointer_from_reader;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn gitdir_pointer_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        assert_eq!(
+            read_gitdir_pointer_from_reader(Cursor::new(b"gitdir: x"), 9, 9).unwrap(),
+            "gitdir: x"
+        );
+        assert!(read_gitdir_pointer_from_reader(Cursor::new(b"gitdir: xy"), 9, 9).is_err());
+        assert!(read_gitdir_pointer_from_reader(Cursor::new(b"gitdir: xy"), 10, 9).is_err());
+    }
+
+    #[test]
+    fn gitdir_pointer_reader_stops_at_cap_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        assert!(read_gitdir_pointer_from_reader(&mut reader, 1, 8).is_err());
+        assert_eq!(reader.bytes_read, 9);
     }
 }

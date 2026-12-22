@@ -17,12 +17,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -36,7 +38,18 @@ const MAX_SNAPSHOTS: usize = 100;
 const MAX_NESTED_SCRIPT_DEPTH: usize = 4;
 const MAX_NESTED_SCRIPTS: usize = 16;
 const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
+/// Bound whole-document comparisons and text reads used by history previews.
+/// Large files are conservatively treated as changed instead of allocating a
+/// pair of unbounded buffers during a TUI/status query.
+const MAX_HISTORY_COMPARE_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_COMPARE_CHUNK_BYTES: usize = 8 * 1024;
+/// Manifests should remain small even if an on-disk file is replaced with a
+/// hostile document. The writer enforces the same limit as the reader so a
+/// valid local history can always be reopened.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MANIFEST_FILE: &str = "manifest.json";
+const MANIFEST_LOCK_FILE: &str = "manifest.json.lock";
+const MANIFEST_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Bumped when the manifest layout changes. Version 0 is a manifest written
 /// before the field existed; its timestamps are epoch milliseconds instead of
 /// the legacy ISO-8601 strings, and both are accepted on read.
@@ -180,8 +193,8 @@ impl FileHistory {
             loaded: false,
         };
         let manifest = history.manifest_path();
-        match fs::read_to_string(&manifest) {
-            Ok(bytes) => {
+        match read_history_text_bounded_with_limit(&manifest, MAX_MANIFEST_BYTES) {
+            Ok(Some(bytes)) => {
                 let saved: FileHistoryManifest =
                     serde_json::from_str(&bytes).with_context(|| {
                         format!("invalid file history manifest {}", manifest.display())
@@ -200,13 +213,51 @@ impl FileHistory {
                     saved.snapshot_sequence.max(history.snapshots.len() as u64);
                 history.loaded = true;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(None) => {}
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("could not read {}", manifest.display()));
             }
         }
         Ok(history)
+    }
+
+    /// Refresh this in-memory view while the session manifest lock is held.
+    /// This is deliberately strict: writers never replace a damaged,
+    /// unsupported or oversized manifest with an empty default.
+    fn refresh_manifest_locked(&mut self) -> Result<()> {
+        let manifest = self.manifest_path();
+        match read_history_text_bounded_with_limit(&manifest, MAX_MANIFEST_BYTES) {
+            Ok(Some(contents)) => {
+                let saved: FileHistoryManifest =
+                    serde_json::from_str(&contents).with_context(|| {
+                        format!("invalid file history manifest {}", manifest.display())
+                    })?;
+                if saved.version > MANIFEST_VERSION {
+                    bail!(
+                        "file history manifest {} uses unsupported version {} (this build writes {MANIFEST_VERSION})",
+                        manifest.display(),
+                        saved.version
+                    );
+                }
+                validate_snapshot_backup_names(&saved.snapshots)?;
+                self.snapshots = saved.snapshots;
+                self.tracked_files = saved.tracked_files;
+                self.snapshot_sequence = saved.snapshot_sequence.max(self.snapshots.len() as u64);
+                self.loaded = true;
+            }
+            Ok(None) => {
+                self.snapshots.clear();
+                self.tracked_files.clear();
+                self.snapshot_sequence = 0;
+                self.loaded = false;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not read {}", manifest.display()));
+            }
+        }
+        Ok(())
     }
 
     /// Open a history using the same config-home convention as the legacy
@@ -267,6 +318,24 @@ impl FileHistory {
     /// of restored snapshots. Legacy keeps this in memory; Rust persists it in
     /// the manifest so the restored history survives the next process.
     pub fn restore_from_log(&mut self, snapshots: &[FileHistorySnapshot]) -> Result<()> {
+        let _guard = self.lock_manifest()?;
+        if self.loaded {
+            self.refresh_manifest_locked()?;
+        } else if read_history_text_bounded_with_limit(&self.manifest_path(), MAX_MANIFEST_BYTES)?
+            .is_some()
+        {
+            // A peer completed first-run import after this instance opened.
+            // Keep its committed manifest rather than overwriting it with this
+            // instance's stale `was_loaded == false` decision.
+            self.refresh_manifest_locked()?;
+            return Ok(());
+        }
+        self.restore_from_log_locked(snapshots)
+    }
+
+    /// Replace this manifest with a transcript projection while the persistent
+    /// session guard is held.
+    fn restore_from_log_locked(&mut self, snapshots: &[FileHistorySnapshot]) -> Result<()> {
         let mut restored = Vec::with_capacity(snapshots.len());
         let mut tracked_files = BTreeSet::new();
         for snapshot in snapshots {
@@ -284,10 +353,11 @@ impl FileHistory {
             });
         }
         let snapshot_sequence = restored.len() as u64;
-        self.save_manifest_state(&restored, &tracked_files, snapshot_sequence)?;
+        self.save_manifest_state_unlocked(&restored, &tracked_files, snapshot_sequence)?;
         self.snapshots = restored;
         self.tracked_files = tracked_files;
         self.snapshot_sequence = snapshot_sequence;
+        self.loaded = true;
         Ok(())
     }
 
@@ -317,9 +387,19 @@ impl FileHistory {
         log: &LegacyFileHistoryLog,
     ) -> Result<LegacyResumeReport> {
         let mut report = LegacyResumeReport::default();
+        let was_loaded_before_lock = self.loaded;
+        let _guard = self.lock_manifest()?;
+        self.refresh_manifest_locked()?;
+        if !was_loaded_before_lock && self.loaded {
+            // Another opener completed the first-run import after this object
+            // was created. Do not overwrite that newer state with the stale
+            // transcript projection this caller read before acquiring lock.
+            report.snapshots_restored = log.snapshots.len();
+            return Ok(report);
+        }
         let Some(previous_session_id) = log.previous_session_id.as_deref() else {
             report.snapshots_restored = log.snapshots.len();
-            self.restore_from_log(&log.snapshots)?;
+            self.restore_from_log_locked(&log.snapshots)?;
             return Ok(report);
         };
         crate::session::validate_session_id(previous_session_id)?;
@@ -328,7 +408,7 @@ impl FileHistory {
             .join(previous_session_id);
         if source_dir == self.backup_dir() || log.snapshots.is_empty() {
             report.snapshots_restored = log.snapshots.len();
-            self.restore_from_log(&log.snapshots)?;
+            self.restore_from_log_locked(&log.snapshots)?;
             return Ok(report);
         }
 
@@ -362,7 +442,7 @@ impl FileHistory {
             }
         }
         report.snapshots_restored = migrated.len();
-        self.restore_from_log(&migrated)?;
+        self.restore_from_log_locked(&migrated)?;
         Ok(report)
     }
 
@@ -372,6 +452,8 @@ impl FileHistory {
     /// unchanged.  A missing file is recorded as a null backup and is later
     /// removed if it exists when the snapshot is restored.
     pub fn snapshot(&mut self, message_id: impl Into<String>) -> Result<()> {
+        let _guard = self.lock_manifest()?;
+        self.refresh_manifest_locked()?;
         let message_id = message_id.into();
         let previous = self.snapshots.last();
         let mut backups = BTreeMap::new();
@@ -421,12 +503,17 @@ impl FileHistory {
             }
         }
         let snapshot_sequence = self.snapshot_sequence.saturating_add(1);
-        self.save_manifest_state(&snapshots, &self.tracked_files, snapshot_sequence)?;
+        self.save_manifest_state_unlocked(&snapshots, &self.tracked_files, snapshot_sequence)?;
         self.snapshots = snapshots;
         self.snapshot_sequence = snapshot_sequence;
+        // `refresh_manifest_locked` marks a missing first-run manifest as
+        // unloaded. This successful commit now owns durable state, so a later
+        // resume must not mistake this instance's manifest for a peer's stale
+        // first-run import and skip migration.
+        self.loaded = true;
         // Persist first, then delete: a concurrent reader of the manifest never
         // sees a snapshot whose backup file was removed ahead of it.
-        self.prune_unreferenced_backups(&evicted_backups);
+        self.prune_unreferenced_backups_from(&evicted_backups, &self.snapshots);
         Ok(())
     }
 
@@ -438,6 +525,8 @@ impl FileHistory {
     pub fn track_edit(&mut self, file_path: impl AsRef<Path>) -> Result<()> {
         let file_path = file_path.as_ref();
         let tracking_path = self.shorten_path(file_path);
+        let _guard = self.lock_manifest()?;
+        self.refresh_manifest_locked()?;
         let Some(snapshot) = self.snapshots.last() else {
             bail!("cannot track file edit before the first file-history snapshot")
         };
@@ -453,7 +542,7 @@ impl FileHistory {
             .insert(tracking_path.clone(), backup);
         let mut tracked_files = self.tracked_files.clone();
         tracked_files.insert(tracking_path);
-        self.save_manifest_state(&snapshots, &tracked_files, self.snapshot_sequence)?;
+        self.save_manifest_state_unlocked(&snapshots, &tracked_files, self.snapshot_sequence)?;
         self.snapshots = snapshots;
         self.tracked_files = tracked_files;
         Ok(())
@@ -519,6 +608,8 @@ impl FileHistory {
 
     /// Restore the latest snapshot carrying `message_id`.
     pub fn rewind(&mut self, message_id: &str) -> Result<RestoreReport> {
+        let _guard = self.lock_manifest()?;
+        self.refresh_manifest_locked()?;
         let index = self
             .snapshots
             .iter()
@@ -604,12 +695,10 @@ impl FileHistory {
                 .get(tracking_path)
                 .map(|backup| backup.backup_file_name.clone())
                 .or_else(|| self.first_version(tracking_path));
-            let current = fs::read_to_string(&path).ok();
+            let current = read_history_text_bounded(&path).ok().flatten();
             let previous = match backup_name {
-                Some(Some(name)) => Some(
-                    fs::read_to_string(self.backup_path(&name))
-                        .with_context(|| format!("could not read backup {name}"))?,
-                ),
+                Some(Some(name)) => read_history_text_bounded(&self.backup_path(&name))
+                    .with_context(|| format!("could not read backup {name}"))?,
                 Some(None) | None => None,
             };
             if current == previous {
@@ -630,6 +719,8 @@ impl FileHistory {
     /// links are preferred and a regular copy is used when the filesystems do
     /// not support them.
     pub fn copy_to_session(&self, target: &mut FileHistory) -> Result<()> {
+        let _guard = target.lock_manifest()?;
+        target.refresh_manifest_locked()?;
         fs::create_dir_all(target.backup_dir())?;
         let mut snapshots = self.snapshots.clone();
         for snapshot in &mut snapshots {
@@ -642,10 +733,15 @@ impl FileHistory {
                 backup.backup_file_name = Some(name);
             }
         }
-        target.save_manifest_state(&snapshots, &self.tracked_files, self.snapshot_sequence)?;
+        target.save_manifest_state_unlocked(
+            &snapshots,
+            &self.tracked_files,
+            self.snapshot_sequence,
+        )?;
         target.snapshots = snapshots;
         target.tracked_files.clone_from(&self.tracked_files);
         target.snapshot_sequence = self.snapshot_sequence;
+        target.loaded = true;
         Ok(())
     }
 
@@ -706,7 +802,7 @@ impl FileHistory {
         if original.modified().ok() < backup.modified().ok() {
             return false;
         }
-        fs::read(path).ok() != fs::read(&backup_path).ok()
+        !files_match_bounded(path, &backup_path, original.len())
     }
 
     fn first_version(&self, tracking_path: &str) -> Option<Option<String>> {
@@ -747,7 +843,36 @@ impl FileHistory {
         self.backup_dir().join(MANIFEST_FILE)
     }
 
-    fn save_manifest_state(
+    /// Acquire the persistent per-session manifest lock. The sidecar is never
+    /// removed: unlinking it would let waiters lock different inodes.
+    fn lock_manifest(&self) -> Result<fs::File> {
+        fs::create_dir_all(self.backup_dir())?;
+        // Canonicalize the session directory so aliases through config-home
+        // symlinks still converge on the same persistent sidecar inode.
+        let path = fs::canonicalize(self.backup_dir())?.join(MANIFEST_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("could not open file-history lock {}", path.display()))?;
+        let started = Instant::now();
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    bail!("timed out waiting for file-history lock {}", path.display())
+                }
+                Err(error) => return Err(error).context("could not lock file history"),
+            }
+        }
+    }
+
+    fn save_manifest_state_unlocked(
         &self,
         snapshots: &[FileHistorySnapshot],
         tracked_files: &BTreeSet<String>,
@@ -760,7 +885,7 @@ impl FileHistory {
             tracked_files: tracked_files.clone(),
             snapshot_sequence,
         };
-        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        let bytes = serialize_manifest_bounded(&manifest)?;
         let manifest_path = self.manifest_path();
         let parent = manifest_path.parent().with_context(|| {
             format!(
@@ -790,35 +915,20 @@ impl FileHistory {
         Ok(())
     }
 
-    /// Delete the backup files of snapshots just evicted from the manifest.
-    ///
-    /// Eviction only drains the oldest snapshots from memory; without this the
-    /// backup directory grows without bound. `evicted` is exactly the set of
-    /// file names owned by the drain, and a name is removed only when no
-    /// retained snapshot still references it. The referenced set is computed
-    /// from [`Self::snapshots`] *after* the drain and after
-    /// [`Self::save_manifest_state`] has committed, so:
-    ///
-    /// * a file still named by any retained snapshot — including the snapshot
-    ///   a rewind is about to restore — is never removed;
-    /// * files outside the evicted set (including `manifest.json`) are never
-    ///   touched;
-    /// * a removal failure cannot leave the manifest pointing at a missing
-    ///   file, because that file was not referenced by the manifest to begin
-    ///   with.
-    ///
-    /// A failed removal is logged and leaves an orphan file on disk; it must
-    /// not turn a successful snapshot into an error or touch the manifest.
-    fn prune_unreferenced_backups(&self, evicted: &[String]) {
-        let referenced: BTreeSet<&str> = self
-            .snapshots
+    fn prune_unreferenced_backups_from(
+        &self,
+        evicted: &[String],
+        committed: &[FileHistorySnapshot],
+    ) {
+        let referenced: BTreeSet<&str> = committed
             .iter()
             .flat_map(|snapshot| snapshot.tracked_file_backups.values())
             .filter_map(|backup| backup.backup_file_name.as_deref())
             .collect();
         let mut seen = BTreeSet::new();
         for name in evicted {
-            if name.as_str() == MANIFEST_FILE
+            if name == MANIFEST_FILE
+                || name == MANIFEST_LOCK_FILE
                 || referenced.contains(name.as_str())
                 || !seen.insert(name.as_str())
             {
@@ -839,10 +949,16 @@ impl FileHistory {
 
 /// Whether a backup preserves the source bytes and permissions.
 fn backup_matches(source: &Path, destination: &Path) -> bool {
-    let Ok(source_metadata) = fs::metadata(source) else {
+    let Ok(mut source_file) = fs::File::open(source) else {
         return false;
     };
-    let Ok(destination_metadata) = fs::metadata(destination) else {
+    let Ok(mut destination_file) = fs::File::open(destination) else {
+        return false;
+    };
+    let Ok(source_metadata) = source_file.metadata() else {
+        return false;
+    };
+    let Ok(destination_metadata) = destination_file.metadata() else {
         return false;
     };
     if !source_metadata.is_file()
@@ -852,10 +968,11 @@ fn backup_matches(source: &Path, destination: &Path) -> bool {
     {
         return false;
     }
-    match (fs::read(source), fs::read(destination)) {
-        (Ok(source), Ok(destination)) => source == destination,
-        _ => false,
-    }
+    compare_history_readers(
+        &mut source_file,
+        &mut destination_file,
+        source_metadata.len(),
+    )
 }
 
 enum BackupTransfer {
@@ -876,12 +993,7 @@ fn install_backup(
     let mut destination = directory.join(&name);
     match fs::symlink_metadata(&destination) {
         Ok(_) if !backup_matches(source, &destination) => {
-            let metadata = fs::metadata(source)?;
-            let mut hasher = Sha256::new();
-            hasher.update(preferred_name.as_bytes());
-            hasher.update(permissions_bits(&metadata).to_le_bytes());
-            hasher.update(fs::read(source)?);
-            name = format!("import-{:x}", hasher.finalize());
+            name = backup_import_name(source, preferred_name)?;
             destination = directory.join(&name);
         }
         Ok(_) => return Ok((name, BackupTransfer::Reused)),
@@ -1245,6 +1357,217 @@ fn permissions_bits(metadata: &fs::Metadata) -> u32 {
     u32::from(metadata.permissions().readonly())
 }
 
+/// Read a history text snapshot through one handle with a byte budget.
+/// Missing/unreadable current files retain the caller's best-effort behavior;
+/// backups still surface contextual I/O errors from their call sites.
+fn read_history_text_bounded_from_reader(
+    reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-history document exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-history document grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn read_history_text_bounded(path: &Path) -> std::io::Result<Option<String>> {
+    read_history_text_bounded_with_limit(path, MAX_HISTORY_COMPARE_BYTES)
+}
+
+fn read_history_text_bounded_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-history document is not a regular file",
+        ));
+    }
+    read_history_text_bounded_from_reader(file, metadata.len(), max_bytes).map(Some)
+}
+
+/// Serialize a manifest without first allocating an arbitrarily large JSON
+/// buffer. `serde_json` stops as soon as the writer rejects an over-limit
+/// chunk, keeping the serialized document within its on-disk read budget.
+fn serialize_manifest_bounded(manifest: &FileHistoryManifest) -> Result<Vec<u8>> {
+    let mut writer = BoundedVecWriter {
+        bytes: Vec::new(),
+        max_bytes: usize::try_from(MAX_MANIFEST_BYTES).expect("manifest limit fits usize"),
+    };
+    serde_json::to_writer_pretty(&mut writer, manifest)?;
+    Ok(writer.bytes)
+}
+
+struct BoundedVecWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if buffer.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file-history manifest exceeds its size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Build the deterministic import name by hashing a backup through the same
+/// opened handle used for its regular-file and size checks. The hash budget
+/// matches backup comparisons; oversized files remain valid backups, but a
+/// conflict cannot trigger an unbounded reread to invent a name.
+fn backup_import_name(source: &Path, preferred_name: &str) -> Result<String> {
+    let mut file = fs::File::open(source)
+        .with_context(|| format!("could not open file-history backup {}", source.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!(
+            "file-history backup {} is not a regular file",
+            source.display()
+        );
+    }
+    if metadata.len() > MAX_HISTORY_COMPARE_BYTES {
+        bail!(
+            "file-history backup {} exceeds the {}-byte import-name hashing limit",
+            source.display(),
+            MAX_HISTORY_COMPARE_BYTES
+        );
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(preferred_name.as_bytes());
+    hasher.update(permissions_bits(&metadata).to_le_bytes());
+    hash_history_reader(
+        &mut file,
+        metadata.len(),
+        MAX_HISTORY_COMPARE_BYTES,
+        &mut hasher,
+    )?;
+    Ok(format!("import-{:x}", hasher.finalize()))
+}
+
+/// Stream exactly the recorded length plus a growth sentinel into the hash.
+/// This detects replacement, truncation, and growth after metadata was read.
+fn hash_history_reader(
+    reader: &mut impl Read,
+    expected_len: u64,
+    max_bytes: u64,
+    hasher: &mut Sha256,
+) -> std::io::Result<()> {
+    if expected_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-history backup exceeds its size limit",
+        ));
+    }
+    let mut remaining = expected_len;
+    let mut chunk = [0u8; HISTORY_COMPARE_CHUNK_BYTES];
+    while remaining > 0 {
+        let count =
+            usize::try_from(remaining.min(chunk.len() as u64)).expect("chunk length is bounded");
+        reader.read_exact(&mut chunk[..count])?;
+        hasher.update(&chunk[..count]);
+        remaining -= count as u64;
+    }
+    let mut extra = [0u8; 1];
+    if reader.read(&mut extra)? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-history backup grew past its recorded size",
+        ));
+    }
+    Ok(())
+}
+
+/// Compare equal-sized files without allocating either file in full. Every
+/// handle is opened once, checked as a regular file, and read only up to its
+/// recorded snapshot length plus one growth sentinel byte.
+fn files_match_bounded(left: &Path, right: &Path, expected_len: u64) -> bool {
+    if expected_len > MAX_HISTORY_COMPARE_BYTES {
+        return false;
+    }
+    let Ok(mut left_file) = fs::File::open(left) else {
+        return false;
+    };
+    let Ok(mut right_file) = fs::File::open(right) else {
+        return false;
+    };
+    let Ok(left_metadata) = left_file.metadata() else {
+        return false;
+    };
+    let Ok(right_metadata) = right_file.metadata() else {
+        return false;
+    };
+    if !left_metadata.is_file()
+        || !right_metadata.is_file()
+        || left_metadata.len() != expected_len
+        || right_metadata.len() != expected_len
+    {
+        return false;
+    }
+
+    compare_history_readers(&mut left_file, &mut right_file, expected_len)
+}
+
+fn compare_history_readers(
+    left_file: &mut impl Read,
+    right_file: &mut impl Read,
+    expected_len: u64,
+) -> bool {
+    if expected_len > MAX_HISTORY_COMPARE_BYTES {
+        return false;
+    }
+    let mut remaining = expected_len;
+    let mut left_chunk = [0u8; HISTORY_COMPARE_CHUNK_BYTES];
+    let mut right_chunk = [0u8; HISTORY_COMPARE_CHUNK_BYTES];
+    while remaining > 0 {
+        let count = usize::try_from(remaining.min(HISTORY_COMPARE_CHUNK_BYTES as u64))
+            .expect("chunk length is bounded");
+        if left_file.read_exact(&mut left_chunk[..count]).is_err()
+            || right_file.read_exact(&mut right_chunk[..count]).is_err()
+            || left_chunk[..count] != right_chunk[..count]
+        {
+            return false;
+        }
+        remaining -= count as u64;
+    }
+
+    let mut left_extra = [0u8; 1];
+    let mut right_extra = [0u8; 1];
+    matches!(left_file.read(&mut left_extra), Ok(0))
+        && matches!(right_file.read(&mut right_extra), Ok(0))
+}
+
 /// Count changed lines without pulling a diff dependency into the CLI. This
 /// mirrors the legacy `diffLines` counters for ordinary line-oriented files.
 fn line_delta(current: &str, previous: &str) -> (usize, usize) {
@@ -1274,10 +1597,266 @@ fn line_delta(current: &str, previous: &str) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{self, Cursor, Read, Write};
 
     use super::{
-        FileHistory, FileHistoryBackup, FileHistorySnapshot, LegacyFileHistoryLog, copy_backup_file,
+        BoundedVecWriter, FileHistory, FileHistoryBackup, FileHistoryManifest, FileHistorySnapshot,
+        HISTORY_COMPARE_CHUNK_BYTES, LegacyFileHistoryLog, MAX_HISTORY_COMPARE_BYTES,
+        MAX_MANIFEST_BYTES, backup_matches, compare_history_readers, copy_backup_file,
+        hash_history_reader, read_history_text_bounded_from_reader, serialize_manifest_bounded,
     };
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        position: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = (self.bytes.len() - self.position).min(buffer.len());
+            buffer[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn bounded_history_text_reader_accepts_exact_limit_and_stops_at_limit_plus_one() {
+        assert_eq!(
+            read_history_text_bounded_from_reader(Cursor::new(b"four"), 4, 4).unwrap(),
+            "four"
+        );
+        assert!(read_history_text_bounded_from_reader(Cursor::new(b"12345"), 4, 4).is_err());
+
+        let mut growing = CountingReader {
+            bytes: b"12345".to_vec(),
+            position: 0,
+        };
+        assert!(read_history_text_bounded_from_reader(&mut growing, 1, 4).is_err());
+        assert_eq!(growing.position, 5);
+
+        let mut initially_oversized = CountingReader {
+            bytes: b"12345".to_vec(),
+            position: 0,
+        };
+        assert!(read_history_text_bounded_from_reader(&mut initially_oversized, 5, 4).is_err());
+        assert_eq!(initially_oversized.position, 0);
+    }
+
+    #[test]
+    fn bounded_history_file_compare_checks_content_and_growth_with_fixed_buffers() {
+        let mut left = CountingReader {
+            bytes: vec![b'x'; HISTORY_COMPARE_CHUNK_BYTES * 2 + 3],
+            position: 0,
+        };
+        let mut same = CountingReader {
+            bytes: vec![b'x'; HISTORY_COMPARE_CHUNK_BYTES * 2 + 3],
+            position: 0,
+        };
+        assert!(compare_history_readers(
+            &mut left,
+            &mut same,
+            (HISTORY_COMPARE_CHUNK_BYTES * 2 + 3) as u64
+        ));
+
+        let mut left = CountingReader {
+            bytes: b"same".to_vec(),
+            position: 0,
+        };
+        let mut changed = CountingReader {
+            bytes: b"diff".to_vec(),
+            position: 0,
+        };
+        assert!(!compare_history_readers(&mut left, &mut changed, 4));
+
+        let mut grown = CountingReader {
+            bytes: b"five!".to_vec(),
+            position: 0,
+        };
+        let mut exact = CountingReader {
+            bytes: b"five".to_vec(),
+            position: 0,
+        };
+        assert!(!compare_history_readers(&mut grown, &mut exact, 4));
+        assert_eq!(grown.position, 5);
+        assert!(MAX_HISTORY_COMPARE_BYTES > 0);
+    }
+
+    #[test]
+    fn bounded_backup_hash_checks_limit_and_growth() {
+        use sha2::{Digest, Sha256};
+
+        let mut exact = CountingReader {
+            bytes: b"content".to_vec(),
+            position: 0,
+        };
+        let mut hasher = Sha256::new();
+        hash_history_reader(&mut exact, 7, 7, &mut hasher).expect("hash exact backup");
+        assert_eq!(exact.position, 7);
+
+        let mut growing = CountingReader {
+            bytes: b"content!".to_vec(),
+            position: 0,
+        };
+        assert!(hash_history_reader(&mut growing, 7, 7, &mut Sha256::new()).is_err());
+        assert_eq!(growing.position, 8);
+
+        let mut oversized = CountingReader {
+            bytes: b"content!".to_vec(),
+            position: 0,
+        };
+        assert!(hash_history_reader(&mut oversized, 8, 7, &mut Sha256::new()).is_err());
+        assert_eq!(oversized.position, 0);
+    }
+
+    #[test]
+    fn oversized_backup_comparison_is_rejected_from_open_handle_metadata() {
+        let directory = tempfile::tempdir().expect("create backup comparison directory");
+        let left = directory.path().join("left");
+        let right = directory.path().join("right");
+        let oversized_len = MAX_HISTORY_COMPARE_BYTES + 1;
+        for path in [&left, &right] {
+            let file = fs::File::create(path).expect("create sparse backup");
+            file.set_len(oversized_len).expect("grow sparse backup");
+        }
+        assert!(!backup_matches(&left, &right));
+    }
+
+    #[test]
+    fn bounded_manifest_serializer_rejects_growth_without_unbounded_buffering() {
+        let mut writer = BoundedVecWriter {
+            bytes: Vec::new(),
+            max_bytes: 4,
+        };
+        assert_eq!(writer.write(b"four").unwrap(), 4);
+        assert!(writer.write(b"!").is_err());
+        assert_eq!(writer.bytes, b"four");
+
+        let manifest = FileHistoryManifest {
+            version: 1,
+            snapshots: Vec::new(),
+            tracked_files: ["x".repeat(usize::try_from(MAX_MANIFEST_BYTES).unwrap())]
+                .into_iter()
+                .collect(),
+            snapshot_sequence: 0,
+        };
+        assert!(serialize_manifest_bounded(&manifest).is_err());
+    }
+
+    #[test]
+    fn open_rejects_an_oversized_manifest_from_a_single_bounded_read() {
+        let directory = tempfile::tempdir().expect("create manifest directory");
+        let manifest_path = directory
+            .path()
+            .join("file-history")
+            .join("oversized-manifest")
+            .join("manifest.json");
+        fs::create_dir_all(manifest_path.parent().unwrap()).expect("create manifest parent");
+        let file = fs::File::create(&manifest_path).expect("create sparse manifest");
+        file.set_len(MAX_MANIFEST_BYTES + 1)
+            .expect("grow sparse manifest");
+        assert!(
+            FileHistory::open(directory.path(), "oversized-manifest", directory.path()).is_err()
+        );
+    }
+
+    #[test]
+    fn independent_open_histories_preserve_concurrent_snapshots_and_tracked_files() {
+        let directory = tempfile::tempdir().expect("create file-history directory");
+        let mut left = FileHistory::open(directory.path(), "shared-session", directory.path())
+            .expect("open first history");
+        let mut right = FileHistory::open(directory.path(), "shared-session", directory.path())
+            .expect("open second history before either writes");
+
+        // Each object starts from the same empty in-memory state. Race two
+        // threads through their independently opened instances; both commits
+        // must survive the lock-held refresh.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let left_barrier = std::sync::Arc::clone(&barrier);
+        let left_worker = std::thread::spawn(move || {
+            left_barrier.wait();
+            let mut left = left;
+            left.snapshot("left-turn").expect("write first snapshot");
+            left
+        });
+        let right_barrier = std::sync::Arc::clone(&barrier);
+        let right_worker = std::thread::spawn(move || {
+            right_barrier.wait();
+            let mut right = right;
+            right.snapshot("right-turn").expect("write second snapshot");
+            right
+        });
+        barrier.wait();
+        let mut left = left_worker.join().expect("join first history writer");
+        let mut right = right_worker.join().expect("join second history writer");
+        let reopened = FileHistory::open(directory.path(), "shared-session", directory.path())
+            .expect("reopen committed history");
+        let mut ids = reopened
+            .snapshots()
+            .iter()
+            .map(|snapshot| snapshot.message_id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ["left-turn", "right-turn"]);
+
+        let file_a = directory.path().join("a.txt");
+        let file_b = directory.path().join("b.txt");
+        fs::write(&file_a, "A before edit").expect("write A");
+        fs::write(&file_b, "B before edit").expect("write B");
+        left.track_edit(&file_a)
+            .expect("track A from first instance");
+        fs::write(&file_a, "A after edit").expect("edit A");
+        right
+            .track_edit(&file_b)
+            .expect("track B from second instance");
+        fs::write(&file_b, "B after edit").expect("edit B");
+
+        let mut reopened = FileHistory::open(directory.path(), "shared-session", directory.path())
+            .expect("reopen histories with both tracked files");
+        assert!(reopened.tracked_files().any(|path| path == "a.txt"));
+        assert!(reopened.tracked_files().any(|path| path == "b.txt"));
+        assert!(reopened.has_changes("right-turn").expect("check snapshot"));
+        reopened
+            .rewind("right-turn")
+            .expect("rewind merged snapshot");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "A before edit");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "B before edit");
+    }
+
+    #[test]
+    fn stale_first_run_legacy_import_preserves_peer_manifest() {
+        let directory = tempfile::tempdir().expect("create file-history directory");
+        let mut importer = FileHistory::open(directory.path(), "shared-import", directory.path())
+            .expect("open first history before manifest exists");
+        let mut peer = FileHistory::open(directory.path(), "shared-import", directory.path())
+            .expect("open second history before manifest exists");
+        let stale_log = LegacyFileHistoryLog {
+            previous_session_id: None,
+            snapshots: vec![FileHistorySnapshot {
+                message_id: "stale-import".to_owned(),
+                tracked_file_backups: Default::default(),
+                timestamp: 1,
+            }],
+        };
+
+        peer.snapshot("peer-committed")
+            .expect("commit peer manifest");
+        let report = importer
+            .resume_legacy_log_from(directory.path(), &stale_log)
+            .expect("skip a stale first-run import");
+        assert_eq!(report.snapshots_restored, 1);
+
+        let reopened = FileHistory::open(directory.path(), "shared-import", directory.path())
+            .expect("reopen peer manifest");
+        assert_eq!(
+            reopened
+                .snapshots()
+                .iter()
+                .map(|snapshot| snapshot.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["peer-committed"]
+        );
+    }
 
     fn block_manifest_commit(history: &FileHistory) -> Vec<u8> {
         let manifest_path = history.manifest_path();

@@ -292,7 +292,7 @@ mod test_support;
 
 use std::{
     collections::HashSet,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -5184,6 +5184,7 @@ fn context_breakdown_panel(
     context_breakdown_data(
         options,
         &client.model(),
+        Some(&client.deployment_origin()),
         api_count,
         registry,
         permissions,
@@ -5203,6 +5204,7 @@ fn context_breakdown_panel(
 fn context_breakdown_data(
     options: &Options,
     model: &str,
+    deployment_origin: Option<&str>,
     api_count: Option<&dyn Fn(&context_breakdown::ApiCountRequest) -> Option<i64>>,
     registry: &ToolRegistry,
     permissions: &Permissions,
@@ -5370,7 +5372,7 @@ fn context_breakdown_data(
     ));
 
     // --- window / threshold: the live model's real numbers ------------------
-    let context_window = compact::model_context_window(model);
+    let context_window = compact::model_context_window_for_deployment(model, deployment_origin);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
         .and_then(|raw| compact::js_parse_int_radix10(&raw));
@@ -5380,7 +5382,7 @@ fn context_breakdown_data(
         context_window.map(|context_window| {
             compact::auto_compact_threshold(
                 context_window,
-                compact::model_max_output_tokens(model),
+                compact::model_max_output_tokens_for_deployment(model, deployment_origin),
                 window_override,
                 percent_override.as_deref(),
             )
@@ -5939,6 +5941,7 @@ fn tui_client_identity(
     tty::ClientIdentity {
         model: client.model_display_label(),
         model_id: client.model(),
+        deployment_origin: Some(client.deployment_origin()),
         effort: session_effort_report(client, registry),
         usage: registry.last_usage.clone(),
         wire,
@@ -9199,14 +9202,61 @@ fn read_prompt(
     Ok(input)
 }
 
+const MAX_SYSTEM_PROMPT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_system_prompt_file(path: &std::path::Path) -> Result<String> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!(
+            "could not read {}: path is not a regular file",
+            path.display()
+        );
+    }
+    let bytes = read_system_prompt_bytes_from_reader(
+        file,
+        metadata.len(),
+        MAX_SYSTEM_PROMPT_FILE_BYTES,
+        path,
+    )?;
+    String::from_utf8(bytes).with_context(|| format!("could not read {}", path.display()))
+}
+
+fn read_system_prompt_bytes_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+    path: &std::path::Path,
+) -> Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        bail!(
+            "system prompt file {} exceeds the {max_bytes}-byte size limit",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "system prompt file {} grew beyond the {max_bytes}-byte size limit while reading",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
 fn system_prompt(options: &Options, existing: Option<&str>) -> Result<Option<String>> {
     let replacement = if let Some(value) = &options.system_prompt {
         Some(value.clone())
     } else if let Some(path) = &options.system_prompt_file {
-        Some(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("could not read {}", path.display()))?,
-        )
+        Some(read_system_prompt_file(path)?)
     } else {
         None
     };
@@ -9234,11 +9284,90 @@ fn prompt_append(options: &Options) -> Result<Option<String>> {
     if let Some(value) = &options.append_system_prompt {
         Ok(Some(value.clone()))
     } else if let Some(path) = &options.append_system_prompt_file {
-        Ok(Some(std::fs::read_to_string(path).with_context(|| {
-            format!("could not read {}", path.display())
-        })?))
+        Ok(Some(read_system_prompt_file(path)?))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_file_bounds_tests {
+    use super::{
+        MAX_SYSTEM_PROMPT_FILE_BYTES, read_system_prompt_bytes_from_reader, read_system_prompt_file,
+    };
+    use std::io::{self, Cursor, Read};
+    use std::path::Path;
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn prompt_file_reader_accepts_exact_limit_and_rejects_over_limit() {
+        let exact = read_system_prompt_bytes_from_reader(
+            Cursor::new(b"four"),
+            4,
+            4,
+            Path::new("system-prompt.txt"),
+        )
+        .unwrap();
+        assert_eq!(exact, b"four");
+
+        let error = read_system_prompt_bytes_from_reader(
+            Cursor::new(b"large"),
+            5,
+            4,
+            Path::new("system-prompt.txt"),
+        )
+        .expect_err("oversized metadata must be rejected before reading");
+        assert!(format!("{error:#}").contains("size limit"));
+    }
+
+    #[test]
+    fn prompt_file_reader_rejects_growth_after_metadata_at_cap_plus_one() {
+        let mut reader = CountingReader {
+            remaining: 128,
+            bytes_read: 0,
+        };
+        let error = read_system_prompt_bytes_from_reader(
+            &mut reader,
+            1,
+            32,
+            Path::new("system-prompt.txt"),
+        )
+        .expect_err("growth after metadata must be rejected");
+        assert!(format!("{error:#}").contains("grew beyond"));
+        assert_eq!(reader.bytes_read, 33);
+    }
+
+    #[test]
+    fn prompt_file_path_reader_keeps_missing_fallback_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-prompt.txt");
+        let error = read_system_prompt_file(&missing).expect_err("missing explicit path must fail");
+        assert!(format!("{error:#}").contains("could not read"));
+
+        let oversized = directory.path().join("oversized-prompt.txt");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_SYSTEM_PROMPT_FILE_BYTES + 1).unwrap();
+        let error = read_system_prompt_file(&oversized)
+            .expect_err("oversized explicit path must fail without loading content");
+        assert!(format!("{error:#}").contains("size limit"));
+        assert_eq!(
+            std::fs::metadata(oversized).unwrap().len(),
+            MAX_SYSTEM_PROMPT_FILE_BYTES + 1
+        );
     }
 }
 
@@ -16914,9 +17043,10 @@ fn tasks_as_json(tasks: &[(String, tools::TaskData)]) -> Vec<serde_json::Value> 
 /// `min(maxOutputTokens, MAX_OUTPUT_TOKENS_FOR_SUMMARY)` — NOT the raw window the
 /// `compaction_reminder` producer tests against, which is why that producer takes
 /// two separate window fields.
-fn effective_window_for_model(model: &str) -> Option<u64> {
-    let context_window = compact::model_context_window(model)?;
-    let max_output_tokens = compact::model_max_output_tokens(model);
+fn effective_window_for_model(model: &str, deployment_origin: Option<&str>) -> Option<u64> {
+    let context_window = compact::model_context_window_for_deployment(model, deployment_origin)?;
+    let max_output_tokens =
+        compact::model_max_output_tokens_for_deployment(model, deployment_origin);
     let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .ok()
         .and_then(|raw| compact::js_parse_int_radix10(&raw));
@@ -18089,9 +18219,11 @@ fn ask_rich(
         .map(crate::attachments::token_count_from_usage)
         .unwrap_or(0);
     let live_model = client.model();
+    let deployment_origin = client.deployment_origin();
     let context_window =
-        compact::model_context_window(&live_model).map(|window| window.max(0) as u64);
-    let effective_window = effective_window_for_model(&live_model);
+        compact::model_context_window_for_deployment(&live_model, Some(&deployment_origin))
+            .map(|window| window.max(0) as u64);
+    let effective_window = effective_window_for_model(&live_model, Some(&deployment_origin));
     turn_state.used_tokens = used_tokens;
     turn_state.context_window = context_window;
     turn_state.effective_window = effective_window;
@@ -18519,8 +18651,9 @@ fn ask_rich(
                     // Snip compaction is a legacy stub (`snipCompact.ts`), so
                     // there is no freed-token delta to subtract.
                     snip_tokens_freed: 0,
-                    auto_compact_threshold: compact::auto_compact_threshold_for_process(
+                    auto_compact_threshold: compact::auto_compact_threshold_for_deployment(
                         &client.model(),
+                        Some(&client.deployment_origin()),
                     ),
                     auto_compact_enabled,
                     query_source: Some("repl_main_thread"),
@@ -19074,6 +19207,7 @@ fn ask_rich(
                             client.warm_deployment_limits(&client.model());
                             tty::report_turn_event(tty::TurnEvent::ProviderModel(
                                 switch.fallback_model.clone(),
+                                Some(client.deployment_origin()),
                             ));
                             registry.refresh_prompt_model(client);
                             registry.sync_model_hooks(client);

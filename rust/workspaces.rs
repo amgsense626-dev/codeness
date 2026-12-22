@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -21,6 +22,13 @@ use std::{
 
 /// Maximum number of workspaces to maintain (prevents unbounded growth)
 const MAX_WORKSPACES: usize = 50;
+
+/// Maximum serialized size for workspace and session-state documents.
+///
+/// The workspace count is bounded, but session metadata and per-workspace
+/// context values can still grow independently, so keep the persisted document
+/// itself bounded as well.
+const MAX_WORKSPACE_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum length for workspace name
 const MAX_WORKSPACE_NAME_LEN: usize = 100;
@@ -624,12 +632,24 @@ pub fn get_workspace_manager() -> Result<Arc<WorkspaceManager>> {
 
 /// Atomically write JSON to a file (using tempfile + rename pattern)
 fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    write_json_atomic_with_limit(path, value, MAX_WORKSPACE_DOCUMENT_BYTES)
+}
+
+fn write_json_atomic_with_limit(path: &Path, value: &Value, max_bytes: u64) -> Result<()> {
     let parent = path
         .parent()
         .context("workspace file has no parent directory")?;
-    fs::create_dir_all(parent)?;
     let data = serde_json::to_vec_pretty(value).context("failed to serialize JSON")?;
+    ensure_workspace_document_size(data.len() as u64, max_bytes)?;
+    fs::create_dir_all(parent)?;
     crate::fs_atomic::write_atomic(path, &data, &crate::fs_atomic::WriteOptions::default())
+}
+
+fn ensure_workspace_document_size(size: u64, max_bytes: u64) -> Result<()> {
+    if size > max_bytes {
+        bail!("workspace document exceeds the {max_bytes}-byte size limit");
+    }
+    Ok(())
 }
 
 /// Read one workspace map. A malformed document is moved aside rather than
@@ -641,17 +661,23 @@ fn read_json_map_or_recover<T: DeserializeOwned>(
     path: &Path,
     label: &str,
 ) -> Result<BTreeMap<String, T>> {
-    let data = match fs::read_to_string(path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BTreeMap::new());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("failed to read workspace {label} file: {}", path.display())
-            });
-        }
+    read_json_map_or_recover_with_limit(path, label, MAX_WORKSPACE_DOCUMENT_BYTES)
+}
+
+fn read_json_map_or_recover_with_limit<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+) -> Result<BTreeMap<String, T>> {
+    let Some(bytes) = read_workspace_document(path, label, max_bytes)? else {
+        return Ok(BTreeMap::new());
     };
+    let data = String::from_utf8(bytes).with_context(|| {
+        format!(
+            "workspace {label} file is not valid UTF-8: {}",
+            path.display()
+        )
+    })?;
     match serde_json::from_str(&data) {
         Ok(map) => Ok(map),
         Err(error) => {
@@ -674,6 +700,154 @@ fn read_json_map_or_recover<T: DeserializeOwned>(
             }
             Ok(BTreeMap::new())
         }
+    }
+}
+
+fn read_workspace_document(path: &Path, label: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to read workspace {label} file: {}", path.display())
+            });
+        }
+    };
+    let metadata = file.metadata().with_context(|| {
+        format!(
+            "failed to inspect workspace {label} file: {}",
+            path.display()
+        )
+    })?;
+    let bytes = read_workspace_document_from_reader(file, metadata.len(), max_bytes)
+        .with_context(|| format!("failed to read workspace {label} file: {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+fn read_workspace_document_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace document is {metadata_len} bytes, exceeding the {max_bytes}-byte size limit"
+            ),
+        ));
+    }
+    let capacity = usize::try_from(metadata_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("workspace document grew beyond the {max_bytes}-byte size limit while reading"),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod document_bounds_tests {
+    use super::{
+        read_json_map_or_recover_with_limit, read_workspace_document_from_reader,
+        write_json_atomic_with_limit,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.consumed += read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn workspace_document_reader_accepts_exact_limit() {
+        let directory = tempfile::tempdir().expect("workspace config directory");
+        let path = directory.path().join("workspaces.json");
+        let data = br#"{"one":{"value":1}}"#;
+        std::fs::write(&path, data).expect("write exact-size map");
+
+        let map: std::collections::BTreeMap<String, serde_json::Value> =
+            read_json_map_or_recover_with_limit(&path, "workspaces", data.len() as u64)
+                .expect("exact-limit document can load");
+        assert_eq!(map["one"]["value"], 1);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn oversized_workspace_document_is_a_read_error_and_is_not_moved_as_corrupt() {
+        let directory = tempfile::tempdir().expect("workspace config directory");
+        let path = directory.path().join("workspaces.json");
+        let data = br#"{"one":{"value":1}}"#;
+        std::fs::write(&path, data).expect("write oversized map");
+
+        let error = read_json_map_or_recover_with_limit::<
+            std::collections::BTreeMap<String, serde_json::Value>,
+        >(&path, "workspaces", data.len() as u64 - 1)
+        .expect_err("size limit is a read error");
+        assert!(format!("{error:#}").contains("size limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "oversized input must not be renamed as corrupt"
+        );
+    }
+
+    #[test]
+    fn growing_workspace_document_stops_after_limit_plus_one() {
+        let bytes = b"0123456789".to_vec();
+        let mut reader = CountingReader {
+            inner: Cursor::new(bytes),
+            consumed: 0,
+        };
+        let error = read_workspace_document_from_reader(&mut reader, 1, 4)
+            .expect_err("document growth beyond the cap is rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.consumed, 5, "only cap plus one byte is read");
+    }
+
+    #[test]
+    fn oversized_initial_metadata_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(b"0123456789".to_vec()),
+            consumed: 0,
+        };
+        let error = read_workspace_document_from_reader(&mut reader, 5, 4)
+            .expect_err("oversized metadata is rejected before reading");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn workspace_writer_uses_the_same_document_limit() {
+        let directory = tempfile::tempdir().expect("workspace config directory");
+        let path = directory.path().join("workspaces.json");
+        let value = serde_json::json!({"a": "x"});
+        let encoded = serde_json::to_vec_pretty(&value).unwrap();
+        write_json_atomic_with_limit(&path, &value, encoded.len() as u64)
+            .expect("exact-size serialization is writable");
+        let before = std::fs::read(&path).unwrap();
+
+        let error = write_json_atomic_with_limit(&path, &value, encoded.len() as u64 - 1)
+            .expect_err("one-byte smaller limit rejects serialization");
+        assert!(format!("{error:#}").contains("size limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
 

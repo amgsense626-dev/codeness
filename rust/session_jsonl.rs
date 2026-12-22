@@ -32,6 +32,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -5884,6 +5886,8 @@ pub const QUEUE_AUDIT_ROTATED_FILES: usize = 2;
 /// than letting an audit write pin the session indefinitely.
 const QUEUE_AUDIT_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const QUEUE_AUDIT_LOCK_POLL: Duration = Duration::from_millis(10);
+#[cfg(not(windows))]
+const QUEUE_AUDIT_LOCK_GUARD_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QueueAuditAppend {
@@ -5897,6 +5901,47 @@ fn queue_audit_lock_path(path: &Path) -> PathBuf {
         |name| name.to_string_lossy().into_owned(),
     );
     path.with_file_name(format!("{name}.lock"))
+}
+
+/// Stable Unix-only guard for queue-audit lock pathname transitions. It uses
+/// the same persistent `<lock>.guard` sidecar as `SessionFileLock`, so stale
+/// reclaim, creation, and owner cleanup all serialize on one inode.
+#[cfg(not(windows))]
+fn acquire_queue_audit_transition_guard(lock_path: &Path, timeout: Duration) -> Result<fs::File> {
+    let mut guard_name = lock_path
+        .file_name()
+        .context("queue audit lock path has no file name")?
+        .to_os_string();
+    guard_name.push(".guard");
+    let guard_path = lock_path.with_file_name(guard_name);
+    let parent = guard_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("could not create lock guard directory {}", parent.display()))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&guard_path)
+        .with_context(|| format!("could not open lock guard {}", guard_path.display()))?;
+    let start = Instant::now();
+    loop {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                bail!("timed out waiting for lock guard {}", guard_path.display())
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("could not lock queue audit transition guard");
+            }
+        }
+    }
 }
 
 /// Cross-process critical section for one queue-audit append. Rotation renames
@@ -5935,6 +5980,12 @@ impl QueueAuditLock {
         let contents = crate::session::FileLockPayload::current().encode();
         let mut reclaims = 0;
         loop {
+            // A create-new file is visible before its payload is written.
+            // Without this stable guard, a descheduled writer can look like an
+            // abandoned empty lock and be reclaimed before it records itself.
+            #[cfg(not(windows))]
+            let transition_guard =
+                acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)?;
             match crate::session::create_owned_lock_file(&lock_path) {
                 Ok(mut file) => {
                     if let Err(error) =
@@ -5959,6 +6010,8 @@ impl QueueAuditLock {
                     }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     match crate::session::handle_existing_lock(&lock_path)? {
                         crate::session::LockContention::Reclaimed => {
                             reclaims += 1;
@@ -5981,6 +6034,8 @@ impl QueueAuditLock {
                     }
                 }
                 Err(error) if crate::session::owned_lock_contention(&error) => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
                     }
@@ -5992,6 +6047,8 @@ impl QueueAuditLock {
                     thread::sleep(remaining.min(QUEUE_AUDIT_LOCK_POLL));
                 }
                 Err(error) => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
                     }
@@ -6015,9 +6072,94 @@ impl QueueAuditLock {
 #[cfg(not(windows))]
 impl Drop for QueueAuditLock {
     fn drop(&mut self) {
+        // Serialize the ownership check and unlink with stale reclamation and
+        // replacement creation. A check-then-remove without this guard can
+        // unlink a fresh owner's pathname after that owner replaced our lock.
+        let Ok(_transition_guard) =
+            acquire_queue_audit_transition_guard(&self.path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+        else {
+            // Keep a reclaimable stale file rather than deleting a replacement
+            // owner after a guard-acquisition failure.
+            return;
+        };
         if self.still_held() {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod queue_audit_lock_transition_tests {
+    use super::{
+        QUEUE_AUDIT_LOCK_GUARD_WAIT, QueueAuditLock, acquire_queue_audit_transition_guard,
+        queue_audit_lock_path,
+    };
+    use std::{fs, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn queue_audit_creation_waits_for_the_transition_guard() {
+        let directory = tempfile::tempdir().expect("queue audit lock directory");
+        let audit_path = directory.path().join("queue-audit.jsonl");
+        let lock_path = queue_audit_lock_path(&audit_path);
+        let held = acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+            .expect("hold queue audit transition guard");
+        let worker_path = audit_path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx
+                .send(QueueAuditLock::acquire(&worker_path))
+                .unwrap();
+        });
+        started_rx
+            .recv()
+            .expect("worker entered queue audit acquire");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !lock_path.exists(),
+            "creation must not publish an unguarded empty lock"
+        );
+        drop(held);
+        let owner = result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("acquire resumes after guard release")
+            .expect("queue audit lock acquisition succeeds");
+        assert!(lock_path.is_file());
+        drop(owner);
+        worker.join().expect("join queue audit lock worker");
+    }
+
+    #[test]
+    fn queue_audit_drop_does_not_unlink_a_replacement_owner() {
+        let directory = tempfile::tempdir().expect("queue audit lock directory");
+        let audit_path = directory.path().join("queue-audit.jsonl");
+        let lock_path = queue_audit_lock_path(&audit_path);
+        let owner = QueueAuditLock::acquire(&audit_path).expect("acquire initial audit lock");
+        let held = acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+            .expect("hold queue audit transition guard");
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            drop(owner);
+        });
+        started_rx.recv().expect("drop worker started");
+        thread::sleep(Duration::from_millis(50));
+
+        fs::remove_file(&lock_path).expect("simulate stale-owner reclamation");
+        let replacement = crate::session::FileLockPayload::current().encode();
+        let mut replacement_file = crate::session::create_owned_lock_file(&lock_path)
+            .expect("create replacement owner lock");
+        crate::session::write_owned_lock_payload(&lock_path, &mut replacement_file, &replacement)
+            .expect("record replacement owner");
+        drop(held);
+        worker.join().expect("join queue audit drop worker");
+
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("replacement lock remains"),
+            replacement,
+            "old owner drop must not unlink a replacement owner's lock"
+        );
     }
 }
 
@@ -6830,9 +6972,16 @@ pub fn write_legacy_transcript_with_outcome(
         legacy_turn_lines(session, &turns, &context, None, None, None)?;
     let line_count = lines.len();
     let appended = false;
+    // Keep the writer inside the same whole-file bound as the legacy reader.
+    // Check while summing the already-encoded records, before allocating the
+    // aggregate body or opening a temporary destination.
+    let body_len = checked_transcript_lines_len(&path, &lines)?;
     let mut body = String::new();
+    body.try_reserve_exact(
+        usize::try_from(body_len).context("legacy transcript size does not fit memory")?,
+    )
+    .context("could not reserve legacy transcript output")?;
     for line in &lines {
-        validate_transcript_record_len(line.len())?;
         body.push_str(line);
         body.push('\n');
     }
@@ -6916,9 +7065,21 @@ fn append_legacy_transcript(
         session,
         first_user_text_over_turns(turns),
     )?);
+    // Compute the exact committed length before truncating the old
+    // `last-prompt` line or allocating the append body. Overflow must leave
+    // the prior mirror byte-identical.
+    let retained_prefix_len = trailing_last_prompt_start(path)?;
+    let body_len = checked_transcript_lines_len(path, &new_lines)?;
+    let final_len = retained_prefix_len
+        .checked_add(body_len)
+        .context("legacy transcript size overflow")?;
+    ensure_transcript_readable_size(path, final_len)?;
     let mut body = String::new();
+    body.try_reserve_exact(
+        usize::try_from(body_len).context("legacy transcript append does not fit memory")?,
+    )
+    .context("could not reserve legacy transcript append")?;
     for line in &new_lines {
-        validate_transcript_record_len(line.len())?;
         body.push_str(line);
         body.push('\n');
     }
@@ -6937,6 +7098,29 @@ fn append_legacy_transcript(
         content_sha256,
         appended: true,
     })
+}
+
+fn checked_transcript_lines_len(path: &Path, lines: &[String]) -> Result<u64> {
+    let mut total = 0u64;
+    for line in lines {
+        validate_transcript_record_len(line.len())?;
+        total = total
+            .checked_add(line.len() as u64)
+            .and_then(|total| total.checked_add(1))
+            .context("legacy transcript size overflow")?;
+        ensure_transcript_readable_size(path, total)?;
+    }
+    Ok(total)
+}
+
+fn ensure_transcript_readable_size(path: &Path, bytes: u64) -> Result<()> {
+    if bytes > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} would be {bytes} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not written",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Truncate the final `last-prompt` metadata line from `path` and return the
@@ -6986,6 +7170,54 @@ fn truncate_trailing_last_prompt(path: &Path) -> Result<u64> {
     }
     file.set_len(line_start)
         .with_context(|| format!("could not truncate transcript {}", path.display()))?;
+    Ok(line_start)
+}
+
+/// Return the byte offset immediately after the newline preceding the trailing
+/// `last-prompt` line, without modifying the file. The append path uses this
+/// for an exact size preflight before it truncates anything.
+fn trailing_last_prompt_start(path: &Path) -> Result<u64> {
+    let mut file = fs::File::open(path).with_context(|| {
+        format!(
+            "could not open transcript {} for append preflight",
+            path.display()
+        )
+    })?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("could not stat transcript {}", path.display()))?
+        .len();
+    if len == 0 {
+        bail!("legacy transcript {} is empty", path.display());
+    }
+    let mut end = len;
+    let mut byte = [0u8; 1];
+    while end > 0 {
+        file.seek(SeekFrom::Start(end - 1))?;
+        file.read_exact(&mut byte)?;
+        if byte[0] == b'\n' || byte[0] == b'\r' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        bail!(
+            "legacy transcript {} has no conversation line",
+            path.display()
+        );
+    }
+    let line_start = find_last_newline_before(&mut file, end)?.map_or(0, |position| position + 1);
+    let prefix_len = (end - line_start).min(32) as usize;
+    let mut prefix = vec![0u8; prefix_len];
+    file.seek(SeekFrom::Start(line_start))?;
+    file.read_exact(&mut prefix)?;
+    if !prefix.starts_with(b"{\"type\":\"last-prompt\"") {
+        bail!(
+            "legacy transcript {} does not end with a last-prompt line",
+            path.display()
+        );
+    }
     Ok(line_start)
 }
 
@@ -7142,6 +7374,19 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
         bail!("transcript line must end with a newline");
     }
     validate_encoded_transcript_line(line)?;
+    let current_len = fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let repair_len = if path.is_file() && !tail_ends_with_newline(path)? {
+        1u64
+    } else {
+        0
+    };
+    let final_len = current_len
+        .checked_add(repair_len)
+        .and_then(|len| len.checked_add(line.len() as u64))
+        .context("legacy transcript size overflow")?;
+    ensure_transcript_readable_size(path, final_len)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
             format!("could not create transcript directory {}", parent.display())
@@ -7211,6 +7456,89 @@ mod responses_reasoning_import_tests {
             "opaque-import-encrypted-fixture",
             "import summary",
         )
+    }
+
+    fn oversized_mirror_session(cwd: &Path) -> Session {
+        let mut session = Session::new(Some("oversized synthetic mirror".to_owned()));
+        session.id = "oversized-mirror-fixture".to_owned();
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        // Each encoded record remains below the per-record 32 MiB guard, but
+        // their complete JSONL projection exceeds the 50 MiB reader budget.
+        let chunk = "x".repeat(20 * 1024 * 1024);
+        session.rich_history = vec![
+            RichMessage::user(chunk.clone()),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![ContentBlock::Text(chunk.clone())],
+                is_meta: None,
+            },
+            RichMessage::user(chunk),
+        ];
+        session
+    }
+
+    #[test]
+    fn full_mirror_over_reader_cap_does_not_replace_existing_file() {
+        let root = tempfile::tempdir().expect("isolated oversized mirror root");
+        let legacy_home = root.path().join("legacy");
+        let session = oversized_mirror_session(root.path());
+        let path = legacy_transcript_path(&legacy_home, root.path(), &session.id);
+        fs::create_dir_all(path.parent().expect("mirror parent")).unwrap();
+        fs::write(&path, b"prior mirror bytes\n").unwrap();
+
+        let error = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect_err("oversized complete mirror must be rejected");
+        assert!(error.to_string().contains("read limit"), "{error:#}");
+        assert_eq!(
+            fs::read(&path).expect("read preserved mirror"),
+            b"prior mirror bytes\n"
+        );
+    }
+
+    #[test]
+    fn append_crossing_reader_cap_leaves_existing_mirror_byte_identical() {
+        let root = tempfile::tempdir().expect("isolated append-cap root");
+        let legacy_home = root.path().join("legacy");
+        let mut session = Session::new(Some("oversized append mirror".to_owned()));
+        session.id = "oversized-append-fixture".to_owned();
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        // Build a valid existing chain just below 50 MiB with small per-record
+        // records; this allows appendability metadata to be checked normally.
+        let filler = "p".repeat(12 * 1024 * 1024);
+        session.rich_history = vec![
+            RichMessage::user(filler.clone()),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![ContentBlock::Text(filler)],
+                is_meta: None,
+            },
+        ];
+        let first = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect("initial mirror should fit under file cap");
+        assert!(!first.appended);
+        session.metadata.legacy_mirror_lines = Some(first.line_count);
+        session.metadata.legacy_mirror_last_uuid = first.last_uuid.clone();
+        session.metadata.legacy_mirror_source_messages = Some(first.source_messages);
+        session.metadata.legacy_mirror_sha256 = Some(first.content_sha256);
+        let mut bytes_before = fs::read(&first.path).expect("read initial mirror");
+        assert!((bytes_before.len() as u64) < MAX_TRANSCRIPT_READ_BYTES);
+
+        // The suffix is individually valid but pushes the whole file over the
+        // reader budget. Include it in native history and persist only the
+        // previous mirror bookkeeping so the append path is selected.
+        session
+            .rich_history
+            .push(RichMessage::user("q".repeat(28 * 1024 * 1024)));
+        session.rich_history.push(RichMessage {
+            role: "assistant".to_owned(),
+            content: vec![ContentBlock::Text("new answer".to_owned())],
+            is_meta: None,
+        });
+        let error = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect_err("append crossing the file cap must fail before truncation");
+        assert!(error.to_string().contains("read limit"), "{error:#}");
+        assert_eq!(fs::read(&first.path).unwrap(), bytes_before);
+        bytes_before.clear();
     }
 
     #[test]

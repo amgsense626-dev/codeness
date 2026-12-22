@@ -29,6 +29,7 @@
 //! then session gate, then lock. The enabled gate runs ahead of all of them at
 //! `autoDream.ts:128`.
 
+use anyhow::Context;
 use serde_json::Value;
 
 /// `src/services/autoDream/autoDream.ts:56` — scan throttle window.
@@ -40,6 +41,10 @@ pub const HOLDER_STALE_MS: i64 = 60 * 60 * 1000;
 
 /// `src/services/autoDream/consolidationLock.ts:16`
 pub const LOCK_FILE_NAME: &str = ".consolidate-lock";
+/// A consolidation lock stores only one decimal PID. Bound corrupt or
+/// externally replaced lock files so stale-lock checks never allocate without
+/// limit.
+const MAX_CONSOLIDATION_LOCK_BYTES: u64 = 4 * 1024;
 
 /// `src/services/autoDream/autoDream.ts:63-66` (`DEFAULTS`)
 pub const DEFAULT_MIN_HOURS: f64 = 24.0;
@@ -418,9 +423,7 @@ pub fn try_acquire_consolidation_lock(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(millis_since_epoch));
     // `:50-58` — stat and body together, body parse tolerant: an unparseable
     // body reads as `undefined`, which falls to the reclaim branch below.
-    let holder = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<i64>().ok());
+    let holder = read_consolidation_lock_pid(&path);
     if let Some(mtime) = mtime_ms {
         if now_ms.saturating_sub(mtime) < HOLDER_STALE_MS {
             // `:61` — a live PID under the stale window blocks; dead PID or
@@ -435,11 +438,50 @@ pub fn try_acquire_consolidation_lock(
     fs::create_dir_all(memory_dir).ok()?;
     fs::write(&path, holder_pid.to_string()).ok()?;
     // `:75-81` — two reclaimers both write; the loser bails on re-read.
-    let verify = fs::read_to_string(&path).ok()?;
-    if verify.trim().parse::<i64>().ok() != Some(holder_pid) {
+    if read_consolidation_lock_pid(&path) != Some(holder_pid) {
         return None;
     }
     Some(mtime_ms.unwrap_or(0))
+}
+
+/// Read a lock's decimal PID from one opened handle. The extra byte detects a
+/// file that grew after its metadata was checked; an unreadable or malformed
+/// lock keeps the legacy reclaim/verification behaviour.
+fn read_consolidation_lock_pid(path: &Path) -> Option<i64> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let bytes = read_consolidation_lock_bytes(file, metadata.len()).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    text.trim().parse::<i64>().ok()
+}
+
+fn read_consolidation_lock_bytes(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if initial_len > MAX_CONSOLIDATION_LOCK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "consolidation lock exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(MAX_CONSOLIDATION_LOCK_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONSOLIDATION_LOCK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "consolidation lock grew past its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// `consolidationLock.ts:91-108` — rewind the mtime after a failed fork.
@@ -522,19 +564,9 @@ pub fn sessions_touched_since(
             continue;
         }
         if let Some(wanted) = cwd {
-            // One JSON read per candidate that already passed the mtime
-            // pre-filter; the file is small (`SessionStore::save` writes the
-            // whole session) and this scan runs at most once per throttle
-            // window.
-            let owned = fs::read_to_string(&path)
+            let owned = read_session_cwd_bounded(&path)
                 .ok()
-                .and_then(|text| {
-                    let value: Value = serde_json::from_str(&text).ok()?;
-                    value
-                        .pointer("/metadata/cwd")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+                .flatten()
                 .unwrap_or_default();
             let same = if cfg!(windows) {
                 owned.eq_ignore_ascii_case(wanted)
@@ -548,6 +580,130 @@ pub fn sessions_touched_since(
         ids.push(stem);
     }
     ids
+}
+
+const MAX_SESSION_CWD_SCAN_BYTES: u64 = crate::session::MAX_NATIVE_SESSION_BYTES;
+use std::io::Read as _;
+
+fn read_session_cwd_bounded(path: &Path) -> anyhow::Result<Option<String>> {
+    read_session_cwd_bounded_with_limit(path, MAX_SESSION_CWD_SCAN_BYTES)
+}
+
+fn read_session_cwd_bounded_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        anyhow::bail!("auto-dream session is not a regular file");
+    }
+    let bytes = read_session_bytes_bounded(file, metadata.len(), max_bytes)?;
+    let text = String::from_utf8(bytes).context("auto-dream session is not valid UTF-8")?;
+    let value: Value = serde_json::from_str(&text).context("invalid auto-dream session JSON")?;
+    Ok(value
+        .pointer("/metadata/cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// Read at most `max_bytes + 1` from the already opened session handle. The
+/// metadata size is only a precheck; the extra byte detects growth while the
+/// file is being read. This mirrors the session store's bounded document read.
+fn read_session_bytes_bounded(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        anyhow::bail!("auto-dream session exceeds its size limit");
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!("auto-dream session grew past its size limit");
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod session_scan_bounds_tests {
+    use super::*;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn auto_dream_session_scan_accepts_exact_path_limit_and_rejects_oversize() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.json");
+        const TEST_LIMIT: usize = 128;
+        let mut exact = br#"{"metadata":{"cwd":"C:\\work"}}"#.to_vec();
+        exact.resize(TEST_LIMIT, b' ');
+        std::fs::write(&path, exact).unwrap();
+        assert_eq!(
+            read_session_cwd_bounded_with_limit(&path, TEST_LIMIT as u64)
+                .unwrap()
+                .as_deref(),
+            Some("C:\\work")
+        );
+        let mut oversized = std::fs::read(&path).unwrap();
+        oversized.push(b' ');
+        fs::write(&path, oversized).unwrap();
+        assert!(read_session_cwd_bounded_with_limit(&path, TEST_LIMIT as u64).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn auto_dream_session_reader_accepts_exact_limit_and_rejects_over_limit() {
+        let exact = b"1234";
+        assert_eq!(
+            read_session_bytes_bounded(Cursor::new(exact), exact.len() as u64, 4).unwrap(),
+            exact
+        );
+
+        assert!(read_session_bytes_bounded(Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn auto_dream_session_reader_stops_after_one_growth_sentinel_byte() {
+        let mut reader = CountingReader {
+            remaining: 16,
+            bytes_read: 0,
+        };
+        assert!(read_session_bytes_bounded(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.bytes_read, 5);
+    }
+
+    #[test]
+    fn auto_dream_session_reader_rejects_oversized_metadata_without_reading() {
+        let mut reader = CountingReader {
+            remaining: 16,
+            bytes_read: 0,
+        };
+        assert!(read_session_bytes_bounded(&mut reader, 5, 4).is_err());
+        assert_eq!(reader.bytes_read, 0);
+    }
 }
 
 /// The `extra` trailer the autoDream caller builds at `autoDream.ts:216-221`:
@@ -741,5 +897,63 @@ mod prompt_tests {
         assert!(prompt.contains(ENTRYPOINT_NAME));
         assert!(prompt.contains(DIR_EXISTS_GUIDANCE));
         assert!(prompt.contains(&expected_limit));
+    }
+}
+
+#[cfg(test)]
+mod consolidation_lock_read_bounds_tests {
+    use super::{MAX_CONSOLIDATION_LOCK_BYTES, read_consolidation_lock_bytes};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'7');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn consolidation_lock_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact = vec![b'7'; MAX_CONSOLIDATION_LOCK_BYTES as usize];
+        assert_eq!(
+            read_consolidation_lock_bytes(Cursor::new(exact.clone()), exact.len() as u64).unwrap(),
+            exact
+        );
+
+        let over = vec![b'7'; MAX_CONSOLIDATION_LOCK_BYTES as usize + 1];
+        let error = read_consolidation_lock_bytes(Cursor::new(over), MAX_CONSOLIDATION_LOCK_BYTES)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn consolidation_lock_reader_stops_at_cap_plus_one_when_metadata_is_stale() {
+        let mut reader = CountingReader {
+            remaining: MAX_CONSOLIDATION_LOCK_BYTES as usize + 32,
+            bytes_read: 0,
+        };
+        let error = read_consolidation_lock_bytes(&mut reader, 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.bytes_read as u64, MAX_CONSOLIDATION_LOCK_BYTES + 1);
+    }
+
+    #[test]
+    fn oversized_lock_metadata_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            remaining: 16,
+            bytes_read: 0,
+        };
+        let error = read_consolidation_lock_bytes(&mut reader, MAX_CONSOLIDATION_LOCK_BYTES + 1)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.bytes_read, 0);
     }
 }

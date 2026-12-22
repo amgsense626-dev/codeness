@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -9,6 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -20,6 +22,15 @@ use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
 const SESSION_MIRROR_VERSION: u32 = 1;
+/// Native sessions can contain large tool and media results, but a malformed
+/// session must not make resume/list allocate an unbounded document.
+pub const MAX_NATIVE_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+/// The list projection is much smaller than a full transcript; this also caps
+/// the sidecar before serde builds its entries.
+const MAX_SESSION_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+/// Session lock payloads are tiny JSON sidecars. Bound corrupt or replaced
+/// lock files before parsing or comparing their ownership bytes.
+const MAX_SESSION_LOCK_BYTES: u64 = 64 * 1024;
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
 /// and falls back to `~/.codeness` in this build.
@@ -4976,8 +4987,9 @@ impl SessionStore {
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
-        let contents = fs::read_to_string(&path)
-            .with_context(|| format!("could not read Rust session {}", path.display()))?;
+        let contents = read_bounded_document(&path, MAX_NATIVE_SESSION_BYTES, "Rust session")?;
+        let contents = String::from_utf8(contents)
+            .with_context(|| format!("Rust session {} is not valid UTF-8", path.display()))?;
         // A UTF-8 BOM (PowerShell-edited session file) is stripped before
         // parsing, as config reads do; the raw bytes (BOM included) are
         // still what the per-value revision stores for the stale-write check.
@@ -5149,6 +5161,10 @@ impl SessionStore {
     }
 
     pub fn save(&self, session: &Session) -> Result<()> {
+        self.save_with_max_bytes(session, MAX_NATIVE_SESSION_BYTES)
+    }
+
+    fn save_with_max_bytes(&self, session: &Session, max_bytes: u64) -> Result<()> {
         validate_session_id(&session.id)?;
         if !self.root.exists() {
             fs::create_dir_all(&self.root).with_context(|| {
@@ -5164,9 +5180,15 @@ impl SessionStore {
                 return Err(error).with_context(|| format!("could not stat {}", path.display()));
             }
         }
-        let existing = match fs::read(&path) {
+        let existing = match read_bounded_document(&path, max_bytes, "Rust session") {
             Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|inner| inner.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("could not read {}", path.display()));
             }
@@ -5203,6 +5225,14 @@ impl SessionStore {
             consistent.metadata.legacy_mirror_last_uuid = last_uuid;
             consistent.metadata.legacy_mirror_source_messages = source_messages;
             consistent.metadata.legacy_mirror_sha256 = sha256;
+        }
+        // A mirrored legacy transcript is a side effect, so reject an already
+        // oversized native snapshot before touching it. Mirror bookkeeping adds
+        // only fixed-size counters, UUIDs and a digest; leave a small reserve so
+        // the final checked encoding still fits after those fields are filled.
+        if self.legacy_home.is_some() && consistent.metadata.migration_source.is_none() {
+            let preflight_limit = max_bytes.saturating_sub(4096);
+            count_session_bytes(&consistent, preflight_limit)?;
         }
         // The mirror is written before the session JSON is committed so the
         // bookkeeping recorded in the JSON describes bytes that actually exist.
@@ -5248,7 +5278,7 @@ impl SessionStore {
         let parent = destination
             .parent()
             .with_context(|| format!("session file {} has no parent directory", path.display()))?;
-        let bytes = serde_json::to_vec_pretty(&consistent).context("could not encode session")?;
+        let bytes = serialize_session_bounded(&consistent, max_bytes)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
             format!("could not create a temporary file in {}", parent.display())
         })?;
@@ -5520,8 +5550,7 @@ impl SessionStore {
     ) -> Result<SessionIndexEntry> {
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
-        let contents = fs::read(&path)
-            .with_context(|| format!("could not read Rust session {}", path.display()))?;
+        let contents = read_bounded_document(&path, MAX_NATIVE_SESSION_BYTES, "Rust session")?;
         let hash = content_fingerprint(&contents);
         if let Some(mut entry) = previous {
             if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
@@ -5579,7 +5608,11 @@ impl SessionStore {
             version: SESSION_INDEX_VERSION,
             entries: Vec::new(),
         };
-        let Ok(bytes) = fs::read(self.index_path()) else {
+        let Ok(bytes) = read_bounded_document(
+            &self.index_path(),
+            MAX_SESSION_INDEX_BYTES,
+            "Rust session index",
+        ) else {
             return (empty(), false);
         };
         match serde_json::from_slice::<SessionIndex>(&bytes) {
@@ -5614,13 +5647,21 @@ impl SessionStore {
     }
 
     fn write_index_locked(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        self.write_index_locked_with_max_bytes(map, MAX_SESSION_INDEX_BYTES)
+    }
+
+    fn write_index_locked_with_max_bytes(
+        &self,
+        map: &HashMap<String, SessionIndexEntry>,
+        max_bytes: u64,
+    ) -> Result<()> {
         let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
         entries.sort_by(|left, right| left.id.cmp(&right.id));
         let index = SessionIndex {
             version: SESSION_INDEX_VERSION,
             entries,
         };
-        let bytes = serde_json::to_vec_pretty(&index)?;
+        let bytes = serialize_json_bounded(&index, max_bytes, "Rust session index")?;
         let target = self.index_path();
         let destination = crate::fs_atomic::persist_destination(&target).with_context(|| {
             format!(
@@ -6166,6 +6207,11 @@ pub(crate) const UNIDENTIFIED_LOCK_GRACE_SECS: u64 = 10;
 /// How long to wait for a lock held by a *live* foreign writer before giving
 /// up. Unchanged from the pre-reclaim implementation.
 const SESSION_LOCK_BUDGET: Duration = Duration::from_secs(2);
+/// A stable, persistent sidecar lock serializes Unix lock-file transitions.
+/// It is intentionally never unlinked: removing it would let waiters lock
+/// different inode generations and both believe they own the guard.
+#[cfg(not(windows))]
+const SESSION_LOCK_GUARD_WAIT: Duration = Duration::from_secs(2);
 
 /// How many times one acquisition may reclaim a stale lock before it gives up.
 /// A reclaim is progress, so it is deliberately not gated on elapsed time; the
@@ -6223,6 +6269,141 @@ pub(crate) fn owned_lock_contention(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 303))
 }
 
+/// Acquire a stable Unix-only guard around `SessionFileLock` pathname
+/// transitions and shared stale-reclaim operations. The persistent sibling
+/// guard coordinates code paths that call this helper; older binaries and
+/// other direct lock-file creators do not take it, so this is not cross-version
+/// or cross-implementation synchronization.
+#[cfg(not(windows))]
+fn acquire_session_lock_transition_guard(locked: &Path) -> Result<fs::File> {
+    acquire_session_lock_transition_guard_within(locked, SESSION_LOCK_GUARD_WAIT)
+}
+
+#[cfg(not(windows))]
+fn acquire_session_lock_transition_guard_within(
+    locked: &Path,
+    timeout: Duration,
+) -> Result<fs::File> {
+    let mut guard_name = locked
+        .file_name()
+        .context("lock path has no file name")?
+        .to_os_string();
+    guard_name.push(".guard");
+    let guard_path = locked.with_file_name(guard_name);
+    let parent = guard_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("could not create lock guard directory {}", parent.display()))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&guard_path)
+        .with_context(|| format!("could not open lock guard {}", guard_path.display()))?;
+    let start = Instant::now();
+    loop {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                bail!("timed out waiting for lock guard {}", guard_path.display())
+            }
+            Err(error) => {
+                return Err(error).context("could not lock session lock transition guard");
+            }
+        }
+    }
+}
+
+fn read_session_lock_payload(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SESSION_LOCK_BYTES {
+        return None;
+    }
+    read_session_lock_payload_from_reader(file, metadata.len(), MAX_SESSION_LOCK_BYTES)
+}
+
+fn read_session_lock_payload_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> Option<String> {
+    if initial_len > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod session_lock_read_bounds_tests {
+    use super::{
+        MAX_SESSION_LOCK_BYTES, read_session_lock_payload, read_session_lock_payload_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn session_lock_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("session lock directory");
+        let path = directory.path().join("session.json.lock");
+        std::fs::write(&path, vec![b'x'; MAX_SESSION_LOCK_BYTES as usize])
+            .expect("write exact-limit lock file");
+        let exact = read_session_lock_payload(&path).expect("exact-limit payload is readable");
+        assert_eq!(exact.len() as u64, MAX_SESSION_LOCK_BYTES);
+
+        let file = std::fs::File::create(&path).expect("recreate over-limit lock file");
+        file.set_len(MAX_SESSION_LOCK_BYTES + 1)
+            .expect("expand lock file past the limit");
+        assert!(read_session_lock_payload(&path).is_none());
+    }
+
+    #[test]
+    fn session_lock_reader_stops_at_cap_plus_one_when_metadata_was_stale() {
+        let mut reader = CountingReader {
+            remaining: 1_000,
+            bytes_read: 0,
+        };
+        assert!(read_session_lock_payload_from_reader(&mut reader, 1, 64).is_none());
+        assert_eq!(reader.bytes_read, 65);
+    }
+
+    #[test]
+    fn session_lock_reader_rejects_oversized_initial_metadata_without_reading() {
+        let mut reader = Cursor::new(b"do not read");
+        assert!(read_session_lock_payload_from_reader(&mut reader, 65, 64).is_none());
+        assert_eq!(reader.position(), 0);
+    }
+}
+
 pub(crate) fn write_owned_lock_payload(
     _path: &Path,
     file: &mut fs::File,
@@ -6232,6 +6413,17 @@ pub(crate) fn write_owned_lock_payload(
 }
 
 pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
+    // Windows retained owner handles prevent unlinking a live lock. On Unix,
+    // identity-payload checks followed by remove_file have an unavoidable
+    // pathname race unless creation and every reclaim share a stable guard.
+    #[cfg(not(windows))]
+    let _transition_guard = acquire_session_lock_transition_guard(locked)?;
+    handle_existing_lock_under_guard(locked)
+}
+
+/// Caller holds the stable Unix transition guard, or is on Windows where the
+/// owner handle's DELETE sharing rules serialize pathname replacement.
+fn handle_existing_lock_under_guard(locked: &Path) -> Result<LockContention> {
     // A legacy `proper-lockfile` lock is a *directory* named `<target>.lock`
     // (`node_modules/proper-lockfile/lib/lockfile.js:26-29`, and see the
     // module note in `SessionFileLock` below). On Windows `create_new` against
@@ -6244,7 +6436,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     if let Some(error) = legacy_directory_lock_error(locked) {
         return Err(error);
     }
-    let contents = fs::read_to_string(locked).ok();
+    let contents = read_session_lock_payload(locked);
     let holder = FileLockPayload::parse(contents.as_deref());
     if !file_lock_is_stale(
         &holder,
@@ -6257,7 +6449,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     }
     // Re-read before removing: a concurrent owner that won the create_new race
     // must not have its fresh lock deleted (`lifecycle.rs:1015-1020`).
-    if fs::read_to_string(locked).ok() != contents {
+    if read_session_lock_payload(locked) != contents {
         return Ok(LockContention::Held);
     }
 
@@ -6273,7 +6465,8 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 }
 
 /// Lock creation is atomic across CLI processes; the guard removes only the
-/// lock it created.
+/// lock it created. Unix transitions also hold a persistent `.guard` sidecar;
+/// Windows uses retained handles with delete-on-close sharing restrictions.
 ///
 /// A lock whose holder died — the crashed-lane case this store kept hitting —
 /// is now reclaimed rather than left for an operator to delete, using the same
@@ -6334,11 +6527,24 @@ impl SessionFileLock {
         // role `RegistryLock`'s fixed 100 iterations play (`lifecycle.rs:988`).
         let mut reclaims = 0;
         loop {
+            // Serialize Unix pathname transitions. In particular, keep the
+            // guard over create_new + payload write, and over stale proof +
+            // unlink. Windows retains its kernel-backed delete-on-close path.
+            #[cfg(not(windows))]
+            let _transition_guard = acquire_session_lock_transition_guard(&lock)?;
             match create_owned_lock_file(&lock) {
                 Ok(mut file) => {
-                    write_owned_lock_payload(&lock, &mut file, &bytes).with_context(|| {
-                        format!("could not record the lock holder in {}", lock.display())
-                    })?;
+                    if let Err(error) = write_owned_lock_payload(&lock, &mut file, &bytes) {
+                        #[cfg(not(windows))]
+                        {
+                            // The held transition guard ensures this is still
+                            // our incomplete file, not a replacement owner.
+                            let _ = fs::remove_file(&lock);
+                        }
+                        return Err(error).with_context(|| {
+                            format!("could not record the lock holder in {}", lock.display())
+                        });
+                    }
                     // The holder's identity is what makes a later reclaim
                     // decidable, so it must reach the disk before the write
                     // critical section depends on it.
@@ -6353,7 +6559,15 @@ impl SessionFileLock {
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match handle_existing_lock(&lock)? {
+                    #[cfg(windows)]
+                    let contention = handle_existing_lock(&lock)?;
+                    #[cfg(not(windows))]
+                    let contention = handle_existing_lock_under_guard(&lock)?;
+                    // A live owner must be able to acquire the guard in Drop
+                    // while this contender sleeps for its payload to change.
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
+                    match contention {
                         LockContention::Reclaimed => {
                             reclaims += 1;
                             if reclaims > MAX_LOCK_RECLAIM_ATTEMPTS {
@@ -6379,6 +6593,8 @@ impl SessionFileLock {
                     }
                 }
                 Err(error) if owned_lock_contention(&error) => {
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
                     if start.elapsed() >= budget {
                         return Err(error).with_context(|| {
                             format!("{} is locked by another writer", target.display())
@@ -6391,6 +6607,8 @@ impl SessionFileLock {
                     );
                 }
                 Err(error) => {
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
                     if let Some(legacy) = legacy_directory_lock_error(&lock) {
                         return Err(legacy);
                     }
@@ -6405,12 +6623,123 @@ impl SessionFileLock {
 #[cfg(not(windows))]
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
+        let Ok(_transition_guard) = acquire_session_lock_transition_guard(&self.path) else {
+            // Leave a reclaimable stale file rather than risk unlinking a
+            // replacement owner after a guard-acquisition failure.
+            return;
+        };
         // Only unlink the exact lock this guard created. If the file was
         // reclaimed and re-created while we held it, that replacement belongs
         // to another writer and removing it would grant a third writer entry.
-        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents) {
+        if read_session_lock_payload(&self.path).is_some_and(|current| current == self.contents) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_session_lock_transition_guard_tests {
+    use super::{
+        FileLockPayload, LockContention, acquire_session_lock_transition_guard,
+        acquire_session_lock_transition_guard_within, handle_existing_lock,
+    };
+    use std::{
+        fs,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn stale_reclaim_waits_for_guard_and_rechecks_the_replacement_owner() {
+        let directory = tempfile::tempdir().expect("lock transition directory");
+        let lock_path = directory.path().join("session.json.lock");
+        // A bare, unowned PID is provably stale and exercises the reclaim path.
+        fs::write(&lock_path, u32::MAX.to_string()).expect("write stale lock");
+        let transition = acquire_session_lock_transition_guard(&lock_path)
+            .expect("acquire the transition guard");
+
+        let worker_path = lock_path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(handle_existing_lock(&worker_path)).unwrap();
+        });
+        started_rx.recv().expect("worker entered reclaim");
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            assert!(
+                result_rx.try_recv().is_err(),
+                "reclaimer must wait while another owner holds the transition guard"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Replace the stale contents while still holding the guard. Once the
+        // waiter enters, it must make its stale decision against these fresh
+        // bytes and leave the new owner's lock untouched.
+        let fresh = FileLockPayload::current().encode();
+        fs::write(&lock_path, &fresh).expect("publish replacement owner");
+        drop(transition);
+        assert!(matches!(
+            result_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("reclaimer completes after guard release")
+                .expect("reclaimer does not fail"),
+            LockContention::Held
+        ));
+        worker.join().expect("join reclaimer");
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), fresh);
+    }
+
+    #[test]
+    fn transition_guard_times_out_without_unlinking_its_persistent_sidecar() {
+        let directory = tempfile::tempdir().expect("lock transition directory");
+        let lock_path = directory.path().join("session.json.lock");
+        let held =
+            acquire_session_lock_transition_guard(&lock_path).expect("acquire transition guard");
+        let mut guard_name = lock_path.file_name().unwrap().to_os_string();
+        guard_name.push(".guard");
+        let guard_path = lock_path.with_file_name(guard_name);
+        assert!(guard_path.is_file());
+        assert!(
+            acquire_session_lock_transition_guard_within(&lock_path, Duration::from_millis(20))
+                .is_err()
+        );
+        drop(held);
+        assert!(guard_path.is_file(), "guard sidecar must never be unlinked");
+        drop(
+            acquire_session_lock_transition_guard_within(&lock_path, Duration::from_secs(1))
+                .expect("persistent sidecar can be locked again"),
+        );
+        assert!(guard_path.is_file());
+    }
+
+    #[test]
+    fn new_session_lock_creation_releases_transition_guard_after_payload_is_recorded() {
+        let directory = tempfile::tempdir().expect("session lock directory");
+        let target = directory.path().join("session.json");
+        let owner =
+            super::SessionFileLock::acquire_lock_file(target.with_extension("json.lock"), &target)
+                .expect("acquire session lock");
+        let mut guard_name = target
+            .with_extension("json.lock")
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        guard_name.push(".guard");
+        let guard_path = target
+            .with_extension("json.lock")
+            .with_file_name(guard_name);
+        assert!(guard_path.is_file());
+        drop(owner);
+        assert!(guard_path.is_file(), "persistent transition guard remains");
+        let lock_path = target.with_extension("json.lock");
+        assert!(
+            !lock_path.exists(),
+            "owner drop removes only its own pathname lock"
+        );
     }
 }
 
@@ -6525,6 +6854,120 @@ fn content_fingerprint(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Read a session document with both a stat precheck and an actual-byte cap.
+/// Opening first keeps the size check attached to the file handle we read, and
+/// the sentinel byte catches growth after metadata was sampled.
+pub(crate) fn read_bounded_document(path: &Path, max_bytes: u64, kind: &str) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read {kind} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not stat {kind} {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{kind} {} is not a regular file", path.display());
+    }
+    if metadata.len() > max_bytes {
+        bail!(
+            "{kind} {} is {} bytes, above the {max_bytes}-byte read limit; it was not read",
+            path.display(),
+            metadata.len()
+        );
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {kind} {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "{kind} {} grew past the {max_bytes}-byte read limit; reading stopped",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+/// Count a session's encoded size without building a whole encoded buffer.
+/// Used before writing a legacy mirror, whose metadata is filled by that write.
+fn count_session_bytes(session: &Session, max_bytes: u64) -> Result<u64> {
+    struct BoundedCounter {
+        written: u64,
+        limit: u64,
+    }
+
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let next = self.written.saturating_add(buffer.len() as u64);
+            if next > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded session exceeds the configured size limit",
+                ));
+            }
+            self.written = next;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter {
+        written: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer_pretty(&mut counter, session)
+        .context("encoded session exceeds the native-session size limit")?;
+    Ok(counter.written)
+}
+
+/// Serialize a session without allowing the encoded document to exceed the
+/// same bound enforced by every native-session reader. The bounded writer
+/// refuses the first byte beyond the limit, so a caller cannot save a session
+/// that its own resume path will later reject.
+fn serialize_session_bounded(session: &Session, max_bytes: u64) -> Result<Vec<u8>> {
+    serialize_json_bounded(session, max_bytes, "native session")
+}
+
+/// Serialize JSON while enforcing a byte cap during encoding, before any
+/// destination file is opened or replaced. This keeps sidecar writers aligned
+/// with the limits enforced by their corresponding readers.
+fn serialize_json_bounded<T: Serialize>(value: &T, max_bytes: u64, kind: &str) -> Result<Vec<u8>> {
+    struct BoundedVec {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl std::io::Write for BoundedVec {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let remaining = self.limit.saturating_sub(self.bytes.len());
+            if buffer.len() > remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded session exceeds the configured size limit",
+                ));
+            }
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut output = BoundedVec {
+        bytes: Vec::with_capacity(limit.min(64 * 1024)),
+        limit,
+    };
+    serde_json::to_writer_pretty(&mut output, value).with_context(|| {
+        format!("could not encode {kind} within the {max_bytes}-byte size limit")
+    })?;
+    Ok(output.bytes)
 }
 
 fn file_stamp(path: &Path) -> std::io::Result<(u64, u64, u64)> {
@@ -6779,6 +7222,139 @@ fn new_session_id() -> String {
 #[cfg(test)]
 mod session_store_revision_tests {
     use super::*;
+
+    #[test]
+    fn native_session_load_rejects_an_oversized_file_before_reading_it() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded".to_owned()));
+        store.save(&session).expect("save initial session");
+
+        let path = store.path_for(&session.id);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open session for sparse expansion");
+        file.set_len(MAX_NATIVE_SESSION_BYTES + 1)
+            .expect("expand session past its read limit");
+
+        let error = store
+            .load(&session.id)
+            .expect_err("oversized native session must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("above the 268435456-byte read limit"),
+            "unexpected size error: {error:#}"
+        );
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("session remains untouched")
+                .len(),
+            MAX_NATIVE_SESSION_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn oversized_native_index_is_ignored_without_reading_or_rewriting_it() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let path = store.index_path();
+        let file = fs::File::create(&path).expect("create sparse session index");
+        file.set_len(MAX_SESSION_INDEX_BYTES + 1)
+            .expect("expand index past its read limit");
+
+        let (index, valid) = store.load_index();
+        assert!(
+            !valid,
+            "oversized index must be treated as an invalid cache"
+        );
+        assert!(index.entries.is_empty());
+        assert_eq!(
+            fs::metadata(&path).expect("index remains untouched").len(),
+            MAX_SESSION_INDEX_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn oversized_index_encoding_is_refused_without_replacing_the_existing_index() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let original = HashMap::new();
+        let _guard = store.lock_index().expect("session index lock");
+        store
+            .write_index_locked_with_max_bytes(&original, 1024)
+            .expect("persist small baseline index");
+        let path = store.index_path();
+        let baseline = fs::read(&path).expect("read baseline index");
+
+        let mut oversized = HashMap::new();
+        oversized.insert(
+            "oversized".to_owned(),
+            SessionIndexEntry {
+                id: "oversized".to_owned(),
+                name: Some("x".repeat(4096)),
+                ..SessionIndexEntry::default()
+            },
+        );
+        let error = store
+            .write_index_locked_with_max_bytes(&oversized, 1024)
+            .expect_err("oversized index must be rejected before commit");
+        assert!(format!("{error:#}").contains("size limit"), "{error:#}");
+        assert_eq!(
+            fs::read(&path).expect("existing index remains intact"),
+            baseline
+        );
+    }
+
+    #[test]
+    fn save_rejects_oversized_serialized_session_without_replacing_existing_file() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded-save".to_owned()));
+        store.save(&session).expect("save initial session");
+        let mut updated = store.load(&session.id).expect("load existing revision");
+        updated.name = Some("x".repeat(8 * 1024));
+
+        let path = store.path_for(&session.id);
+        let original = fs::read(&path).expect("read original session bytes");
+        let error = store
+            .save_with_max_bytes(&updated, 4 * 1024)
+            .expect_err("oversized encoded session must be refused");
+        assert!(
+            error.to_string().contains("size limit"),
+            "unexpected oversized save error: {error:#}"
+        );
+        assert_eq!(fs::read(&path).expect("existing file remains"), original);
+    }
+
+    #[test]
+    fn save_refuses_an_oversized_external_replacement_before_stale_compare() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded-existing".to_owned()));
+        store.save(&session).expect("save initial session");
+        let mut loaded = store.load(&session.id).expect("load session revision");
+        loaded.name = Some("updated".to_owned());
+
+        let path = store.path_for(&session.id);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open session for sparse expansion");
+        file.set_len(MAX_NATIVE_SESSION_BYTES + 1)
+            .expect("grow external replacement past the session cap");
+        let error = store
+            .save(&loaded)
+            .expect_err("oversized external replacement must not be read");
+        assert!(format!("{error:#}").contains("read limit"), "{error:#}");
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("external file remains untouched")
+                .len(),
+            MAX_NATIVE_SESSION_BYTES + 1
+        );
+    }
 
     #[test]
     fn unchanged_size_and_mtime_still_refresh_session_projection() {

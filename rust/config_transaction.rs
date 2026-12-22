@@ -6,6 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -16,6 +17,9 @@ use fs4::{FileExt, TryLockError};
 
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const MAX_SYMLINK_DEPTH: usize = 40;
+/// Upper bound for public configuration documents read through this module.
+/// Provider transaction snapshots have their own tighter 4 MiB cap.
+pub(crate) const MAX_PUBLIC_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn run<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
     let _guard = acquire(path, LOCK_WAIT)?;
@@ -25,7 +29,7 @@ pub(super) fn run<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<
 /// Lock the resolved final target and pass that exact target to the action.
 /// This is for writers that must not resolve an alias a second time between
 /// acquiring its lock and committing the document.
-pub(super) fn run_resolved_target<T>(
+pub(crate) fn run_resolved_target<T>(
     path: &Path,
     action: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
@@ -59,7 +63,7 @@ fn run_resolved_target_with_observer<T>(
 /// commit receive the same resolved target, so a leaf symlink cannot replace
 /// the alias or split the lock. A no-op never calls commit, and a failed edit
 /// leaves the document untouched.
-pub(super) fn update<T>(
+pub(crate) fn update<T>(
     path: &Path,
     load: impl FnOnce(&Path) -> Result<serde_json::Value>,
     edit: impl FnOnce(&mut serde_json::Value) -> Result<T>,
@@ -78,14 +82,12 @@ pub(super) fn update<T>(
 
 /// Tolerant readers may substitute defaults, but a writer must distinguish a
 /// missing document from unreadable, malformed or non-object data.
-pub(super) fn read_object(path: &Path) -> Result<Option<serde_json::Value>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read config {}", path.display()));
-        }
+pub(crate) fn read_object(path: &Path) -> Result<Option<serde_json::Value>> {
+    let Some(bytes) = read_bounded_document(path, MAX_PUBLIC_CONFIG_BYTES, "configuration")? else {
+        return Ok(None);
     };
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("configuration {} is not valid UTF-8", path.display()))?;
     let config: serde_json::Value =
         serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
             .with_context(|| format!("cannot update malformed configuration {}", path.display()))?;
@@ -93,6 +95,44 @@ pub(super) fn read_object(path: &Path) -> Result<Option<serde_json::Value>> {
         bail!("cannot update non-object configuration {}", path.display());
     }
     Ok(Some(config))
+}
+
+/// Read one document through its opened handle, checking both the observed
+/// length and the bytes actually consumed. The extra byte detects growth after
+/// the metadata check without allocating the full replacement. A missing file
+/// is represented separately from malformed or unreadable contents.
+pub(crate) fn read_bounded_document(
+    path: &Path,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Option<Vec<u8>>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not inspect {}", path.display()))?;
+    if metadata.len() > max_bytes {
+        bail!(
+            "{kind} {} exceeds the {max_bytes}-byte size limit",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "{kind} {} grew beyond the {max_bytes}-byte size limit while being read",
+            path.display()
+        );
+    }
+    Ok(Some(bytes))
 }
 
 fn acquire(path: &Path, timeout: Duration) -> Result<File> {

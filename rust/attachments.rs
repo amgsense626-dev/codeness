@@ -1928,16 +1928,48 @@ fn canonical_cache_key(key: &str, is_windows: bool) -> String {
 /// the read. Anything unreadable counts as changed, which drops the entry and
 /// sends the file to the API again rather than trusting it.
 fn snapshot_still_matches_disk(path: &Path, content: &str) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
         return false;
     };
     if !metadata.is_file() || metadata.len() as usize != content.len() {
         return false;
     }
-    match std::fs::read(path) {
-        Ok(bytes) => bytes.len() == content.len() && bytes.as_slice() == content.as_bytes(),
-        Err(_) => false,
+
+    snapshot_reader_matches(file, metadata.len(), content)
+}
+
+fn snapshot_reader_matches(mut file: impl std::io::Read, metadata_len: u64, content: &str) -> bool {
+    if metadata_len as usize != content.len() {
+        return false;
     }
+    // Compare through the already-open handle in fixed-size chunks. This
+    // avoids a second path-based read (and its TOCTOU window) while also
+    // avoiding allocation proportional to the attachment size. The extra
+    // byte check rejects a file that grew after the metadata check.
+    let expected = content.as_bytes();
+    let mut offset = 0usize;
+    let mut buffer = [0u8; 8192];
+    while offset < expected.len() {
+        let chunk_len = (expected.len() - offset).min(buffer.len());
+        let Ok(read) = file.read(&mut buffer[..chunk_len]) else {
+            return false;
+        };
+        if read == 0 {
+            return false;
+        }
+        if buffer[..read] != expected[offset..offset + read] {
+            return false;
+        }
+        offset += read;
+    }
+
+    let Ok(extra) = file.read(&mut buffer[..1]) else {
+        return false;
+    };
+    extra == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -3027,9 +3059,13 @@ pub fn pdf_header_is_valid(bytes: &[u8]) -> bool {
 }
 
 fn read_file_prefix(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    read_file_prefix_from_handle(&mut file, max)
+}
+
+fn read_file_prefix_from_handle(file: &mut std::fs::File, max: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path)?;
     let mut buffer = vec![0u8; max];
     let mut filled = 0usize;
     while filled < buffer.len() {
@@ -3041,6 +3077,21 @@ fn read_file_prefix(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     }
     buffer.truncate(filled);
     Ok(buffer)
+}
+
+fn read_attachment_bytes_with_limit(
+    file: std::fs::File,
+    max_bytes: u64,
+    capacity_hint: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read as _;
+
+    let read_limit = max_bytes.saturating_add(1);
+    let capacity = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(capacity_hint.min(capacity));
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    let exceeded_limit = bytes.len() as u64 > max_bytes;
+    Ok((bytes, exceeded_limit))
 }
 
 /// `readFileInRange` (`readFileInRange.ts:73-122`).
@@ -3069,7 +3120,20 @@ pub fn read_file_in_range(
     max_bytes: Option<usize>,
     truncate_on_byte_limit: bool,
 ) -> Result<ReadFileRangeResult, ReadRangeError> {
-    let metadata = std::fs::metadata(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    let path_metadata =
+        std::fs::metadata(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    if path_metadata.is_dir() {
+        return Err(ReadRangeError::Eisdir {
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+    // Open once, then perform both the size check and the read through that
+    // handle. A path-based metadata check followed by fs::read could otherwise
+    // authorize one file and allocate a much larger replacement.
+    let file = std::fs::File::open(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| ReadRangeError::Io(err.to_string()))?;
     if metadata.is_dir() {
         return Err(ReadRangeError::Eisdir {
             path: path.to_string_lossy().into_owned(),
@@ -3095,15 +3159,44 @@ pub fn read_file_in_range(
 
     if size > FAST_PATH_MAX_SIZE {
         return read_file_in_range_streaming(
-            path,
+            file,
             mtime_ms,
             offset,
             max_lines,
             truncate_on_byte_limit.then_some(max_bytes).flatten(),
+            (!truncate_on_byte_limit).then_some(max_bytes).flatten(),
         );
     }
 
-    let raw = std::fs::read(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    // A file can grow after metadata() even though the handle still refers to
+    // the same object. Keep the fast path bounded to the threshold plus one
+    // byte; if it grew across that boundary, fail closed instead of allocating
+    // an unbounded replacement body.
+    let read_limit = if truncate_on_byte_limit {
+        FAST_PATH_MAX_SIZE
+    } else {
+        max_bytes
+            .map(|max_bytes| (max_bytes as u64).min(FAST_PATH_MAX_SIZE))
+            .unwrap_or(FAST_PATH_MAX_SIZE)
+    };
+    let capacity_hint = usize::try_from(size).unwrap_or(usize::MAX);
+    let (raw, exceeded_fast_path_limit) =
+        read_attachment_bytes_with_limit(file, read_limit, capacity_hint)
+            .map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    if !truncate_on_byte_limit
+        && let Some(max_bytes) = max_bytes
+        && exceeded_fast_path_limit
+    {
+        return Err(ReadRangeError::FileTooLarge(FileTooLargeError {
+            size_in_bytes: raw.len() as f64,
+            max_size_bytes: max_bytes as f64,
+        }));
+    }
+    if exceeded_fast_path_limit && read_limit == FAST_PATH_MAX_SIZE {
+        return Err(ReadRangeError::Io(
+            "file grew beyond the fast-path read limit while being read".to_owned(),
+        ));
+    }
     let is_binary = looks_like_binary(&raw);
     // `readFile(..., {encoding:'utf8'})` on invalid UTF-8 yields U+FFFD
     // replacement text, and Node's `Buffer.byteLength` then measures that. Lossy
@@ -3123,6 +3216,92 @@ pub fn read_file_in_range(
     );
     result.is_binary = is_binary;
     Ok(result)
+}
+
+#[cfg(test)]
+mod attachment_file_read_bound_tests {
+    use super::{
+        read_attachment_bytes_with_limit, snapshot_reader_matches, snapshot_still_matches_disk,
+    };
+    use std::io::{self, Cursor, Read, Write as _};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn snapshot_compare_accepts_identical_bytes_and_rejects_changed_or_growth() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("snapshot.txt");
+        std::fs::write(&path, b"same bytes").expect("write original snapshot");
+        assert!(snapshot_still_matches_disk(&path, "same bytes"));
+
+        std::fs::write(&path, b"diff bytes").expect("write same-size replacement");
+        assert!(!snapshot_still_matches_disk(&path, "same bytes"));
+
+        let expected = "x".repeat(8192 + 7);
+        let mut reader = CountingReader {
+            inner: Cursor::new(format!("{expected}!").into_bytes()),
+            bytes_read: 0,
+        };
+        assert!(!snapshot_reader_matches(
+            &mut reader,
+            expected.len() as u64,
+            &expected
+        ));
+        assert_eq!(reader.bytes_read, expected.len() + 1);
+
+        let mut oversized = CountingReader {
+            inner: Cursor::new(b"unread".to_vec()),
+            bytes_read: 0,
+        };
+        assert!(!snapshot_reader_matches(&mut oversized, 5, "unread"));
+        assert_eq!(oversized.bytes_read, 0);
+    }
+
+    #[test]
+    fn bounded_read_detects_growth_after_handle_open() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("changing.pdf");
+        std::fs::write(&path, b"%PDF-").expect("initial file");
+        let file = std::fs::File::open(&path).expect("open initial file handle");
+
+        // Grow through another handle after the reader has opened the file.
+        // The bounded helper must report the growth and retain only cap + 1
+        // bytes, which lets the caller reject without allocating the full body.
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open writer");
+        writer.write_all(b"1234567890").expect("grow file");
+
+        let (bytes, exceeded) =
+            read_attachment_bytes_with_limit(file, 8, 5).expect("bounded read should complete");
+        assert!(exceeded);
+        assert_eq!(bytes.len(), 9);
+    }
+
+    #[test]
+    fn bounded_read_accepts_content_at_or_below_limit() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("small.bin");
+        std::fs::write(&path, b"12345678").expect("write file");
+
+        let (bytes, exceeded) =
+            read_attachment_bytes_with_limit(std::fs::File::open(path).expect("open file"), 8, 8)
+                .expect("bounded read should complete");
+        assert!(!exceeded);
+        assert_eq!(bytes, b"12345678");
+    }
 }
 
 fn select_range_line(
@@ -3158,22 +3337,28 @@ fn select_range_line(
 /// the selected lines, so a multi-gigabyte file can be counted without a
 /// multi-gigabyte allocation.
 fn read_file_in_range_streaming(
-    path: &Path,
+    file: std::fs::File,
     mtime_ms: f64,
     offset: usize,
     max_lines: Option<usize>,
     truncate_at_bytes: Option<usize>,
+    max_total_read_bytes: Option<usize>,
 ) -> Result<ReadFileRangeResult, ReadRangeError> {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Read as _};
 
-    let file = std::fs::File::open(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader: Box<dyn std::io::BufRead> = match max_total_read_bytes {
+        Some(max_bytes) => Box::new(std::io::BufReader::new(
+            file.take((max_bytes as u64).saturating_add(1)),
+        )),
+        None => Box::new(std::io::BufReader::new(file)),
+    };
     let end_line = max_lines.map_or(usize::MAX, |max_lines| offset.saturating_add(max_lines));
     let mut selected: Vec<String> = Vec::new();
     let mut selected_bytes = 0usize;
     let mut truncated_by_bytes = false;
     let mut line_index = 0usize;
     let mut total_bytes = 0u64;
+    let mut observed_bytes = 0u64;
     let mut first_line = true;
     let mut last_had_newline = false;
     let mut binary_probe = Vec::with_capacity(BINARY_PROBE_BYTES);
@@ -3192,6 +3377,7 @@ fn read_file_in_range_streaming(
             binary_probe.extend_from_slice(&raw_line[..take]);
         }
         total_bytes = total_bytes.saturating_add(read as u64);
+        observed_bytes = observed_bytes.saturating_add(read as u64);
         last_had_newline = raw_line.last() == Some(&b'\n');
         if last_had_newline {
             raw_line.pop();
@@ -3234,6 +3420,14 @@ fn read_file_in_range_streaming(
         line_index = line_index.saturating_add(1);
     }
 
+    if let Some(max_bytes) = max_total_read_bytes
+        && observed_bytes > max_bytes as u64
+    {
+        return Err(ReadRangeError::FileTooLarge(FileTooLargeError {
+            size_in_bytes: observed_bytes as f64,
+            max_size_bytes: max_bytes as f64,
+        }));
+    }
     let content = selected.join("\n");
     Ok(ReadFileRangeResult {
         truncated_by_bytes,
@@ -7896,6 +8090,8 @@ pub fn read_for_attachment(
     limit: Option<usize>,
     limits: ReadLimits,
 ) -> ReadOutcome {
+    use std::io::Seek as _;
+
     let offset = offset.unwrap_or(1);
     let line_offset = if offset == 0 { 0 } else { offset - 1 };
     let extension = extension_lowercase(path);
@@ -7939,22 +8135,42 @@ pub fn read_for_attachment(
     }
 
     if extension == "pdf" {
-        let prefix = read_file_prefix(Path::new(path), 8)
+        // Keep the header check, size check, and payload read on the same file
+        // object so a path replacement cannot bypass the 10 MiB attachment cap.
+        let mut file =
+            std::fs::File::open(path).map_err(|error| ReadFailure::Other(error.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| ReadFailure::Other(error.to_string()))?;
+        if metadata.is_dir() {
+            return Err(ReadFailure::Other(format!("Is a directory: {path}")));
+        }
+        let prefix = read_file_prefix_from_handle(&mut file, 8)
             .map_err(|error| ReadFailure::Other(error.to_string()))?;
         if !pdf_header_is_valid(&prefix) {
             return Err(ReadFailure::Other(format!(
                 "PDF file has an invalid or missing %PDF- header: {path}"
             )));
         }
-        let size = std::fs::metadata(path)
-            .map_err(|error| ReadFailure::Other(error.to_string()))?
-            .len();
+        let size = metadata.len();
         if size > FAST_PATH_MAX_SIZE {
             return Err(ReadFailure::Other(format!(
                 "PDF file is too large to attach safely: {path}"
             )));
         }
-        let bytes = std::fs::read(path).map_err(|error| ReadFailure::Other(error.to_string()))?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| ReadFailure::Other(error.to_string()))?;
+        let (bytes, exceeded_limit) = read_attachment_bytes_with_limit(
+            file,
+            FAST_PATH_MAX_SIZE,
+            usize::try_from(size).unwrap_or(usize::MAX),
+        )
+        .map_err(|error| ReadFailure::Other(error.to_string()))?;
+        if exceeded_limit {
+            return Err(ReadFailure::Other(format!(
+                "PDF file grew beyond the safe attachment limit while being read: {path}"
+            )));
+        }
         use base64::Engine as _;
         let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(FileReadOutput::Pdf {

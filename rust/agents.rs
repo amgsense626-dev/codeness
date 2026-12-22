@@ -43,6 +43,7 @@ use crate::{
 };
 
 const MAX_AGENT_BYTES: u64 = 64 * 1024;
+const MAX_AGENT_PROMPT_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_AGENT_DEPTH: usize = 2;
 /// Maximum bytes read from one instruction or memory file (CLAUDE.md, a rule,
 /// or an `@include`). The metadata check rejects a known-oversized file before
@@ -1487,14 +1488,7 @@ fn markdown_agent_field_names(text: &str) -> Vec<String> {
 /// }
 /// ```
 pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
-    let size = fs::metadata(path)
-        .with_context(|| format!("could not stat {}", path.display()))?
-        .len();
-    if size > MAX_AGENT_BYTES {
-        bail!("agent definition exceeds 64 KiB: {}", path.display());
-    }
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("agent definition must be UTF-8 text: {}", path.display()))?;
+    let text = read_agent_markdown(path)?;
     let (fields, body) = split_frontmatter(&text)
         .with_context(|| format!("agent definition has no frontmatter: {}", path.display()))?;
     let agent_type = fields
@@ -1624,6 +1618,137 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
             .collect::<Vec<_>>(),
     );
     Ok(agent)
+}
+
+/// Read an agent definition through one opened handle. The `take(limit + 1)`
+/// read catches replacement or growth after metadata inspection without first
+/// allocating the larger document.
+fn read_agent_markdown(path: &Path) -> Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not open agent definition {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("could not stat {}", path.display()))?
+        .len();
+    read_agent_markdown_from_reader(file, size, path)
+}
+
+fn read_agent_markdown_from_reader(mut file: impl Read, size: u64, path: &Path) -> Result<String> {
+    if size > MAX_AGENT_BYTES {
+        bail!("agent definition exceeds 64 KiB: {}", path.display());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(MAX_AGENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read agent definition {}", path.display()))?;
+    if bytes.len() as u64 > MAX_AGENT_BYTES {
+        bail!("agent definition exceeds 64 KiB: {}", path.display());
+    }
+    String::from_utf8(bytes)
+        .with_context(|| format!("agent definition must be UTF-8 text: {}", path.display()))
+}
+
+fn read_agent_prompt_file(path: &Path) -> Result<String> {
+    let file =
+        fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("could not read {}", path.display()))?
+        .len();
+    read_agent_prompt_file_from_reader(file, size, path)
+}
+
+fn read_agent_prompt_file_from_reader(
+    mut file: impl Read,
+    size: u64,
+    path: &Path,
+) -> Result<String> {
+    if size > MAX_AGENT_PROMPT_FILE_BYTES {
+        bail!("agent prompt file exceeds 1 MiB: {}", path.display());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(MAX_AGENT_PROMPT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_AGENT_PROMPT_FILE_BYTES {
+        bail!("agent prompt file exceeds 1 MiB: {}", path.display());
+    }
+    String::from_utf8(bytes)
+        .with_context(|| format!("agent prompt file must be UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod bounded_agent_markdown_tests {
+    use super::{MAX_AGENT_BYTES, read_agent_markdown_from_reader};
+    use std::io::Cursor;
+    use std::path::Path;
+
+    #[test]
+    fn agent_markdown_reader_accepts_exact_limit_and_rejects_growth_at_limit_plus_one() {
+        let exact = vec![b'x'; MAX_AGENT_BYTES as usize];
+        let text = read_agent_markdown_from_reader(
+            Cursor::new(exact),
+            MAX_AGENT_BYTES,
+            Path::new("agent.md"),
+        )
+        .expect("exactly-at-limit agent document should be accepted");
+        assert_eq!(text.len() as u64, MAX_AGENT_BYTES);
+
+        let grown = vec![b'x'; MAX_AGENT_BYTES as usize + 16];
+        let error = read_agent_markdown_from_reader(
+            Cursor::new(grown),
+            MAX_AGENT_BYTES,
+            Path::new("agent.md"),
+        )
+        .expect_err("growth after metadata must be rejected");
+        assert!(error.to_string().contains("exceeds 64 KiB"));
+    }
+
+    #[test]
+    fn oversized_agent_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl std::io::Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        let error =
+            read_agent_markdown_from_reader(NoRead, MAX_AGENT_BYTES + 1, Path::new("agent.md"))
+                .expect_err("oversized metadata should reject");
+        assert!(error.to_string().contains("exceeds 64 KiB"));
+    }
+}
+
+#[cfg(test)]
+mod bounded_agent_prompt_file_tests {
+    use super::{MAX_AGENT_PROMPT_FILE_BYTES, read_agent_prompt_file_from_reader};
+    use std::io::Cursor;
+    use std::path::Path;
+
+    #[test]
+    fn prompt_file_reader_accepts_exact_limit_and_rejects_growth() {
+        let exact = vec![b'x'; MAX_AGENT_PROMPT_FILE_BYTES as usize];
+        assert_eq!(
+            read_agent_prompt_file_from_reader(
+                Cursor::new(exact),
+                MAX_AGENT_PROMPT_FILE_BYTES,
+                Path::new("prompt.txt")
+            )
+            .unwrap()
+            .len() as u64,
+            MAX_AGENT_PROMPT_FILE_BYTES
+        );
+
+        let error = read_agent_prompt_file_from_reader(
+            Cursor::new(vec![b'x'; MAX_AGENT_PROMPT_FILE_BYTES as usize + 1]),
+            MAX_AGENT_PROMPT_FILE_BYTES,
+            Path::new("prompt.txt"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+    }
 }
 
 /// Parse an agent definition from JSON format.
@@ -1973,7 +2098,7 @@ fn walk_reported(
         match parse_agent_markdown(root, source) {
             Ok(agent) => agents.push(agent),
             Err(error) => {
-                let text = fs::read_to_string(root).unwrap_or_default();
+                let text = read_agent_markdown(root).unwrap_or_default();
                 if text.contains("name:") {
                     failures.push((root.to_path_buf(), error.to_string()));
                 }
@@ -2008,7 +2133,7 @@ fn walk_reported(
             Err(error) => {
                 // Only report files that look like an agent attempt, so
                 // co-located reference docs are skipped silently.
-                let text = fs::read_to_string(&path).unwrap_or_default();
+                let text = read_agent_markdown(&path).unwrap_or_default();
                 if text.contains("name:") {
                     failures.push((path, error.to_string()));
                 }
@@ -5406,10 +5531,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
             "--prompt" => prompt = Some(take_value(args, &mut index, "--prompt")?),
             "--prompt-file" => {
                 let path = take_value(args, &mut index, "--prompt-file")?;
-                prompt = Some(
-                    std::fs::read_to_string(&path)
-                        .with_context(|| format!("could not read {path}"))?,
-                );
+                prompt = Some(read_agent_prompt_file(Path::new(&path))?);
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),
@@ -5487,8 +5609,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
             "--prompt" => prompt = take_value(args, &mut index, "--prompt")?,
             "--prompt-file" => {
                 let path = take_value(args, &mut index, "--prompt-file")?;
-                prompt = std::fs::read_to_string(&path)
-                    .with_context(|| format!("could not read {path}"))?;
+                prompt = read_agent_prompt_file(Path::new(&path))?;
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),

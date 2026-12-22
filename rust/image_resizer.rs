@@ -22,13 +22,14 @@
 //! the `native_codec_*` tests rather than assumed.
 
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
 
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 
 // ---------------------------------------------------------------------------
 // limits — `src/constants/apiLimits.ts`
@@ -45,6 +46,22 @@ pub const IMAGE_MAX_WIDTH: u32 = 2000;
 
 /// `IMAGE_MAX_HEIGHT` — see `IMAGE_MAX_WIDTH`.
 pub const IMAGE_MAX_HEIGHT: u32 = 2000;
+
+/// Maximum source file size accepted by the production path-based image reader.
+/// This is intentionally larger than the final API image budget so ordinary
+/// high-quality images can still be recompressed, while bounding source copies.
+pub const MAX_IMAGE_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum decoded source pixel count. Images larger than this are rejected
+/// before the codec allocates a full pixel buffer.
+pub const MAX_IMAGE_DECODED_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// Decoder allocation budget, including the decoded pixel buffer where the
+/// format implementation honors `image::Limits::max_alloc`.
+pub const MAX_IMAGE_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Per-axis decoder bound in addition to the aggregate pixel budget.
+pub const MAX_IMAGE_DECODED_DIMENSION: u32 = 16_384;
 
 /// The four media types legacy's `ImageMediaType` allows.
 pub const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -832,8 +849,19 @@ impl NativeImageCodec {
     fn decoded(&mut self) -> Result<&DynamicImage, CodecFailure> {
         if self.decoded.is_none() {
             let format = self.source_format()?;
-            let image =
-                image::load_from_memory_with_format(&self.buffer, format).map_err(corrupt_input)?;
+            let (width, height) =
+                ImageReader::with_format(Cursor::new(self.buffer.as_slice()), format)
+                    .into_dimensions()
+                    .map_err(corrupt_input)?;
+            check_decoded_dimensions(width, height)?;
+            let mut reader = ImageReader::with_format(Cursor::new(self.buffer.as_slice()), format);
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_IMAGE_DECODED_DIMENSION);
+            limits.max_image_height = Some(MAX_IMAGE_DECODED_DIMENSION);
+            limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
+            reader.limits(limits);
+            let image = reader.decode().map_err(corrupt_input)?;
+            check_decoded_dimensions(image.width(), image.height())?;
             self.decoded = Some(image);
         }
         match &self.decoded {
@@ -1799,10 +1827,10 @@ pub fn image_result_from_bytes(
 ///
 /// Legacy's third parameter `maxBytes` (`:1100`, forwarded to
 /// `getFsImplementation().readFileBytes(filePath, maxBytes)`) is deliberately
-/// NOT ported here: both live call sites omit it
-/// (`FileReadTool.ts:869`, `src/utils/attachments.ts:2125`), and a Rust `take()`
-/// after a full `fs::read` would look like the memory cap while not bounding
-/// peak memory at all. A caller that needs it should pass a bounded reader.
+/// The legacy `maxBytes` argument is omitted by both live call sites, but this
+/// production path applies its own 64 MiB source ceiling. It opens once, checks
+/// that handle, and reads at most the configured cap plus one byte, so a
+/// metadata/read race cannot bypass the bound.
 ///
 /// `display_path` is the spelling used in the empty-file error message, which
 /// legacy builds from the path it was handed (`:1110`). It is a separate
@@ -1814,11 +1842,171 @@ pub fn read_image_with_token_budget(
     display_path: &str,
     max_tokens: usize,
 ) -> Result<ImageReadFile, ImageResizeError> {
-    let image_buffer = std::fs::read(file_path).map_err(|error| {
+    let file = File::open(file_path).map_err(|error| {
+        ImageResizeError(format!("could not read {}: {error}", file_path.display()))
+    })?;
+    let image_buffer = read_bounded_image_file(file, file_path).map_err(|error| {
         ImageResizeError(format!("could not read {}: {error}", file_path.display()))
     })?;
     let mut codec = NativeImageCodec::new(&image_buffer);
+    // Reject a small compressed bomb before the resizer's compatibility
+    // fallback can pass its original bytes through to the model. Header-only
+    // dimension inspection is bounded by the source-byte cap above.
+    if let Ok(metadata) = codec.metadata()
+        && let Some((width, height)) = metadata.dimensions()
+    {
+        check_decoded_dimensions(width, height)
+            .map_err(|failure| ImageResizeError(failure.message))?;
+    }
     image_result_from_bytes(&image_buffer, display_path, max_tokens, &mut codec)
+}
+
+fn check_decoded_dimensions(width: u32, height: u32) -> Result<(), CodecFailure> {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if width > MAX_IMAGE_DECODED_DIMENSION
+        || height > MAX_IMAGE_DECODED_DIMENSION
+        || pixels > MAX_IMAGE_DECODED_PIXELS
+    {
+        return Err(CodecFailure {
+            code: None,
+            message: format!(
+                "image dimensions {width}x{height} exceed the decoded image resource limit"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn read_bounded_image_file(file: File, file_path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+
+    let file_size = file.metadata()?.len();
+    if file_size > MAX_IMAGE_SOURCE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "image source is {} bytes, exceeding the {} byte limit",
+                file_size, MAX_IMAGE_SOURCE_BYTES
+            ),
+        ));
+    }
+
+    let capacity = usize::try_from(file_size).map_err(|_| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            "image source size does not fit memory",
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_IMAGE_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMAGE_SOURCE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "image source grew beyond the {} byte limit while reading {}",
+                MAX_IMAGE_SOURCE_BYTES,
+                file_path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_file_tests {
+    use super::*;
+
+    #[test]
+    fn path_reader_rejects_sparse_source_over_byte_limit() {
+        let file = tempfile::NamedTempFile::new().expect("create sparse image file");
+        file.as_file()
+            .set_len(MAX_IMAGE_SOURCE_BYTES + 1)
+            .expect("make sparse file larger than limit");
+
+        let error = read_image_with_token_budget(file.path(), "large.png", 1_000_000)
+            .expect_err("oversized image source must fail before reading");
+        assert!(error.0.contains("limit"));
+    }
+
+    #[test]
+    fn path_reader_keeps_small_png_behavior() {
+        let file = tempfile::NamedTempFile::new().expect("create image file");
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                &[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255],
+                2,
+                2,
+                ExtendedColorType::Rgb8,
+            )
+            .expect("encode test PNG");
+        std::fs::write(file.path(), &png).expect("write test PNG");
+
+        let result = read_image_with_token_budget(file.path(), "small.png", 1_000_000)
+            .expect("small PNG remains readable");
+        assert_eq!(result.media_type, "image/png");
+        assert_eq!(result.original_size, png.len());
+        assert_eq!(result.dimensions.unwrap().original_width, Some(2));
+    }
+
+    #[test]
+    fn path_reader_preserves_small_invalid_input_fallback() {
+        let file = tempfile::NamedTempFile::new().expect("create invalid image file");
+        std::fs::write(file.path(), b"not an image").expect("write invalid bytes");
+
+        let result = read_image_with_token_budget(file.path(), "invalid.bin", 1_000_000)
+            .expect("small invalid input keeps legacy headless pass-through behavior");
+        assert_eq!(result.media_type, "image/png");
+        assert_eq!(result.original_size, b"not an image".len());
+    }
+
+    #[test]
+    fn path_reader_rejects_oversized_dimensions_from_header_before_decode() {
+        let file = tempfile::NamedTempFile::new().expect("create image file");
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[0, 0, 0], 1, 1, ExtendedColorType::Rgb8)
+            .expect("encode test PNG");
+        png[16..20].copy_from_slice(&16_385u32.to_be_bytes());
+        let crc = png_crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(file.path(), png).expect("write oversized IHDR");
+
+        let error = read_image_with_token_budget(file.path(), "wide.png", 1_000_000)
+            .expect_err("oversized dimensions should fail before pixel decode");
+        assert!(error.0.contains("resource limit"));
+    }
+
+    #[test]
+    fn decoded_dimension_budget_rejects_excess_pixel_count() {
+        assert!(check_decoded_dimensions(4_096, 4_096).is_ok());
+        let failure = check_decoded_dimensions(4_097, 4_096)
+            .expect_err("pixel budget must be enforced before decode");
+        assert!(failure.message.contains("resource limit"));
+    }
+
+    #[test]
+    fn image_reader_limits_remain_in_effect_for_large_resize_inputs() {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[0; 3 * 128 * 128], 128, 128, ExtendedColorType::Rgb8)
+            .expect("encode test PNG");
+        let mut codec = NativeImageCodec::new(&png);
+        let decoded = codec.decoded().expect("in-budget image decodes");
+        assert_eq!((decoded.width(), decoded.height()), (128, 128));
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        !crc
+    }
 }
 
 // ---------------------------------------------------------------------------

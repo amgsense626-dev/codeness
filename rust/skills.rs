@@ -1712,13 +1712,9 @@ pub fn load_document_with_provenance(
     let canonical = path
         .canonicalize()
         .with_context(|| format!("skill file does not exist: {}", path.display()))?;
-    if fs::metadata(&canonical)?.len() > 1024 * 1024 {
-        bail!("SKILL.md exceeds 1 MiB");
-    }
-    let text = fs::read_to_string(&canonical).context("SKILL.md must be UTF-8 text")?;
-    if text.len() > 1024 * 1024 {
-        bail!("SKILL.md exceeds 1 MiB");
-    }
+    let file = fs::File::open(&canonical).context("SKILL.md must be UTF-8 text")?;
+    let file_metadata = file.metadata().context("could not inspect SKILL.md")?;
+    let text = read_bounded_skill_document(file, file_metadata.len())?;
     let (fields, hooks, prompt) = parse_frontmatter(&text)?;
     let metadata = metadata(&canonical, &fields, hooks.as_ref(), &prompt, provenance)?;
     Ok(SkillDocument {
@@ -1726,6 +1722,44 @@ pub fn load_document_with_provenance(
         metadata,
         prompt: prompt.trim().to_owned(),
     })
+}
+
+const MAX_SKILL_DOCUMENT_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded_skill_document(mut file: impl std::io::Read, initial_len: u64) -> Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > MAX_SKILL_DOCUMENT_BYTES {
+        bail!("SKILL.md exceeds 1 MiB");
+    }
+    let mut bytes = Vec::with_capacity(initial_len as usize);
+    file.by_ref()
+        .take(MAX_SKILL_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("could not read SKILL.md")?;
+    if bytes.len() as u64 > MAX_SKILL_DOCUMENT_BYTES {
+        bail!("SKILL.md exceeds 1 MiB");
+    }
+    String::from_utf8(bytes).context("SKILL.md must be UTF-8 text")
+}
+
+#[cfg(test)]
+mod bounded_skill_document_tests {
+    use super::{MAX_SKILL_DOCUMENT_BYTES, read_bounded_skill_document};
+    use std::io::Cursor;
+
+    #[test]
+    fn skill_document_reader_accepts_exact_limit_and_rejects_growth() {
+        let exact = vec![b'x'; MAX_SKILL_DOCUMENT_BYTES as usize];
+        let text = read_bounded_skill_document(Cursor::new(exact), MAX_SKILL_DOCUMENT_BYTES)
+            .expect("exactly-at-limit skill is accepted");
+        assert_eq!(text.len() as u64, MAX_SKILL_DOCUMENT_BYTES);
+
+        let grown = vec![b'x'; MAX_SKILL_DOCUMENT_BYTES as usize + 1024];
+        let error = read_bounded_skill_document(Cursor::new(grown), MAX_SKILL_DOCUMENT_BYTES)
+            .expect_err("growth after metadata check is rejected");
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+    }
 }
 
 pub fn discover(directories: &[PathBuf]) -> Vec<SkillDocument> {

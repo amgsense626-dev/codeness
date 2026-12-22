@@ -26,6 +26,8 @@
 //! mention the model must not make every launch pay the same failed request.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -268,7 +270,15 @@ struct Cached {
 
 fn read_cache(config_dir: &Path, origin: &str, model: &str) -> Option<Cached> {
     let path = cache_path(config_dir, origin, model);
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    // Keep the no-symlink policy, but apply the byte limit to the file handle
+    // that supplies the bytes. A metadata-then-fs::read sequence can race with
+    // replacement or growth and allocate an arbitrarily larger cache file.
+    let path_metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !path_metadata.is_file() {
+        return None;
+    }
+    let file = File::open(&path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > 512 {
         return None;
     }
@@ -276,7 +286,7 @@ fn read_cache(config_dir: &Path, origin: &str, model: &str) -> Option<Cached> {
         .modified()
         .ok()
         .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-    let value: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let value: Value = serde_json::from_slice(&read_cache_bytes(file, 512)?).ok()?;
     let published = value.get("published").and_then(Value::as_bool)?;
     let limits = if published {
         DeploymentLimits {
@@ -295,6 +305,15 @@ fn read_cache(config_dir: &Path, origin: &str, model: &str) -> Option<Cached> {
         limits,
         fresh: age.is_some_and(|age| age < ttl),
     })
+}
+
+/// Read at most `max_bytes + 1` bytes from the already opened cache file. The
+/// extra byte detects a file that grew after its handle metadata was checked.
+fn read_cache_bytes(reader: impl Read, max_bytes: usize) -> Option<Vec<u8>> {
+    let limit = u64::try_from(max_bytes).ok()?.saturating_add(1);
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max_bytes).then_some(bytes)
 }
 
 /// The cached answer for `(origin, model)` when it is still fresh.
@@ -371,9 +390,11 @@ pub(crate) fn store(
 #[cfg(test)]
 mod tests {
     use super::{
-        DeploymentLimits, context_window_for, parse_model_row, register, register_missing,
+        DeploymentLimits, context_window_for, parse_model_row, read_cache_bytes, register,
+        register_missing,
     };
     use serde_json::json;
+    use std::io::Cursor;
 
     #[test]
     fn fractional_primary_limit_falls_back_to_the_next_valid_alias() {
@@ -446,6 +467,21 @@ mod tests {
             Some(1_000_000)
         );
         assert_eq!(context_window_for(None, &model), None);
+    }
+
+    #[test]
+    fn cache_reader_accepts_exact_limit_and_rejects_growth_past_it() {
+        let exact = vec![b'x'; 512];
+        assert_eq!(
+            read_cache_bytes(Cursor::new(exact), 512).unwrap().len(),
+            512
+        );
+
+        // Models a cache that grew after the metadata check but before all of
+        // its bytes were consumed from the already-open handle. The helper
+        // reads at most the cap plus one byte, then rejects the extra byte.
+        let grown = vec![b'x'; 513];
+        assert!(read_cache_bytes(Cursor::new(grown), 512).is_none());
     }
 }
 

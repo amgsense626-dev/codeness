@@ -3624,6 +3624,8 @@ pub struct FileBridgePointerStore {
     projects_dir: std::path::PathBuf,
 }
 
+const MAX_BRIDGE_POINTER_BYTES: u64 = 64 * 1024;
+
 impl FileBridgePointerStore {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(projects_dir: std::path::PathBuf) -> Self {
@@ -3640,21 +3642,23 @@ impl FileBridgePointerStore {
 impl BridgePointerStore for FileBridgePointerStore {
     fn read(&mut self, dir: &str) -> Option<BridgePointerRecord> {
         let path = self.pointer_path(dir);
-        let mtime_ms = std::fs::metadata(&path)
-            .ok()?
-            .modified()
-            .ok()
-            .and_then(|modified| {
-                let now = std::time::SystemTime::now();
-                now.duration_since(modified)
-                    .ok()
-                    .map(|age| age.as_millis() as u64)
-            })?;
+        let file = std::fs::File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            self.clear(dir);
+            return None;
+        }
+        let mtime_ms = metadata.modified().ok().and_then(|modified| {
+            let now = std::time::SystemTime::now();
+            now.duration_since(modified)
+                .ok()
+                .map(|age| age.as_millis() as u64)
+        })?;
         if mtime_ms > BRIDGE_POINTER_TTL_MS {
             self.clear(dir);
             return None;
         }
-        let value = std::fs::read_to_string(&path)
+        let value = read_bridge_pointer_text(file, metadata.len())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
         let record = value.as_ref().and_then(|value| {
@@ -3690,6 +3694,113 @@ impl BridgePointerStore for FileBridgePointerStore {
 
     fn clear(&mut self, dir: &str) {
         let _ = std::fs::remove_file(self.pointer_path(dir));
+    }
+}
+
+fn read_bridge_pointer_text(file: std::fs::File, initial_len: u64) -> std::io::Result<String> {
+    read_bridge_pointer_text_from_reader(file, initial_len, MAX_BRIDGE_POINTER_BYTES)
+}
+
+fn read_bridge_pointer_text_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge pointer exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge pointer grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod bridge_pointer_read_bounds_tests {
+    use super::*;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.consumed += read;
+            Ok(read)
+        }
+    }
+
+    fn read_with_limit(
+        reader: &mut impl Read,
+        initial_len: u64,
+        max_bytes: u64,
+    ) -> io::Result<String> {
+        super::read_bridge_pointer_text_from_reader(reader, initial_len, max_bytes)
+    }
+
+    #[test]
+    fn bounded_pointer_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let mut exact = Cursor::new(b"1234".to_vec());
+        assert_eq!(read_with_limit(&mut exact, 4, 4).unwrap(), "1234");
+
+        let mut over = Cursor::new(b"12345".to_vec());
+        assert_eq!(
+            read_with_limit(&mut over, 5, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn bounded_pointer_reader_stops_at_limit_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 100]),
+            consumed: 0,
+        };
+        assert!(read_with_limit(&mut reader, 1, 16).is_err());
+        assert_eq!(reader.consumed, 17);
+    }
+
+    #[test]
+    fn oversized_pointer_metadata_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(b"{}".to_vec()),
+            consumed: 0,
+        };
+        assert!(read_with_limit(&mut reader, 17, 16).is_err());
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn file_pointer_over_limit_is_cleared_without_unbounded_read() {
+        let directory = tempfile::tempdir().expect("bridge pointer directory");
+        let pointer_dir = directory.path().join("demo");
+        std::fs::create_dir_all(&pointer_dir).expect("pointer parent");
+        let pointer = pointer_dir.join("bridge-pointer.json");
+        let file = std::fs::File::create(&pointer).expect("pointer file");
+        file.set_len(MAX_BRIDGE_POINTER_BYTES + 1)
+            .expect("oversized pointer");
+
+        let mut store = FileBridgePointerStore::new(directory.path().to_owned());
+        assert!(store.read("demo").is_none());
+        assert!(!pointer.exists(), "invalid oversized pointers are cleared");
     }
 }
 

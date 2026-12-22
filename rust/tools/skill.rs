@@ -37,6 +37,7 @@ use std::{
 };
 
 pub const SKILL_TOOL_NAME: &str = "Skill";
+const MAX_DISCOVERED_SKILL_BYTES: u64 = 1024 * 1024;
 /// Honor the user's preferences when selecting a skill for the current task.
 pub const SKILL_DESCRIPTION: &str = concat!(
     "Use a listed skill when the user requests it or when its instructions fit the task. ",
@@ -314,18 +315,18 @@ impl SkillSources {
                     {
                         continue;
                     }
-                    let Ok(metadata) = fs::metadata(&canonical) else {
+                    let Ok(file) = fs::File::open(&canonical) else {
                         continue;
                     };
-                    if metadata.len() > 1024 * 1024 {
-                        continue;
-                    }
-                    let Ok(content) = fs::read_to_string(&canonical) else {
+                    let Ok(metadata) = file.metadata() else {
                         continue;
                     };
-                    if content.len() > 1024 * 1024 {
+                    if !metadata.is_file() {
                         continue;
                     }
+                    let Ok(content) = read_bounded_discovered_skill(file, metadata.len()) else {
+                        continue;
+                    };
                     let Ok(definition) = parse_skill(&manifest, &content) else {
                         continue;
                     };
@@ -381,6 +382,25 @@ impl SkillSources {
         }
         content
     }
+}
+
+// Keep the metadata and bounded read on the opened file; a concurrent growth
+// must not turn the discovery ceiling into a post-allocation check.
+fn read_bounded_discovered_skill(mut file: impl std::io::Read, initial_len: u64) -> Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > MAX_DISCOVERED_SKILL_BYTES {
+        bail!("SKILL.md exceeds 1 MiB");
+    }
+    let mut bytes = Vec::with_capacity(initial_len as usize);
+    file.by_ref()
+        .take(MAX_DISCOVERED_SKILL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("could not read SKILL.md")?;
+    if bytes.len() as u64 > MAX_DISCOVERED_SKILL_BYTES {
+        bail!("SKILL.md exceeds 1 MiB");
+    }
+    String::from_utf8(bytes).context("SKILL.md must be UTF-8 text")
 }
 
 /// Split a frontmatter block from a Markdown document.
@@ -979,6 +999,59 @@ mod tests {
         let mut bytes = header.to_vec();
         bytes.resize(header.len() + body_size, b'x');
         bytes
+    }
+
+    #[test]
+    fn discovery_accepts_exact_size_limit_and_skips_one_byte_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let skill_dir = root.join("boundary");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let manifest = skill_dir.join("SKILL.md");
+        let header = b"---\nname: boundary\ndescription: size boundary\n---\n";
+
+        fs::write(&manifest, skill_file_bytes(MAX_SKILL_BYTES - header.len())).unwrap();
+        let mut sources = SkillSources::new(vec![root]);
+        let discovered = sources.discover().unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "boundary");
+        assert_eq!(discovered[0].content.len(), MAX_SKILL_BYTES - header.len());
+
+        fs::write(
+            &manifest,
+            skill_file_bytes(MAX_SKILL_BYTES + 1 - header.len()),
+        )
+        .unwrap();
+        sources.invalidate();
+        assert!(sources.discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discovery_reader_rejects_growth_without_reading_beyond_limit_plus_one() {
+        #[derive(Default)]
+        struct CountingReader {
+            bytes_read: u64,
+        }
+
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer.fill(b'x');
+                self.bytes_read += buffer.len() as u64;
+                Ok(buffer.len())
+            }
+        }
+
+        let mut growing = CountingReader::default();
+        let error = read_bounded_discovered_skill(&mut growing, 16).unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+        assert_eq!(growing.bytes_read, MAX_DISCOVERED_SKILL_BYTES + 1);
+
+        let mut already_oversized = CountingReader::default();
+        let error =
+            read_bounded_discovered_skill(&mut already_oversized, MAX_DISCOVERED_SKILL_BYTES + 1)
+                .unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+        assert_eq!(already_oversized.bytes_read, 0);
     }
 
     #[test]

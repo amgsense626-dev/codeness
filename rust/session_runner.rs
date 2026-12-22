@@ -650,7 +650,7 @@ impl ProcessSpawn for StdProcessSpawn {
             let job = crate::lifecycle::windows_process::JobHandle::kill_on_close()
                 .map_err(|error| format!("could not create bridge child job: {error}"))?;
             let child = job
-                .spawn_helper(&mut command)
+                .spawn_helper(&mut command, 0)
                 .map_err(|error| format!("could not spawn bridge child in job: {error}"))?;
             return Ok(Box::new(StdChildProcess::with_job(child, job)));
         }

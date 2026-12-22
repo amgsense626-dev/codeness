@@ -97,6 +97,8 @@ use crate::structured_io::{
     CanUseToolRequest, CanUseToolRoundTrip, PermissionPromptResult, RequestFailure,
 };
 use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// `print.ts:4196` / `:4228`.
 pub const ABORTED_MESSAGE: &str = "Permission prompt was aborted.";
@@ -108,6 +110,12 @@ pub const INVALID_RESULT_MESSAGE: &str = "Permission prompt tool returned an inv
 /// pathological tool response before it can be parsed into an unbounded value;
 /// the caller treats this like every other invalid reply and denies safely.
 pub const MAX_PERMISSION_PROMPT_REPLY_BYTES: usize = 256 * 1024;
+
+/// Prompt tools are interactive and must not use the much longer general MCP
+/// tools/call deadline.
+const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+const PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT: &str =
+    "MCP permission prompt was cancelled or timed out";
 
 /// The sentinel that selects the SDK stdio round-trip (`print.ts:4273`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -400,7 +408,11 @@ pub trait PermissionPromptInvoker {
 
     /// `tool.call(request, …)`. `Err` is legacy's rejected promise and is
     /// surfaced verbatim as [`CanUseToolError::ToolCall`].
-    fn call(&mut self, request: &PromptToolRequest) -> Result<Value, String>;
+    fn call(
+        &mut self,
+        request: &PromptToolRequest,
+        is_aborted: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Value, String>;
 }
 
 /// The payload object at `print.ts:4211-4216`.
@@ -835,7 +847,7 @@ pub fn can_use_tool_with_permission_prompt(
     invoker: &mut dyn PermissionPromptInvoker,
     params: &CanUseToolParams<'_>,
     check_permissions: &mut dyn FnMut() -> PermissionDecision,
-    is_aborted: impl Fn() -> bool,
+    is_aborted: impl Fn() -> bool + Sync,
 ) -> Result<CanUseToolAnswer, CanUseToolError> {
     let base = match params.force_decision {
         Some(decision) => decision,
@@ -864,11 +876,12 @@ pub fn can_use_tool_with_permission_prompt(
 
     let request =
         PromptToolRequest::new(params.tool_name, params.input.clone(), params.tool_use_id);
-    let data = invoker.call(&request).map_err(CanUseToolError::ToolCall)?;
-
+    let data = invoker.call(&request, &is_aborted);
+    // Cancellation wins over both a transport error and a late Allow reply.
     if is_aborted() {
         return Ok(aborted());
     }
+    let data = data.map_err(CanUseToolError::ToolCall)?;
 
     let text = reply_text_from_tool_data(&data)?;
     let reply = parse_permission_prompt_reply(text)?;
@@ -1012,7 +1025,12 @@ impl PermissionPromptInvoker for McpRegistryPermissionPrompt {
         &self.prompt_tool_name
     }
 
-    fn call(&mut self, request: &PromptToolRequest) -> Result<Value, String> {
+    fn call(
+        &mut self,
+        request: &PromptToolRequest,
+        is_aborted: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + PERMISSION_PROMPT_TIMEOUT;
         // `permissionPromptTool.call({ tool_name, input, tool_use_id })`
         // (`print.ts:4211-4216`): the legacy payload keys are snake_case, and
         // an absent `tool_use_id` is dropped from the wire object (legacy
@@ -1029,17 +1047,38 @@ impl PermissionPromptInvoker for McpRegistryPermissionPrompt {
                 Value::String(tool_use_id.clone()),
             );
         }
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result: McpToolResult = registry
-            .call(
+        let mut registry = lock_before_deadline(&self.registry, deadline, is_aborted)?;
+        let cancelled = AtomicBool::new(false);
+        let watcher_done = AtomicBool::new(false);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || is_aborted() {
+            return Err(PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT.to_owned());
+        }
+        let result = std::thread::scope(|scope| {
+            let monitor = scope.spawn(|| {
+                while !watcher_done.load(Ordering::Acquire) {
+                    if is_aborted() || Instant::now() >= deadline {
+                        cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let result = registry.call_cancelable_with_timeout(
                 "permission-prompt",
                 &self.prompt_tool_name,
                 Value::Object(arguments),
-            )
-            .map_err(|error| error.to_string())?;
+                remaining,
+                &cancelled,
+            );
+            watcher_done.store(true, Ordering::Release);
+            let _ = monitor.join();
+            result
+        });
+        if is_aborted() || Instant::now() >= deadline {
+            return Err(PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT.to_owned());
+        }
+        let result: McpToolResult = result.map_err(|error| error.to_string())?;
         if result.is_error {
             return Err(format!(
                 "MCP permission prompt tool failed: {}",
@@ -1049,6 +1088,193 @@ impl PermissionPromptInvoker for McpRegistryPermissionPrompt {
             ));
         }
         Ok(result.content)
+    }
+}
+
+fn lock_before_deadline<'a, T>(
+    mutex: &'a Mutex<T>,
+    deadline: Instant,
+    is_aborted: impl Fn() -> bool,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    loop {
+        if is_aborted() || Instant::now() >= deadline {
+            return Err(PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT.to_owned());
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::{
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    struct BlockingInvoker {
+        started: mpsc::Sender<()>,
+    }
+
+    impl PermissionPromptInvoker for BlockingInvoker {
+        fn name(&self) -> &str {
+            "mcp__approver__prompt"
+        }
+
+        fn call(
+            &mut self,
+            _: &PromptToolRequest,
+            is_aborted: &(dyn Fn() -> bool + Sync),
+        ) -> Result<Value, String> {
+            self.started.send(()).expect("test receiver remains alive");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !is_aborted() {
+                if Instant::now() >= deadline {
+                    return Err("prompt did not receive cancellation".to_owned());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err("transport cancelled".to_owned())
+        }
+    }
+
+    #[test]
+    fn transport_cancel_error_is_reported_as_aborted() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let worker_abort = Arc::clone(&aborted);
+        let worker = thread::spawn(move || {
+            let mut invoker = BlockingInvoker {
+                started: started_tx,
+            };
+            let input = serde_json::json!({"file_path":"synthetic.txt"});
+            let params = CanUseToolParams {
+                tool_name: "Write",
+                input: &input,
+                tool_use_id: Some("synthetic-call"),
+                force_decision: Some(PermissionDecision::NeedsApproval),
+            };
+            can_use_tool_with_permission_prompt(
+                &mut invoker,
+                &params,
+                &mut || PermissionDecision::NeedsApproval,
+                || worker_abort.load(Ordering::Acquire),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prompt invocation started");
+        aborted.store(true, Ordering::Release);
+        let answer = worker
+            .join()
+            .expect("prompt worker did not panic")
+            .expect("abort maps to a permission answer");
+        assert!(matches!(answer, CanUseToolAnswer::Aborted { .. }));
+    }
+
+    #[test]
+    fn registry_mutex_wait_is_bounded_by_the_prompt_deadline() {
+        let registry = Arc::new(Mutex::new(0u8));
+        let guard = registry.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let started = Instant::now();
+        let result = lock_before_deadline(&registry, deadline, || false);
+        assert_eq!(
+            result.expect_err("a held registry lock must time out"),
+            PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(guard);
+
+        assert_eq!(
+            *lock_before_deadline(&registry, Instant::now() + Duration::from_secs(1), || false)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn registry_mutex_wait_can_be_aborted_before_the_prompt_deadline() {
+        let registry = Arc::new(Mutex::new(()));
+        let guard = registry.lock().unwrap();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let worker_aborted = Arc::clone(&aborted);
+        let aborter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            worker_aborted.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let result = lock_before_deadline(&registry, started + Duration::from_secs(2), || {
+            aborted.load(Ordering::Acquire)
+        });
+        assert_eq!(
+            result.expect_err("a held registry lock must observe cancellation"),
+            PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT
+        );
+        assert!(aborted.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        aborter.join().expect("aborter did not panic");
+        drop(guard);
+    }
+
+    #[test]
+    fn registry_mutex_is_not_acquired_after_the_deadline_even_if_unlocked() {
+        let registry = Mutex::new(());
+        let deadline = Instant::now();
+
+        let result = lock_before_deadline(&registry, deadline, || false);
+        assert_eq!(
+            result.expect_err("an expired prompt must not enter the registry"),
+            PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT
+        );
+        assert!(
+            registry.try_lock().is_ok(),
+            "helper must not retain the lock"
+        );
+    }
+
+    #[test]
+    fn registry_mutex_is_not_acquired_after_cancellation_even_if_unlocked() {
+        let registry = Mutex::new(());
+        let aborted = AtomicBool::new(true);
+
+        let result =
+            lock_before_deadline(&registry, Instant::now() + Duration::from_secs(1), || {
+                aborted.load(Ordering::Acquire)
+            });
+        assert_eq!(
+            result.expect_err("an aborted prompt must not enter the registry"),
+            PERMISSION_PROMPT_CANCELLED_OR_TIMED_OUT
+        );
+        assert!(
+            registry.try_lock().is_ok(),
+            "helper must not retain the lock"
+        );
+    }
+
+    #[test]
+    fn registry_mutex_wait_recovers_a_poisoned_registry() {
+        let registry = Arc::new(Mutex::new(7u8));
+        let poison_target = Arc::clone(&registry);
+        let poisoner = thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("poison the synthetic registry mutex");
+        });
+        assert!(poisoner.join().is_err());
+
+        let guard =
+            lock_before_deadline(&registry, Instant::now() + Duration::from_secs(1), || false)
+                .expect("poisoned registry keeps legacy recovery behavior");
+        assert_eq!(*guard, 7);
     }
 }
 
@@ -1065,7 +1291,7 @@ pub fn can_use_tool_with_registry(
     resolved_prompt_tool: &str,
     params: &CanUseToolParams<'_>,
     check_permissions: &mut dyn FnMut() -> PermissionDecision,
-    is_aborted: impl Fn() -> bool,
+    is_aborted: impl Fn() -> bool + Sync,
 ) -> Result<CanUseToolAnswer, CanUseToolError> {
     let mut invoker = McpRegistryPermissionPrompt::new(Arc::clone(registry), resolved_prompt_tool);
     can_use_tool_with_permission_prompt(&mut invoker, params, check_permissions, is_aborted)

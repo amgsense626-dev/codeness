@@ -28,6 +28,7 @@ fn complete(reply: &SharedReply, result: HostReply) {
 pub(crate) struct AsyncHostClient {
     requests: Sender<(u64, InteractiveRequest, SharedReply)>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    accepting: Arc<Mutex<bool>>,
     worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
@@ -65,6 +66,8 @@ impl AsyncHostClient {
     ) -> (Self, thread::JoinHandle<(T, Option<anyhow::Error>)>) {
         let (requests, receiver) = mpsc::channel::<(u64, InteractiveRequest, SharedReply)>();
         let pending = Arc::new(Mutex::new(Vec::<SharedReply>::new()));
+        let accepting = Arc::new(Mutex::new(true));
+        let worker_accepting = Arc::clone(&accepting);
         let worker = thread::Builder::new()
             .name("codeness-interactive-host".to_owned())
             .spawn(move || {
@@ -98,6 +101,7 @@ impl AsyncHostClient {
                     }
                     anyhow::anyhow!("interactive host worker failed: {message}")
                 });
+                stop_accepting_and_fail_queued(&worker_accepting, &receiver);
                 (value, failure)
             })
             .expect("spawn interactive host worker");
@@ -105,6 +109,7 @@ impl AsyncHostClient {
             Self {
                 requests,
                 next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                accepting,
                 worker: Arc::new(Mutex::new(None)),
             },
             worker,
@@ -116,6 +121,8 @@ impl AsyncHostClient {
     ) -> Self {
         let (requests, receiver) = mpsc::channel::<(u64, InteractiveRequest, SharedReply)>();
         let pending = Arc::new(Mutex::new(Vec::<SharedReply>::new()));
+        let accepting = Arc::new(Mutex::new(true));
+        let worker_accepting = Arc::clone(&accepting);
         let worker = thread::Builder::new()
             .name("codeness-interactive-host".to_owned())
             .spawn(move || {
@@ -146,6 +153,7 @@ impl AsyncHostClient {
                         );
                     }
                 }
+                stop_accepting_and_fail_queued(&worker_accepting, &receiver);
                 for reply in pending.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
                     complete(&reply, Err(anyhow::anyhow!("interactive host stopped")));
                 }
@@ -154,11 +162,19 @@ impl AsyncHostClient {
         Self {
             requests,
             next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            accepting,
             worker: Arc::new(Mutex::new(Some(worker))),
         }
     }
 
     pub(crate) fn submit(&self, request: InteractiveRequest) -> Result<HostTicket> {
+        // Keep the acceptance check and send under one lock. When the worker
+        // stops, it closes this gate before draining the receiver, so no sender
+        // can enqueue a ticket after the final drain and leave it unresolved.
+        let accepting = self.accepting.lock().unwrap_or_else(|p| p.into_inner());
+        if !*accepting {
+            anyhow::bail!("interactive host stopped");
+        }
         let reply = reply_slot();
         let id = self
             .next_id
@@ -166,6 +182,7 @@ impl AsyncHostClient {
         self.requests
             .send((id, request, Arc::clone(&reply)))
             .map_err(|_| anyhow::anyhow!("interactive host stopped"))?;
+        drop(accepting);
         Ok(HostTicket { reply, id })
     }
 
@@ -183,6 +200,24 @@ impl AsyncHostClient {
             let next = ticket.reply.1.wait(slot).unwrap_or_else(|p| p.into_inner());
             slot = next;
         }
+    }
+}
+
+fn stop_accepting_and_fail_queued(
+    accepting: &Mutex<bool>,
+    receiver: &mpsc::Receiver<(u64, InteractiveRequest, SharedReply)>,
+) {
+    {
+        let mut accepting = accepting.lock().unwrap_or_else(|p| p.into_inner());
+        *accepting = false;
+    }
+    for (_, _, reply) in receiver.try_iter() {
+        complete(
+            &reply,
+            Err(anyhow::anyhow!(
+                "interactive host stopped before handling request"
+            )),
+        );
     }
 }
 
@@ -263,6 +298,41 @@ mod tests {
         assert!(error.to_string().contains("owned test panic"), "{error}");
         drop(client);
         worker.join().unwrap();
+    }
+
+    fn take_timeout(ticket: &HostTicket, timeout: std::time::Duration) -> Option<HostReply> {
+        let (slot, wake) = &*ticket.reply;
+        let slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut slot, _) = wake
+            .wait_timeout_while(slot, timeout, |reply| reply.is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        slot.take()
+    }
+
+    #[test]
+    fn worker_panic_completes_requests_already_queued_behind_it() {
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (continue_sender, continue_receiver) = mpsc::channel();
+        let client = AsyncHostClient::spawn(move |_| {
+            started_sender.send(()).unwrap();
+            continue_receiver.recv().unwrap();
+            panic!("first request failed");
+        });
+
+        let first = client.submit(InteractiveRequest::LoadStatus).unwrap();
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker did not start the first request");
+        let queued = client.submit(InteractiveRequest::LoadStatus).unwrap();
+        continue_sender.send(()).unwrap();
+
+        let first_reply = take_timeout(&first, std::time::Duration::from_secs(2))
+            .expect("active request ticket was stranded after worker panic");
+        let queued_reply = take_timeout(&queued, std::time::Duration::from_secs(2))
+            .expect("queued request ticket was stranded after worker panic");
+        assert!(first_reply.is_err());
+        assert!(queued_reply.is_err());
+        assert!(client.submit(InteractiveRequest::LoadStatus).is_err());
     }
 
     #[test]

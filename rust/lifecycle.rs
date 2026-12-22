@@ -21,6 +21,55 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+const MAX_LIFECYCLE_LOCK_BYTES: u64 = 64 * 1024;
+const MAX_BACKGROUND_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DAEMON_LEASE_BYTES: u64 = 64 * 1024;
+const MAX_WORKTREE_INCLUDE_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded_lifecycle_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lifecycle document is not a regular file",
+        ));
+    }
+    read_bounded_lifecycle_bytes_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_bounded_lifecycle_bytes_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lifecycle document exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lifecycle document grew past its size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_lifecycle_text(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_bounded_lifecycle_bytes(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ShutdownReason {
@@ -519,7 +568,9 @@ fn daemon_lease_reclaim(first: Option<&str>, second: Option<&str>, changes: u32)
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DaemonLease {
     pub fn acquire(path: impl Into<PathBuf>, kind: impl Into<String>) -> Result<Self> {
-        Self::acquire_observing(path, kind, |path| fs::read_to_string(path).ok())
+        Self::acquire_observing(path, kind, |path| {
+            read_bounded_lifecycle_text(path, MAX_DAEMON_LEASE_BYTES).ok()
+        })
     }
 
     /// [`DaemonLease::acquire`] with the reclaim pass's second read supplied by the
@@ -552,7 +603,7 @@ impl DaemonLease {
             match create_daemon_lease_file(&path) {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let contents = fs::read_to_string(&path).ok();
+                    let contents = read_bounded_lifecycle_text(&path, MAX_DAEMON_LEASE_BYTES).ok();
                     let holder = contents
                         .as_deref()
                         .and_then(|value| serde_json::from_str::<DaemonLeaseInfo>(value).ok());
@@ -1022,7 +1073,7 @@ impl BackgroundSessionRegistry {
 
     fn read_unlocked(&self, id: &str) -> Result<BackgroundSessionRecord> {
         let path = self.path_for(id);
-        let contents = fs::read_to_string(&path)
+        let contents = read_bounded_lifecycle_text(&path, MAX_BACKGROUND_RECORD_BYTES)
             .with_context(|| format!("could not read background session {}", id))?;
         let record: BackgroundSessionRecord = serde_json::from_str(&contents)
             .with_context(|| format!("invalid background session record {}", path.display()))?;
@@ -1110,7 +1161,7 @@ impl BackgroundSessionRegistry {
                 continue;
             };
             let _lock = RegistryLock::acquire(self.lock_path(id))?;
-            let contents = fs::read_to_string(&path)
+            let contents = read_bounded_lifecycle_text(&path, MAX_BACKGROUND_RECORD_BYTES)
                 .with_context(|| format!("could not read background record {}", path.display()))?;
             let record: BackgroundSessionRecord = serde_json::from_str(&contents)
                 .with_context(|| format!("invalid background record {}", path.display()))?;
@@ -1357,7 +1408,8 @@ impl RegistryLock {
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let contents = fs::read_to_string(&path).ok();
+                    let contents =
+                        read_bounded_lifecycle_text(&path, MAX_LIFECYCLE_LOCK_BYTES).ok();
                     let holder = RegistryLockPayload::parse(contents.as_deref());
                     let live_identity = process_identity(holder.pid)?;
                     let identity_matches =
@@ -1376,7 +1428,8 @@ impl RegistryLock {
                     }
                     // Re-read before removing: a concurrent owner that won the
                     // create_new race must not have its fresh lock deleted.
-                    if fs::read_to_string(&path).ok() != contents {
+                    if read_bounded_lifecycle_text(&path, MAX_LIFECYCLE_LOCK_BYTES).ok() != contents
+                    {
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
@@ -1454,7 +1507,11 @@ impl Drop for RegistryLock {
             if fs::rename(&self.path, &private).is_err() {
                 return;
             }
-            if fs::read_to_string(&private).ok().as_deref() == Some(self.token.as_str()) {
+            if read_bounded_lifecycle_text(&private, MAX_LIFECYCLE_LOCK_BYTES)
+                .ok()
+                .as_deref()
+                == Some(self.token.as_str())
+            {
                 let _ = fs::remove_file(&private);
             } else {
                 let _ = fs::rename(&private, &self.path);
@@ -1706,8 +1763,9 @@ impl BackgroundSessionRegistry {
 
     fn update_if_active_once(&self, record: &BackgroundSessionRecord) -> Result<bool> {
         let _lock = RegistryLock::acquire(self.lock_path(&record.id))?;
-        let current: BackgroundSessionRecord =
-            serde_json::from_slice(&fs::read(self.path_for(&record.id))?)?;
+        let current: BackgroundSessionRecord = serde_json::from_slice(
+            &read_bounded_lifecycle_bytes(&self.path_for(&record.id), MAX_BACKGROUND_RECORD_BYTES)?,
+        )?;
         if matches!(
             current.state,
             BackgroundState::Exited | BackgroundState::Failed
@@ -2251,7 +2309,10 @@ fn worktree_include_expands_dir(
 /// failed per-file copy is logged and skipped without stopping the loop or
 /// unwinding the copies already made (`:485-495`).
 pub fn copy_worktree_include_files(repository: &Path, worktree: &Path) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(repository.join(".worktreeinclude")) else {
+    let Ok(content) = read_bounded_lifecycle_text(
+        &repository.join(".worktreeinclude"),
+        MAX_WORKTREE_INCLUDE_BYTES,
+    ) else {
         return Vec::new();
     };
     let patterns = worktree_include_pattern_lines(&content);
@@ -3172,7 +3233,7 @@ pub fn classify_lease(
 /// reused PID whose creation time differs) reports `Stopped` rather than
 /// pretending a daemon is running.
 pub fn daemon_status(lease_path: &Path) -> DaemonStatus {
-    let Ok(contents) = fs::read_to_string(lease_path) else {
+    let Ok(contents) = read_bounded_lifecycle_text(lease_path, MAX_DAEMON_LEASE_BYTES) else {
         return DaemonStatus::Stopped;
     };
     let info = match serde_json::from_str::<DaemonLeaseInfo>(&contents) {
@@ -4812,7 +4873,7 @@ pub fn read_bridge_pointer(
     let path = get_bridge_pointer_path(projects_dir, dir);
     let metadata = fs::metadata(&path).ok()?;
     let mtime = metadata.modified().ok()?;
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = read_bounded_lifecycle_text(&path, MAX_LIFECYCLE_LOCK_BYTES).ok()?;
     let mtime_ms = match mtime.duration_since(UNIX_EPOCH) {
         Ok(since_epoch) => since_epoch.as_millis() as i128,
         Err(before_epoch) => -(before_epoch.duration().as_millis() as i128),
@@ -5016,5 +5077,106 @@ fn parse_worktree_porcelain(stdout: &str) -> Vec<PathBuf> {
 fn bridge_debug(message: &str) {
     if env_flag_debug() {
         eprintln!("codeness: {message}");
+    }
+}
+
+#[cfg(test)]
+mod bounded_lifecycle_read_tests {
+    use super::{
+        MAX_BACKGROUND_RECORD_BYTES, MAX_DAEMON_LEASE_BYTES, MAX_LIFECYCLE_LOCK_BYTES,
+        MAX_WORKTREE_INCLUDE_BYTES, copy_worktree_include_files,
+        read_bounded_lifecycle_bytes_from_reader, read_bounded_lifecycle_text,
+    };
+    use std::io::{self, Cursor, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.consumed.fetch_add(count, Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn lock_reader_accepts_exact_limit_and_rejects_initial_oversize() {
+        assert_eq!(
+            read_bounded_lifecycle_bytes_from_reader(Cursor::new(b"1234"), 4, 4).unwrap(),
+            b"1234"
+        );
+        let error = read_bounded_lifecycle_bytes_from_reader(Cursor::new(b"12345"), 5, 4)
+            .expect_err("oversized metadata is refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn lifecycle_reader_stops_at_cap_plus_one_when_metadata_is_stale() {
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 128]),
+            consumed: Arc::clone(&consumed),
+        };
+        assert!(read_bounded_lifecycle_bytes_from_reader(reader, 1, 64).is_err());
+        assert_eq!(consumed.load(Ordering::Relaxed), 65);
+    }
+
+    #[test]
+    fn worktree_include_reader_uses_the_shared_one_mib_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().join("repo");
+        let worktree = directory.path().join("worktree");
+        std::fs::create_dir_all(&repository).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let path = repository.join(".worktreeinclude");
+        std::fs::write(&path, vec![b'x'; MAX_WORKTREE_INCLUDE_BYTES as usize]).unwrap();
+        assert!(read_bounded_lifecycle_text(&path, MAX_WORKTREE_INCLUDE_BYTES).is_ok());
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_WORKTREE_INCLUDE_BYTES + 1).unwrap();
+        assert!(read_bounded_lifecycle_text(&path, MAX_WORKTREE_INCLUDE_BYTES).is_err());
+        assert!(copy_worktree_include_files(&repository, &worktree).is_empty());
+    }
+
+    #[test]
+    fn growing_worktree_include_reader_stops_at_cap_plus_one() {
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; MAX_WORKTREE_INCLUDE_BYTES as usize + 16]),
+            consumed: Arc::clone(&consumed),
+        };
+        assert!(
+            read_bounded_lifecycle_bytes_from_reader(reader, 1, MAX_WORKTREE_INCLUDE_BYTES)
+                .is_err()
+        );
+        assert_eq!(
+            consumed.load(Ordering::Relaxed),
+            MAX_WORKTREE_INCLUDE_BYTES as usize + 1
+        );
+    }
+
+    #[test]
+    fn lifecycle_payload_caps_cover_the_active_document_classes() {
+        assert_eq!(MAX_LIFECYCLE_LOCK_BYTES, 64 * 1024);
+        assert_eq!(MAX_DAEMON_LEASE_BYTES, 64 * 1024);
+        assert_eq!(MAX_BACKGROUND_RECORD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_WORKTREE_INCLUDE_BYTES, 1024 * 1024);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        std::fs::write(&path, b"holder-token").unwrap();
+        assert_eq!(
+            read_bounded_lifecycle_text(&path, 64).unwrap(),
+            "holder-token"
+        );
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(65).unwrap();
+        assert!(read_bounded_lifecycle_text(&path, 64).is_err());
     }
 }

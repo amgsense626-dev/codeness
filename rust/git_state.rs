@@ -140,6 +140,30 @@ const SNIFF_BUFFER_SIZE: usize = 64 * 1024;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BINARY_CHECK_SIZE: usize = 8192;
 
+// Git metadata is normally tiny, but repositories can be downloaded from
+// untrusted sources.  Keep each document bounded before parsing or allocating
+// its full contents; the larger caps are for packed refs/config files.
+const MAX_GIT_POINTER_BYTES: u64 = 64 * 1024;
+const MAX_GIT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GIT_PACKED_REFS_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GIT_IGNORE_BYTES: u64 = 1 * 1024 * 1024;
+
+fn read_git_text_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// `BINARY_EXTENSIONS` (`src/constants/files.ts:5-112`), lowercased.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BINARY_EXTENSIONS: &[&str] = &[
@@ -268,12 +292,12 @@ fn resolve_canonical_root(git_root: &Path) -> PathBuf {
 pub(crate) fn linked_worktree_main_root(git_root: &Path) -> Option<PathBuf> {
     // A regular repository's `.git` is a directory; `read_to_string` fails and
     // the legacy `try` falls back to the input root.
-    let marker = fs::read_to_string(git_root.join(".git")).ok()?;
+    let marker = read_git_text_bounded(&git_root.join(".git"), MAX_GIT_POINTER_BYTES)?;
     let pointer = marker.trim().strip_prefix("gitdir:")?.trim();
     let worktree_git_dir = resolve_path(git_root, pointer);
 
     // Submodules have no `commondir`; they are separate repositories.
-    let common = fs::read_to_string(worktree_git_dir.join("commondir")).ok()?;
+    let common = read_git_text_bounded(&worktree_git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)?;
     let common_dir = resolve_path(&worktree_git_dir, common.trim());
 
     // SECURITY: `.git` and `commondir` are attacker-controlled in a downloaded
@@ -283,7 +307,8 @@ pub(crate) fn linked_worktree_main_root(git_root: &Path) -> Option<PathBuf> {
     if worktree_git_dir.parent() != Some(common_dir.join("worktrees").as_path()) {
         return None;
     }
-    let backlink_text = fs::read_to_string(worktree_git_dir.join("gitdir")).ok()?;
+    let backlink_text =
+        read_git_text_bounded(&worktree_git_dir.join("gitdir"), MAX_GIT_POINTER_BYTES)?;
     let backlink = fs::canonicalize(backlink_text.trim()).ok()?;
     let expected = fs::canonicalize(git_root).ok()?.join(".git");
     if backlink != expected {
@@ -327,7 +352,7 @@ fn resolve_git_dir(cwd: &Path) -> Option<PathBuf> {
     if metadata.is_file() {
         // Worktree or submodule: `.git` is a file with `gitdir: <path>`.
         // Git strips the trailing newline (`setup.c`, `read_gitfile_gently`).
-        let content = fs::read_to_string(&git_path).ok()?;
+        let content = read_git_text_bounded(&git_path, MAX_GIT_POINTER_BYTES)?;
         let trimmed = content.trim();
         if let Some(raw_dir) = trimmed.strip_prefix("gitdir:") {
             return Some(resolve_path(&root, raw_dir.trim()));
@@ -340,7 +365,7 @@ fn resolve_git_dir(cwd: &Path) -> Option<PathBuf> {
 /// `getCommonDir` (`gitFilesystem.ts:273-280`): the shared git dir for a
 /// worktree, or `None` for a regular repository.
 fn get_common_dir(git_dir: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let content = read_git_text_bounded(&git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)?;
     Some(resolve_path(git_dir, content.trim()))
 }
 
@@ -386,7 +411,7 @@ fn normalize_components(path: &Path) -> PathBuf {
 
 /// `readGitHead` (`gitFilesystem.ts:149-183`).
 fn read_git_head(git_dir: &Path) -> Option<GitHead> {
-    let content = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let content = read_git_text_bounded(&git_dir.join("HEAD"), MAX_GIT_POINTER_BYTES)?;
     let content = content.trim();
     if let Some(raw_ref) = content.strip_prefix("ref:") {
         let reference = raw_ref.trim();
@@ -427,7 +452,7 @@ fn resolve_ref(git_dir: &Path, reference: &str) -> Option<String> {
 
 fn resolve_ref_in_dir(dir: &Path, reference: &str) -> Option<String> {
     // Loose ref file.
-    if let Ok(content) = fs::read_to_string(dir.join(reference)) {
+    if let Some(content) = read_git_text_bounded(&dir.join(reference), MAX_GIT_POINTER_BYTES) {
         let content = content.trim();
         if let Some(target) = content.strip_prefix("ref:") {
             let target = target.trim();
@@ -442,7 +467,7 @@ fn resolve_ref_in_dir(dir: &Path, reference: &str) -> Option<String> {
 
     // packed-refs: skip `#` headers and `^` peeled lines; entries are
     // `<sha> <refname>`.
-    let packed = fs::read_to_string(dir.join("packed-refs")).ok()?;
+    let packed = read_git_text_bounded(&dir.join("packed-refs"), MAX_GIT_PACKED_REFS_BYTES)?;
     for line in packed.split('\n') {
         if line.starts_with('#') || line.starts_with('^') {
             continue;
@@ -460,7 +485,7 @@ fn resolve_ref_in_dir(dir: &Path, reference: &str) -> Option<String> {
 
 /// `readRawSymref` (`gitFilesystem.ts:287-309`).
 fn read_raw_symref(git_dir: &Path, ref_path: &str, branch_prefix: &str) -> Option<String> {
-    let content = fs::read_to_string(git_dir.join(ref_path)).ok()?;
+    let content = read_git_text_bounded(&git_dir.join(ref_path), MAX_GIT_POINTER_BYTES)?;
     let content = content.trim();
     let target = content.strip_prefix("ref:")?.trim();
     let name = target.strip_prefix(branch_prefix)?;
@@ -503,7 +528,7 @@ fn parse_git_config_value(
     subsection: Option<&str>,
     key: &str,
 ) -> Option<String> {
-    let config = fs::read_to_string(git_dir.join("config")).ok()?;
+    let config = read_git_text_bounded(&git_dir.join("config"), MAX_GIT_CONFIG_BYTES)?;
     parse_config_string(&config, section, subsection, key)
 }
 
@@ -562,7 +587,7 @@ pub fn git_config_values(
     subsection: Option<&str>,
     key: &str,
 ) -> Vec<String> {
-    let Ok(config) = fs::read_to_string(git_dir.join("config")) else {
+    let Some(config) = read_git_text_bounded(&git_dir.join("config"), MAX_GIT_CONFIG_BYTES) else {
         return Vec::new();
     };
     parse_config_string_all(&config, section, subsection, key)
@@ -786,7 +811,7 @@ impl Gitignore {
 pub fn read_gitignore(git_dir: &Path) -> Gitignore {
     let mut rules = Vec::new();
     for path in [git_dir.join("info/exclude"), git_dir.join(".gitignore")] {
-        if let Ok(content) = fs::read_to_string(path) {
+        if let Some(content) = read_git_text_bounded(&path, MAX_GIT_IGNORE_BYTES) {
             rules.extend(Gitignore::parse(&content).rules);
         }
     }
@@ -1637,4 +1662,36 @@ fn is_binary_content(buffer: &[u8]) -> bool {
         }
     }
     check_size > 0 && (non_printable as f64) / (check_size as f64) > 0.1
+}
+
+#[cfg(test)]
+mod git_metadata_read_bounds_tests {
+    use super::{MAX_GIT_POINTER_BYTES, read_git_text_bounded};
+    use std::fs;
+
+    #[test]
+    fn accepts_exact_pointer_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("git metadata directory");
+        let path = directory.path().join("HEAD");
+        fs::write(&path, vec![b'a'; MAX_GIT_POINTER_BYTES as usize]).expect("write exact metadata");
+        assert_eq!(
+            read_git_text_bounded(&path, MAX_GIT_POINTER_BYTES)
+                .unwrap()
+                .len(),
+            MAX_GIT_POINTER_BYTES as usize
+        );
+        fs::write(&path, vec![b'a'; MAX_GIT_POINTER_BYTES as usize + 1])
+            .expect("write oversized metadata");
+        assert!(read_git_text_bounded(&path, MAX_GIT_POINTER_BYTES).is_none());
+    }
+
+    #[test]
+    fn missing_and_non_regular_metadata_are_ignored() {
+        let directory = tempfile::tempdir().expect("git metadata directory");
+        assert!(
+            read_git_text_bounded(&directory.path().join("missing"), MAX_GIT_POINTER_BYTES)
+                .is_none()
+        );
+        assert!(read_git_text_bounded(directory.path(), MAX_GIT_POINTER_BYTES).is_none());
+    }
 }

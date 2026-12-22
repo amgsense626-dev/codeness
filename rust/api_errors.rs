@@ -41,7 +41,9 @@ impl ContextOverflow {
         // A retry is only useful when the provider's context window can fit
         // both the thinking block and at least one visible output token. Do
         // not raise the requested output limit above the remaining context.
-        if min_required > available_context as u64 {
+        // `available_context` was clamped to zero or greater above, so this
+        // conversion is an unsigned view of a proven nonnegative value.
+        if min_required > available_context.cast_unsigned() {
             return None;
         }
         let adjusted = FLOOR_OUTPUT_TOKENS.max(available_context);

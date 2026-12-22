@@ -139,6 +139,33 @@ pub fn is_valid_lsp_operation(operation: &str) -> bool {
 /// `MAX_LSP_FILE_SIZE_BYTES` (`LSPTool.ts:53`).
 pub const MAX_LSP_FILE_SIZE_BYTES: u64 = 10_000_000;
 
+#[derive(Debug)]
+enum LspDocumentRead {
+    Content(String),
+    TooLarge(u64),
+}
+
+/// Reads from the already-open document handle, allowing a growth race after
+/// metadata inspection to consume at most one byte beyond the LSP limit.
+fn read_lsp_document<R: Read>(reader: R, metadata_len: u64, path: &str) -> Result<LspDocumentRead> {
+    if metadata_len > MAX_LSP_FILE_SIZE_BYTES {
+        return Ok(LspDocumentRead::TooLarge(metadata_len));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata_len as usize);
+    let read_len = reader
+        .take(MAX_LSP_FILE_SIZE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("'{path}' is not valid UTF-8"))?;
+    if read_len as u64 > MAX_LSP_FILE_SIZE_BYTES {
+        return Ok(LspDocumentRead::TooLarge(read_len as u64));
+    }
+
+    let content =
+        String::from_utf8(bytes).with_context(|| format!("'{path}' is not valid UTF-8"))?;
+    Ok(LspDocumentRead::Content(content))
+}
+
 /// `maxResultSizeChars: 100_000` (`LSPTool.ts:130`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
@@ -755,6 +782,8 @@ impl std::fmt::Display for LspRpcError {
 pub struct LspClient {
     name: String,
     child: Option<Child>,
+    #[cfg(windows)]
+    process_job: Option<crate::lifecycle::windows_process::JobHandle>,
     stdin: Option<ChildStdin>,
     frames: std::sync::mpsc::Receiver<Result<Frame>>,
     next_id: i64,
@@ -793,6 +822,11 @@ impl Drop for LspClient {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // A language server can delegate work to helper processes which keep
+        // inherited stdio handles open. The Windows job is kill-on-close, so
+        // dropping it after the root child reaps those descendants as well.
+        #[cfg(windows)]
+        self.process_job.take();
     }
 }
 
@@ -939,6 +973,20 @@ impl LspClient {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
+        #[cfg(windows)]
+        let (mut child, process_job) = {
+            use crate::lifecycle::windows_process::JobHandle;
+            let job = JobHandle::kill_on_close()
+                .with_context(|| format!("LSP server {name} failed to create a process job"))?;
+            let child = job
+                .spawn_helper(
+                    &mut command,
+                    crate::lifecycle::windows_process::PROCESS_CREATE_NO_WINDOW,
+                )
+                .with_context(|| format!("LSP server {name} failed to start"))?;
+            (child, Some(job))
+        };
+        #[cfg(not(windows))]
         let mut child = command
             .spawn()
             .with_context(|| format!("LSP server {name} failed to start"))?;
@@ -949,10 +997,12 @@ impl LspClient {
             .context("LSP server process stdio not available")?;
         if let Some(mut stderr) = child.stderr.take() {
             // Legacy pipes stderr into the debug log; draining it here keeps a
-            // chatty server from blocking on a full pipe.
+            // chatty server from blocking on a full pipe. The bytes are not
+            // currently retained or surfaced, so discard them with a fixed
+            // buffer instead of `read_to_end` growing a Vec for the lifetime
+            // of a noisy server.
             thread::spawn(move || {
-                let mut sink = Vec::new();
-                let _ = stderr.read_to_end(&mut sink);
+                let _ = drain_stderr(&mut stderr);
             });
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -994,6 +1044,8 @@ impl LspClient {
         let mut client = LspClient {
             name: name.to_string(),
             child: Some(child),
+            #[cfg(windows)]
+            process_job,
             stdin,
             frames: receiver,
             next_id: 0,
@@ -1018,6 +1070,8 @@ impl LspClient {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            #[cfg(windows)]
+            client.process_job.take();
             if client.timed_out
                 && let Some(ms) = startup_timeout
             {
@@ -1437,12 +1491,67 @@ impl LspClient {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(windows)]
+        self.process_job.take();
         self.initialized = false;
         self.capabilities = None;
         match shutdown_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+/// Drain an LSP stderr pipe without retaining its output. Some language
+/// servers can emit an unbounded amount of diagnostics; keeping a Vec here
+/// would turn a deliberately ignored debug stream into unbounded memory use.
+fn drain_stderr(reader: &mut impl Read) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod stderr_drain_tests {
+    use super::drain_stderr;
+    use std::io::{self, Read};
+
+    struct RepeatingReader {
+        remaining: usize,
+        bytes_read: usize,
+        largest_buffer: usize,
+    }
+
+    impl Read for RepeatingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.largest_buffer = self.largest_buffer.max(buffer.len());
+            let count = self.remaining.min(buffer.len());
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn stderr_drain_consumes_large_stream_with_fixed_buffer() {
+        let bytes = 128 * 1024 * 1024;
+        let mut reader = RepeatingReader {
+            remaining: bytes,
+            bytes_read: 0,
+            largest_buffer: 0,
+        };
+
+        drain_stderr(&mut reader).expect("synthetic stderr stream drains");
+
+        assert_eq!(reader.bytes_read, bytes);
+        assert_eq!(reader.remaining, 0);
+        assert_eq!(reader.largest_buffer, 8192);
     }
 }
 
@@ -2837,7 +2946,7 @@ pub fn call(
         // Ensure the file is open before any request: servers require `didOpen`,
         // and the read is skipped when the pool already tracks the file.
         if !pool.is_file_open(&absolute_text) {
-            let metadata = std::fs::metadata(&absolute).map_err(|error| {
+            let file = std::fs::File::open(&absolute).map_err(|error| {
                 // Node's `open(absolutePath, 'r')` rejects with an ENOENT whose
                 // `message` names the path; `Error performing …: {err.message}`
                 // interpolates exactly that, so build it rather than wrapping.
@@ -2847,20 +2956,28 @@ pub fn call(
                     anyhow!("{error}: {absolute_text}")
                 }
             })?;
-            if metadata.len() > MAX_LSP_FILE_SIZE_BYTES {
-                return Ok(LspOutput {
-                    operation: operation.clone(),
-                    result: format!(
-                        "File too large for LSP analysis ({}MB exceeds 10MB limit)",
-                        (metadata.len() as f64 / 1_000_000.0).ceil() as u64
-                    ),
-                    file_path: file_path.clone(),
-                    result_count: None,
-                    file_count: None,
-                });
-            }
-            let content = std::fs::read_to_string(&absolute)
-                .with_context(|| format!("'{absolute_text}' is not valid UTF-8"))?;
+            let metadata = file.metadata().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    anyhow!("ENOENT: no such file or directory, open '{absolute_text}'")
+                } else {
+                    anyhow!("{error}: {absolute_text}")
+                }
+            })?;
+            let content = match read_lsp_document(file, metadata.len(), &absolute_text)? {
+                LspDocumentRead::Content(content) => content,
+                LspDocumentRead::TooLarge(size) => {
+                    return Ok(LspOutput {
+                        operation: operation.clone(),
+                        result: format!(
+                            "File too large for LSP analysis ({}MB exceeds 10MB limit)",
+                            (size as f64 / 1_000_000.0).ceil() as u64
+                        ),
+                        file_path: file_path.clone(),
+                        result_count: None,
+                        file_count: None,
+                    });
+                }
+            };
             pool.open_file(&absolute_text, &content)?;
         }
 

@@ -34,7 +34,7 @@
 //! session cache, then file).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -53,6 +53,10 @@ pub const SETTINGS_TIMEOUT_MS: u64 = 10_000;
 /// Managed settings are a small JSON document; cap the response body so a bad
 /// endpoint cannot turn startup settings sync into an unbounded allocation.
 pub const MAX_REMOTE_SETTINGS_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// The persisted remote settings cache uses the same bound as its response
+/// body. A corrupt local cache must not turn a settings lookup into an
+/// unbounded allocation.
+const MAX_REMOTE_SETTINGS_FILE_BYTES: u64 = MAX_REMOTE_SETTINGS_BODY_BYTES as u64;
 /// Legacy `DEFAULT_MAX_RETRIES` (`index.ts:53`).
 #[allow(dead_code)]
 pub const DEFAULT_MAX_RETRIES: usize = 5;
@@ -289,7 +293,13 @@ impl SyncCacheState {
 /// (`stripBOM`, `jsonRead.ts:14-16`), parsed, then `!data || typeof data !==
 /// 'object' || Array.isArray(data)` → null.
 fn load_settings_file(path: &Path) -> Option<Value> {
-    let mut content = std::fs::read_to_string(path).ok()?;
+    let bytes = crate::config_transaction::read_bounded_document(
+        path,
+        MAX_REMOTE_SETTINGS_FILE_BYTES,
+        "remote settings cache",
+    )
+    .ok()??;
+    let mut content = String::from_utf8(bytes).ok()?;
     if content.starts_with('\u{FEFF}') {
         content.remove(0);
     }
@@ -297,6 +307,67 @@ fn load_settings_file(path: &Path) -> Option<Value> {
     match data {
         Value::Object(object) => Some(Value::Object(object)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod bounded_cache_read_tests {
+    use super::{
+        MAX_REMOTE_SETTINGS_FILE_BYTES, SETTINGS_FILENAME, load_settings_file, save_settings,
+        serialize_settings_bounded,
+    };
+    use std::fs;
+
+    #[test]
+    fn remote_settings_cache_accepts_valid_json_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS_FILENAME);
+        fs::write(&path, br#"{"enabled":true}"#).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap()["enabled"], true);
+
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_REMOTE_SETTINGS_FILE_BYTES + 1).unwrap();
+        assert!(load_settings_file(&path).is_none());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn settings_serializer_accepts_exact_limit_and_rejects_over_limit() {
+        let value = serde_json::Value::String("x".repeat(6));
+        assert_eq!(
+            serialize_settings_bounded(&value, 8).unwrap(),
+            br#""xxxxxx""#
+        );
+        assert_eq!(
+            serialize_settings_bounded(&value, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn oversized_save_keeps_existing_remote_settings_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS_FILENAME);
+        let previous = br#"{"existing":true}"#;
+        fs::write(&path, previous).unwrap();
+        let oversized =
+            serde_json::Value::String("x".repeat(MAX_REMOTE_SETTINGS_FILE_BYTES as usize + 1));
+
+        let error = save_settings(&path, &oversized).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(path).unwrap(), previous);
+    }
+
+    #[test]
+    fn save_replaces_cache_with_a_complete_parseable_document() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS_FILENAME);
+        fs::write(&path, br#"{"old":true}"#).unwrap();
+        let settings = serde_json::json!({"enabled": true, "nested": {"value": 7}});
+
+        save_settings(&path, &settings).unwrap();
+
+        assert_eq!(load_settings_file(&path).unwrap(), settings);
     }
 }
 
@@ -702,10 +773,65 @@ pub fn delete_settings_file(path: &Path) -> Result<bool, std::io::Error> {
 /// refetch on next startup"). Legacy's `mode: 0o600` has no Windows analogue.
 #[allow(dead_code)]
 pub fn save_settings(path: &Path, settings: &Value) -> std::io::Result<()> {
-    let body = serde_json::to_string_pretty(settings)?;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()
+    let body = serialize_settings_bounded(settings, MAX_REMOTE_SETTINGS_FILE_BYTES)?;
+    crate::config::write_text_atomically_under_resolved_document_lock(path, &body)
+        .map_err(std::io::Error::other)
+}
+
+/// Serialize directly into a capped buffer. Checking a String or Vec only
+/// after the pretty-serializer returns would allocate the entire oversized
+/// document before rejecting it.
+fn serialize_settings_bounded(settings: &Value, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    struct CappedWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+
+    impl std::io::Write for CappedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|length| length > self.limit)
+            {
+                self.exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "remote settings cache exceeds its size limit",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let limit = usize::try_from(max_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "remote settings size limit does not fit this platform",
+        )
+    })?;
+    let mut writer = CappedWriter {
+        bytes: Vec::with_capacity(limit.min(4096)),
+        limit,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer_pretty(&mut writer, settings) {
+        if writer.exceeded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("remote settings cache exceeds the {max_bytes}-byte size limit"),
+            ));
+        }
+        return Err(std::io::Error::other(error));
+    }
+    Ok(writer.bytes)
 }
 
 // ---------------------------------------------------------------------------

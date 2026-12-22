@@ -931,6 +931,7 @@ mod reasoning_layout_tests {
         state.identity.apply_client(super::super::ClientIdentity {
             model: "Busy gateway model".into(),
             model_id: model.clone(),
+            deployment_origin: None,
             usage: None,
             wire: crate::api::ProviderKind::Anthropic,
             profile: None,

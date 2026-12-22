@@ -35,6 +35,7 @@ use super::{Json, Object, to_pretty_string};
 use anyhow::Result;
 use std::{
     fs,
+    io::{self, Read},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     thread,
@@ -44,6 +45,117 @@ use std::{
 /// `LOCK_OPTIONS` budget, as in [`super::state`] (10 retries, 5-100 ms).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PERMISSION_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
+
+/// Permission request documents can contain tool input, but should not need
+/// to consume an unbounded allocation while being enumerated or resolved.
+const MAX_PERMISSION_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_permission_document(path: &std::path::Path) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "permission document is not a regular file",
+        ));
+    }
+    read_permission_document_from_reader(file, metadata.len(), MAX_PERMISSION_DOCUMENT_BYTES)
+}
+
+fn read_permission_document_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<String> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "permission document exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "permission document grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_permission_document(path: &std::path::Path, json: &Json) -> io::Result<()> {
+    let contents = to_pretty_string(json);
+    if contents.len() as u64 > MAX_PERMISSION_DOCUMENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "permission document exceeds its size limit",
+        ));
+    }
+    fs::write(path, contents)
+}
+
+#[cfg(test)]
+mod bounded_permission_document_tests {
+    use super::{
+        MAX_PERMISSION_DOCUMENT_BYTES, read_permission_document_from_reader,
+        write_permission_document,
+    };
+    use crate::tools::ordered_json::Object;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        offset: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = (self.bytes.len() - self.offset).min(output.len());
+            output[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+            self.offset += count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn permission_reader_accepts_exact_cap_and_rejects_one_over() {
+        assert_eq!(
+            read_permission_document_from_reader(Cursor::new(b"1234"), 4, 4).unwrap(),
+            "1234"
+        );
+        assert!(read_permission_document_from_reader(Cursor::new(b"12345"), 4, 4).is_err());
+        assert!(read_permission_document_from_reader(Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn permission_reader_stops_at_cap_plus_one_on_growth() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 128],
+            offset: 0,
+            consumed: 0,
+        };
+        assert!(read_permission_document_from_reader(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+    }
+
+    #[test]
+    fn permission_writer_refuses_documents_over_the_read_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("permission.json");
+        std::fs::write(&path, b"old").unwrap();
+        let json = Object::new()
+            .set("large", "x".repeat(MAX_PERMISSION_DOCUMENT_BYTES as usize))
+            .finish();
+        assert!(write_permission_document(&path, &json).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SwarmPermissionRequest
@@ -494,7 +606,7 @@ pub fn write_permission_request(
     let pending_dir = get_pending_dir(store, &request.team_name);
     let path = request_path(pending_dir.clone(), &request.id);
     let _lock = PermissionLock::acquire(lock_file_in(pending_dir))?;
-    fs::write(&path, to_pretty_string(&request.to_json()))?;
+    write_permission_document(&path, &request.to_json())?;
     Ok(request.clone())
 }
 
@@ -521,7 +633,7 @@ fn read_request_dir(dir: &PathBuf) -> Vec<SwarmPermissionRequest> {
             if !name.ends_with(".json") || name == ".lock" {
                 return None;
             }
-            let content = fs::read_to_string(entry.path()).ok()?;
+            let content = read_permission_document(&entry.path()).ok()?;
             Json::parse(&content)
                 .ok()
                 .and_then(|json| SwarmPermissionRequest::from_json(&json))
@@ -539,7 +651,7 @@ pub fn read_resolved_permission(
     team_name: &str,
 ) -> Option<SwarmPermissionRequest> {
     let path = request_path(get_resolved_dir(store, team_name), request_id);
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_permission_document(&path).ok()?;
     SwarmPermissionRequest::from_json(&Json::parse(&content).ok()?)
 }
 
@@ -563,7 +675,7 @@ pub fn resolve_permission(
     let Ok(_lock) = PermissionLock::acquire(lock_file_in(pending_dir)) else {
         return false;
     };
-    let Ok(content) = fs::read_to_string(&pending_path) else {
+    let Ok(content) = read_permission_document(&pending_path) else {
         return false;
     };
     let Some(request) = Json::parse(&content)
@@ -582,11 +694,8 @@ pub fn resolve_permission(
     resolved.feedback = resolution.feedback.clone();
     resolved.updated_input = resolution.updated_input.clone();
     resolved.permission_updates = resolution.permission_updates.clone();
-    if fs::write(
-        request_path(resolved_dir, request_id),
-        to_pretty_string(&resolved.to_json()),
-    )
-    .is_err()
+    if write_permission_document(&request_path(resolved_dir, request_id), &resolved.to_json())
+        .is_err()
     {
         return false;
     }
@@ -618,7 +727,7 @@ pub fn cleanup_old_resolutions(
             continue;
         }
         let path = entry.path();
-        let keep = match fs::read_to_string(&path)
+        let keep = match read_permission_document(&path)
             .ok()
             .and_then(|content| Json::parse(&content).ok())
         {

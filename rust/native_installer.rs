@@ -124,6 +124,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+const MAX_VERSION_LOCK_FILE_BYTES: u64 = 64 * 1024;
+
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -427,7 +429,12 @@ fn unix_ms(time: std::time::SystemTime) -> i64 {
 /// a non-integral/missing `pid`, or empty/non-string `version`/`execPath`.
 /// Invalid UTF-8 decodes lossily, matching Node's Buffer-as-UTF-8 read.
 pub fn read_lock_content(lock_file_path: &Path) -> Option<VersionLockContent> {
-    let bytes = fs::read(lock_file_path).ok()?;
+    let file = fs::File::open(lock_file_path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_VERSION_LOCK_FILE_BYTES {
+        return None;
+    }
+    let bytes = read_lock_bytes_bounded(file, metadata.len(), MAX_VERSION_LOCK_FILE_BYTES).ok()?;
     let content = String::from_utf8_lossy(&bytes);
     if content.is_empty() || content.trim().is_empty() {
         return None;
@@ -450,6 +457,31 @@ pub fn read_lock_content(lock_file_path: &Path) -> Option<VersionLockContent> {
         exec_path: exec_path.to_string(),
         acquired_at,
     })
+}
+
+fn read_lock_bytes_bounded(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version lock file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version lock file grew past its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// `pidLock.ts:101` -- PID-reuse mitigation. Trusts the PID when the command
@@ -2204,7 +2236,7 @@ impl<'a> PackageManagerDetector<'a> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::io::Write as _;
+    use std::io::{Cursor, Write as _};
     use std::net::TcpListener;
     use std::thread;
 
@@ -2283,6 +2315,68 @@ mod tests {
         assert!(l2.exists());
         drop(locks);
         assert!(!l2.exists());
+    }
+
+    #[test]
+    fn version_lock_reader_accepts_exact_limit_and_rejects_oversize_metadata() {
+        let exact = vec![b'x'; MAX_VERSION_LOCK_FILE_BYTES as usize];
+        assert_eq!(
+            read_lock_bytes_bounded(
+                Cursor::new(exact.clone()),
+                exact.len() as u64,
+                MAX_VERSION_LOCK_FILE_BYTES
+            )
+            .unwrap(),
+            exact
+        );
+
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized lock metadata must reject without reading");
+            }
+        }
+        assert!(
+            read_lock_bytes_bounded(
+                NoRead,
+                MAX_VERSION_LOCK_FILE_BYTES + 1,
+                MAX_VERSION_LOCK_FILE_BYTES
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn version_lock_reader_stops_after_growth_sentinel_and_path_reader_ignores_sparse_oversize() {
+        struct GrowingReader {
+            remaining: usize,
+            consumed: usize,
+        }
+        impl Read for GrowingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.remaining.min(buffer.len());
+                buffer[..count].fill(b'x');
+                self.remaining -= count;
+                self.consumed += count;
+                Ok(count)
+            }
+        }
+        let mut reader = GrowingReader {
+            remaining: 128,
+            consumed: 0,
+        };
+        assert!(read_lock_bytes_bounded(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("version.lock");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_VERSION_LOCK_FILE_BYTES + 1).unwrap();
+        assert!(read_lock_content(&path).is_none());
+        assert_eq!(
+            fs::metadata(path).unwrap().len(),
+            MAX_VERSION_LOCK_FILE_BYTES + 1
+        );
     }
 
     #[test]

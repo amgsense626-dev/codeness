@@ -298,8 +298,8 @@ impl Watcher {
         let Some(path) = self.path.as_deref() else {
             return Ok(None);
         };
-        match std::fs::read_to_string(path) {
-            Ok(contents) => Ok(Some(contents)),
+        match keybindings::read_keybindings_file(path) {
+            Ok(contents) => Ok(contents),
             // Deleted between the event and the read: legacy's `isENOENT` arm.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),

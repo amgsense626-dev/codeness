@@ -10,7 +10,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{self, ErrorKind},
+    io::{self, Error, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -368,31 +368,20 @@ pub fn save_auto_dream_enabled(config_home: &Path, enabled: bool) -> io::Result<
 
 fn save_setting_bool(config_home: &Path, key: &str, enabled: bool) -> io::Result<()> {
     let path = config_home.join("settings.json");
-    let mut document = if path.is_file() {
-        let text = fs::read_to_string(&path)?;
-        if text.trim().is_empty() {
-            serde_json::Value::Object(serde_json::Map::new())
-        } else {
-            serde_json::from_str(&text)
-                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?
-        }
-    } else {
-        serde_json::Value::Object(serde_json::Map::new())
-    };
-    let object = document
-        .as_object_mut()
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "settings.json is not an object"))?;
-    object.insert(key.to_owned(), serde_json::Value::Bool(enabled));
     fs::create_dir_all(config_home)?;
-    let mut text = serde_json::to_string_pretty(&document)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    text.push('\n');
-    fs::write(path, text)
+    crate::config::update_public_settings_document(&path, |object| {
+        object.insert(key.to_owned(), serde_json::Value::Bool(enabled));
+        Ok(())
+    })
+    .map_err(|error| Error::new(ErrorKind::Other, error))
 }
 
 fn read_settings(config_home: &Path) -> serde_json::Value {
-    fs::read_to_string(config_home.join("settings.json"))
+    let path = config_home.join("settings.json");
+    crate::config::read_public_config_bytes(&path)
         .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
 }
@@ -478,4 +467,70 @@ fn custom_display(project: &Path, config_home: &Path, path: &Path) -> Option<Str
         "~/.claude/{}",
         relative.to_string_lossy().replace('\\', "/")
     ))
+}
+
+#[cfg(test)]
+mod settings_document_tests {
+    use super::{
+        AUTO_DREAM_KEY, AUTO_MEMORY_KEY, read_settings, save_auto_dream_enabled,
+        save_auto_memory_enabled,
+    };
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn independent_memory_settings_updates_preserve_unrelated_and_each_other_fields() {
+        let directory = tempfile::tempdir().expect("memory settings directory");
+        std::fs::write(
+            directory.path().join("settings.json"),
+            br#"{"theme":"dark","unknownSetting":{"retained":true}}"#,
+        )
+        .expect("write initial settings");
+
+        let barrier = Arc::new(Barrier::new(3));
+        let first_home = directory.path().to_path_buf();
+        let first_barrier = Arc::clone(&barrier);
+        let first = std::thread::spawn(move || {
+            first_barrier.wait();
+            for _ in 0..20 {
+                save_auto_memory_enabled(&first_home, true).expect("save auto memory");
+            }
+        });
+        let second_home = directory.path().to_path_buf();
+        let second_barrier = Arc::clone(&barrier);
+        let second = std::thread::spawn(move || {
+            second_barrier.wait();
+            for _ in 0..20 {
+                save_auto_dream_enabled(&second_home, true).expect("save auto dream");
+            }
+        });
+        barrier.wait();
+        first.join().expect("join auto-memory writer");
+        second.join().expect("join auto-dream writer");
+
+        let settings = read_settings(directory.path());
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(settings["unknownSetting"]["retained"], true);
+        assert_eq!(settings[AUTO_MEMORY_KEY], true);
+        assert_eq!(settings[AUTO_DREAM_KEY], true);
+    }
+
+    #[test]
+    fn oversized_memory_settings_are_ignored_by_reader_and_preserved_by_writer() {
+        let directory = tempfile::tempdir().expect("memory settings directory");
+        let path = directory.path().join("settings.json");
+        let sparse = std::fs::File::create(&path).expect("create settings");
+        sparse
+            .set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("grow settings past the config cap");
+        drop(sparse);
+        assert_eq!(
+            read_settings(directory.path()),
+            serde_json::Value::Object(serde_json::Map::new())
+        );
+        assert!(save_auto_memory_enabled(directory.path(), true).is_err());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            crate::config::MAX_PUBLIC_CONFIG_BYTES + 1
+        );
+    }
 }

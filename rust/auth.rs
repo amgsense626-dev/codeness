@@ -383,7 +383,7 @@ struct ProviderInfo {
     api_key_env: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct StoredOAuth {
     // Legacy `OAuthTokens` (`src/services/oauth/types.ts:1-6`) is camelCase
     // (`accessToken`/`refreshToken`/`expiresAt` in **milliseconds**). The
@@ -915,10 +915,19 @@ fn js_env(name: &str) -> Option<String> {
 /// unreadable or empty file removes that row while leaving the other one.
 fn readable_nonempty_env_file(name: &str) -> Option<String> {
     let path = js_env(name)?;
-    fs::read(&path)
-        .ok()
-        .filter(|contents| !contents.is_empty())
-        .map(|_| path)
+    readable_nonempty_file(Path::new(&path)).then_some(path)
+}
+
+fn readable_nonempty_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    read_nonempty_byte(&mut file)
+}
+
+fn read_nonempty_byte(reader: &mut impl Read) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(reader.read(&mut byte), Ok(1))
 }
 
 /// `buildAPIProviderProperties()` (`src/utils/status.tsx:240-353`), in
@@ -1555,9 +1564,18 @@ pub(crate) fn populate_account_info_at_startup() -> bool {
     match populate_account_info_if_needed(&stored) {
         Ok((updated, changed)) => {
             if changed {
-                if let Err(error) = persist_account_info(&config_dir, &updated) {
-                    eprintln!("codeness: could not persist OAuth account info: {error:#}");
-                    return false;
+                match persist_startup_enrichment_if_current(
+                    &config_dir,
+                    &stored,
+                    &updated,
+                    REFRESH_LOCK_WAIT,
+                ) {
+                    Ok(true) => return true,
+                    Ok(false) => return false,
+                    Err(error) => {
+                        eprintln!("codeness: could not persist OAuth account info: {error:#}");
+                        return false;
+                    }
                 }
             }
             changed
@@ -2396,6 +2414,13 @@ pub(crate) fn protect_global_config(config: &serde_json::Value) -> Result<serde_
 /// Rewrite only this document's regular backup files; do not delete unrelated
 /// backups or hide a malformed/read-only file that needs manual cleanup.
 fn sanitize_managed_key_backups(paths: &crate::config::SettingsPaths) -> Result<()> {
+    sanitize_managed_key_backups_with_limit(paths, crate::config::MAX_PUBLIC_CONFIG_BYTES)
+}
+
+fn sanitize_managed_key_backups_with_limit(
+    paths: &crate::config::SettingsPaths,
+    max_bytes: u64,
+) -> Result<()> {
     let file = paths.legacy_global_config_file();
     let name = file
         .file_name()
@@ -2435,7 +2460,18 @@ fn sanitize_managed_key_backups(paths: &crate::config::SettingsPaths) -> Result<
                 path.display()
             );
         }
-        let bytes = credential_document::ZeroizingBytes::new(fs::read(&path)?);
+        // Open once, re-check the opened target, then apply the same 64 MiB
+        // public-config bound used by active configuration readers.
+        let backup = fs::File::open(&path)?;
+        let opened_metadata = backup.metadata()?;
+        if !opened_metadata.is_file() {
+            bail!(
+                "refusing to rewrite non-regular config backup {}",
+                path.display()
+            );
+        }
+        let bytes = read_bounded_credential_bytes(backup, max_bytes)
+            .with_context(|| format!("could not read config backup {}", path.display()))?;
         let redacted = redact_config_backup(&bytes)
             .with_context(|| format!("could not sanitize config backup {}", path.display()))?;
         if redacted.as_slice() != &*bytes {
@@ -2662,10 +2698,31 @@ fn persist_account_info(config_dir: &Path, stored: &StoredOAuth) -> Result<()> {
 
 fn persist_oauth(stored: &StoredOAuth) -> Result<()> {
     let config_dir = config_dir()?;
-    persist_account_info(&config_dir, stored)?;
+    persist_oauth_login_at(&config_dir, stored, REFRESH_LOCK_WAIT)
+}
+
+/// Persist a successful login and clear the upstream logout tombstone under
+/// the same locks as logout and refresh. This makes the credential write and
+/// the marker transition one ordered operation for both in-process and
+/// cross-process callers.
+fn persist_oauth_login_at(
+    config_dir: &Path,
+    stored: &StoredOAuth,
+    lock_wait: std::time::Duration,
+) -> Result<()> {
+    let flight = oauth_refresh_flight_lock(config_dir);
+    let _flight_guard = flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _process_lock = acquire_refresh_file_lock(config_dir, lock_wait).ok_or_else(|| {
+        anyhow::anyhow!(
+            "could not coordinate OAuth login with an in-flight refresh or logout; credentials were left unchanged"
+        )
+    })?;
+    persist_account_info(config_dir, stored)?;
     // Any successful login/authenticate path writes through here, so it is the
     // one place that must lift the logout tombstone.
-    clear_upstream_oauth_logged_out(&config_dir)
+    clear_upstream_oauth_logged_out(config_dir)
 }
 
 #[cfg(test)]
@@ -2912,12 +2969,7 @@ fn logout_command(args: &[String]) -> Result<()> {
 
     let env_sources = configured_environment_sources();
     let config_dir = config_dir()?;
-    let oauth_path = config_dir.join("oauth.json");
-    let removed = oauth_path.is_file();
-    if removed {
-        fs::remove_file(&oauth_path)?;
-    }
-    mark_upstream_oauth_logged_out(&config_dir)?;
+    let removed = logout_oauth_credentials(&config_dir)?;
     let mut removed_managed_key = false;
     if let Ok(paths) = crate::config::SettingsPaths::resolve() {
         removed_managed_key = clear_managed_api_key(&paths)?;
@@ -2948,6 +3000,275 @@ fn logout_command(args: &[String]) -> Result<()> {
         println!("Unset those variables in your shell to complete logout.");
     }
     Ok(())
+}
+
+/// Remove native OAuth credentials and install the upstream logout tombstone
+/// while holding the same in-process and cross-process locks as token refresh.
+/// A refresh that already owns the lock completes first and is then removed; a
+/// refresh arriving later re-reads the now-empty store and cannot recreate the
+/// credential from its pre-lock snapshot.
+fn logout_oauth_credentials(config_dir: &Path) -> Result<bool> {
+    logout_oauth_credentials_with_wait(config_dir, REFRESH_LOCK_WAIT)
+}
+
+fn logout_oauth_credentials_with_wait(
+    config_dir: &Path,
+    lock_wait: std::time::Duration,
+) -> Result<bool> {
+    let flight = oauth_refresh_flight_lock(config_dir);
+    let _flight_guard = flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _process_lock = acquire_refresh_file_lock(config_dir, lock_wait).ok_or_else(|| {
+        anyhow::anyhow!(
+            "could not coordinate OAuth logout with an in-flight token refresh; credentials were left unchanged"
+        )
+    })?;
+    let oauth_path = config_dir.join("oauth.json");
+    let removed = match fs::remove_file(&oauth_path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "could not remove OAuth credentials {}",
+                    oauth_path.display()
+                )
+            });
+        }
+    };
+    mark_upstream_oauth_logged_out(config_dir)?;
+    Ok(removed)
+}
+
+/// Persist startup profile/account enrichment only while the exact source
+/// document is still current. This startup path also performs network I/O
+/// outside the refresh lock; without a compare-and-set write, logout could
+/// remove `oauth.json` and this stale snapshot could recreate it afterwards.
+fn persist_startup_enrichment_if_current(
+    config_dir: &Path,
+    baseline: &StoredOAuth,
+    enriched: &StoredOAuth,
+    lock_wait: std::time::Duration,
+) -> Result<bool> {
+    let flight = oauth_refresh_flight_lock(config_dir);
+    let _flight_guard = flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_process_lock) = acquire_refresh_file_lock(config_dir, lock_wait) else {
+        return Ok(false);
+    };
+    if upstream_oauth_disabled(config_dir) {
+        return Ok(false);
+    }
+    let Ok(current) = read_stored_oauth(config_dir) else {
+        return Ok(false);
+    };
+    if &current != baseline {
+        return Ok(false);
+    }
+    persist_account_info(config_dir, enriched)?;
+    Ok(true)
+}
+
+/// Persist best-effort OAuth enrichment only while the exact refreshed token
+/// that produced it is still the native record. Refresh drops its file lock
+/// while making profile/role requests; a separate process can log out during
+/// that window. In that case the missing credential and logout tombstone must
+/// win, rather than letting stale enrichment recreate oauth.json.
+fn persist_oauth_enrichment_if_current(
+    config_dir: &Path,
+    baseline: &StoredOAuth,
+    fresh: &StoredOAuth,
+    failed_access_token: &str,
+    lock_wait: std::time::Duration,
+) -> Result<Option<RefreshedCredential>> {
+    let Some(_process_lock) = acquire_refresh_file_lock(config_dir, lock_wait) else {
+        // Without the cross-process lock we cannot prove that the credential
+        // was not removed or replaced while enrichment was in flight. The
+        // fresh token is still returned in memory by the caller; skip this
+        // optional metadata write.
+        return Ok(None);
+    };
+    if upstream_oauth_disabled(config_dir) {
+        return Ok(None);
+    }
+    let Ok(current) = read_stored_oauth(config_dir) else {
+        return Ok(None);
+    };
+    if &current == baseline {
+        if let Err(error) = persist_account_info(config_dir, fresh) {
+            eprintln!(
+                "codeness: could not persist the enriched OAuth credential: {error:#}; continuing with the token"
+            );
+        }
+        return Ok(None);
+    }
+    // Another process may have installed a usable token while enrichment was
+    // running. Adopt it if it is still valid; otherwise leave the current
+    // document untouched rather than overwriting an unrelated revision.
+    Ok(adoptable_credential(&current, failed_access_token))
+}
+
+#[cfg(test)]
+mod oauth_logout_lock_tests {
+    use super::*;
+
+    #[test]
+    fn logout_lock_timeout_preserves_credentials_and_does_not_set_tombstone() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let config_dir = directory.path();
+        let oauth_path = config_dir.join("oauth.json");
+        let marker_path = config_dir.join(UPSTREAM_OAUTH_DISABLED_MARKER);
+        let existing = br#"{"access_token":"synthetic-access-token"}"#;
+        fs::write(&oauth_path, existing).expect("write synthetic OAuth file");
+        let _held_lock = acquire_refresh_file_lock(config_dir, std::time::Duration::ZERO)
+            .expect("acquire synthetic refresh lock");
+
+        let error = logout_oauth_credentials_with_wait(config_dir, std::time::Duration::ZERO)
+            .expect_err("logout must fail closed when refresh lock is unavailable");
+
+        assert!(
+            error
+                .to_string()
+                .contains("credentials were left unchanged")
+        );
+        assert_eq!(
+            fs::read(&oauth_path).expect("read preserved OAuth file"),
+            existing
+        );
+        assert!(
+            !marker_path.exists(),
+            "failed logout must not write tombstone"
+        );
+    }
+
+    #[test]
+    fn enrichment_after_logout_does_not_recreate_native_oauth_credentials() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let config_dir = directory.path();
+        let oauth_path = config_dir.join("oauth.json");
+        let fresh = StoredOAuth {
+            access_token: "synthetic-fresh-token".to_owned(),
+            refresh_token: Some("synthetic-refresh-token".to_owned()),
+            expires_at: Some(1_900_000_000),
+            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
+            subscription_type: Some("pro".to_owned()),
+            rate_limit_tier: Some("default".to_owned()),
+            account: Some(OauthAccountInfo {
+                account_uuid: "synthetic-account-uuid".to_owned(),
+                email_address: "synthetic@example.invalid".to_owned(),
+                ..OauthAccountInfo::default()
+            }),
+        };
+        // The initial refresh write completed before logout acquired the file
+        // lock. Profile enrichment is the later write that must be rejected.
+        fs::write(
+            &oauth_path,
+            serde_json::to_vec(&fresh).expect("serialize first refresh result"),
+        )
+        .expect("write first refresh result");
+
+        assert!(
+            logout_oauth_credentials_with_wait(config_dir, std::time::Duration::ZERO)
+                .expect("simulate concurrent logout")
+        );
+        assert!(!oauth_path.exists(), "logout removed the native record");
+        assert!(upstream_oauth_disabled(config_dir));
+
+        let adopted = persist_oauth_enrichment_if_current(
+            config_dir,
+            &fresh,
+            &fresh,
+            "synthetic-old-token",
+            std::time::Duration::ZERO,
+        )
+        .expect("stale enrichment is skipped, not treated as a refresh failure");
+
+        assert!(adopted.is_none());
+        assert!(
+            !oauth_path.exists(),
+            "late profile enrichment must not recreate credentials after logout"
+        );
+        assert!(upstream_oauth_disabled(config_dir));
+    }
+
+    #[test]
+    fn startup_enrichment_after_logout_does_not_recreate_native_oauth_credentials() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let config_dir = directory.path();
+        let oauth_path = config_dir.join("oauth.json");
+        let baseline = StoredOAuth {
+            access_token: "startup-enrichment-access-token".to_owned(),
+            refresh_token: Some("startup-enrichment-refresh-token".to_owned()),
+            expires_at: Some(1_900_000_000),
+            scopes: vec![
+                "user:profile".to_owned(),
+                CLAUDE_AI_INFERENCE_SCOPE.to_owned(),
+            ],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: None,
+        };
+        let mut enriched = baseline.clone();
+        enriched.subscription_type = Some("pro".to_owned());
+        enriched.rate_limit_tier = Some("default".to_owned());
+        enriched.account = Some(OauthAccountInfo {
+            account_uuid: "startup-account-uuid".to_owned(),
+            email_address: "startup@example.invalid".to_owned(),
+            ..OauthAccountInfo::default()
+        });
+        fs::write(
+            &oauth_path,
+            serde_json::to_vec(&baseline).expect("serialize startup baseline"),
+        )
+        .expect("write startup baseline");
+
+        assert!(
+            logout_oauth_credentials_with_wait(config_dir, std::time::Duration::ZERO)
+                .expect("simulate logout during startup enrichment")
+        );
+        assert!(!oauth_path.exists());
+        assert!(upstream_oauth_disabled(config_dir));
+
+        assert!(
+            !persist_startup_enrichment_if_current(
+                config_dir,
+                &baseline,
+                &enriched,
+                std::time::Duration::ZERO,
+            )
+            .expect("stale startup enrichment should be skipped")
+        );
+        assert!(
+            !oauth_path.exists(),
+            "stale startup metadata must not recreate oauth.json"
+        );
+        assert!(upstream_oauth_disabled(config_dir));
+    }
+
+    #[test]
+    fn successful_login_clears_tombstone_while_holding_refresh_lock() {
+        let directory = tempfile::tempdir().expect("synthetic OAuth directory");
+        let config_dir = directory.path();
+        let stored = StoredOAuth {
+            access_token: "new-login-access-token".to_owned(),
+            refresh_token: Some("new-login-refresh-token".to_owned()),
+            expires_at: Some(1_900_000_000),
+            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: None,
+        };
+        mark_upstream_oauth_logged_out(config_dir).expect("write prior logout tombstone");
+
+        persist_oauth_login_at(config_dir, &stored, std::time::Duration::ZERO)
+            .expect("new successful login clears tombstone");
+
+        let current = read_stored_oauth(config_dir).expect("read login credential");
+        assert_eq!(current.access_token, stored.access_token);
+        assert!(!upstream_oauth_disabled(config_dir));
+    }
 }
 
 /// Inspect only names and presence bits; never return credential contents.
@@ -4734,6 +5055,25 @@ fn acquire_refresh_file_lock(
     }
 }
 
+/// In-process single-flight for operations that must serialize with OAuth
+/// refreshes, including logout. Weak entries avoid pinning one mutex per config
+/// directory in a long-lived process.
+fn oauth_refresh_flight_lock(config_dir: &Path) -> std::sync::Arc<Mutex<()>> {
+    static REFRESH_FLIGHTS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let registry = REFRESH_FLIGHTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut flights = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = flights.get(config_dir).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let flight = std::sync::Arc::new(Mutex::new(()));
+    flights.insert(config_dir.to_path_buf(), std::sync::Arc::downgrade(&flight));
+    flight
+}
+
 /// Refresh the stored Rust OAuth credential after the provider rejected it.
 ///
 /// This is the port of legacy `handleOAuth401Error`
@@ -4792,26 +5132,6 @@ fn refresh_stored_oauth_with_wait(
     failed_access_token: &str,
     lock_wait: std::time::Duration,
 ) -> Result<Option<RefreshedCredential>> {
-    // Process-wide table of per-config-dir refresh mutexes. `Weak` entries let a
-    // directory fall out once no refresh is in flight, so a long-lived process
-    // does not pin one mutex per config dir it has ever seen.
-    static REFRESH_FLIGHTS: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
-
-    let flight_lock = |config_dir: &Path| -> std::sync::Arc<Mutex<()>> {
-        let registry = REFRESH_FLIGHTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-        let mut flights = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = flights.get(config_dir).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        let flight = std::sync::Arc::new(Mutex::new(()));
-        flights.insert(config_dir.to_path_buf(), std::sync::Arc::downgrade(&flight));
-        flight
-    };
-
     let candidates = oauth_candidates(config_dir);
     if let Some(credential) = adoptable_candidate(&candidates, failed_access_token) {
         return Ok(Some(credential));
@@ -4826,7 +5146,7 @@ fn refresh_stored_oauth_with_wait(
     // Everything below may hit the network, so collapse concurrent callers for
     // this store. The fast path above is lock-free: a token somebody already
     // refreshed is adopted without ever contending.
-    let flight = flight_lock(config_dir);
+    let flight = oauth_refresh_flight_lock(config_dir);
     let _flight_guard = flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4943,21 +5263,14 @@ fn refresh_stored_oauth_with_wait(
                 // appeared). This keeps the compare-and-set and the write
                 // atomic for other refreshers without holding the lock across
                 // the network calls above.
-                let _enrich_lock = acquire_refresh_file_lock(config_dir, lock_wait);
-                let current_candidates = oauth_candidates(config_dir);
-                if let Some(current) =
-                    candidate_with_provenance(&current_candidates, OAuthProvenance::NativeOauthJson)
-                    && current.record.access_token != fresh.access_token
-                    && let Some(credential) =
-                        adoptable_credential(&current.record, failed_access_token)
-                {
+                if let Some(credential) = persist_oauth_enrichment_if_current(
+                    config_dir,
+                    &before_enrichment,
+                    &fresh,
+                    failed_access_token,
+                    lock_wait,
+                )? {
                     return Ok(Some(credential));
-                }
-                if let Err(error) = persist_account_info(config_dir, &fresh) {
-                    eprintln!(
-                        "codeness: could not persist the enriched OAuth credential: {error:#}; \
-                         continuing with the in-memory token"
-                    );
                 }
             }
             Ok(Some(RefreshedCredential {
@@ -5040,6 +5353,15 @@ fn js_truthy_env(name: &str) -> Option<String> {
 fn normalize_api_key_for_config(api_key: &str) -> String {
     let tail: Vec<char> = api_key.chars().rev().take(20).collect();
     tail.into_iter().rev().collect()
+}
+
+/// A legacy approval string of at most 20 characters could be either a whole
+/// short credential or the suffix of a longer one. The lookup remains
+/// compatible with stored entries; writes remove an exact short credential
+/// instead of adding it. Do not change the public status helper's suffix
+/// semantics without migrating all existing configuration files.
+fn is_short_legacy_api_key_approval(api_key: &str) -> bool {
+    api_key.chars().count() <= 20
 }
 
 /// `AwsCredentials` (`src/utils/aws.ts:5`) — the shape
@@ -5176,8 +5498,10 @@ fn is_valid_api_key(api_key: &str) -> bool {
         })
 }
 
-/// Save the managed Console key as a current-user DPAPI envelope. Only its
-/// approved fingerprint remains plaintext in the ordinary configuration.
+/// Save the managed Console key as a current-user DPAPI envelope. Its legacy
+/// approval suffix remains in the ordinary config only when the key is longer
+/// than 20 ASCII characters; for shorter keys, that suffix would disclose the
+/// entire credential, so the raw matching approval is removed instead.
 fn store_primary_api_key(api_key: &str, paths: &crate::config::SettingsPaths) -> Result<()> {
     if !is_valid_api_key(api_key) {
         bail!(
@@ -5208,12 +5532,17 @@ fn store_primary_api_key(api_key: &str, paths: &crate::config::SettingsPaths) ->
         let approved = approved
             .as_array_mut()
             .context("customApiKeyResponses.approved is not a JSON array")?;
-        if api_key.len() > 20
-            && !approved
+        if !is_short_legacy_api_key_approval(api_key) {
+            if !approved
                 .iter()
                 .any(|value| value.as_str() == Some(normalized.as_str()))
-        {
-            approved.push(serde_json::Value::String(normalized));
+            {
+                approved.push(serde_json::Value::String(normalized));
+            }
+        } else {
+            // The old suffix is the whole key at <=20 characters. Drop the
+            // exact legacy value instead of persisting the credential.
+            approved.retain(|value| value.as_str() != Some(normalized.as_str()));
         }
         responses
             .entry("rejected")
@@ -5298,9 +5627,32 @@ pub(crate) fn oauth_config_file_suffix() -> &'static str {
 // above is the piece `config.rs` calls back into.
 
 fn read_json_file(path: &Path) -> Option<serde_json::Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
+    let contents = crate::config::read_public_config_bytes(path).ok()??;
+    serde_json::from_slice(&contents).ok()
+}
+
+#[cfg(test)]
+mod global_config_bounded_read_tests {
+    use super::read_json_file;
+    use std::fs;
+
+    #[test]
+    fn global_config_reader_preserves_json_and_rejects_sparse_oversized_files() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join(".claude.json");
+        fs::write(&path, br#"{"primaryApiKey":"synthetic-key"}"#)
+            .expect("write valid global config");
+        assert_eq!(
+            read_json_file(&path),
+            Some(serde_json::json!({"primaryApiKey": "synthetic-key"}))
+        );
+
+        let sparse = fs::File::create(&path).expect("create sparse global config");
+        sparse
+            .set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("extend sparse global config");
+        assert!(read_json_file(&path).is_none());
+    }
 }
 
 /// `readCustomApiStorage().apiKey` (`src/utils/customApiStorage.ts:38-81`) is
@@ -6122,6 +6474,26 @@ mod auth_http_and_secret_hardening_tests {
             }
         }
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn readable_nonempty_file_reads_only_one_byte() {
+        use std::io::Cursor;
+
+        let directory = tempfile::tempdir().expect("synthetic cert directory");
+        let empty = directory.path().join("empty.pem");
+        let nonempty = directory.path().join("nonempty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&nonempty, vec![b'x'; 1024 * 1024]).unwrap();
+        assert!(!readable_nonempty_file(&empty));
+        assert!(readable_nonempty_file(&nonempty));
+        assert!(!readable_nonempty_file(
+            &directory.path().join("missing.pem")
+        ));
+
+        let mut reader = Cursor::new(b"large synthetic PEM body");
+        assert!(read_nonempty_byte(&mut reader));
+        assert_eq!(reader.position(), 1);
     }
 
     fn synthetic_stored_oauth(access_token: &str, refresh_token: Option<&str>) -> StoredOAuth {

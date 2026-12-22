@@ -189,7 +189,7 @@ impl TurnChrome {
         show_effort: bool,
     ) -> Line<'static> {
         let indent = if super::session_viewport::diagnostics().owned {
-            " ".repeat(super::ui::design::composer_outer_inset(
+            " ".repeat(super::ui::design::conversation_rail_inset(
                 u16::try_from(width).unwrap_or(u16::MAX),
             ))
         } else {

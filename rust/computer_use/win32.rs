@@ -2420,7 +2420,7 @@ pub fn run_command_with_timeout(
     let (mut child, mut job) = match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
         Ok(job) => {
             let child = job
-                .spawn_helper(command)
+                .spawn_helper(command, 0)
                 .map_err(|err| BoundedExecError::Spawn(err.to_string()))?;
             (child, Some(job))
         }

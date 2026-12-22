@@ -40,7 +40,30 @@ pub const INSTALLED_PLUGINS_SCHEMA_VERSION: u32 = 2;
 const MAX_PLUGIN_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound for a hooks JSON document referenced by a plugin.
 const MAX_PLUGIN_HOOKS_BYTES: u64 = 4 * 1024 * 1024;
+/// Plugin configuration documents share the public-config cap used by the
+/// settings loader.
+const MAX_PLUGIN_CONFIG_BYTES: u64 = crate::config_transaction::MAX_PUBLIC_CONFIG_BYTES;
 
+/// Read a plugin-owned configuration document through its opened file handle.
+fn read_plugin_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    crate::config_transaction::read_bounded_document(
+        path,
+        MAX_PLUGIN_CONFIG_BYTES,
+        "plugin configuration",
+    )
+}
+
+fn write_plugin_config_json(path: &Path, value: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    if text.len() as u64 > MAX_PLUGIN_CONFIG_BYTES {
+        bail!(
+            "plugin configuration {} exceeds {} MiB",
+            path.display(),
+            MAX_PLUGIN_CONFIG_BYTES / (1024 * 1024)
+        );
+    }
+    write_atomic(path, &text)
+}
 // ---------------------------------------------------------------------------
 // plugin manifests and discovery
 // ---------------------------------------------------------------------------
@@ -2193,8 +2216,8 @@ fn plugin_settings_allowlist(raw: &Value) -> Option<Value> {
 /// like the `isFsInaccessible` branch.
 pub fn load_plugin_settings(root: &Path, manifest_settings: Option<&Value>) -> Option<Value> {
     let settings_json = root.join("settings.json");
-    if let Ok(content) = fs::read_to_string(&settings_json)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&content)
+    if let Ok(Some(content)) = read_plugin_config_bytes(&settings_json)
+        && let Ok(parsed) = serde_json::from_slice::<Value>(&content)
         && let Some(filtered) = plugin_settings_allowlist(&parsed)
     {
         return Some(filtered);
@@ -2670,10 +2693,11 @@ pub fn load_plugin_mcp_servers_with_diagnostics(
         .root
         .canonicalize()
         .context("plugin root disappeared")?;
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(&descriptor.manifest)
-            .with_context(|| format!("could not read {}", descriptor.manifest.display()))?,
-    )
+    let manifest: Value = serde_json::from_str(&read_text_with_limit(
+        &descriptor.manifest,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        "plugin manifest",
+    )?)
     .with_context(|| format!("invalid plugin manifest {}", descriptor.manifest.display()))?;
 
     let mut servers = BTreeMap::<String, Value>::new();
@@ -2807,8 +2831,12 @@ fn merge_mcp_file(
     if !path.starts_with(root) || !path.is_file() {
         bail!("plugin MCP config must be a file inside the plugin root");
     }
-    let value: Value = serde_json::from_str(&fs::read_to_string(&path)?)
-        .with_context(|| format!("invalid plugin MCP config {}", path.display()))?;
+    let value: Value = serde_json::from_str(&read_text_with_limit(
+        &path,
+        MAX_PLUGIN_CONFIG_BYTES,
+        "plugin MCP config",
+    )?)
+    .with_context(|| format!("invalid plugin MCP config {}", path.display()))?;
     let spec = value.get("mcpServers").unwrap_or(&value);
     merge_mcp_spec(root, spec, servers, diagnostics)
 }
@@ -3215,7 +3243,12 @@ fn load_cached_remote_bundle(
     {
         return None;
     }
-    let marker = fs::read_to_string(extracted.join(MCPB_COMPLETE_MARKER)).ok()?;
+    let marker = read_text_with_limit(
+        &extracted.join(MCPB_COMPLETE_MARKER),
+        128,
+        "MCPB completion marker",
+    )
+    .ok()?;
     if marker.trim() != content_hash {
         return None;
     }
@@ -3322,7 +3355,12 @@ fn mcpb_metadata_path(cache_dir: &Path, source: &str) -> PathBuf {
 }
 
 fn load_mcpb_metadata(cache_dir: &Path, source: &str) -> Option<Value> {
-    let text = fs::read_to_string(mcpb_metadata_path(cache_dir, source)).ok()?;
+    let text = read_text_with_limit(
+        &mcpb_metadata_path(cache_dir, source),
+        MAX_PLUGIN_CONFIG_BYTES,
+        "plugin bundle metadata",
+    )
+    .ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -3830,8 +3868,12 @@ fn ensure_bundle_extracted(
         }
         let manifest = fs::symlink_metadata(extract_dir.join("manifest.json"))
             .is_ok_and(|metadata| metadata.file_type().is_file());
-        let marker_matches = fs::read_to_string(extract_dir.join(MCPB_COMPLETE_MARKER))
-            .is_ok_and(|value| value.trim() == marker.as_str());
+        let marker_matches = read_text_with_limit(
+            &extract_dir.join(MCPB_COMPLETE_MARKER),
+            128,
+            "MCPB completion marker",
+        )
+        .is_ok_and(|value| value.trim() == marker.as_str());
         manifest && marker_matches
     };
     if complete_extraction() {
@@ -4635,8 +4677,8 @@ fn load_lsp_document(
 fn load_lsp_document_file(
     path: &Path,
 ) -> Result<Vec<(String, crate::tools::lsp_tool::LspServerConfig)>, LspDocumentFailure> {
-    let text =
-        fs::read_to_string(path).map_err(|error| LspDocumentFailure::Read(error.to_string()))?;
+    let text = read_text_with_limit(path, MAX_PLUGIN_CONFIG_BYTES, "plugin LSP document")
+        .map_err(|error| LspDocumentFailure::Read(error.to_string()))?;
     let parsed = crate::tools::json_ordered::Json::parse(&text)
         .map_err(|error| LspDocumentFailure::Parse(error.to_string()))?;
     load_lsp_document(&parsed).map_err(LspDocumentFailure::Validation)
@@ -4958,11 +5000,15 @@ pub fn load_plugin_lsp_servers(
     // extension routing. `load()` already parsed this manifest once, so a failure
     // to re-read it means the directory changed under us; contribute nothing rather
     // than guess.
-    let declaration = fs::read_to_string(&descriptor.manifest)
-        .ok()
-        .and_then(|text| crate::tools::json_ordered::Json::parse(&text).ok())
-        .and_then(|parsed| parsed.get("lspServers").cloned())
-        .filter(|node| node != &crate::tools::json_ordered::Json::Null);
+    let declaration = read_text_with_limit(
+        &descriptor.manifest,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        "plugin manifest",
+    )
+    .ok()
+    .and_then(|text| crate::tools::json_ordered::Json::parse(&text).ok())
+    .and_then(|parsed| parsed.get("lspServers").cloned())
+    .filter(|node| node != &crate::tools::json_ordered::Json::Null);
     let Some(declaration) = declaration else {
         return (servers, diagnostics);
     };
@@ -5188,9 +5234,10 @@ fn resolve_plugin_lsp_environment(
 /// option resolves to nothing and the caller's `Err` path (a whole-plugin dropout,
 /// oracle `Q2`) is what an operator of this build actually sees for such a plugin.
 fn plugin_user_config(config_root: &Path, plugin_source: &str) -> Option<Value> {
-    let settings = fs::read_to_string(config_root.join("settings.json"))
+    let bytes = read_plugin_config_bytes(&config_root.join("settings.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
+        .flatten()?;
+    let settings = serde_json::from_slice::<Value>(&bytes).ok()?;
     settings
         .get("pluginConfigs")?
         .get(plugin_source)?
@@ -6236,11 +6283,13 @@ pub fn validate_marketplace(manifest: &MarketplaceManifest) -> Vec<PluginDiagnos
         if let Some(entry_version) = &plugin.version
             && let Value::String(source) = &plugin.source
             && source.starts_with("./")
-            && let Ok(raw) = fs::read_to_string(
-                manifest
+            && let Ok(raw) = read_text_with_limit(
+                &manifest
                     .root
                     .join(source)
                     .join(".claude-plugin/plugin.json"),
+                MAX_PLUGIN_MANIFEST_BYTES,
+                "plugin manifest",
             )
             && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
             && let Some(manifest_version) = parsed.get("version").and_then(Value::as_str)
@@ -6923,6 +6972,44 @@ fn resolve_git_executable(git_override: Option<&Path>) -> Result<String> {
 struct GitInvocation {
     status_success: bool,
     stderr: String,
+    stderr_truncated: bool,
+}
+
+/// Keep only the newest part of plugin git stderr. Progress output may be
+/// arbitrarily large, but the useful failure detail is usually near the end.
+const MAX_PLUGIN_GIT_STDERR_BYTES: usize = 64 * 1024;
+
+/// Drain an entire reader while retaining at most the requested byte limit
+/// from its tail. Continuing to read after the cap is reached is essential:
+/// otherwise a child that fills its stderr pipe can block before it exits.
+fn read_capped_tail(reader: &mut impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut retained = Vec::with_capacity(limit);
+    let mut buffer = [0u8; 8192];
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                total_bytes = total_bytes.saturating_add(count);
+                truncated = total_bytes > limit;
+                if count >= limit {
+                    retained.clear();
+                    retained.extend_from_slice(&buffer[count - limit..count]);
+                    continue;
+                }
+                let overflow = retained.len().saturating_add(count).saturating_sub(limit);
+                if overflow > 0 {
+                    retained.drain(..overflow);
+                    truncated = true;
+                }
+                retained.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (retained, truncated)
 }
 
 /// Run `git` with the no-prompt environment, captured output and a bounded wait.
@@ -6953,11 +7040,8 @@ fn run_git(git: &str, args: &[String], cwd: Option<&Path>) -> Result<GitInvocati
         .context("git stderr pipe was not captured")?;
     // Drain stderr on its own thread: a chatty clone that fills the pipe buffer
     // would otherwise block forever while this thread waits on `try_wait`.
-    let reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        buffer
-    });
+    let reader =
+        std::thread::spawn(move || read_capped_tail(&mut pipe, MAX_PLUGIN_GIT_STDERR_BYTES));
     let timeout = plugin_git_timeout();
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -6983,10 +7067,11 @@ fn run_git(git: &str, args: &[String], cwd: Option<&Path>) -> Result<GitInvocati
             }
         }
     };
-    let stderr = reader.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = reader.join().unwrap_or_default();
     Ok(GitInvocation {
         status_success: status.success(),
         stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+        stderr_truncated,
     })
 }
 
@@ -7006,17 +7091,80 @@ fn plugin_git_timeout() -> std::time::Duration {
 /// embedded — `redactUrlCredentials` (`marketplaceManager.ts:1213-1232`).
 fn git_failure_text(invocation: &GitInvocation, git_url: &str) -> String {
     let redacted = redact_url_credentials(git_url);
-    if invocation.stderr.trim().is_empty() {
-        return format!(
+    let mut message = if invocation.stderr.trim().is_empty() {
+        format!(
             "git exited with a failure status and wrote no stderr (source: {redacted}). \
              Run with --debug to see the full command."
-        );
+        )
+    } else {
+        invocation.stderr.replace(git_url, &redacted)
+    };
+    if invocation.stderr_truncated {
+        message
+            .push_str("\n[git stderr truncated; showing the last 64 KiB to keep output bounded]");
     }
-    invocation.stderr.replace(git_url, &redacted)
+    message
 }
 
-/// `redactUrlCredentials` (`marketplaceManager.ts:1213-1232`): on http(s) URLs
-/// both user and password become `***`; anything else passes through.
+// `redactUrlCredentials` (`marketplaceManager.ts:1213-1232`): on http(s) URLs
+// both user and password become `***`; anything else passes through.
+#[cfg(test)]
+mod plugin_git_stderr_tests {
+    use super::{GitInvocation, MAX_PLUGIN_GIT_STDERR_BYTES, git_failure_text, read_capped_tail};
+    use std::io::{self, Read};
+
+    struct RepeatedBytes {
+        remaining: usize,
+    }
+
+    impl Read for RepeatedBytes {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = output.len().min(self.remaining);
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn plugin_git_stderr_drains_large_output_with_bounded_retention() {
+        let total = 128 * 1024 * 1024;
+        let mut input = RepeatedBytes { remaining: total };
+        let (retained, truncated) = read_capped_tail(&mut input, MAX_PLUGIN_GIT_STDERR_BYTES);
+
+        assert_eq!(retained.len(), MAX_PLUGIN_GIT_STDERR_BYTES);
+        assert!(retained.iter().all(|byte| *byte == b'x'));
+        assert!(truncated);
+        assert_eq!(input.remaining, 0, "the pipe must be fully drained");
+    }
+
+    #[test]
+    fn plugin_git_stderr_marks_only_actual_truncation() {
+        let mut exact = &b"abcd"[..];
+        let (retained, truncated) = read_capped_tail(&mut exact, 4);
+        assert_eq!(retained, b"abcd");
+        assert!(!truncated);
+
+        let mut over = &b"abcde"[..];
+        let (retained, truncated) = read_capped_tail(&mut over, 4);
+        assert_eq!(retained, b"bcde");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn plugin_git_failure_diagnostic_discloses_truncated_stderr() {
+        let invocation = GitInvocation {
+            status_success: false,
+            stderr: "fatal: fetch failed".to_owned(),
+            stderr_truncated: true,
+        };
+        let text = git_failure_text(&invocation, "https://example.invalid/repo.git");
+        assert!(text.contains("fatal: fetch failed"));
+        assert!(text.contains("stderr truncated"));
+        assert!(text.contains("last 64 KiB"));
+    }
+}
+
 fn redact_url_credentials(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return url.to_owned();
@@ -7138,10 +7286,10 @@ pub fn marketplace_cache_dir(config_root: &Path) -> PathBuf {
 
 pub fn read_known_marketplaces(config_root: &Path) -> Result<BTreeMap<String, KnownMarketplace>> {
     let path = known_marketplaces_path(config_root);
-    let value = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<Value>(&text)
+    let value = match read_plugin_config_bytes(&path) {
+        Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes)
             .with_context(|| format!("invalid marketplace configuration {}", path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Ok(None) => Value::Null,
         Err(error) => {
             return Err(error).with_context(|| format!("could not read {}", path.display()));
         }
@@ -7202,8 +7350,7 @@ pub fn write_known_marketplaces(
         }
         object.insert(name.clone(), entry);
     }
-    let text = serde_json::to_string_pretty(&Value::Object(object))?;
-    write_atomic(&path, &text)?;
+    write_plugin_config_json(&path, &Value::Object(object))?;
     Ok(())
 }
 
@@ -7487,10 +7634,10 @@ pub fn delete_plugin_options(config_root: &Path, plugin_id: &str) {
 /// when it becomes empty, matching the merge's shape.
 fn delete_settings_plugin_options(config_root: &Path, plugin_id: &str) {
     let path = config_root.join("settings.json");
-    let Ok(text) = fs::read_to_string(&path) else {
+    let Ok(Some(bytes)) = read_plugin_config_bytes(&path) else {
         return;
     };
-    let Ok(mut document) = serde_json::from_str::<Value>(&text) else {
+    let Ok(mut document) = serde_json::from_slice::<Value>(&bytes) else {
         return;
     };
     let Some(object) = document.as_object_mut() else {
@@ -7510,6 +7657,9 @@ fn delete_settings_plugin_options(config_root: &Path, plugin_id: &str) {
     let Ok(text) = serde_json::to_string_pretty(&document) else {
         return;
     };
+    if text.len() as u64 > MAX_PLUGIN_CONFIG_BYTES {
+        return;
+    }
     let _ = write_atomic(&path, &text);
 }
 
@@ -7522,10 +7672,10 @@ fn delete_settings_plugin_options(config_root: &Path, plugin_id: &str) {
 /// different plugin's secrets — the comment legacy puts on its own filter.
 fn delete_secure_plugin_secrets(config_root: &Path, plugin_id: &str) {
     let path = crate::mcp::McpOAuthStore::path_in(config_root);
-    let Ok(text) = fs::read_to_string(&path) else {
+    let Ok(Some(bytes)) = read_plugin_config_bytes(&path) else {
         return;
     };
-    let Ok(mut document) = serde_json::from_str::<Value>(&text) else {
+    let Ok(mut document) = serde_json::from_slice::<Value>(&bytes) else {
         return;
     };
     let Some(object) = document.as_object_mut() else {
@@ -7629,10 +7779,10 @@ pub fn cleanup_marketplace_project_settings(project_root: &Path, name: &str) {
 /// A missing or unparseable file, or a document without the stem, is left
 /// byte-for-byte untouched.
 fn remove_key_from_settings_object(path: &Path, stem: &str, key: &str, suffix: Option<&str>) {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(Some(bytes)) = read_plugin_config_bytes(path) else {
         return;
     };
-    let Ok(mut document) = serde_json::from_str::<Value>(&text) else {
+    let Ok(mut document) = serde_json::from_slice::<Value>(&bytes) else {
         return;
     };
     let Some(object) = document.as_object_mut() else {
@@ -8539,9 +8689,10 @@ fn relocate_flat_install(
 
 pub fn load_installed_plugins(config_root: &Path) -> Result<InstalledPlugins> {
     let path = installed_plugins_path(config_root);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let text = match read_plugin_config_bytes(&path) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .with_context(|| format!("installed plugin state {} must be UTF-8", path.display()))?,
+        Ok(None) => {
             return Ok(InstalledPlugins::default());
         }
         Err(error) => {
@@ -8619,7 +8770,7 @@ pub fn save_installed_plugins(config_root: &Path, installed: &InstalledPlugins) 
         "version": INSTALLED_PLUGINS_SCHEMA_VERSION,
         "plugins": installed.plugins,
     });
-    write_atomic(&path, &serde_json::to_string_pretty(&value)?)?;
+    write_plugin_config_json(&path, &value)?;
     Ok(())
 }
 
@@ -8637,24 +8788,8 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 /// can allocate arbitrary memory before the JSON parser reports an error. The
 /// metadata check also catches the common case without reading the file.
 fn read_text_with_limit(path: &Path, limit: u64, label: &str) -> Result<String> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("could not stat {label} {}", path.display()))?;
-    if metadata.len() > limit {
-        bail!(
-            "{label} {} exceeds {} MiB",
-            path.display(),
-            limit / (1024 * 1024)
-        );
-    }
-    let bytes =
-        fs::read(path).with_context(|| format!("could not read {label} {}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        bail!(
-            "{label} {} exceeds {} MiB",
-            path.display(),
-            limit / (1024 * 1024)
-        );
-    }
+    let bytes = crate::config_transaction::read_bounded_document(path, limit, label)?
+        .with_context(|| format!("could not read {label} {}: file is missing", path.display()))?;
     String::from_utf8(bytes).with_context(|| format!("{label} {} must be UTF-8", path.display()))
 }
 
@@ -12960,7 +13095,7 @@ fn fetch_official_marketplace_gcs_inner(
     }
 
     let sentinel = install_location.join(GCS_MARKETPLACE_SENTINEL);
-    let current = fs::read_to_string(&sentinel)
+    let current = read_text_with_limit(&sentinel, 128, "marketplace sentinel")
         .ok()
         .map(|text| text.trim().to_owned());
     if current.as_deref() == Some(sha.as_str()) {
@@ -14844,5 +14979,18 @@ mod http_hardening_tests {
             !cache_path.exists(),
             "rejected oversized response must not leave a cache file"
         );
+    }
+
+    #[test]
+    fn plugin_configuration_reader_rejects_sparse_oversized_files() {
+        let directory = tempfile::tempdir().expect("temporary plugin config directory");
+        let path = directory.path().join("settings.json");
+        let file = std::fs::File::create(&path).expect("create sparse config fixture");
+        file.set_len(MAX_PLUGIN_CONFIG_BYTES + 1)
+            .expect("extend sparse config fixture");
+
+        let error = read_plugin_config_bytes(&path)
+            .expect_err("oversized plugin config must be rejected before allocation");
+        assert!(error.to_string().contains("size limit"), "{error:#}");
     }
 }

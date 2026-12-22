@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -15,9 +15,189 @@ use crate::{cli_args::Options, config_transaction};
 // The canonical definitions live in `provider_types` (api ↔ config cycle break).
 pub use crate::provider_types::{ApiFormat, ProviderKind};
 
+/// Public settings/configuration documents are not transcripts and should
+/// remain far smaller than the native session cap.
+pub(crate) const MAX_PUBLIC_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
+/// A repository `.gitignore` is edited only to add one local settings rule;
+/// bound the best-effort read while leaving ample room for generated projects.
+const MAX_GITIGNORE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub fn read_public_config_bytes(file: &Path) -> Result<Option<Vec<u8>>> {
+    config_transaction::read_bounded_document(file, MAX_PUBLIC_CONFIG_BYTES, "configuration")
+}
+
+/// Read/edit/commit an explicitly selected public settings document under its
+/// stable resolved-target lock. Callers choose the path and edit the latest
+/// object supplied here; a snapshot read before the lock is not accepted.
+pub(crate) fn update_public_settings_document(
+    file: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<()> {
+    config_transaction::update(
+        file,
+        |target| {
+            let Some(bytes) = read_public_config_bytes(target)? else {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            };
+            let text = String::from_utf8(bytes).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "settings document {} is not UTF-8: {error}",
+                        target.display()
+                    ),
+                )
+            })?;
+            if text.trim().is_empty() {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            }
+            let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid settings document {}: {error}", target.display()),
+                )
+            })?;
+            if !value.is_object() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("settings document {} is not an object", target.display()),
+                )
+                .into());
+            }
+            Ok(value)
+        },
+        |value| {
+            let object = value
+                .as_object_mut()
+                .context("settings document is not an object")?;
+            edit(object)
+        },
+        |target, value| {
+            let mut contents = serde_json::to_string_pretty(value)?;
+            contents.push('\n');
+            ensure_public_config_size(target, contents.len())?;
+            mark_internal_write(file);
+            crate::fs_atomic::write_atomic(
+                target,
+                contents.as_bytes(),
+                &crate::fs_atomic::WriteOptions::default(),
+            )
+        },
+    )
+}
+
+fn ensure_public_config_size(file: &Path, size: usize) -> Result<()> {
+    ensure_public_config_size_with_limit(file, size, MAX_PUBLIC_CONFIG_BYTES)
+}
+
+fn ensure_public_config_size_with_limit(file: &Path, size: usize, max_bytes: u64) -> Result<()> {
+    let size = u64::try_from(size).context("configuration size does not fit in u64")?;
+    if size > max_bytes {
+        bail!(
+            "configuration {} exceeds the {}-byte size limit",
+            file.display(),
+            max_bytes
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod public_config_write_bound_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn oversized_value() -> serde_json::Value {
+        json!({"oversized": "x".repeat(MAX_PUBLIC_CONFIG_BYTES as usize + 1)})
+    }
+
+    #[test]
+    fn public_config_writer_size_guard_accepts_exact_cap_and_rejects_one_byte_over() {
+        let path = Path::new("synthetic-config.json");
+        assert!(ensure_public_config_size_with_limit(path, 8, 8).is_ok());
+        let error = ensure_public_config_size_with_limit(path, 9, 8)
+            .expect_err("one byte over the public cap must be rejected");
+        assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn global_config_writer_serializes_and_writes_at_injected_exact_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        let defaults = default_global_config();
+        let config = json!({"synthetic": "ok"});
+        let protected = crate::auth::protect_global_config(&config).unwrap();
+        let filtered = filter_default_values(&protected, &defaults);
+        let expected = serde_json::to_string_pretty(&filtered).unwrap();
+        let exact_limit = expected.len() as u64;
+
+        save_global_config_unlocked_with_limit(&file, &config, &defaults, None, exact_limit)
+            .expect("serialized config at exact limit is written");
+        let previous = fs::read(&file).unwrap();
+        assert_eq!(previous, expected.as_bytes());
+
+        let oversized = json!({"synthetic": "okx"});
+        assert_eq!(
+            serde_json::to_string_pretty(&oversized).unwrap().len(),
+            expected.len() + 1
+        );
+        let error =
+            save_global_config_unlocked_with_limit(&file, &oversized, &defaults, None, exact_limit)
+                .expect_err("serialized config one byte over limit is rejected");
+        assert!(error.to_string().contains("size limit"));
+        assert_eq!(fs::read(&file).unwrap(), previous);
+    }
+
+    #[test]
+    fn oversized_settings_edit_is_rejected_without_creating_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::from_parts(dir.path(), dir.path(), dir.path(), dir.path());
+        let file = paths.project_settings_file(SettingSource::Project).unwrap();
+        let error = edit_settings_for_source(&paths, SettingSource::Project, |current| {
+            *current = oversized_value();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn oversized_global_config_save_preserves_the_existing_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        let original = br#"{"sentinel":true}"#;
+        fs::write(&file, original).unwrap();
+        let defaults = default_global_config();
+        let error = save_global_config_unlocked(&file, &oversized_value(), &defaults, None)
+            .expect_err("oversized public config must be rejected");
+        assert!(error.to_string().contains("size limit"));
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn oversized_codeness_public_provider_write_preserves_the_existing_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        let original = br#"{"sentinel":true}"#;
+        fs::write(&file, original).unwrap();
+        let error = codeness_config::write_json_atomic(&file, &oversized_value(), false)
+            .expect_err("oversized public provider config must be rejected");
+        assert!(error.to_string().contains("size limit"));
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
 #[path = "codeness_config.rs"]
 mod codeness_config;
 pub(crate) use codeness_config::update_provider_api_key as update_codeness_provider_api_key;
+
+// These filesystem-bound regressions belong to the root binary. The standalone
+// `codeness-transaction` harness compiles `codeness_config.rs` in isolation and
+// intentionally has no filesystem/transaction modules or tempfile dependency.
+#[cfg(test)]
+#[path = "../tests/codeness_config_read_bounds_regressions.rs"]
+mod codeness_config_read_bounds_regressions;
 
 /// Resolves the user's home directory for Windows.
 ///
@@ -1710,8 +1890,12 @@ impl Settings {
     }
 
     pub(crate) fn max_tokens_for_model(&self, model: &str) -> u32 {
+        self.max_tokens_for_model_at_origin(model, None)
+    }
+
+    pub(crate) fn max_tokens_for_model_at_origin(&self, model: &str, origin: Option<&str>) -> u32 {
         self.max_tokens.unwrap_or_else(|| {
-            let tokens = crate::compact::model_max_output_tokens(model);
+            let tokens = crate::compact::model_max_output_tokens_for_deployment(model, origin);
             u32::try_from(tokens.max(1)).unwrap_or(u32::MAX)
         })
     }
@@ -1931,9 +2115,19 @@ fn default_backup_dir() -> PathBuf {
 /// and every consumer is inside this binary.
 #[allow(private_interfaces)]
 pub(crate) fn read_native_settings_file(file: &Path, backup_dir: &Path) -> SettingsFile {
-    let contents = match fs::read_to_string(file) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let contents = match read_public_config_bytes(file) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(contents) => contents,
+            Err(error) => {
+                report_config_messages(
+                    file,
+                    "",
+                    &[format!("configuration is not valid UTF-8: {error}")],
+                );
+                return SettingsFile::default();
+            }
+        },
+        Ok(None) => {
             // `getConfig`'s ENOENT arm (`config.ts:1488-1500`): defaults, plus a
             // pointer to a backup when one exists.
             let messages = missing_config_messages(file, backup_dir);
@@ -1983,9 +2177,19 @@ pub(crate) fn read_native_settings_file(file: &Path, backup_dir: &Path) -> Setti
 /// file) after warning and backing up, because a corrupt file must not abort the
 /// command that read it.
 pub fn read_config_document_or_default(file: &Path, backup_dir: &Path) -> serde_json::Value {
-    let contents = match fs::read_to_string(file) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let contents = match read_public_config_bytes(file) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(contents) => contents,
+            Err(error) => {
+                report_config_messages(
+                    file,
+                    "",
+                    &[format!("configuration is not valid UTF-8: {error}")],
+                );
+                return serde_json::Value::Null;
+            }
+        },
+        Ok(None) => {
             let messages = missing_config_messages(file, backup_dir);
             report_config_messages(file, "", &messages);
             return serde_json::Value::Null;
@@ -2909,7 +3113,10 @@ const SSH_TUNNEL_PROTECTED_VARS: &[&str] = &[
 /// reader returns empty state on any failure exactly as legacy's
 /// `loadInstalledPluginsV2` does (`installedPluginsManager.ts:352-362`).
 pub fn warn_and_backup_corrupted_config(file: &Path, backup_dir: &Path) {
-    let Ok(contents) = fs::read_to_string(file) else {
+    let Ok(Some(bytes)) = read_public_config_bytes(file) else {
+        return;
+    };
+    let Ok(contents) = String::from_utf8(bytes) else {
         return;
     };
     let (messages, _) = note_corrupted_config_file(
@@ -4013,12 +4220,15 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     use std::hash::{Hash, Hasher};
     let metadata = fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
-    let bytes = fs::read(path).ok()?;
+    // Settings documents have a public-read cap. The watcher should treat an
+    // oversized or unreadable file as an unavailable fingerprint, just as it
+    // already does for metadata/read failures, instead of allocating it in full.
+    let bytes = read_public_config_bytes(path).ok()??;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     Some(FileFingerprint {
         modified,
-        len: metadata.len(),
+        len: bytes.len() as u64,
         hash: hasher.finish(),
     })
 }
@@ -4575,11 +4785,40 @@ pub struct ParsedSettingsFile {
 /// this would turn a valid file into a malformed one. Probe case `bom-object`
 /// returns `settings={"model":"from-bom"}` with no errors.
 pub fn parse_settings_file(path: &Path) -> ParsedSettingsFile {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(_) => {
+    let contents = match read_public_config_bytes(path) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(contents) => contents,
+            Err(_) => {
+                return ParsedSettingsFile {
+                    settings: None,
+                    errors: Vec::new(),
+                };
+            }
+        },
+        Err(error) => {
+            let size_limited = error
+                .chain()
+                .any(|cause| cause.to_string().contains("size limit"));
+            if size_limited {
+                return ParsedSettingsFile {
+                    settings: None,
+                    errors: vec![ValidationError::new(
+                        Some(path.to_string_lossy().into_owned()),
+                        "",
+                        format!(
+                            "Settings file exceeds the {MAX_PUBLIC_CONFIG_BYTES}-byte size limit"
+                        ),
+                    )],
+                };
+            }
             // `handleFileSystemError` logs ENOENT and nothing else reaches the
             // caller (settings.ts:157-170, 227-230).
+            return ParsedSettingsFile {
+                settings: None,
+                errors: Vec::new(),
+            };
+        }
+        Ok(None) => {
             return ParsedSettingsFile {
                 settings: None,
                 errors: Vec::new(),
@@ -6327,7 +6566,10 @@ pub fn raw_settings_contains_key(
             continue;
         }
         for file in paths.files_for_source(*source) {
-            let Ok(contents) = fs::read_to_string(&file) else {
+            let Ok(Some(bytes)) = read_public_config_bytes(&file) else {
+                continue;
+            };
+            let Ok(contents) = String::from_utf8(bytes) else {
                 continue;
             };
             if contents.trim().is_empty() {
@@ -6924,7 +7166,9 @@ pub(crate) fn edit_settings_for_source(
     };
     config_transaction::run_resolved_target(&file, |target| {
         let mut current = if target.is_file() {
-            let contents = fs::read_to_string(target).with_context(|| {
+            let bytes = read_public_config_bytes(target)?
+                .context("settings document disappeared while being read")?;
+            let contents = String::from_utf8(bytes).with_context(|| {
                 format!("Failed to read raw settings from {}", target.display())
             })?;
             if contents.trim().is_empty() {
@@ -6945,13 +7189,14 @@ pub(crate) fn edit_settings_for_source(
             current = serde_json::Value::Object(serde_json::Map::new());
         }
         edit(&mut current)?;
+        let mut contents = serde_json::to_string_pretty(&current)?;
+        contents.push('\n');
+        ensure_public_config_size(target, contents.len())?;
         mark_internal_write(&file);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let mut contents = serde_json::to_string_pretty(&current)?;
-        contents.push('\n');
         // Legacy calls the writer without a mode (`settings.ts:500-503`); a
         // brand-new file gets the helper's private temp default, and an existing
         // settings file's read-only flag is preserved. See [`write_text_atomically`].
@@ -6975,7 +7220,14 @@ pub(crate) fn edit_settings_for_source(
 /// gitignored so it never gets committed.
 pub fn add_file_glob_rule_to_gitignore(relative_path: &str, cwd: &Path) -> Result<bool> {
     let gitignore = cwd.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    // This edit is explicitly best-effort. Preserve the prior empty fallback
+    // for missing and other read errors. Do not truncate a document because an
+    // oversized or non-regular .gitignore failed the bounded reader.
+    let existing = match read_gitignore_bounded(&gitignore) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
+        Err(_) => String::new(),
+    };
     let rule = relative_path.replace('\\', "/");
     if existing.lines().any(|line| line.trim() == rule) {
         return Ok(false);
@@ -6989,6 +7241,111 @@ pub fn add_file_glob_rule_to_gitignore(relative_path: &str, cwd: &Path) -> Resul
     write_text_atomically(&gitignore, contents.as_bytes())
         .with_context(|| format!("could not update {}", gitignore.display()))?;
     Ok(true)
+}
+
+fn read_gitignore_bounded(path: &Path) -> std::io::Result<String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".gitignore is not a regular file",
+        ));
+    }
+    read_gitignore_bounded_from_reader(file, metadata.len(), MAX_GITIGNORE_BYTES)
+}
+
+fn read_gitignore_bounded_from_reader(
+    mut reader: impl std::io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    if metadata_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".gitignore exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".gitignore grew past its size limit while reading",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod gitignore_read_bounds_tests {
+    use super::{
+        MAX_GITIGNORE_BYTES, add_file_glob_rule_to_gitignore, read_gitignore_bounded,
+        read_gitignore_bounded_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn gitignore_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        assert_eq!(
+            read_gitignore_bounded_from_reader(Cursor::new(b"four"), 4, 4).unwrap(),
+            "four"
+        );
+        assert!(read_gitignore_bounded_from_reader(Cursor::new(b"large"), 4, 4).is_err());
+        assert!(read_gitignore_bounded_from_reader(Cursor::new(b"large"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn gitignore_reader_stops_at_cap_plus_one_when_file_grows() {
+        let mut reader = GrowingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        assert!(read_gitignore_bounded_from_reader(&mut reader, 1, 8).is_err());
+        assert_eq!(reader.consumed, 9);
+    }
+
+    #[test]
+    fn oversized_gitignore_is_left_intact_by_the_best_effort_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".gitignore");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_GITIGNORE_BYTES + 1).unwrap();
+        assert!(read_gitignore_bounded(&path).is_err());
+        assert!(
+            !add_file_glob_rule_to_gitignore(".codeness/settings.local.json", directory.path())
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MAX_GITIGNORE_BYTES + 1
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7880,8 +8237,8 @@ pub fn backup_config_file(
         .unwrap_or(0);
     let created = if most_recent == 0 || now_ms.saturating_sub(most_recent) >= min_interval_ms {
         let path = backup_dir.join(format!("{file_base}.backup.{now_ms}"));
-        let bytes = fs::read(file)
-            .with_context(|| format!("could not read {} for backup", file.display()))?;
+        let bytes = read_public_config_bytes(file)?
+            .with_context(|| format!("{} disappeared before backup", file.display()))?;
         let bytes = crate::auth::redact_config_backup(&bytes)?;
         write_text_atomically(&path, &bytes)
             .with_context(|| format!("could not back up {}", file.display()))?;
@@ -7916,9 +8273,22 @@ pub fn load_global_config(
     backup_dir: &Path,
     now_ms: u64,
 ) -> GlobalConfigLoad {
-    let contents = match fs::read_to_string(file) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let contents = match read_public_config_bytes(file) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(contents) => contents,
+            Err(error) => {
+                return GlobalConfigLoad {
+                    config: defaults.clone(),
+                    messages: vec![format!(
+                        "CodeNess configuration file at {} could not be read as UTF-8: {error}",
+                        file.display()
+                    )],
+                    corrupted: false,
+                    backup_created: None,
+                };
+            }
+        },
+        Ok(None) => {
             // A genuinely missing file keeps the ENOENT contract: defaults plus
             // a pointer to a backup when one exists.
             return GlobalConfigLoad {
@@ -7985,6 +8355,14 @@ pub(crate) fn with_document_lock<T>(file: &Path, action: impl FnOnce() -> Result
     config_transaction::run(file, action)
 }
 
+pub(crate) fn recover_pending_provider_transaction_if_present(file: &Path) -> Result<()> {
+    codeness_config::recover_pending_provider_transaction_if_present(file)
+}
+
+pub(crate) fn ensure_no_pending_provider_transaction_under_public_lock(file: &Path) -> Result<()> {
+    codeness_config::ensure_no_pending_provider_transaction_under_public_lock(file)
+}
+
 /// Update the latest document while holding its cross-process lock. Callers
 /// must edit the supplied value, not replace it with a previously read snapshot.
 pub fn update_global_config<T>(
@@ -8020,10 +8398,30 @@ fn save_global_config_unlocked(
     defaults: &serde_json::Value,
     backup_dir: Option<&Path>,
 ) -> Result<()> {
+    save_global_config_unlocked_with_limit(
+        file,
+        config,
+        defaults,
+        backup_dir,
+        MAX_PUBLIC_CONFIG_BYTES,
+    )
+}
+
+fn save_global_config_unlocked_with_limit(
+    file: &Path,
+    config: &serde_json::Value,
+    defaults: &serde_json::Value,
+    backup_dir: Option<&Path>,
+    max_bytes: u64,
+) -> Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
+    let protected = crate::auth::protect_global_config(config)?;
+    let filtered = filter_default_values(&protected, defaults);
+    let contents = serde_json::to_string_pretty(&filtered)?;
+    ensure_public_config_size_with_limit(file, contents.len(), max_bytes)?;
     // Pre-write backup of the existing config, throttled and pruned exactly as
     // `saveConfigWithLock` does (`config.ts:1278-1346`): a timestamped copy in
     // `<home>/backups`, skipped when a recent one exists, keeping the 5 most
@@ -8041,9 +8439,6 @@ fn save_global_config_unlocked(
             );
         }
     }
-    let protected = crate::auth::protect_global_config(config)?;
-    let filtered = filter_default_values(&protected, defaults);
-    let contents = serde_json::to_string_pretty(&filtered)?;
     // Legacy's `saveConfig` asks for `0o600` (`config.ts:1171-1178`), which is
     // not expressible on Windows; the writer preserves an existing file's
     // read-only flag instead.
@@ -8981,6 +9376,10 @@ impl CustomApiKeyStatus {
     }
 }
 
+/// Lookup retains compatibility with existing legacy entries, including raw
+/// values produced by the old last-20-character rule for short keys. New
+/// provider writers no longer add a short key and remove its exact legacy
+/// approval when that provider is edited.
 pub fn get_custom_api_key_status(
     config: &serde_json::Value,
     truncated: &str,
@@ -9005,6 +9404,54 @@ pub fn get_custom_api_key_status(
         return CustomApiKeyStatus::Rejected;
     }
     CustomApiKeyStatus::New
+}
+
+#[cfg(test)]
+mod custom_api_key_approval_compat_tests {
+    use super::{CustomApiKeyStatus, get_custom_api_key_status};
+    use serde_json::json;
+
+    #[test]
+    fn legacy_short_key_approvals_remain_readable_until_a_writer_migrates_them() {
+        let legacy = json!({
+            "customApiKeyResponses": {"approved": ["synthetic-short-key"], "rejected": []}
+        });
+        assert_eq!(
+            get_custom_api_key_status(&legacy, "synthetic-short-key"),
+            CustomApiKeyStatus::Approved
+        );
+
+        let migrated = json!({
+            "customApiKeyResponses": {"approved": [], "rejected": []}
+        });
+        assert_eq!(
+            get_custom_api_key_status(&migrated, "synthetic-short-key"),
+            CustomApiKeyStatus::New
+        );
+    }
+
+    #[test]
+    fn provider_writer_migrates_a_short_approval_without_public_key_material() {
+        let key = "synthetic-short-key";
+        let current = json!({
+            "customApiKeyResponses": {"approved": [key], "rejected": []}
+        });
+        let next = json!({
+            "currentProviderId": "provider-one",
+            "providers": [{"id": "provider-one", "apiKey": key}]
+        });
+        let persisted = crate::custom_api_storage::persist_custom_api_providers(&next, &current);
+        let public = json!({
+            "customApiKeyResponses": persisted.public_patch["customApiKeyResponses"].clone()
+        });
+
+        assert!(!persisted.public_patch.to_string().contains(key));
+        assert_eq!(
+            get_custom_api_key_status(&public, key),
+            CustomApiKeyStatus::New
+        );
+        assert_eq!(persisted.secure_document["providers"][0]["apiKey"], key);
+    }
 }
 
 /// `getRemoteControlAtStartup` — an explicit config value always wins.
@@ -9182,6 +9629,76 @@ mod startup_global_config_tests {
 
     fn isolated_paths(home: &Path) -> SettingsPaths {
         SettingsPaths::from_parts(home, home, home, home)
+    }
+
+    #[test]
+    fn oversized_global_config_uses_default_recovery_without_loading_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        let sparse = fs::File::create(&file).unwrap();
+        sparse.set_len(MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+        let defaults = default_global_config();
+
+        let loaded = load_global_config(&file, &defaults, &dir.path().join("backups"), 0);
+        assert_eq!(loaded.config, defaults);
+        assert!(!loaded.corrupted);
+        assert!(
+            loaded
+                .messages
+                .iter()
+                .any(|message| message.contains("size limit"))
+        );
+    }
+
+    #[test]
+    fn oversized_settings_file_does_not_enter_settings_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let sparse = fs::File::create(&file).unwrap();
+        sparse.set_len(MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+
+        let parsed = parse_settings_file(&file);
+        assert!(parsed.settings.is_none());
+        assert_eq!(parsed.errors.len(), 1);
+        assert!(parsed.errors[0].message.contains("size limit"));
+    }
+
+    #[test]
+    fn settings_chain_surfaces_oversized_file_as_a_validation_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = isolated_paths(dir.path());
+        let file = paths.project_settings_file(SettingSource::Project).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let sparse = fs::File::create(&file).unwrap();
+        sparse.set_len(MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+
+        let loaded = load_settings_with_errors(
+            &paths,
+            &[SettingSource::Project],
+            &PolicySources::default(),
+            None,
+        );
+        assert!(
+            loaded
+                .settings
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        );
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(loaded.errors[0].message.contains("size limit"));
+        let lines = settings_error_lines(&loaded.errors);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("size limit"));
+    }
+
+    #[test]
+    fn oversized_settings_watcher_treats_document_as_unavailable_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let sparse = fs::File::create(&file).unwrap();
+        sparse.set_len(MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+
+        assert!(file_fingerprint(&file).is_none());
     }
 
     #[test]

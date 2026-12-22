@@ -1894,6 +1894,10 @@ pub trait IdeFsProbe {
     fn unlink(&self, path: &str) -> Result<(), FsError>;
 }
 
+/// IDE lockfiles are small coordination documents; keep their production read
+/// path bounded even when the file changes after its metadata is inspected.
+const MAX_IDE_LOCKFILE_BYTES: u64 = 1024 * 1024;
+
 /// `execFileNoThrow` / `execFileNoThrowWithCwd` / `execa` shape. `code` is the
 /// exit code (0 on success); `stdout`/`stderr` are raw; `error` is the spawn
 /// error message when the process could not be started (`result.error`).
@@ -2103,12 +2107,124 @@ impl IdeFsProbe for RealIdeFs {
     }
 
     fn read_file(&self, path: &str) -> Result<String, FsError> {
-        let bytes = std::fs::read(path).map_err(io_to_fs_error)?;
+        let file = std::fs::File::open(path).map_err(io_to_fs_error)?;
+        let metadata = file.metadata().map_err(io_to_fs_error)?;
+        if !metadata.is_file() {
+            return Err(io_to_fs_error(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IDE lockfile is not a regular file",
+            )));
+        }
+        let bytes =
+            read_ide_lockfile_bytes_from_reader(file, metadata.len(), MAX_IDE_LOCKFILE_BYTES)
+                .map_err(io_to_fs_error)?;
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
         std::fs::remove_file(path).map_err(io_to_fs_error)
+    }
+}
+
+fn read_ide_lockfile_bytes_from_reader(
+    mut reader: impl std::io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if metadata_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IDE lockfile exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IDE lockfile grew beyond its size limit while reading",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod ide_lockfile_read_bounds_tests {
+    use super::{MAX_IDE_LOCKFILE_BYTES, RealIdeFs, read_ide_lockfile_bytes_from_reader};
+    use crate::ide::IdeFsProbe;
+    use std::io::{self, Cursor, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn ide_lockfile_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact = vec![b'x'; MAX_IDE_LOCKFILE_BYTES as usize];
+        assert_eq!(
+            read_ide_lockfile_bytes_from_reader(
+                Cursor::new(exact),
+                MAX_IDE_LOCKFILE_BYTES,
+                MAX_IDE_LOCKFILE_BYTES,
+            )
+            .unwrap()
+            .len() as u64,
+            MAX_IDE_LOCKFILE_BYTES
+        );
+        assert!(read_ide_lockfile_bytes_from_reader(Cursor::new(b"12345"), 4, 4,).is_err());
+    }
+
+    #[test]
+    fn ide_lockfile_reader_stops_at_cap_plus_one_when_metadata_is_stale() {
+        let mut reader = GrowingReader {
+            remaining: 1_000,
+            bytes_read: 0,
+        };
+        assert!(read_ide_lockfile_bytes_from_reader(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.bytes_read, 33);
+    }
+
+    #[test]
+    fn oversized_ide_lockfile_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject without reading");
+            }
+        }
+        assert!(read_ide_lockfile_bytes_from_reader(NoRead, 5, 4).is_err());
+    }
+
+    #[test]
+    fn real_ide_fs_maps_oversized_lockfile_to_existing_unreadable_semantics() {
+        let directory = tempfile::tempdir().unwrap();
+        let oversized = directory.path().join("ide.lock");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_IDE_LOCKFILE_BYTES + 1).unwrap();
+        let error = RealIdeFs
+            .read_file(oversized.to_str().unwrap())
+            .unwrap_err();
+        assert_eq!(error.code, "UNKNOWN");
+
+        let missing = directory.path().join("missing.lock");
+        let error = RealIdeFs.read_file(missing.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.code, "ENOENT");
     }
 }
 
@@ -2639,6 +2755,18 @@ pub fn read_ide_lockfile(
         Err(_) => return None,
     };
 
+    parse_ide_lockfile_content(path, &content, host_windows)
+}
+
+/// Parse one already-read lockfile snapshot. Command discovery uses this so
+/// the fields it displays and the legacy lockfile fields come from the same
+/// bounded read. `read_ide_lockfile` above keeps the original lossy-UTF-8
+/// behavior supplied by `IdeFsProbe::read_file` for startup and cleanup.
+pub(crate) fn parse_ide_lockfile_content(
+    path: &str,
+    content: &str,
+    host_windows: bool,
+) -> Option<IdeLockfileInfo> {
     let mut workspace_folders = Value::Array(Vec::new());
     let mut pid: Option<f64> = None;
     let mut ide_name: Option<String> = None;

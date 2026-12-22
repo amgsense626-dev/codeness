@@ -160,6 +160,7 @@ impl RequestUsage {
 #[derive(Clone, Debug)]
 pub(super) struct RequestFooter {
     model: String,
+    deployment_origin: Option<String>,
     wire: ProviderKind,
     pub(super) capacity: Option<String>,
     pub(super) usage: RequestUsage,
@@ -171,8 +172,8 @@ pub(super) fn footer_model_label(model: &str) -> String {
 }
 
 impl RequestFooter {
-    fn capacity_for_model(model: &str) -> Option<String> {
-        let local = crate::compact::model_context_window(model)?;
+    fn capacity_for_model(model: &str, origin: Option<&str>) -> Option<String> {
+        let local = crate::compact::model_context_window_for_deployment(model, origin)?;
         // An explicit `[<n>k]`/`[<n>m]` suffix is the user's own number and wins
         // over the table. It is read from the marker itself, NOT from
         // `model_context_window`: that helper keeps legacy's
@@ -207,7 +208,7 @@ impl RequestFooter {
             let known = crate::model_catalog::catalog()
                 .lookup_any_known(model)
                 .is_some()
-                || crate::deployment_limits::context_window_for(None, model).is_some();
+                || crate::deployment_limits::context_window_for(origin, model).is_some();
             if known {
                 Some(local.to_string())
             } else {
@@ -219,18 +220,26 @@ impl RequestFooter {
     }
 
     pub(super) fn new(model: &str, wire: ProviderKind) -> Self {
+        Self::for_deployment(model, wire, None)
+    }
+
+    pub(super) fn for_deployment(model: &str, wire: ProviderKind, origin: Option<&str>) -> Self {
         Self {
             model: model.to_owned(),
+            deployment_origin: origin.map(str::to_owned),
             wire,
-            capacity: Self::capacity_for_model(model),
+            capacity: Self::capacity_for_model(model, origin),
             usage: RequestUsage::default(),
         }
     }
 
     pub(super) fn set_model(&mut self, model: &str, wire: ProviderKind) {
-        if self.model != model || self.wire != wire {
-            let mut next = Self::new(model, wire);
-            next.capacity = Self::capacity_for_model(model);
+        self.set_deployment(model, wire, None);
+    }
+
+    pub(super) fn set_deployment(&mut self, model: &str, wire: ProviderKind, origin: Option<&str>) {
+        if self.model != model || self.wire != wire || self.deployment_origin.as_deref() != origin {
+            let mut next = Self::for_deployment(model, wire, origin);
             next.usage = self.usage.clone();
             next.usage.begin_request(Instant::now());
             next.usage.restore(None, wire);
@@ -239,8 +248,12 @@ impl RequestFooter {
             // Discovery or cache refresh can change a deployment's window
             // without changing its id. Refresh only the capacity: a same-model
             // identity update must not discard usage or restart rate timing.
-            self.capacity = Self::capacity_for_model(model);
+            self.capacity = Self::capacity_for_model(model, origin);
         }
+    }
+
+    pub(super) fn deployment_origin(&self) -> Option<&str> {
+        self.deployment_origin.as_deref()
     }
 
     pub(super) fn observe(&self, report: &Value, now: Instant) {

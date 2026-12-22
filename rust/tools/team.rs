@@ -11,6 +11,14 @@
 //!   — an array of `{from, text, timestamp, read, color?, summary?}`, created as
 //!   `[]`, appended under an `<path>.lock` sidecar
 //!
+//! Ordinary team-document read/modify/write operations also take the stable
+//! `.teams/.<sanitizeName(teamName)>.lock` lifecycle sidecar across reread,
+//! edit, size validation and atomic replacement. This serializes cooperating
+//! Rust processes and avoids exposing a truncated JSON file to lock-free
+//! readers. The legacy TypeScript implementation does not currently take this
+//! advisory lock, so cross-implementation concurrent team-file writes are not
+//! fully coordinated.
+//!
 //! Note the two different sanitizers: `getTeamFilePath` uses `sanitizeName`
 //! (lowercased, alnum only) while `getInboxPath` uses `sanitizePathComponent`
 //! (case preserved, `-`/`_` allowed). Both are reproduced exactly, and the
@@ -19,10 +27,12 @@
 use super::json_ordered::Json;
 use super::ordered_json::{Object, array, to_pretty_string};
 use super::task_store::{now_millis, sanitize_name, sanitize_path_component};
+use crate::fs_atomic::{WriteOptions, write_atomic};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -38,6 +48,311 @@ pub const TEAM_LEAD_NAME: &str = "team-lead";
 /// `LOCK_OPTIONS.retries` in `teammateMailbox.ts` is 10 at 5-100 ms; the same
 /// budget expressed as a wall-clock deadline.
 const MAILBOX_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
+const MAX_TEAM_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MAILBOX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const TEAM_UPDATE_LOCK_BUDGET: Duration = Duration::from_secs(10);
+
+fn read_bounded_team_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "team document is not a regular file",
+        ));
+    }
+    let initial_len = metadata.len();
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "team document exceeds size limit",
+        ));
+    }
+    read_bounded_team_reader(file, initial_len, max_bytes)
+}
+
+fn read_bounded_team_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "team document exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "team document exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn serialize_bounded_team_document(document: &Json) -> Result<Vec<u8>> {
+    if json_pretty_size_with_limit(document, 0, MAX_TEAM_DOCUMENT_BYTES as usize).is_none() {
+        bail!("team document exceeds the {MAX_TEAM_DOCUMENT_BYTES}-byte size limit");
+    }
+    let serialized = to_pretty_string(document).into_bytes();
+    debug_assert!(serialized.len() as u64 <= MAX_TEAM_DOCUMENT_BYTES);
+    Ok(serialized)
+}
+
+/// Return the exact byte length of `Json::to_string_indent(2)` while stopping
+/// once the configured cap would be exceeded. This prevents an oversized team
+/// document from first allocating an equally oversized serialized buffer.
+fn json_pretty_size_with_limit(value: &Json, depth: usize, limit: usize) -> Option<usize> {
+    fn add(total: &mut usize, amount: usize, limit: usize) -> Option<()> {
+        *total = total.checked_add(amount)?;
+        (*total <= limit).then_some(())
+    }
+
+    fn string_size(value: &str) -> Option<usize> {
+        let mut size = 2usize; // surrounding quotes
+        for character in value.chars() {
+            let encoded = match character {
+                '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+                character if (character as u32) < 0x20 => 6,
+                character => character.len_utf8(),
+            };
+            size = size.checked_add(encoded)?;
+        }
+        Some(size)
+    }
+
+    fn indentation(depth: usize) -> Option<usize> {
+        depth.checked_mul(2)
+    }
+
+    let mut size = 0usize;
+    match value {
+        Json::Null => add(&mut size, 4, limit)?,
+        Json::Bool(true) => add(&mut size, 4, limit)?,
+        Json::Bool(false) => add(&mut size, 5, limit)?,
+        Json::Number(raw) => add(&mut size, raw.len(), limit)?,
+        Json::String(text) => add(&mut size, string_size(text)?, limit)?,
+        Json::Array(items) => {
+            add(&mut size, 1, limit)?; // '['
+            if !items.is_empty() {
+                let child_depth = depth.checked_add(1)?;
+                for (index, item) in items.iter().enumerate() {
+                    if index != 0 {
+                        add(&mut size, 1, limit)?; // ','
+                    }
+                    add(&mut size, 1, limit)?; // newline
+                    add(&mut size, indentation(child_depth)?, limit)?;
+                    let child_limit = limit.saturating_sub(size);
+                    let child_size = json_pretty_size_with_limit(item, child_depth, child_limit)?;
+                    add(&mut size, child_size, limit)?;
+                }
+                add(&mut size, 1, limit)?; // newline
+                add(&mut size, indentation(depth)?, limit)?;
+            }
+            add(&mut size, 1, limit)?; // ']'
+        }
+        Json::Object(entries) => {
+            add(&mut size, 1, limit)?; // '{'
+            if !entries.is_empty() {
+                let child_depth = depth.checked_add(1)?;
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index != 0 {
+                        add(&mut size, 1, limit)?; // ','
+                    }
+                    add(&mut size, 1, limit)?; // newline
+                    add(&mut size, indentation(child_depth)?, limit)?;
+                    add(&mut size, string_size(key)?, limit)?;
+                    add(&mut size, 2, limit)?; // ':' plus one space
+                    let child_limit = limit.saturating_sub(size);
+                    let child_size = json_pretty_size_with_limit(value, child_depth, child_limit)?;
+                    add(&mut size, child_size, limit)?;
+                }
+                add(&mut size, 1, limit)?; // newline
+                add(&mut size, indentation(depth)?, limit)?;
+            }
+            add(&mut size, 1, limit)?; // '}'
+        }
+    }
+    Some(size)
+}
+
+#[cfg(test)]
+mod team_document_bounds_tests {
+    use super::read_bounded_team_reader;
+    use std::io::{self, Read};
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let end = (self.pos + out.len()).min(self.bytes.len());
+            let n = end - self.pos;
+            out[..n].copy_from_slice(&self.bytes[self.pos..end]);
+            self.pos = end;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn team_reader_accepts_exact_limit_and_rejects_one_over() {
+        assert_eq!(
+            read_bounded_team_reader(std::io::Cursor::new(b"1234"), 4, 4).unwrap(),
+            b"1234"
+        );
+        assert!(read_bounded_team_reader(std::io::Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn oversized_team_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+
+        assert!(read_bounded_team_reader(NoRead, 5, 4).is_err());
+    }
+
+    #[test]
+    fn team_serializer_rejects_documents_over_the_read_limit() {
+        use super::serialize_bounded_team_document;
+        use crate::tools::ordered_json::Object;
+
+        let document = Object::new()
+            .set("large", "x".repeat(4 * 1024 * 1024))
+            .finish();
+        assert!(serialize_bounded_team_document(&document).is_err());
+    }
+
+    #[test]
+    fn team_serializer_accepts_document_at_exact_limit() {
+        use super::{MAX_TEAM_DOCUMENT_BYTES, serialize_bounded_team_document};
+        use crate::tools::json_ordered::Json;
+        let expected = MAX_TEAM_DOCUMENT_BYTES as usize;
+
+        let document = Json::String("x".repeat(expected - 2));
+        let bytes = serialize_bounded_team_document(&document).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_TEAM_DOCUMENT_BYTES);
+    }
+
+    #[test]
+    fn mailbox_reader_growth_consumes_only_cap_plus_one() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 9],
+            pos: 0,
+        };
+        assert!(read_bounded_team_reader(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.pos, 5);
+    }
+}
+
+#[cfg(test)]
+mod team_transaction_tests {
+    use super::{TeamStore, read_bounded_team_file};
+    use crate::tools::ordered_json::Object;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn independent_team_stores_preserve_concurrent_field_updates() {
+        let directory = tempfile::tempdir().expect("team transaction directory");
+        let initial = Object::new()
+            .set(
+                "members",
+                crate::tools::json_ordered::Json::Array(Vec::new()),
+            )
+            .finish();
+        let store = TeamStore::new(directory.path());
+        store.write_team_file("workers", &initial).unwrap();
+
+        let start = Arc::new(Barrier::new(3));
+        let mut workers = Vec::new();
+        for field in ["left", "right"] {
+            let worker_store = TeamStore::new(directory.path());
+            let worker_start = Arc::clone(&start);
+            workers.push(std::thread::spawn(move || {
+                worker_start.wait();
+                for value in 1..=12 {
+                    worker_store
+                        .update_team_file_json("workers", |document| {
+                            document.set(
+                                field,
+                                crate::tools::json_ordered::Json::Number(value.to_string()),
+                            );
+                            Some(true)
+                        })
+                        .expect("commit update");
+                }
+            }));
+        }
+        start.wait();
+        for worker in workers {
+            worker.join().expect("join team update worker");
+        }
+        let path = store.team_file("workers");
+        let bytes = read_bounded_team_file(&path, 4 * 1024 * 1024).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let json = crate::tools::json_ordered::Json::parse(&text).unwrap();
+        assert_eq!(
+            json.get("left")
+                .and_then(crate::tools::json_ordered::Json::as_u64),
+            Some(12)
+        );
+        assert_eq!(
+            json.get("right")
+                .and_then(crate::tools::json_ordered::Json::as_u64),
+            Some(12)
+        );
+        assert!(json.get("members").is_some(), "unmodified data is retained");
+    }
+
+    #[test]
+    fn rejected_oversized_team_write_keeps_existing_document() {
+        let directory = tempfile::tempdir().expect("team transaction directory");
+        let store = TeamStore::new(directory.path());
+        let path = store.team_file("workers");
+        let old = Object::new().set("name", "workers").finish();
+        store.write_team_file("workers", &old).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let oversized = Object::new()
+            .set("large", "x".repeat(4 * 1024 * 1024))
+            .finish();
+        assert!(store.write_team_file("workers", &oversized).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn oversized_transaction_edit_keeps_existing_document() {
+        let directory = tempfile::tempdir().expect("team transaction directory");
+        let store = TeamStore::new(directory.path());
+        let path = store.team_file("workers");
+        let old = Object::new().set("name", "workers").finish();
+        store.write_team_file("workers", &old).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(
+            store
+                .update_team_file_json("workers", |document| {
+                    document.set(
+                        "large",
+                        crate::tools::json_ordered::Json::String("x".repeat(4 * 1024 * 1024)),
+                    );
+                    Some(true)
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
 
 /// Identity of this process within a team, mirroring `src/utils/teammate.ts`:
 /// `CLAUDE_CODE_AGENT_NAME` / `CLAUDE_CODE_TEAM_NAME` /
@@ -96,6 +411,43 @@ pub struct TeamStore {
 }
 
 impl TeamStore {
+    fn resolve_team_target(&self, path: &Path) -> Result<PathBuf> {
+        let original_parent = path.parent().context("team file has no parent directory")?;
+        let expected_parent = fs::canonicalize(original_parent).with_context(|| {
+            format!(
+                "could not resolve team directory {}",
+                original_parent.display()
+            )
+        })?;
+        let resolved = crate::config_transaction::resolve_symlink_chain(path)?;
+        let team_root = fs::canonicalize(self.home.join("teams")).with_context(|| {
+            format!("could not resolve team root under {}", self.home.display())
+        })?;
+        let resolved_parent = resolved.parent().with_context(|| {
+            format!("team file has no parent directory: {}", resolved.display())
+        })?;
+        let canonical_parent = fs::canonicalize(resolved_parent).with_context(|| {
+            format!(
+                "could not resolve team file parent {}",
+                resolved_parent.display()
+            )
+        })?;
+        if !canonical_parent.starts_with(&team_root) || canonical_parent != expected_parent {
+            bail!(
+                "team file target escapes the teams directory: {}",
+                resolved.display()
+            );
+        }
+        let leaf = resolved
+            .file_name()
+            .context("team file target has no name")?;
+        Ok(canonical_parent.join(leaf))
+    }
+
+    pub(crate) fn resolved_team_file(&self, team_name: &str) -> Result<PathBuf> {
+        self.resolve_team_target(&self.team_file(team_name))
+    }
+
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
@@ -126,7 +478,10 @@ impl TeamStore {
     /// `readTeamFile` for callers that inspect values (TeamDelete's member scan).
     /// [`TeamStore::read_team_file_json`] is the round-trip-safe variant.
     pub fn read_team_file(&self, team_name: &str) -> Option<Value> {
-        let content = fs::read_to_string(self.team_file(team_name)).ok()?;
+        let content = String::from_utf8(
+            read_bounded_team_file(&self.team_file(team_name), MAX_TEAM_DOCUMENT_BYTES).ok()?,
+        )
+        .ok()?;
         serde_json::from_str(&content).ok()
     }
 
@@ -134,7 +489,10 @@ impl TeamStore {
     /// key order it read (Node's `JSON.parse` preserves object key order, and
     /// these files are shared with the TypeScript tree).
     pub fn read_team_file_json(&self, team_name: &str) -> Option<Json> {
-        let content = fs::read_to_string(self.team_file(team_name)).ok()?;
+        let content = String::from_utf8(
+            read_bounded_team_file(&self.team_file(team_name), MAX_TEAM_DOCUMENT_BYTES).ok()?,
+        )
+        .ok()?;
         Json::parse(&content).ok()
     }
 
@@ -144,12 +502,85 @@ impl TeamStore {
 
     /// `writeTeamFileAsync` — mkdir -p then `JSON.stringify(teamFile, null, 2)`.
     pub fn write_team_file(&self, team_name: &str, team_file: &Json) -> Result<()> {
-        let dir = self.team_dir(team_name);
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("could not create team directory {}", dir.display()))?;
+        let _reservation = self.reserve_team_update(team_name)?;
+        self.write_team_file_under_reservation(team_name, team_file)
+    }
+
+    /// Update the current ordered document under the same stable lifecycle
+    /// reservation used by create/delete. The closure and commit both run only
+    /// after rereading the latest file, so cooperating processes cannot lose
+    /// updates based on stale snapshots. `None` keeps the legacy missing/bad
+    /// document no-op result.
+    pub fn update_team_file_json(
+        &self,
+        team_name: &str,
+        edit: impl FnOnce(&mut Json) -> Option<bool>,
+    ) -> Result<bool> {
+        let _reservation = self.reserve_team_update(team_name)?;
         let path = self.team_file(team_name);
-        fs::write(&path, to_pretty_string(team_file))
+        let Some(contents) = read_bounded_team_file(&path, MAX_TEAM_DOCUMENT_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| Json::parse(&text).ok())
+        else {
+            return Ok(false);
+        };
+        let mut document = contents;
+        let Some(changed) = edit(&mut document) else {
+            return Ok(false);
+        };
+        if changed {
+            self.write_team_file_under_reservation(team_name, &document)?;
+        }
+        Ok(true)
+    }
+
+    fn write_team_file_under_reservation(&self, team_name: &str, team_file: &Json) -> Result<()> {
+        let path = self.team_file(team_name);
+        let parent = path.parent().context("team file has no parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create team directory {}", parent.display()))?;
+        let bytes = serialize_bounded_team_document(team_file)?;
+        let target = self.resolve_team_target(&path)?;
+        write_atomic(&target, &bytes, &WriteOptions::default())
             .with_context(|| format!("could not write team file {}", path.display()))
+    }
+
+    /// Hold the stable lifecycle sidecar across an ordinary team document
+    /// transaction. Create/delete use the same sidecar with try_lock and fail
+    /// fast; mutations wait for them to finish, then reread the current file.
+    fn reserve_team_update(&self, team_name: &str) -> Result<fs::File> {
+        use fs4::FileExt as _;
+
+        let name = sanitize_name(team_name);
+        if name.is_empty() {
+            bail!("team name is required");
+        }
+        let root = self.home.join("teams");
+        fs::create_dir_all(&root)?;
+        let reservation = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(format!(".{name}.lock")))
+            .with_context(|| format!("could not open team lock for {team_name}"))?;
+        let deadline = Instant::now() + TEAM_UPDATE_LOCK_BUDGET;
+        loop {
+            match fs4::FileExt::try_lock(&reservation) {
+                Ok(()) => return Ok(reservation),
+                Err(fs4::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    bail!("timed out reserving team document {team_name}");
+                }
+                Err(fs4::TryLockError::Error(error)) => {
+                    return Err(error)
+                        .with_context(|| format!("could not reserve team document {team_name}"));
+                }
+            }
+        }
     }
 
     fn reserve_lifecycle(&self, team_name: &str) -> Result<fs::File> {
@@ -195,10 +626,11 @@ impl TeamStore {
             }
         }
 
+        let bytes = serialize_bounded_team_document(team_file)?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("could not stage team file {}", path.display()))?;
         staged
-            .write_all(to_pretty_string(team_file).as_bytes())
+            .write_all(&bytes)
             .and_then(|()| staged.as_file().sync_all())
             .with_context(|| format!("could not write team file {}", path.display()))?;
         let mut generation = [0; 16];
@@ -236,7 +668,13 @@ impl TeamStore {
     /// ordered model so entries written by another process keep their key order
     /// when this one rewrites the file.
     pub fn read_mailbox(&self, agent_name: &str, team_name: &str) -> Vec<Json> {
-        let Ok(content) = fs::read_to_string(self.inbox_path(agent_name, team_name)) else {
+        let Ok(bytes) = read_bounded_team_file(
+            &self.inbox_path(agent_name, team_name),
+            MAX_MAILBOX_DOCUMENT_BYTES,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
             return Vec::new();
         };
         match Json::parse(&content) {
@@ -621,8 +1059,8 @@ pub fn delete_team(store: &TeamStore, context: &TeamContext) -> Result<TeamDelet
         });
     };
     let _reservation = store.reserve_lifecycle(&team_name)?;
-    let path = store.team_file(&team_name);
-    let team_file: Value = match fs::read(&path) {
+    let path = store.resolved_team_file(&team_name)?;
+    let team_file: Value = match read_bounded_team_file(&path, MAX_TEAM_DOCUMENT_BYTES) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid team file {}", path.display()))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -639,7 +1077,8 @@ pub fn delete_team(store: &TeamStore, context: &TeamContext) -> Result<TeamDelet
     };
     let generation = context.generation.context("missing team identity")?;
     if team_file["name"].as_str() != Some(team_name.as_str())
-        || fs::read(store.team_dir(&team_name).join(".generation"))? != generation
+        || read_bounded_team_file(&store.team_dir(&team_name).join(".generation"), 64)?
+            != generation
     {
         bail!("Team \"{team_name}\" changed since creation; refusing to delete it");
     }

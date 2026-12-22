@@ -144,8 +144,17 @@ fn scrub_sensitive_inheritance(command: &mut Command, allowlist: &BTreeSet<Strin
 /// supplied for that server rather than inherited process state.
 pub fn apply_mcp_environment(command: &mut Command) {
     let policy = current_subprocess_env_policy();
-    if policy.mode == SubprocessEnvMode::StrictAutomation {
-        scrub_sensitive_inheritance(command, &policy.allowlist);
+    match policy.mode {
+        SubprocessEnvMode::StrictAutomation => {
+            scrub_sensitive_inheritance(command, &policy.allowlist);
+        }
+        // MCP stdio children and headers helpers both run code selected by MCP
+        // configuration. Preserve the existing unconditional credential scrub
+        // for stdio in compatibility mode instead of letting a remote headers
+        // helper inherit ambient API/cloud credentials.
+        SubprocessEnvMode::Compatibility => {
+            scrub_sensitive_inheritance(command, &BTreeSet::new());
+        }
     }
 }
 
@@ -252,7 +261,7 @@ pub fn is_sensitive_env_name(name: &str) -> bool {
 mod inheritance_tests {
     use super::{
         AllowlistError, BTreeSet, Command, SubprocessEnvMode, SubprocessEnvPolicy,
-        is_sensitive_env_name, scrub_sensitive_inheritance,
+        apply_mcp_environment, is_sensitive_env_name, scrub_sensitive_inheritance,
     };
     use std::ffi::OsStr;
 
@@ -285,6 +294,31 @@ mod inheritance_tests {
         for name in ["INPUT_SYNTHETIC_PRIVATE_TOKEN", "AWS_PROFILE", "MYSQL_PWD"] {
             assert_eq!(staged(name), Some(None), "{name}");
         }
+        assert_eq!(
+            staged("SYNTHETIC_SAFE_MARKER"),
+            Some(Some(OsStr::new("synthetic-safe-value")))
+        );
+    }
+
+    #[test]
+    fn compatibility_mcp_environment_scrubs_credentials_like_stdio_children() {
+        let mut command = Command::new("synthetic-headers-helper-without-execution");
+        command
+            .env("CODENESS_API_KEY", "synthetic-private-value")
+            .env("SYNTHETIC_SAFE_MARKER", "synthetic-safe-value");
+
+        // The process default is compatibility mode. The command is never
+        // spawned; checking the staged environment proves the helper cannot
+        // inherit the synthetic credential while ordinary settings survive.
+        apply_mcp_environment(&mut command);
+
+        let staged = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        };
+        assert_eq!(staged("CODENESS_API_KEY"), Some(None));
         assert_eq!(
             staged("SYNTHETIC_SAFE_MARKER"),
             Some(Some(OsStr::new("synthetic-safe-value")))

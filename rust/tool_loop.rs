@@ -320,7 +320,7 @@ pub fn dispatch_call_with_permission_prompt(
     registry: Option<&Arc<Mutex<McpRegistry>>>,
     prompt_tool: Option<&str>,
     resolved_prompt_tool: &mut Option<String>,
-    is_aborted: impl Fn() -> bool,
+    is_aborted: impl Fn() -> bool + Sync,
     find_tool: impl FnOnce() -> Result<(), CanUseToolError>,
     execute: impl FnOnce(&ToolCall) -> ToolResult,
 ) -> DispatchResult {

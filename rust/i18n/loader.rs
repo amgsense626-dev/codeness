@@ -3,6 +3,7 @@ use crate::i18n::normalize_translation;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -211,19 +212,39 @@ impl TranslationLoader {
 
     /// Merge one locale file, rejecting oversized files before reading them.
     pub fn apply_locale_file(&mut self, locale: Locale, path: &Path) -> Result<()> {
-        let metadata = std::fs::metadata(path)
-            .with_context(|| format!("failed to stat locale file {}", path.display()))?;
-        if metadata.len() > MAX_LOCALE_FILE_BYTES {
-            bail!(
-                "locale file {} is {} bytes; limit is {} bytes",
-                path.display(),
-                metadata.len(),
-                MAX_LOCALE_FILE_BYTES
-            );
-        }
-        let bytes = std::fs::read(path)
+        let file = std::fs::File::open(path)
             .with_context(|| format!("failed to read locale file {}", path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to stat locale file {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("locale file {} is not a regular file", path.display());
+        }
+        let bytes =
+            Self::read_locale_file_bytes_from_reader(file, metadata.len(), MAX_LOCALE_FILE_BYTES)
+                .with_context(|| format!("failed to read locale file {}", path.display()))?;
         self.apply_locale_bytes(locale, &bytes)
+    }
+
+    fn read_locale_file_bytes_from_reader(
+        mut reader: impl Read,
+        initial_len: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        if initial_len > max_bytes {
+            bail!("locale file is {initial_len} bytes; limit is {max_bytes} bytes");
+        }
+        let capacity = usize::try_from(initial_len.min(max_bytes)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(capacity);
+        reader
+            .by_ref()
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .context("failed while reading locale file")?;
+        if bytes.len() as u64 > max_bytes {
+            bail!("locale file is larger than {max_bytes} bytes");
+        }
+        Ok(bytes)
     }
 
     /// Load every recognized `<locale>.json` in a directory.
@@ -540,5 +561,95 @@ impl TranslationLoader {
 impl Default for TranslationLoader {
     fn default() -> Self {
         Self::new().unwrap_or_else(|_| Self::builtin())
+    }
+}
+
+#[cfg(test)]
+mod bounded_locale_read_tests {
+    use super::{MAX_LOCALE_FILE_BYTES, TranslationLoader};
+    use crate::i18n::locale::Locale;
+    use std::io::{self, Cursor, Read};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingReader {
+        cursor: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.cursor.read(buffer)?;
+            self.reads.fetch_add(read, Ordering::Relaxed);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn locale_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact =
+            TranslationLoader::read_locale_file_bytes_from_reader(Cursor::new(vec![b'x'; 4]), 4, 4)
+                .expect("exact locale limit");
+        assert_eq!(exact.len(), 4);
+
+        let error =
+            TranslationLoader::read_locale_file_bytes_from_reader(Cursor::new(vec![b'x'; 5]), 4, 4)
+                .expect_err("one byte over locale limit");
+        assert!(error.to_string().contains("larger than 4"));
+    }
+
+    #[test]
+    fn locale_file_uses_the_handle_bound_before_applying_the_overlay() {
+        let directory = tempfile::tempdir().expect("locale directory");
+        let path = directory.path().join("locale.json");
+        let mut exact = br#"{"smoke":"ok"}"#.to_vec();
+        exact.resize(MAX_LOCALE_FILE_BYTES as usize, b' ');
+        std::fs::write(&path, &exact).expect("write exact-limit locale");
+
+        let mut loader = TranslationLoader::builtin();
+        loader
+            .apply_locale_file(Locale::English, &path)
+            .expect("exact-limit locale file is accepted");
+        assert_eq!(loader.get(Locale::English, "smoke").as_deref(), Some("ok"));
+
+        exact.push(b' ');
+        std::fs::write(&path, &exact).expect("write over-limit locale");
+        let error = loader
+            .apply_locale_file(Locale::English, &path)
+            .expect_err("one byte above the file cap is rejected");
+        assert!(format!("{error:#}").contains("262144"));
+        assert_eq!(loader.get(Locale::English, "smoke").as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn locale_reader_rejects_growth_after_metadata_at_cap_plus_one() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            cursor: Cursor::new(vec![b'x'; 5]),
+            reads: Arc::clone(&reads),
+        };
+        let error = TranslationLoader::read_locale_file_bytes_from_reader(reader, 4, 4)
+            .expect_err("grown locale file");
+        assert!(error.to_string().contains("larger than 4"));
+        assert_eq!(reads.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn locale_reader_rejects_initial_metadata_without_reading() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            cursor: Cursor::new(vec![b'x'; 5]),
+            reads: Arc::clone(&reads),
+        };
+        let error = TranslationLoader::read_locale_file_bytes_from_reader(
+            reader,
+            MAX_LOCALE_FILE_BYTES + 1,
+            MAX_LOCALE_FILE_BYTES,
+        )
+        .expect_err("initially oversized locale file");
+        assert!(error.to_string().contains("limit is"));
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
     }
 }

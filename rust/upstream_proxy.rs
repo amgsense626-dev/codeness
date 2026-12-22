@@ -101,6 +101,12 @@ use crate::diagnostics::DebugLogLevel;
 /// `SESSION_TOKEN_PATH` (`upstreamproxy.ts:31`).
 pub const SESSION_TOKEN_PATH: &str = "/run/ccr/session_token";
 
+/// Session-ingress credentials are short bearer values (normally a JWT), but
+/// the token path is an explicit local input. Keep a generous compatibility
+/// margin while preventing an unexpectedly large file from being copied into
+/// the process heap during startup.
+const MAX_SESSION_TOKEN_BYTES: u64 = 1024 * 1024;
+
 /// `SYSTEM_CA_BUNDLE` (`upstreamproxy.ts:32`).
 pub const SYSTEM_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -632,7 +638,7 @@ pub fn init_upstream_proxy_with(options: &InitOptions) -> UpstreamProxyState {
 /// `readToken` (`upstreamproxy.ts:206-218`): the trimmed first value, or `None`
 /// when the file is missing (ENOENT is the expected case, not a warning).
 fn read_token(path: &Path) -> Option<String> {
-    match std::fs::read(path) {
+    match read_token_bytes(path) {
         Ok(raw) => {
             let token = String::from_utf8_lossy(&raw);
             let token = token.trim();
@@ -644,6 +650,37 @@ fn read_token(path: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// Read the token through one opened handle, checking both the initial
+/// metadata and the bytes actually consumed. The extra byte detects a file
+/// that grows after the metadata snapshot without allocating an unbounded
+/// buffer.
+fn read_token_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token path is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_SESSION_TOKEN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(MAX_SESSION_TOKEN_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SESSION_TOKEN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token file grew past its size limit while being read",
+        ));
+    }
+    Ok(bytes)
 }
 
 const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
@@ -1103,3 +1140,32 @@ fn is_ws_poll_timeout(error: &tungstenite::Error) -> bool {
 #[cfg(test)]
 #[path = "../tests/upstream_proxy_deadline_regressions.rs"]
 mod tests;
+
+#[cfg(test)]
+mod token_read_bounds_tests {
+    use super::{MAX_SESSION_TOKEN_BYTES, read_token_bytes};
+    use std::fs;
+
+    #[test]
+    fn token_reader_accepts_exact_limit() {
+        let directory = tempfile::tempdir().expect("token directory");
+        let path = directory.path().join("session-token");
+        fs::write(&path, vec![b'x'; MAX_SESSION_TOKEN_BYTES as usize]).expect("write token");
+        assert_eq!(
+            read_token_bytes(&path)
+                .expect("read exact-limit token")
+                .len() as u64,
+            MAX_SESSION_TOKEN_BYTES
+        );
+    }
+
+    #[test]
+    fn token_reader_rejects_oversized_file_before_reading() {
+        let directory = tempfile::tempdir().expect("token directory");
+        let path = directory.path().join("session-token");
+        let file = fs::File::create(&path).expect("create token");
+        file.set_len(MAX_SESSION_TOKEN_BYTES + 1)
+            .expect("grow token");
+        assert!(read_token_bytes(&path).is_err());
+    }
+}

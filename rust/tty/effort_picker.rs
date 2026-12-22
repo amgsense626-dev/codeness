@@ -415,6 +415,7 @@ mod tests {
             Ok(InteractiveReply::EffortSelected {
                 client: ClientIdentity {
                     model_id: "test-model".into(),
+                    deployment_origin: None,
                     model: "test-model".into(),
                     usage: None,
                     wire: crate::api::ProviderKind::Anthropic,

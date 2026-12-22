@@ -603,9 +603,7 @@ mod tests {
 
     #[test]
     fn prompt_markdown_bash_expansion_scrubs_credentials_by_default() {
-        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = crate::test_support::lock_test_env();
         let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
         let _unset_ps = ScopedEnvVar::remove("CLAUDE_CODE_USE_POWERSHELL_TOOL");
         let _unset_user_type = ScopedEnvVar::remove("USER_TYPE");
@@ -628,9 +626,7 @@ mod tests {
 
     #[test]
     fn prompt_markdown_powershell_expansion_scrubs_credentials_by_default() {
-        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = crate::test_support::lock_test_env();
         let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
         let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-secret");
         let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-secret");
@@ -651,9 +647,7 @@ mod tests {
 
     #[test]
     fn prompt_markdown_expansion_honors_explicit_opt_out_override() {
-        let _lock = crate::tools::shell_tools::SUBPROCESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = crate::test_support::lock_test_env();
         let _opt_out = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "0");
         let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-optout");
         let _safe = ScopedEnvVar::set("CODENESS_PROMPT_SHELL_SAFE", "synthetic-safe-output");

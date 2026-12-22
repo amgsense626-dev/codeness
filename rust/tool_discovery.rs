@@ -156,7 +156,11 @@ fn enabled_with_mode(
                         + tool.input_schema.to_string().encode_utf16().count()
                 })
                 .sum();
-            crate::compact::model_context_window(&client.model()).is_some_and(|context_window| {
+            crate::compact::model_context_window_for_deployment(
+                &client.model(),
+                Some(&client.deployment_origin()),
+            )
+            .is_some_and(|context_window| {
                 chars as u64 >= context_window.max(0) as u64 * percent / 100 * 5 / 2
             })
         }

@@ -65,6 +65,14 @@ pub const MAX_HOOK_STREAM_OUTPUT_BYTES: usize = 1024 * 1024;
 
 const HOOK_OUTPUT_READ_CHUNK_BYTES: usize = 8192;
 const MAX_HOOK_RAW_OUTPUT_BYTES: usize = MAX_HOOK_STREAM_OUTPUT_BYTES * 2;
+/// Hook environment scripts are sourced into the next shell command. A 1 MiB
+/// cap matches the bounded hook-output budget and keeps this persisted input
+/// from turning session startup into an unbounded allocation.
+const MAX_HOOK_ENV_SCRIPT_BYTES: u64 = 1024 * 1024;
+/// Maximum bytes retained from an explicitly selected process-hook config.
+/// Read the opened handle with cap+1 so growth after metadata inspection is
+/// rejected before an unbounded allocation can occur.
+const MAX_HOOK_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// The stream that crossed its capture limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1122,7 +1130,25 @@ fn inherited_env_file() -> Option<PathBuf> {
 /// legacy the same way they fail `read_to_string` here, so undecodable content
 /// is not applied.
 fn read_env_script(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let metadata_len = file.metadata().ok()?.len();
+    read_env_script_from_reader(&mut file, metadata_len)
+}
+
+fn read_env_script_from_reader(mut reader: impl Read, metadata_len: u64) -> Option<String> {
+    if metadata_len > MAX_HOOK_ENV_SCRIPT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_HOOK_ENV_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_HOOK_ENV_SCRIPT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -2154,11 +2180,11 @@ fn hook_output_limit_error(command: &HookCommand, overflow: HookOutputOverflow) 
     )
 }
 
-/// Windows job-object membership for one hook child. Assignment happens
-/// immediately after spawn; when it succeeds, terminating or closing the job
-/// reaps descendants even if they detach from the shell that started them.
-/// `job == None` means the platform could not provide a job and the caller must
-/// use the portable/taskkill fallback.
+/// Windows job-object ownership for one hook child. When a job is available,
+/// the child is created suspended, assigned, and only then resumed; this closes
+/// the window where a hook could start a descendant before assignment.
+/// `job == None` means the platform could not provide a job and the caller uses
+/// the portable/taskkill fallback.
 struct HookProcessTree {
     #[cfg(windows)]
     job: Option<crate::lifecycle::windows_process::JobHandle>,
@@ -2178,20 +2204,18 @@ impl HookProcessTree {
         }
     }
 
-    fn assign(&mut self, child: &Child) {
+    fn spawn(&self, command: &mut Command) -> std::io::Result<Child> {
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle;
-            if let Some(job) = self.job.take()
-                && job.assign(child.as_raw_handle().cast()).is_ok()
-            {
-                self.job = Some(job);
+            if let Some(job) = &self.job {
+                // `spawn_helper` starts the child suspended, joins it to the
+                // kill-on-close job, and resumes it only after assignment. If
+                // assignment fails it kills/reaps the child and returns the
+                // error; do not fall back to an uncontained running process.
+                return job.spawn_helper(command, 0);
             }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = child;
-        }
+        command.spawn()
     }
 
     #[cfg(windows)]
@@ -3370,8 +3394,8 @@ impl ProcessHooks {
         {
             process.env("CLAUDE_ENV_FILE", env_file);
         }
-        let mut tree = HookProcessTree::new();
-        let mut child = process.spawn().map_err(|error| {
+        let tree = HookProcessTree::new();
+        let mut child = tree.spawn(&mut process).map_err(|error| {
             hook_error(
                 HookErrorKind::Failed,
                 format!(
@@ -3380,7 +3404,6 @@ impl ProcessHooks {
                 ),
             )
         })?;
-        tree.assign(&child);
         let mut stdin = child.stdin.take().context("hook stdin was not captured")?;
         let input = serde_json::to_vec(event_payload)?;
         // A pipe writer may block when a hook never reads stdin. Keep the
@@ -4630,11 +4653,7 @@ fn default_hook_timeout_ms() -> u64 {
 /// accepts only one process hook per tool event and never grants tool access.
 /// Example: {"PreToolUse":{"command":"hook-bin","args":[],"timeout_ms":500}}.
 pub fn load_process_hooks(path: &Path) -> Result<ProcessHooks> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("could not read hook config {}", path.display()))?;
-    if bytes.len() > 1024 * 1024 {
-        bail!("hook config exceeds 1 MiB");
-    }
+    let bytes = read_hook_config_bytes(path)?;
     let entries: BTreeMap<String, HookEntry> = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid hook config {}", path.display()))?;
     let mut hooks = ProcessHooks::new();
@@ -4651,6 +4670,41 @@ pub fn load_process_hooks(path: &Path) -> Result<ProcessHooks> {
         );
     }
     Ok(hooks)
+}
+
+fn read_hook_config_bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read hook config {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not read hook config {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!(
+            "could not read hook config {}: path is not a regular file",
+            path.display()
+        );
+    }
+    read_hook_config_bytes_from_reader(file, metadata.len(), path)
+}
+
+fn read_hook_config_bytes_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    if metadata_len > MAX_HOOK_CONFIG_BYTES {
+        bail!("hook config exceeds 1 MiB");
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(MAX_HOOK_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read hook config {}", path.display()))?;
+    if bytes.len() as u64 > MAX_HOOK_CONFIG_BYTES {
+        bail!("hook config exceeds 1 MiB");
+    }
+    Ok(bytes)
 }
 
 /// Parse one hook's `timeout` field, returning `None` when it is absent.
@@ -7410,6 +7464,207 @@ pub fn skill_improvement_enabled(
 mod tests {
     use super::*;
     use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    mod process_hook_config_read_bounds_regressions {
+        use super::*;
+
+        #[test]
+        fn process_hook_config_reader_accepts_exact_limit_and_rejects_one_extra_byte() {
+            let exact = vec![b'x'; MAX_HOOK_CONFIG_BYTES as usize];
+            let bytes = read_hook_config_bytes_from_reader(
+                exact.as_slice(),
+                MAX_HOOK_CONFIG_BYTES,
+                Path::new("hooks.json"),
+            )
+            .expect("content at the cap should be accepted");
+            assert_eq!(bytes.len() as u64, MAX_HOOK_CONFIG_BYTES);
+
+            let oversized = vec![b'x'; MAX_HOOK_CONFIG_BYTES as usize + 1];
+            assert!(
+                read_hook_config_bytes_from_reader(
+                    oversized.as_slice(),
+                    MAX_HOOK_CONFIG_BYTES,
+                    Path::new("hooks.json")
+                )
+                .is_err(),
+                "content that grows past the cap must be rejected"
+            );
+        }
+
+        #[test]
+        fn process_hook_config_reader_stops_at_cap_plus_one_after_metadata_growth() {
+            struct GrowingReader {
+                remaining: u64,
+                bytes_read: u64,
+            }
+
+            impl Read for GrowingReader {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    let count = self.remaining.min(buffer.len() as u64) as usize;
+                    buffer[..count].fill(b'x');
+                    self.remaining -= count as u64;
+                    self.bytes_read += count as u64;
+                    Ok(count)
+                }
+            }
+
+            let mut reader = GrowingReader {
+                remaining: MAX_HOOK_CONFIG_BYTES + 4096,
+                bytes_read: 0,
+            };
+            assert!(
+                read_hook_config_bytes_from_reader(&mut reader, 1, Path::new("hooks.json"))
+                    .is_err(),
+                "content that grew after metadata must be rejected"
+            );
+            assert_eq!(
+                reader.bytes_read,
+                MAX_HOOK_CONFIG_BYTES + 1,
+                "the reader must consume no more than cap plus one byte"
+            );
+        }
+
+        #[test]
+        fn process_hook_config_reader_rejects_oversized_metadata_before_reading() {
+            struct MustNotRead;
+            impl Read for MustNotRead {
+                fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                    panic!("oversized metadata must be rejected before reading");
+                }
+            }
+
+            let error = read_hook_config_bytes_from_reader(
+                MustNotRead,
+                MAX_HOOK_CONFIG_BYTES + 1,
+                Path::new("hooks.json"),
+            )
+            .expect_err("oversized metadata must fail before reading");
+            assert_eq!(error.to_string(), "hook config exceeds 1 MiB");
+        }
+    }
+
+    mod env_script_read_bounds_regressions {
+        use super::*;
+
+        #[test]
+        fn env_script_reader_accepts_a_real_file_at_the_exact_limit() {
+            let directory = tempfile::tempdir().expect("create env script fixture");
+            let path = directory.path().join("session-hook-1.sh");
+            let exact_limit = vec![b'x'; MAX_HOOK_ENV_SCRIPT_BYTES as usize];
+            fs::write(&path, &exact_limit).expect("write exact-limit env script");
+            let text = read_env_script(&path).expect("content at the cap should be accepted");
+            assert_eq!(text.len(), MAX_HOOK_ENV_SCRIPT_BYTES as usize);
+        }
+
+        #[test]
+        fn env_script_reader_stops_at_cap_plus_one_when_file_grows_after_metadata() {
+            struct GrowingReader {
+                remaining: u64,
+                bytes_read: u64,
+            }
+
+            impl Read for GrowingReader {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    let count = self.remaining.min(buffer.len() as u64) as usize;
+                    buffer[..count].fill(b'x');
+                    self.remaining -= count as u64;
+                    self.bytes_read += count as u64;
+                    Ok(count)
+                }
+            }
+
+            // The open handle's metadata reported a small file. More bytes
+            // appeared before the read loop consumed it; the bounded reader
+            // must detect that growth without draining the rest of the input.
+            let mut reader = GrowingReader {
+                remaining: MAX_HOOK_ENV_SCRIPT_BYTES + 4096,
+                bytes_read: 0,
+            };
+            assert!(
+                read_env_script_from_reader(&mut reader, 1).is_none(),
+                "content that grew after metadata must be rejected"
+            );
+            assert_eq!(
+                reader.bytes_read,
+                MAX_HOOK_ENV_SCRIPT_BYTES + 1,
+                "the reader must consume no more than the cap plus one byte"
+            );
+        }
+
+        #[test]
+        fn env_script_reader_rejects_oversized_metadata_before_reading() {
+            struct MustNotRead;
+            impl Read for MustNotRead {
+                fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                    panic!("oversized metadata must be rejected before reading");
+                }
+            }
+
+            assert!(
+                read_env_script_from_reader(MustNotRead, MAX_HOOK_ENV_SCRIPT_BYTES + 1).is_none()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hook_job_owns_descendants_before_the_hook_can_start_them() {
+        let directory = tempfile::tempdir().expect("create hook process fixture");
+        let child_pid_path = directory.path().join("descendant.pid");
+        let error_path = directory.path().join("spawn-error.txt");
+        let started_path = directory.path().join("started.txt");
+        let escaped_path = child_pid_path.to_string_lossy().replace('\'', "''");
+        let escaped_error_path = error_path.to_string_lossy().replace('\'', "''");
+        let escaped_started_path = started_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[IO.File]::WriteAllText('{escaped_started_path}', 'started'); try {{ $child = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -PassThru -ErrorAction Stop }} catch {{ [IO.File]::WriteAllText('{escaped_error_path}', $_.Exception.ToString()); exit 77 }}; [IO.File]::WriteAllText('{escaped_path}', [string]$child.Id); Start-Sleep -Seconds 30"
+        );
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let tree = HookProcessTree::new();
+        let mut hook = tree.spawn(&mut command).expect("spawn hook in owned job");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let descendant_pid = loop {
+            if let Ok(raw) = fs::read_to_string(&child_pid_path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hook did not publish descendant pid; started={}, spawn error: {}",
+                started_path.exists(),
+                fs::read_to_string(&error_path).unwrap_or_else(|_| "<no error file>".to_owned())
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            crate::lifecycle::windows_process::identity(descendant_pid)
+                .expect("query descendant identity")
+                .is_some(),
+            "descendant should still be running before job termination"
+        );
+
+        assert!(tree.terminate(), "hook kill-on-close job should terminate");
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while hook.try_wait().expect("poll hook exit").is_none() && Instant::now() < reap_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            hook.try_wait().expect("confirm hook exit").is_some(),
+            "job termination should stop the hook process"
+        );
+        assert_eq!(
+            crate::lifecycle::windows_process::identity(descendant_pid)
+                .expect("query descendant after job termination"),
+            None,
+            "hook descendants should be inside the job before first instruction"
+        );
+    }
 
     #[test]
     fn execution_policy_filters_provenance_before_command_deduplication() {

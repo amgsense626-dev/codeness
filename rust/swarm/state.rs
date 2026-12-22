@@ -31,11 +31,64 @@ use super::{Json, Object, string_array, to_pretty_string};
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
+
+const MAX_SWARM_MAILBOX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SWARM_GIT_POINTER_BYTES: u64 = 4 * 1024;
+const TEAM_LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn read_bounded_text_file(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "swarm text file is not a regular file",
+        ));
+    }
+    read_bounded_text_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_bounded_text_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<String> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "swarm text file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "swarm text file grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_bounded_swarm_json(path: &Path, value: &Json, max_bytes: u64) -> io::Result<()> {
+    let content = to_pretty_string(value);
+    if content.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "swarm JSON file exceeds its size limit",
+        ));
+    }
+    fs::write(path, content)
+}
 
 /// `TEAMMATE_MESSAGES_UI_CAP`
 /// (`src/tasks/InProcessTeammateTask/types.ts:101`). The AppState mirror of a
@@ -587,18 +640,11 @@ impl SwarmStore {
     /// functions. Beyond that the closure decides the return value through
     /// [`Mutation`], and the team file is rewritten only when it says `changed`.
     fn mutate<F: FnOnce(&mut Json) -> Mutation>(&self, team_name: &str, f: F) -> Result<bool> {
-        let Some(mut team_file) = self.read_team_file_json(team_name) else {
-            return Ok(false);
-        };
-        match f(&mut team_file) {
-            Mutation::Applied { changed } => {
-                if changed {
-                    self.write_team_file_json(team_name, &team_file)?;
-                }
-                Ok(true)
-            }
-            Mutation::NotFound => Ok(false),
-        }
+        self.teams
+            .update_team_file_json(team_name, |team_file| match f(team_file) {
+                Mutation::Applied { changed } => Some(changed),
+                Mutation::NotFound => None,
+            })
     }
 
     /// The `members` array of a team document as a mutable slice, `None` when the
@@ -850,25 +896,22 @@ impl SwarmStore {
     /// name (unmodelled member fields, unmodelled top-level keys, member entries
     /// lacking `agentId`) survives the append byte-for-byte.
     pub fn push_member(&self, team_name: &str, member: &TeamMember) -> Result<()> {
-        if self.read_team_file_json(team_name).is_none() {
-            bail!("Team \"{team_name}\" does not exist. Call spawnTeam first to create the team.");
-        }
-        self.mutate(team_name, |team_file| {
+        let updated = self.teams.update_team_file_json(team_name, |team_file| {
             match Self::members_mut(team_file) {
-                Some(members) => {
-                    members.push(member.to_json());
-                    Mutation::Applied { changed: true }
-                }
+                Some(members) => members.push(member.to_json()),
                 None => {
                     // A file with no usable `members` array: legacy's `push` on
                     // `undefined` throws. Creating the key keeps the caller's
-                    // intent without touching any other byte.
+                    // intent without touching any other key.
                     team_file.set("members", Json::Array(vec![member.to_json()]));
-                    Mutation::Applied { changed: true }
                 }
             }
-        })
-        .map(|_| ())
+            Some(true)
+        })?;
+        if !updated {
+            bail!("Team \"{team_name}\" does not exist. Call spawnTeam first to create the team.");
+        }
+        Ok(())
     }
 
     // -- mailbox ------------------------------------------------------------
@@ -876,7 +919,10 @@ impl SwarmStore {
     /// `readMailbox` (`teammateMailbox.ts:84-108`): `[]` for a missing or
     /// unparsable inbox.
     pub fn read_mailbox(&self, agent_name: &str, team_name: &str) -> Vec<MailboxEntry> {
-        let Ok(content) = fs::read_to_string(self.inbox_path(agent_name, team_name)) else {
+        let Ok(content) = read_bounded_text_file(
+            &self.inbox_path(agent_name, team_name),
+            MAX_SWARM_MAILBOX_BYTES,
+        ) else {
             return Vec::new();
         };
         match Json::parse(&content) {
@@ -918,7 +964,7 @@ impl SwarmStore {
         let mut messages = self.read_mailbox(recipient, team_name);
         messages.push(message.clone());
         let json = Json::Array(messages.iter().map(MailboxEntry::to_json).collect());
-        fs::write(&path, to_pretty_string(&json))
+        write_bounded_swarm_json(&path, &json, MAX_SWARM_MAILBOX_BYTES)
             .with_context(|| format!("could not write inbox {}", path.display()))
     }
 
@@ -945,7 +991,7 @@ impl SwarmStore {
         }
         entry.read = true;
         let json = Json::Array(messages.iter().map(MailboxEntry::to_json).collect());
-        fs::write(&path, to_pretty_string(&json))
+        write_bounded_swarm_json(&path, &json, MAX_SWARM_MAILBOX_BYTES)
             .with_context(|| format!("could not write inbox {}", path.display()))
     }
 
@@ -964,7 +1010,7 @@ impl SwarmStore {
             entry.read = true;
         }
         let json = Json::Array(messages.iter().map(MailboxEntry::to_json).collect());
-        fs::write(&path, to_pretty_string(&json))
+        write_bounded_swarm_json(&path, &json, MAX_SWARM_MAILBOX_BYTES)
             .with_context(|| format!("could not write inbox {}", path.display()))
     }
 
@@ -996,7 +1042,12 @@ impl SwarmStore {
         &self,
         team_name: &str,
         worktree_removals: &mut Vec<String>,
-    ) {
+    ) -> bool {
+        // Match TeamStore's persistent sidecar and lock protocol. Keep the
+        // reservation through the read and both removals.
+        let Ok(_reservation) = self.reserve_team_lifecycle_for_cleanup(team_name) else {
+            return false;
+        };
         let team_file = self.read_team_file(team_name);
         let worktree_paths: Vec<String> = team_file
             .map(|file| {
@@ -1021,6 +1072,42 @@ impl SwarmStore {
         if tasks_dir.exists() {
             let _ = fs::remove_dir_all(&tasks_dir);
         }
+        true
+    }
+
+    fn reserve_team_lifecycle_for_cleanup(&self, team_name: &str) -> Result<fs::File> {
+        let name = sanitize_name(team_name);
+        if name.is_empty() {
+            bail!("team name is required");
+        }
+        let root = self.teams_dir();
+        fs::create_dir_all(&root)?;
+        let path = root.join(format!(".{name}.lock"));
+        let reservation = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("could not open team lock for {team_name}"))?;
+        let started = Instant::now();
+        loop {
+            match fs4::FileExt::try_lock(&reservation) {
+                Ok(()) => return Ok(reservation),
+                Err(fs4::TryLockError::WouldBlock)
+                    if started.elapsed() < TEAM_LIFECYCLE_LOCK_WAIT =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    bail!("timed out reserving team cleanup {team_name}");
+                }
+                Err(fs4::TryLockError::Error(error)) => {
+                    return Err(error)
+                        .with_context(|| format!("could not reserve team cleanup {team_name}"));
+                }
+            }
+        }
     }
 
     /// `cleanupTeamDirectories` with the production worktree handling: `git
@@ -1030,7 +1117,9 @@ impl SwarmStore {
     /// fallback would delete a live worktree the leader does not own.
     pub fn cleanup_team_directories(&self, team_name: &str) -> Result<Vec<String>> {
         let mut removed = Vec::new();
-        self.cleanup_team_directories_with(team_name, &mut removed);
+        if !self.cleanup_team_directories_with(team_name, &mut removed) {
+            bail!("could not reserve team cleanup {team_name}");
+        }
         Ok(removed)
     }
 }
@@ -1083,7 +1172,7 @@ impl Drop for MailboxLock {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn destroy_worktree(worktree_path: &str) -> Option<String> {
     let pointer = Path::new(worktree_path).join(".git");
-    let content = fs::read_to_string(&pointer).ok()?;
+    let content = read_bounded_text_file(&pointer, MAX_SWARM_GIT_POINTER_BYTES).ok()?;
     let gitdir = parse_gitdir_pointer(content.trim())?;
     // `.git/worktrees/<name>` -> up two -> `.git` -> up one -> repo root.
     let main_git_dir = Path::new(&gitdir).parent()?.parent()?;
@@ -1104,6 +1193,134 @@ fn parse_gitdir_pointer(content: &str) -> Option<String> {
         return None;
     }
     Some(dir.to_owned())
+}
+
+#[cfg(test)]
+mod bounded_swarm_text_tests {
+    use super::{MAX_SWARM_MAILBOX_BYTES, read_bounded_text_from_reader, write_bounded_swarm_json};
+    use crate::tools::json_ordered::Json;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn swarm_text_reader_accepts_exact_cap_and_rejects_one_over() {
+        assert_eq!(
+            read_bounded_text_from_reader(Cursor::new(b"okay"), 4, 4).unwrap(),
+            "okay"
+        );
+        assert!(read_bounded_text_from_reader(Cursor::new(b"large"), 4, 4).is_err());
+        assert!(read_bounded_text_from_reader(Cursor::new(b"large"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn swarm_text_reader_stops_at_cap_plus_one_when_file_grows() {
+        let mut reader = CountingReader {
+            remaining: 1_000,
+            consumed: 0,
+        };
+        assert!(read_bounded_text_from_reader(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+    }
+
+    #[test]
+    fn swarm_mailbox_writer_keeps_the_old_file_when_over_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mailbox.json");
+        std::fs::write(&path, b"old").unwrap();
+        let value = Json::Object(vec![(
+            "large".to_owned(),
+            Json::String("x".repeat(MAX_SWARM_MAILBOX_BYTES as usize)),
+        )]);
+        assert!(write_bounded_swarm_json(&path, &value, MAX_SWARM_MAILBOX_BYTES).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+}
+
+#[cfg(test)]
+mod team_cleanup_lifecycle_tests {
+    use super::SwarmStore;
+    use crate::tools::{TeamStore, json_ordered::Json, ordered_json::Object};
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn cleanup_waits_for_the_team_lifecycle_reservation() {
+        let home = tempfile::tempdir().expect("swarm cleanup home");
+        let store = SwarmStore::new(home.path());
+        let team_store = TeamStore::new(home.path());
+        let team_dir = store.team_dir("workers");
+        std::fs::create_dir_all(&team_dir).expect("team directory");
+        let initial = Object::new()
+            .set("name", "workers")
+            .set("members", Json::Array(Vec::new()))
+            .finish();
+        team_store
+            .write_team_file("workers", &initial)
+            .expect("team config");
+        let tasks_dir = store.team_tasks_dir("workers");
+        std::fs::create_dir_all(&tasks_dir).expect("team tasks directory");
+
+        let update_store = TeamStore::new(home.path());
+        let (edit_started_tx, edit_started_rx) = mpsc::channel();
+        let (continue_edit_tx, continue_edit_rx) = mpsc::channel();
+        let updater = std::thread::spawn(move || {
+            update_store
+                .update_team_file_json("workers", |document| {
+                    edit_started_tx.send(()).expect("signal update edit start");
+                    continue_edit_rx.recv().expect("wait to finish update edit");
+                    document.set("version", Json::Number("2".to_owned()));
+                    Some(true)
+                })
+                .expect("update team document")
+        });
+        edit_started_rx
+            .recv()
+            .expect("team update entered its lock");
+
+        let worker_store = store.clone();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut removed = Vec::new();
+            assert!(worker_store.cleanup_team_directories_with("workers", &mut removed));
+            finished_tx.send(()).expect("signal cleanup completion");
+        });
+
+        assert!(
+            finished_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "cleanup must wait while a team document update holds the reservation"
+        );
+        assert!(
+            team_dir.exists(),
+            "cleanup must not remove an updating team"
+        );
+
+        continue_edit_tx.send(()).expect("release team update");
+        assert!(updater.join().expect("join team updater"));
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup proceeds after the reservation is released");
+        worker.join().expect("join cleanup worker");
+        assert!(!team_dir.exists(), "team directory is removed after unlock");
+        assert!(
+            !tasks_dir.exists(),
+            "team task directory is removed after unlock"
+        );
+    }
 }
 
 /// `TeammateMessage` (`teammateMailbox.ts:43-50`). `read` is part of the stored
@@ -1249,13 +1466,14 @@ where
             }
         }
         let mut removed = Vec::new();
-        store.cleanup_team_directories_with(team_name, &mut removed);
-        cleaned.push(team_name.clone());
+        if store.cleanup_team_directories_with(team_name, &mut removed) {
+            cleaned.push(team_name.clone());
+        }
     }
     let mut registry = session_created_teams()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    registry.clear();
+    registry.retain(|team_name| !cleaned.iter().any(|cleaned| cleaned == team_name));
     cleaned
 }
 
