@@ -5,15 +5,13 @@
 //!
 //! The implementation follows Bun 1.4.0's `src/jsc/bindings/wrapAnsi.cpp` and
 //! its shared `ANSIHelpers.h` grammar, which is the source of the observable
-//! byte output — NOT the npm `wrap-ansi` package the Bun fallback uses. The two
-//! implementations agree on plain text but differ in four places the oracle in
-//! `tests/golden/ink_wrap_oracle.jsonl` pins:
+//! byte output — NOT the npm `wrap-ansi` package the Bun fallback uses. Earlier
+//! comparisons noted several differences from that fallback. The referenced
+//! oracle fixture is not present in this checkout, so these notes are not
+//! backed by a currently runnable differential test.
 //!
 //! * tabs are kept verbatim and measure as zero columns (npm expands them to
 //!   eight-column stops);
-//! * `hard` breaks are per Unicode scalar, not per grapheme cluster, so a
-//!   combining mark or a ZWJ sequence can be split across rows while the word
-//!   itself is measured cluster-aware;
 //! * styles are tracked as one "last single-number SGR code", not a stack: a
 //!   multi-parameter sequence such as `\x1b[1;31m` does not become the active
 //!   style, and an inner `\x1b[1m` is forgotten once `\x1b[31m` opens;
@@ -22,11 +20,9 @@
 //!   `\x1b[1m`). Input newlines are line separators and never get style
 //!   rewrites.
 //!
-//! Widths use this crate's terminal rules: whole-string/word measurement is
-//! [`display_width`] over the ANSI-stripped text (the same `unicode-width` 0.2
-//! backend `Bun.stringWidth(str, {ambiguousIsNarrow: true})` is pinned against
-//! in `ink_string_width_oracle.jsonl`), while a single scalar's width in the
-//! hard-break loop is rendered through ratatui's one-character `Span`.
+//! Both word measurement and hard breaks use [`display_width`] on printable
+//! text. We depart from Bun's per-scalar hard breaks to keep each terminal
+//! grapheme intact. As in the prompt, a glyph wider than a row becomes `…`.
 //!
 //! Deliberate limits, none of which Ink's call sites exercise:
 //! * OSC 8 hyperlinks are preserved as opaque zero-width sequences but are not
@@ -35,12 +31,7 @@
 //!   zero, and the zero case is reproduced here (return the input untouched).
 //! * The style rewriter only tracks SGR sequences, as Bun's line joiner does;
 //!   other escape payloads are skipped without being interpreted.
-//! * Emoji-presentation width follows the repo's `display_width` rule, which
-//!   can differ from Bun's cluster fallback in two narrow cases: a halfwidth
-//!   sound mark (`U+FF9E`/`U+FF9F`) trailing an emoji cluster measures one
-//!   column wider here, and a VS16+keycap pair split from its base by a hard
-//!   break measures one column narrower. The oracle rows avoid those classes;
-//!   ordinary emoji, ZWJ sequences and `1️⃣`-style keycaps agree.
+use ratatui::{style::Style, text::Span};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -123,8 +114,7 @@ pub(crate) fn wrap_ansi(text: &str, columns: usize, options: Options) -> String 
             result.push('\n');
         }
         first_line = false;
-        let line: String = characters[line_start..line_end].iter().collect();
-        let rows = process_line(&line, columns, options);
+        let rows = process_line(&characters[line_start..line_end], columns, options);
         if !rows.is_empty() {
             result.push_str(&join_rows(&rows));
         }
@@ -283,6 +273,8 @@ fn consume_ansi(characters: &[char], start: usize, end: usize) -> usize {
 // Widths
 // ---------------------------------------------------------------------------
 
+/// Strip ANSI and controls in one pass. The hard-break loop reuses this text
+/// to see graphemes even when a style changes inside one.
 fn visible_text(characters: &[char]) -> String {
     let mut text = String::with_capacity(characters.len());
     let mut index = 0usize;
@@ -291,7 +283,9 @@ fn visible_text(characters: &[char]) -> String {
             let after = consume_ansi(characters, index, characters.len());
             index = if after > index { after } else { index + 1 };
         } else {
-            text.push(characters[index]);
+            if !characters[index].is_control() {
+                text.push(characters[index]);
+            }
             index += 1;
         }
     }
@@ -303,21 +297,7 @@ fn visible_text(characters: &[char]) -> String {
 /// a bare tab or newline as one, so they are filtered before measuring (the
 /// renderer's `measure_width` applies the same rule per cluster).
 fn visible_width(characters: &[char]) -> usize {
-    let text = visible_text(characters);
-    let printable: String = text
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    display_width(&printable)
-}
-
-/// `Bun__codepointWidth`: one scalar's cell width, used only by the hard-break
-/// loop (the word is still measured with [`visible_width`]).
-fn codepoint_width(character: char) -> usize {
-    if character.is_control() {
-        return 0;
-    }
-    ratatui::text::Span::raw(character.to_string()).width()
+    display_width(&visible_text(characters))
 }
 
 fn is_mark(character: char) -> bool {
@@ -456,15 +436,18 @@ fn find_word_separator(characters: &[char], start: usize, end: usize) -> usize {
 /// `wrapWord`: fill the current row until the column budget is spent, open a
 /// new row at every overflow, break once a row is exactly full and characters
 /// remain, and fold a trailing zero-width row back onto the previous one.
-fn wrap_word(rows: &mut Vec<Row>, word: &[char], columns: usize) {
+fn wrap_word(rows: &mut Vec<Row>, word: &[char], printable: &str, columns: usize) {
     let mut visible = rows.last().map(Row::width).unwrap_or(0);
+    let span = Span::raw(printable);
+    let mut glyphs = span.styled_graphemes(Style::default());
+    let mut glyph_bytes_left = 0;
+    let mut clipped = false;
     let mut index = 0usize;
     while index < word.len() {
         let character = word[index];
-        if is_escape_character(character) {
-            let sequence_end = consume_ansi(word, index, word.len());
-            let sequence_end = if sequence_end > index {
-                sequence_end
+        if character.is_control() {
+            let sequence_end = if is_escape_character(character) {
+                consume_ansi(word, index, word.len()).max(index + 1)
             } else {
                 index + 1
             };
@@ -475,15 +458,29 @@ fn wrap_word(rows: &mut Vec<Row>, word: &[char], columns: usize) {
             index = sequence_end;
             continue;
         }
-        let width = codepoint_width(character);
-        if visible + width > columns {
-            rows.push(Row::default());
-            visible = 0;
+        // Reserve the complete glyph at its first printable character. ANSI
+        // sequences and tabs above stay in place and consume no glyph bytes.
+        if glyph_bytes_left == 0 {
+            let glyph = glyphs.next().expect("printable character has a glyph");
+            glyph_bytes_left = glyph.symbol.len();
+            let width = display_width(glyph.symbol);
+            clipped = width > columns;
+            let cells = if clipped { 1 } else { width };
+            if visible + cells > columns {
+                rows.push(Row::default());
+                visible = 0;
+            }
+            visible += cells;
+            if clipped {
+                rows.last_mut().expect("a row exists").data.push('…');
+            }
         }
-        rows.last_mut().expect("a row exists").data.push(character);
-        visible += width;
+        if !clipped {
+            rows.last_mut().expect("a row exists").data.push(character);
+        }
+        glyph_bytes_left -= character.len_utf8();
         index += 1;
-        if visible == columns && index < word.len() {
+        if glyph_bytes_left == 0 && visible == columns && index < word.len() {
             rows.push(Row::default());
             visible = 0;
         }
@@ -734,8 +731,7 @@ fn join_rows(rows: &[Row]) -> String {
 }
 
 /// `processLine`: one input line, already free of newline characters.
-fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
-    let characters: Vec<char> = line.chars().collect();
+fn process_line(characters: &[char], columns: usize, options: Options) -> Vec<Row> {
     if options.trim {
         let mut start = 0usize;
         let mut end = characters.len();
@@ -756,7 +752,7 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
     let mut word_start = 0usize;
     let mut word_index = 0usize;
     loop {
-        let word_end = find_word_separator(&characters, word_start, characters.len());
+        let word_end = find_word_separator(characters, word_start, characters.len());
         if options.trim {
             let removed = rows.last_mut().expect("a row exists").trim_leading_spaces();
             if !last_row_width_dirty {
@@ -786,7 +782,8 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
         }
 
         let word = &characters[word_start..word_end];
-        let word_len = visible_width(word);
+        let printable = visible_text(word);
+        let word_len = display_width(&printable);
 
         if options.hard && word_len > columns {
             let remaining = columns.saturating_sub(row_length);
@@ -804,13 +801,13 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
                 rows.push(Row::default());
             }
             last_row_width_dirty = true;
-            wrap_word(&mut rows, word, columns);
+            wrap_word(&mut rows, word, &printable, columns);
         } else {
             let overflow =
                 row_length.saturating_add(word_len) > columns && row_length > 0 && word_len > 0;
             if overflow && !options.word_wrap && row_length < columns {
                 last_row_width_dirty = true;
-                wrap_word(&mut rows, word, columns);
+                wrap_word(&mut rows, word, &printable, columns);
             } else {
                 if overflow {
                     rows.push(Row::default());
@@ -818,7 +815,7 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
                 }
                 if row_length.saturating_add(word_len) > columns && !options.word_wrap {
                     last_row_width_dirty = true;
-                    wrap_word(&mut rows, word, columns);
+                    wrap_word(&mut rows, word, &printable, columns);
                 } else {
                     rows.last_mut()
                         .expect("a row exists")
@@ -853,106 +850,27 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
     rows
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn hard_wrap_keeps_whole_graphemes_at_the_margin() {
+        assert_eq!(wrap("abce\u{301}x", 4), "abce\u{301}\nx");
+        assert_eq!(wrap("ab👩‍💻x", 4), "ab👩‍💻\nx");
+        assert_eq!(wrap("abc❤️x", 4), "abc\n❤️x");
+    }
+
+    #[test]
+    fn one_column_replaces_each_oversized_glyph_once() {
+        assert_eq!(wrap("界👩‍💻e\u{301}", 1), "…\n…\ne\u{301}");
+    }
+
+    #[test]
+    fn hard_wrap_preserves_controls_inside_and_after_a_grapheme() {
+        assert_eq!(
+            wrap("a\te\x1b[31m\u{301}b\x1b[0m", 2),
+            "a\te\x1b[31m\u{301}\x1b[39m\n\x1b[31mb\x1b[0m"
+        );
+    }
+}

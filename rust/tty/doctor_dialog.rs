@@ -1,4 +1,4 @@
-﻿//! `/doctor`'s interactive Diagnostics pane.
+//! `/doctor`'s interactive Diagnostics pane.
 //!
 //! The headless command keeps the exhaustive text report; this pane mirrors the
 //! compact `Doctor.tsx` surface users see in the TUI.
@@ -57,37 +57,3 @@ impl DoctorDialogState {
         picker_frame(lines, width)
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

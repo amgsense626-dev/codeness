@@ -1,4 +1,4 @@
-﻿//! Prompt-editor handoff from `src/utils/promptEditor.ts`.
+//! Prompt-editor handoff from `src/utils/promptEditor.ts`.
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -11,6 +11,10 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 pub type PastedContents = serde_json::Map<String, serde_json::Value>;
+
+/// A cached paste is optional history backing data. Bound the text loaded from
+/// disk so a forged or damaged history reference cannot allocate without limit.
+const MAX_PASTE_CACHE_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Editor {
@@ -385,7 +389,8 @@ pub fn edit_prompt_in(
     let Some(editor) = editor else {
         return Ok(EditorResult::default());
     };
-    let prepared = create_prompt_file(&temp_dir, &expand_pasted_text(current, pasted));
+    let expanded = expand_pasted_text(current, pasted);
+    let prepared = create_prompt_file(&temp_dir, &expanded);
     let path = match prepared {
         Ok(path) => path,
         Err(error) => {
@@ -407,7 +412,9 @@ pub fn edit_prompt_in(
         Ok(status) if status.success() => match std::fs::read(&path) {
             Ok(content) => EditorResult {
                 content: Some(finish_content(
-                    String::from_utf8_lossy(&content).into_owned(),
+                    &String::from_utf8_lossy(&content),
+                    current,
+                    &expanded,
                     pasted,
                 )),
                 error: None,
@@ -644,9 +651,18 @@ pub(crate) fn js_utf16_slice_suffix(text: &str, count: usize) -> String {
     out
 }
 
-fn finish_content(mut content: String, pasted: &PastedContents) -> String {
-    if content.ends_with('\n') && !content.ends_with("\n\n") {
-        content.pop();
+fn finish_content(edited: &str, current: &str, expanded: &str, pasted: &PastedContents) -> String {
+    // Preserve the original chip positions and caret on an unchanged save.
+    // Replacing bodies by value is ambiguous when the same text occurs twice.
+    if edited == expanded {
+        return current.to_owned();
+    }
+    let mut content = edited.replace("\r\n", "\n");
+    // Preserve explicit prompt newlines and blank lines. A paste's own final
+    // LF appears only in the expanded file and may disappear during the edit.
+    let can_strip_final_lf = !current.ends_with('\n') && !content.ends_with("\n\n");
+    if content == expanded || (can_strip_final_lf && content.strip_suffix('\n') == Some(expanded)) {
+        return current.to_owned();
     }
     // JS Object.entries visits integer keys numerically, not lexically.
     let mut entries: Vec<_> = pasted
@@ -661,7 +677,122 @@ fn finish_content(mut content: String, pasted: &PastedContents) -> String {
             }
         }
     }
+    // Restore complete paste bodies first, including their trailing LF. Only
+    // a remaining terminator can hide a backslash continuation on submit.
+    if can_strip_final_lf && content.ends_with('\n') {
+        content.pop();
+    }
     content
+}
+
+#[cfg(test)]
+mod editor_roundtrip_tests {
+    use super::*;
+    use crate::tty::{HistoryStore, InputEvent, InteractiveOutcome, InteractiveState};
+    use std::time::Instant;
+
+    fn save_editor(state: &mut InteractiveState, edited: &str, now: Instant) {
+        assert_eq!(
+            state.apply(InputEvent::ExternalEditor, now),
+            InteractiveOutcome::ExternalEditor
+        );
+        let current = state.input.text();
+        let expanded = expand_pasted_text(&current, &state.pasted_contents);
+        let content = finish_content(edited, &current, &expanded, &state.pasted_contents);
+        state.apply_editor_result(
+            EditorResult {
+                content: Some(content),
+                error: None,
+            },
+            now,
+        );
+    }
+
+    #[test]
+    fn replacing_final_paste_preserves_backslash_continuation() {
+        let now = Instant::now();
+        for edited in ["说明\\\n", "说明\\\r\n"] {
+            let mut state =
+                InteractiveState::with_history(HistoryStore::in_memory("test", None), (80, 24));
+            state.apply(InputEvent::Paste("甲\n乙\n丙\n".into()), now);
+            assert_eq!(state.input.text(), "[Pasted text #1 +3 lines]");
+            save_editor(&mut state, edited, now);
+            assert_eq!(state.input.text(), "说明\\");
+            assert_eq!(
+                state.apply(InputEvent::Submit, now),
+                InteractiveOutcome::Redraw
+            );
+            assert_eq!(state.input.text(), "说明\n");
+        }
+    }
+
+    #[test]
+    fn deleting_suffix_restores_final_paste_across_crlf_saves() {
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("test", None), (80, 24));
+        let now = Instant::now();
+        state.apply(InputEvent::Paste("甲\r\n乙\r\n丙\r\n".into()), now);
+        state.apply(InputEvent::Char('尾'), now);
+        assert_eq!(state.input.text(), "[Pasted text #1 +3 lines]尾");
+        for edited in ["甲\r\n乙\r\n丙\r\n", "甲\n乙\n丙\n", "甲\r\n乙\r\n丙\r\n"] {
+            save_editor(&mut state, edited, now);
+            assert_eq!(state.input.text(), "[Pasted text #1 +3 lines]");
+            assert_eq!(
+                expand_pasted_text(&state.input.text(), &state.pasted_contents),
+                "甲\n乙\n丙\n"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_g_empty_draft_strips_one_terminator_but_keeps_blank_lines() {
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("test", None), (80, 24));
+        let now = Instant::now();
+        save_editor(&mut state, "\r\n", now);
+        assert_eq!(state.input.text(), "");
+        save_editor(&mut state, "说明\\\r\n", now);
+        assert_eq!(state.input.text(), "说明\\");
+        save_editor(&mut state, "说明\r\n\r\n", now);
+        assert_eq!(state.input.text(), "说明\n\n");
+    }
+
+    #[test]
+    fn unchanged_save_keeps_multiline_paste_and_unicode_caret() {
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("test", None), (80, 24));
+        let now = Instant::now();
+        state.input.set_text("中😀 ");
+        state.apply(InputEvent::Paste("甲\r\n乙\r\n丙\r\n".into()), now);
+        state.input.set_offset(2);
+        let current = state.input.text();
+        assert_eq!(current, "中😀 [Pasted text #1 +3 lines]");
+        let expanded = expand_pasted_text(&current, &state.pasted_contents);
+        assert_eq!(expanded, "中😀 甲\n乙\n丙\n");
+        for edited in [&expanded, &expanded.replace('\n', "\r\n")] {
+            save_editor(&mut state, edited, now);
+            assert_eq!(state.input.text(), current);
+            assert_eq!(state.input.offset(), 2);
+        }
+        let changed = finish_content(
+            "新 甲\r\n乙\r\n丙\r\n",
+            &current,
+            &expanded,
+            &state.pasted_contents,
+        );
+        assert_eq!(changed, "新 [Pasted text #1 +3 lines]");
+    }
+
+    #[test]
+    fn automatic_final_crlf_preserves_truncated_reference_position() {
+        let expanded = "a".repeat(TRUNCATION_THRESHOLD_UTF16 + 1);
+        let (current, pasted) = maybe_truncate_input(&expanded, &PastedContents::new());
+        let edited = format!("{expanded}\r\n");
+        assert_eq!(
+            finish_content(&edited, &current, &expanded, &pasted),
+            current
+        );
+    }
 }
 
 pub fn hydrate_history_pastes(pasted: &mut PastedContents, config_dir: &Path) {
@@ -680,9 +811,8 @@ pub fn hydrate_history_pastes(pasted: &mut PastedContents, config_dir: &Path) {
         if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return false;
         }
-        let Ok(content) =
-            std::fs::read_to_string(config_dir.join("paste-cache").join(format!("{hash}.txt")))
-        else {
+        let path = config_dir.join("paste-cache").join(format!("{hash}.txt"));
+        let Ok(content) = read_paste_cache_entry(&path) else {
             return false;
         };
         if content.is_empty() {
@@ -691,6 +821,112 @@ pub fn hydrate_history_pastes(pasted: &mut PastedContents, config_dir: &Path) {
         value["content"] = content.into();
         true
     });
+}
+
+fn read_paste_cache_entry(path: &Path) -> io::Result<String> {
+    read_paste_cache_entry_with_limit(path, MAX_PASTE_CACHE_ENTRY_BYTES)
+}
+
+fn read_paste_cache_entry_with_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry is not a regular file",
+        ));
+    }
+    read_paste_cache_entry_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_paste_cache_entry_from_reader(
+    mut reader: impl io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<String> {
+    use std::io::Read as _;
+
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paste-cache entry grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod paste_cache_read_bounds_tests {
+    use super::{read_paste_cache_entry_from_reader, read_paste_cache_entry_with_limit};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    struct NoRead;
+
+    impl Read for NoRead {
+        fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+            panic!("oversized paste-cache metadata must reject before reading")
+        }
+    }
+
+    #[test]
+    fn paste_cache_file_reader_accepts_exact_limit_and_skips_oversize_entry() {
+        let directory = tempfile::tempdir().expect("paste cache directory");
+        assert!(read_paste_cache_entry_with_limit(directory.path(), 4).is_err());
+        let path = directory.path().join("entry.txt");
+        std::fs::write(&path, b"four").expect("write exact-limit entry");
+        assert_eq!(read_paste_cache_entry_with_limit(&path, 4).unwrap(), "four");
+
+        let file = std::fs::File::create(&path).expect("recreate oversized entry");
+        file.set_len(5).expect("expand entry past the limit");
+        assert!(read_paste_cache_entry_with_limit(&path, 4).is_err());
+    }
+
+    #[test]
+    fn paste_cache_reader_detects_growth_after_metadata_at_cap_plus_one() {
+        let mut reader = CountingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        assert!(read_paste_cache_entry_from_reader(&mut reader, 1, 8).is_err());
+        assert_eq!(reader.consumed, 9);
+    }
+
+    #[test]
+    fn paste_cache_reader_rejects_oversized_metadata_without_reading() {
+        assert!(read_paste_cache_entry_from_reader(NoRead, 9, 8).is_err());
+        assert_eq!(
+            read_paste_cache_entry_from_reader(Cursor::new(b"short"), 5, 8).unwrap(),
+            "short"
+        );
+    }
 }
 
 /// The paste-cache directory under `config_dir` (`pasteStore.ts:8`
@@ -896,1286 +1132,3 @@ pub(crate) fn maybe_truncate_input(
     );
     (truncated_text, new_contents)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

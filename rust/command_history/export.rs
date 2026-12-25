@@ -1,4 +1,4 @@
-﻿//! Export and import command history to/from JSON.
+//! Export and import command history to/from JSON.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -73,46 +73,3 @@ pub fn import_history(path: impl AsRef<Path>) -> Result<Vec<ExportedCommand>> {
 
     Ok(export.commands)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

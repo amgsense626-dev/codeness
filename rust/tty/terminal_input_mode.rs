@@ -637,6 +637,187 @@ mod tests {
     }
 
     #[test]
+    fn nested_paste_owners_only_enable_once_and_disable_after_final_release() {
+        let mut owners = PasteOwners::default();
+        let mut transitions = Vec::new();
+
+        owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+        owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(owners.count, 2);
+        assert_eq!(transitions, vec![true]);
+
+        owners
+            .release(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(owners.count, 1);
+        assert_eq!(transitions, vec![true]);
+
+        owners
+            .release(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(owners.count, 0);
+        assert!(!owners.restore_pending);
+        assert_eq!(transitions, vec![true, false]);
+    }
+
+    #[test]
+    fn failed_initial_paste_enable_retries_failed_unwind_before_acquiring() {
+        let mut owners = PasteOwners::default();
+        let mut transitions = Vec::new();
+
+        let error = owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                if enabled {
+                    Err(io::Error::other("initial bracketed paste enable failed"))
+                } else {
+                    Err(io::Error::other("bracketed paste unwind failed"))
+                }
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "initial bracketed paste enable failed");
+        assert_eq!(owners.count, 0);
+        assert!(owners.restore_pending);
+        assert_eq!(transitions, vec![true, false]);
+
+        owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(owners.count, 1);
+        assert!(!owners.restore_pending);
+        assert_eq!(transitions, vec![true, false, false, true]);
+
+        owners
+            .release(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(owners.count, 0);
+        assert_eq!(transitions, vec![true, false, false, true, false]);
+    }
+
+    #[test]
+    fn failed_final_paste_restore_is_retried_before_new_owner_enables() {
+        let mut owners = PasteOwners::default();
+        let mut transitions = Vec::new();
+        owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        let error = owners
+            .release(|enabled| {
+                transitions.push(enabled);
+                Err(io::Error::other("final bracketed paste restore failed"))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "final bracketed paste restore failed");
+        assert_eq!(owners.count, 0);
+        assert!(owners.restore_pending);
+        assert_eq!(transitions, vec![true, false]);
+
+        let retry_error = owners
+            .recover_pending(|enabled| {
+                transitions.push(enabled);
+                Err(io::Error::other("bracketed paste retry failed"))
+            })
+            .unwrap_err();
+
+        assert_eq!(retry_error.to_string(), "bracketed paste retry failed");
+        assert!(owners.restore_pending);
+        assert_eq!(transitions, vec![true, false, false]);
+
+        owners
+            .acquire(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(owners.count, 1);
+        assert!(!owners.restore_pending);
+        assert_eq!(transitions, vec![true, false, false, false, true]);
+
+        owners
+            .release(|enabled| {
+                transitions.push(enabled);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(owners.count, 0);
+        assert_eq!(transitions, vec![true, false, false, false, true, false]);
+    }
+
+    #[test]
+    fn paste_guard_suspend_and_resume_leave_lease_count_for_final_drop() {
+        use std::mem::ManuallyDrop;
+
+        let mut output = Vec::new();
+        let mut guard = ManuallyDrop::new(PasteGuard::new(&mut output).unwrap());
+        let count_after_acquire = paste_owners()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .count;
+
+        let suspend = guard.suspend(&mut output);
+        let count_after_suspend = paste_owners()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .count;
+        let resume = guard.resume(&mut output);
+        let count_after_resume = paste_owners()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .count;
+
+        // `ManuallyDrop` lets the test direct the final release into its byte
+        // buffer instead of writing terminal control sequences to stdout.
+        let mut owners = paste_owners()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let final_release = owners.release(|enabled| write_paste(&mut output, enabled));
+        let final_count = owners.count;
+        drop(owners);
+
+        assert!(suspend.is_ok());
+        assert!(resume.is_ok());
+        assert!(final_release.is_ok());
+        assert_eq!(count_after_acquire, 1);
+        assert_eq!(count_after_suspend, count_after_acquire);
+        assert_eq!(count_after_resume, count_after_acquire);
+        assert_eq!(final_count, 0);
+        assert_eq!(output, b"\x1b[?2004h\x1b[?2004l\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
     fn r04_acquire_release_schedule_has_single_reader_and_exact_baseline() {
         let owners = Arc::new(Mutex::new(InputOwners::default()));
         let console = Arc::new(Mutex::new(SyntheticWin32::with_mode(HANDLE_A, ORIGINAL_A)));

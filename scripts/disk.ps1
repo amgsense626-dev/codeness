@@ -3,7 +3,7 @@
   Configure CodeNess storage, guard builds, and prune owned temporary work.
 .DESCRIPTION
   Reports storage by default. -Initialize routes Cargo and temporary files to
-  E:\claudex\test for this process; -PersistEnvironment also applies this to future
+  E:\codeness\test for this process; -PersistEnvironment also applies this to future
   user processes. -RunCargo invokes Cargo with a free-space check and a storage
   lease. SCCACHE_DIR is routed to the same drive without enabling a wrapper.
   Cleanup rejects reparse points and unmarked scratch folders. Daily pruning
@@ -24,7 +24,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$StorageRoot = 'E:\claudex\test',
+    [string]$StorageRoot = 'E:\codeness\test',
     [switch]$Initialize,
     [switch]$PersistEnvironment,
     [switch]$Prune,
@@ -100,10 +100,17 @@ if ($storage -eq [IO.Path]::GetPathRoot($storage).TrimEnd('\', '/')) {
 Assert-RegularTree $storage
 $target = Join-Path $storage 'cargo-target-codeness'
 $cargoHome = Join-Path $storage 'cargo-home'
+$rustupHome = Join-Path $storage 'rustup-home'
 $sccache = Join-Path $storage 'sccache'
 $temporary = Join-Path $storage 'tmp'
+$pythonCache = Join-Path $storage 'tmp/pycache'
 $control = Join-Path $storage 'workspace-control'
-foreach ($path in @($target, $cargoHome, $sccache, $temporary, $control)) {
+$managedPaths = @($target, $cargoHome, $sccache, $temporary, $control)
+# A prune-only invocation must not create a new child in the scratch tree.
+if ($Initialize -or $Clean -or $RunCargo.Count -gt 0) {
+    $managedPaths += @($rustupHome, $pythonCache)
+}
+foreach ($path in $managedPaths) {
     Assert-RegularTree $path
     if (($Initialize -or $Prune -or $Clean -or $SchedulePrune -or $RunCargo.Count -gt 0) -and
         -not (Test-Path -LiteralPath $path) -and $PSCmdlet.ShouldProcess($path, 'Create managed storage directory')) {
@@ -127,8 +134,10 @@ function Set-StorageEnvironment {
         CARGO_TARGET_DIR = $target
         CARGO_BUILD_BUILD_DIR = $target
         CARGO_HOME = $cargoHome
+        RUSTUP_HOME = $rustupHome
         CARGO_INCREMENTAL = '1'
         SCCACHE_DIR = $sccache
+        PYTHONPYCACHEPREFIX = $pythonCache
         TEMP = $temporary
         TMP = $temporary
         TMPDIR = $temporary

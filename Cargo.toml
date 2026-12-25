@@ -19,15 +19,15 @@ default-run = "codeness"
 publish = false
 
 [lints.rust]
-# Enforce code quality
+# Emit compiler-detected code-quality issues as warnings.
 unused_must_use = "warn"
 unused_variables = "warn"
 unused_imports = "warn"
 
 [lints.clippy]
-# Correctness lints
+# Emit Clippy correctness and style findings as warnings.
 all = { level = "warn", priority = -1 }
-# Pedantic lints for code quality
+# Include additional pedantic findings as warnings.
 pedantic = { level = "warn", priority = -1 }
 # Allow some pedantic lints that are too noisy
 module_name_repetitions = "allow"
@@ -45,10 +45,8 @@ test = false
 name = "codeness"
 path = "rust/main.rs"
 
-# Keep line tables for first-party code while dropping dependency debuginfo.
-# The debug target directory is otherwise dominated by dependency DWARF/PDB
-# data that the project does not step through, which slows clean builds and
-# makes CI caches needlessly large.
+# Retain line tables for first-party debugging while omitting dependency
+# debuginfo from development and test artifacts.
 [profile.dev]
 debug = 1
 
@@ -62,11 +60,8 @@ debug = 1
 debug = false
 
 [profile.release]
-# Local iteration on this monolith bin is compile-dominated; incremental
-# artifacts in a machine-local CARGO_TARGET_DIR make
-# edit-build cycles minutes cheaper. Thin LTO was deliberately not enabled:
-# on a ~900k-line single crate its link cost in CI-sized runners outweighs
-# the runtime gain — revisit only with `cargo build --timings` data.
+# Keep release builds incremental for local development. Thin LTO remains
+# disabled pending representative `cargo build --timings` measurements.
 incremental = true
 strip = "debuginfo"
 
@@ -94,10 +89,10 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots", "url"] }
 http = "1"
 ctrlc = "3.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # preserve_order: `JSON.stringify` keeps insertion order; rust/json.rs's
 # stringify_js also reuses the V8-verified number/string spelling.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.10"
 # Constant-time comparison library for secure credential comparison (timing attacks).
 # Used for OAuth state validation and token comparisons to prevent side-channel attacks.
@@ -152,11 +147,9 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"
 # provider feature.
 icu_normalizer = "2"
 
-# --- Concurrency optimization: high-performance synchronization primitives ---
-# parking_lot provides faster Mutex/RwLock implementations (2-3x faster than std)
-# with smaller memory footprint and better fairness. Used to replace std::sync
-# primitives in hot paths. parking_lot::Mutex is not poisonable, eliminating
-# the .lock().unwrap() panic risk present throughout the codebase.
+# Synchronization primitives used in selected concurrent paths.
+# `parking_lot::Mutex` does not use poisoning, so acquiring its lock does not
+# require unwrapping a poison-aware result.
 parking_lot = "0.12"
 
 # once_cell provides lazy static initialization for global state

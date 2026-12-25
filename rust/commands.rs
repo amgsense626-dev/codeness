@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::{
     cli_args::{Command, GenericArgs, Options},
     config::{self, ApiFormat, Settings},
+    config_transaction,
     direct_connect::{
         CreateSessionRequest, DirectConnectConfig, create_direct_connect_session,
         normalize_open_target, normalize_unix_open_target, run_headless,
@@ -662,9 +663,8 @@ fn mcp_command(args: &GenericArgs, shutdown: &crate::lifecycle::ShutdownControll
             // inspecting names with `mcp list` should see exactly what the model
             // would. Reads the flag from the live command line because this
             // subcommand path is dispatched before `Options` is otherwise used.
-            let prefix = effective_policy_options()
-                .map(|options| options.mcp_tool_prefix)
-                .unwrap_or_default();
+            let prefix =
+                effective_policy_options().map_or_default(|options| options.mcp_tool_prefix);
             return mcp_rust_only_command(verb, rest, shutdown, prefix);
         }
     }
@@ -687,9 +687,8 @@ fn mcp_command(args: &GenericArgs, shutdown: &crate::lifecycle::ShutdownControll
             return Ok(());
         }
         Ok(crate::mcp::McpVerb::RustOnly { verb, rest }) => {
-            let prefix = effective_policy_options()
-                .map(|options| options.mcp_tool_prefix)
-                .unwrap_or_default();
+            let prefix =
+                effective_policy_options().map_or_default(|options| options.mcp_tool_prefix);
             return mcp_rust_only_command(&verb, &rest, shutdown, prefix);
         }
         Ok(crate::mcp::McpVerb::Invoke(invocation)) => invocation,
@@ -820,7 +819,7 @@ fn mcp_rust_only_command(
         "add" if rest.len() >= 2 => return mcp_add_command(rest),
         "remove" if rest.len() == 2 => return mcp_remove_command(rest),
         other => bail!(
-            "usage: codeness mcp list <config.json> | mcp prompts <config.json> | mcp resources <config.json> | mcp prompt <config.json> <SERVER> <NAME> [ARGS_JSON] | mcp resource <config.json> <SERVER> <URI> | mcp get <config.json> <NAME> | mcp add <config.json> <NAME> -- <COMMAND> [ARGS...] | mcp remove <config.json> <NAME> (unrecognised mcp invocation {other})"
+            "usage: codeness mcp list <config.json> (starts stdio servers for health checks) | mcp prompts <config.json> | mcp resources <config.json> | mcp prompt <config.json> <SERVER> <NAME> [ARGS_JSON] | mcp resource <config.json> <SERVER> <URI> | mcp get <config.json> <NAME> (read-only; does not connect) | mcp add <config.json> <NAME> -- <COMMAND> [ARGS...] | mcp remove <config.json> <NAME> (unrecognised mcp invocation {other})"
         ),
     }
     let configs = crate::mcp::load_stdio_config(std::path::Path::new(&rest[0]))?;
@@ -1104,11 +1103,10 @@ pub fn mcp_get_server_text(config_path: &str, name: &str) -> Result<String> {
 
 fn read_mcp_json(path: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>> {
     let value = if path.exists() {
-        serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("could not read MCP config {}", path.display()))?,
-        )
-        .with_context(|| format!("invalid MCP config JSON {}", path.display()))?
+        let contents = read_mcp_config_text(path)?
+            .ok_or_else(|| anyhow::anyhow!("could not read MCP config {}", path.display()))?;
+        serde_json::from_str::<serde_json::Value>(&contents)
+            .with_context(|| format!("invalid MCP config JSON {}", path.display()))?
     } else {
         serde_json::json!({})
     };
@@ -1118,27 +1116,29 @@ fn read_mcp_json(path: &std::path::Path) -> Result<serde_json::Map<String, serde
         .context("MCP config root must be a JSON object")
 }
 
+fn read_mcp_candidate(path: &std::path::Path) -> Result<Option<serde_json::Value>> {
+    let Some(contents) = read_mcp_config_text(path)? else {
+        return Ok(None);
+    };
+    serde_json::from_str::<serde_json::Value>(&contents)
+        .with_context(|| format!("invalid MCP config {}", path.display()))
+        .map(Some)
+}
+
+fn read_mcp_config_text(path: &std::path::Path) -> Result<Option<String>> {
+    let Some(bytes) = config::read_public_config_bytes(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("MCP config {} is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
 fn write_mcp_json(
     path: &std::path::Path,
     value: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("MCP config path has no parent directory")?;
-    std::fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(value, 2)?.into_bytes(),
-    )?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&temporary, path)?;
-        } else {
-            return Err(error.into());
-        }
-    }
+    crate::mcp::write_json_document(path, &serde_json::Value::Object(value.clone()))?;
     Ok(())
 }
 
@@ -1243,7 +1243,7 @@ fn run_plugin_verb(invocation: crate::plugin_grammar::plugin_verb::Invocation) -
             // what makes one arm cover both spellings.
             let verb = match key.rsplit_once('/') {
                 Some((_, verb)) => verb,
-                None => bail!("marketplace command key missing '/' separator: {}", key),
+                None => bail!("marketplace command key missing '/' separator: {key}"),
             };
             let mut argv = Vec::with_capacity(tail.len() + 1);
             argv.push(verb.to_owned());
@@ -1465,16 +1465,37 @@ fn validate_plugin_manifest_at(manifest: &std::path::Path) -> (Vec<String>, Vec<
 /// (`validatePlugin.ts:137-157`, `:317-337`): `Ok` with the decoded text, or
 /// legacy's `file` message. Node decodes with replacement, so invalid UTF-8 is
 /// not a read error here either — it falls through to the `json` arm.
+const MAX_MARKETPLACE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
 fn read_manifest_text(manifest: &std::path::Path) -> std::result::Result<String, String> {
+    read_manifest_text_with_limit(manifest, MAX_MARKETPLACE_MANIFEST_BYTES)
+}
+
+fn read_manifest_text_with_limit(
+    manifest: &std::path::Path,
+    max_bytes: u64,
+) -> std::result::Result<String, String> {
     if manifest.is_dir() {
         return Err(format!("Path is not a file: {}", manifest.display()));
     }
-    match std::fs::read(manifest) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error) => Err(match error.kind() {
-            std::io::ErrorKind::NotFound => format!("File not found: {}", manifest.display()),
-            _ => format!("Failed to read file: {error}"),
-        }),
+    match crate::config_transaction::read_bounded_document(
+        manifest,
+        max_bytes,
+        "marketplace manifest",
+    ) {
+        Ok(Some(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(None) => Err(format!("File not found: {}", manifest.display())),
+        Err(error) => {
+            let missing = error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|io_error| io_error.kind() == std::io::ErrorKind::NotFound);
+            if missing {
+                Err(format!("File not found: {}", manifest.display()))
+            } else {
+                Err(format!("Failed to read file: {error}"))
+            }
+        }
     }
 }
 
@@ -1511,7 +1532,7 @@ fn validate_marketplace_manifest_at(manifest: &std::path::Path) -> (Vec<String>,
             let rendered = error
                 .chain()
                 .last()
-                .map(|leaf| leaf.to_string())
+                .map(ToString::to_string)
                 .and_then(|leaf| legacy_marketplace_schema_error(&document, &leaf))
                 .unwrap_or_else(|| {
                     // Unmapped loader refusals keep their text but must still
@@ -1718,10 +1739,9 @@ fn validate_target(target: &std::path::Path) -> ValidateTarget {
     }
     // `unknown` file names are guessed from the content (`:870-901`); an
     // unreadable file takes the plugin branch, whose read arm names it.
-    let Ok(content) = std::fs::read(target) else {
+    let Ok(content) = read_manifest_text(target) else {
         return ValidateTarget::Plugin(target.to_path_buf());
     };
-    let content = String::from_utf8_lossy(&content);
     if serde_json::from_str::<serde_json::Value>(&content)
         .ok()
         .and_then(|value| value.get("plugins").map(serde_json::Value::is_array))
@@ -1756,10 +1776,11 @@ fn plugin_install_command(args: &[String]) -> Result<()> {
         Err(error) => {
             // Failures raised before the callback (config home, cwd) are not
             // usage errors either; legacy prints the prelude for them too.
-            if !prelude_printed && error.downcast_ref::<PluginCliUsageError>().is_none() {
-                if let Some(identifier) = identifier.as_deref() {
-                    prelude_line(identifier);
-                }
+            if !prelude_printed
+                && error.downcast_ref::<PluginCliUsageError>().is_none()
+                && let Some(identifier) = identifier.as_deref()
+            {
+                prelude_line(identifier);
             }
             plugin_action_error("install", identifier.as_deref(), error)
         }
@@ -1953,7 +1974,7 @@ fn plugin_scope_options(args: &[String], start: usize, verb: &str) -> Result<(St
                 index += 1;
                 scope = args
                     .get(index)
-                    .map(String::clone)
+                    .cloned()
                     .context("--scope requires a value")?;
             }
             value if value.starts_with("--scope=") => {
@@ -2140,10 +2161,10 @@ fn plugin_enabled_map(
         crate::plugins::PluginScope::Local => cwd.join(".claude").join("settings.local.json"),
         crate::plugins::PluginScope::Managed => return serde_json::Map::new(),
     };
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(Some(contents)) = config::read_public_config_bytes(&path) else {
         return serde_json::Map::new();
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&contents) else {
         return serde_json::Map::new();
     };
     value
@@ -2387,7 +2408,6 @@ fn install_local_plugin(
             let (name, marketplace) = dependency
                 .name
                 .split_once('@')
-                .map(|(name, marketplace)| (name, marketplace))
                 .unwrap_or((dependency.name.as_str(), marketplace_name));
             validate_marketplace_name(name)?;
             validate_marketplace_name(marketplace)?;
@@ -2533,7 +2553,7 @@ fn plugin_uninstall_options(args: &[String]) -> Result<(String, bool, bool)> {
                 index += 1;
                 scope = args
                     .get(index)
-                    .map(String::clone)
+                    .cloned()
                     .context("--scope requires a value")?;
             }
             value if value.starts_with("--scope=") => {
@@ -3232,7 +3252,7 @@ fn plugin_toggle_options(args: &[String]) -> Result<(String, bool, bool)> {
                 index += 1;
                 scope = args
                     .get(index)
-                    .map(String::clone)
+                    .cloned()
                     .context("--scope requires a value")?;
                 explicit_scope = true;
             }
@@ -3457,9 +3477,10 @@ fn resolve_unqualified_plugin_in(
                 root.join("marketplace.json")
             }
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(manifest).unwrap_or_default(),
-        ) else {
+        let Ok(text) = read_manifest_text(&manifest) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
         if value
@@ -3764,10 +3785,8 @@ pub fn marketplace_list_text(args: &[String]) -> Result<String> {
     let mut lines = vec!["Configured marketplaces:\n".to_owned()];
     for (name, entry) in entries {
         lines.push(format!("  • {name}"));
-        if let Some(source) = entry.get("source") {
-            if let Some(description) = marketplace_source_text(source) {
-                lines.push(format!("    Source: {description}"));
-            }
+        if let Some(description) = entry.get("source").and_then(marketplace_source_text) {
+            lines.push(format!("    Source: {description}"));
         }
         lines.push(String::new());
     }
@@ -4027,18 +4046,19 @@ fn add_remote_marketplace_in_at(
 
     let (manifest, default_name, final_kind) = if kind == "url" {
         let parsed = reqwest::Url::parse(&location)?;
-        if parsed.username() != "" {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("marketplace URL must be an http(s) URL");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
             bail!("marketplace URL cannot contain embedded credentials");
         }
-        let response = reqwest::blocking::Client::new()
-            .get(parsed)
-            .send()
-            .context("could not download marketplace URL")?;
-        let status = response.status();
-        let bytes = response.bytes()?;
-        if !status.is_success() {
-            bail!("marketplace URL returned HTTP {status}");
-        }
+        let bytes = fetch_marketplace_json_bytes(
+            parsed,
+            None,
+            MAX_MARKETPLACE_RESPONSE_BYTES,
+            MARKETPLACE_HTTP_TIMEOUT,
+            "marketplace URL",
+        )?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).context("marketplace URL did not return valid JSON")?;
         if !value.is_object() {
@@ -4084,9 +4104,11 @@ fn add_remote_marketplace_in_at(
         } else {
             bail!("cloned marketplace is missing marketplace.json");
         };
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
-                .context("cloned marketplace manifest is invalid JSON")?;
+        let manifest_text = read_manifest_text(&manifest_path)
+            .map_err(anyhow::Error::msg)
+            .context("could not read cloned marketplace manifest")?;
+        let value: serde_json::Value = serde_json::from_str(&manifest_text)
+            .context("cloned marketplace manifest is invalid JSON")?;
         let name = requested_name
             .map(str::to_owned)
             .or_else(|| {
@@ -4325,6 +4347,72 @@ fn update_one_marketplace(name: &str, entry: Option<&serde_json::Value>) -> Resu
     Ok(())
 }
 
+const MARKETPLACE_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_MARKETPLACE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GROVE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_http_body(
+    response: reqwest::blocking::Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        bail!("{label} response body exceeds {limit} bytes");
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {label} response body"))?;
+    if bytes.len() > limit {
+        bail!("{label} response body exceeds {limit} bytes");
+    }
+    Ok(bytes)
+}
+
+fn fetch_marketplace_json_bytes(
+    url: reqwest::Url,
+    headers: Option<&serde_json::Map<String, serde_json::Value>>,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+    download_label: &str,
+) -> Result<Vec<u8>> {
+    let mut request = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("could not build marketplace HTTP client")?
+        .get(url);
+    if let Some(headers) = headers {
+        for (name, value) in headers {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid marketplace header name: {name}"))?;
+            let header_value = value
+                .as_str()
+                .context("marketplace header values must be strings")?
+                .parse::<reqwest::header::HeaderValue>()
+                .with_context(|| format!("invalid marketplace header value: {name}"))?;
+            request = request.header(header_name, header_value);
+        }
+    }
+    let response = request
+        .send()
+        .with_context(|| format!("could not download {download_label}"))?;
+    let status = response.status();
+    if status.is_redirection() {
+        bail!("marketplace URL returned HTTP {status} redirect; redirects are not followed");
+    }
+    if !status.is_success() {
+        bail!("marketplace URL returned HTTP {status}");
+    }
+    read_bounded_http_body(response, max_bytes, "marketplace URL")
+}
+
 fn update_url_marketplace(
     name: &str,
     source: &serde_json::Map<String, serde_json::Value>,
@@ -4336,7 +4424,10 @@ fn update_url_marketplace(
         .context("URL marketplace source is missing url")?;
     let parsed =
         reqwest::Url::parse(url).with_context(|| format!("invalid marketplace URL: {url}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.username() != "" {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         bail!("marketplace URL must be an http(s) URL without embedded credentials");
     }
 
@@ -4370,30 +4461,14 @@ fn update_url_marketplace(
         bail!("marketplace installLocation is outside the Rust cache directory");
     }
 
-    let mut request = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?
-        .get(parsed);
-    if let Some(headers) = source.get("headers").and_then(serde_json::Value::as_object) {
-        for (name, value) in headers {
-            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .with_context(|| format!("invalid marketplace header name: {name}"))?;
-            let header_value = value
-                .as_str()
-                .context("marketplace header values must be strings")?
-                .parse::<reqwest::header::HeaderValue>()
-                .with_context(|| format!("invalid marketplace header value: {name}"))?;
-            request = request.header(header_name, header_value);
-        }
-    }
-    let response = request
-        .send()
-        .with_context(|| format!("could not download marketplace '{name}'"))?;
-    let status = response.status();
-    let bytes = response.bytes()?;
-    if !status.is_success() {
-        bail!("marketplace URL returned HTTP {status}");
-    }
+    let headers = source.get("headers").and_then(serde_json::Value::as_object);
+    let bytes = fetch_marketplace_json_bytes(
+        parsed,
+        headers,
+        MAX_MARKETPLACE_RESPONSE_BYTES,
+        MARKETPLACE_HTTP_TIMEOUT,
+        &format!("marketplace '{name}'"),
+    )?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).context("marketplace URL did not return valid JSON")?;
     if !value.is_object() {
@@ -4471,36 +4546,34 @@ fn read_marketplace_map(
 }
 
 fn read_marketplace_value(path: &std::path::Path) -> Result<serde_json::Value> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::json!({}));
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()));
-        }
+    let Some(contents) = config::read_public_config_bytes(path)
+        .with_context(|| format!("could not read {}", path.display()))?
+    else {
+        return Ok(serde_json::json!({}));
     };
-    Ok(serde_json::from_str(&contents)
+    Ok(serde_json::from_slice(&contents)
         .with_context(|| format!("invalid marketplace configuration {}", path.display()))?)
 }
 
 fn write_marketplace_map(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
+    write_marketplace_map_with_limit(path, value, config::MAX_PUBLIC_CONFIG_BYTES)
+}
+
+fn write_marketplace_map_with_limit(
+    path: &std::path::Path,
+    value: &serde_json::Value,
+    max_bytes: u64,
+) -> Result<()> {
+    let contents = crate::json::to_string_pretty_js(value, 2)?.into_bytes();
+    if contents.len() as u64 > max_bytes {
+        bail!(
+            "marketplace configuration {} exceeds the {max_bytes}-byte size limit",
+            path.display()
+        );
+    }
     let parent = path.parent().context("marketplace config has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(value, 2)?.into_bytes(),
-    )?;
-    std::fs::rename(&temporary, path).or_else(|error| {
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&temporary, path)
-        } else {
-            Err(error)
-        }
-    })?;
-    Ok(())
+    crate::fs_atomic::write_atomic(path, &contents, &crate::fs_atomic::WriteOptions::default())
 }
 
 fn marketplace_json(name: &str, entry: &serde_json::Value) -> serde_json::Value {
@@ -4655,7 +4728,7 @@ fn build_remote_codeness_command(
 }
 
 pub fn config_command(args: &GenericArgs) -> Result<()> {
-    let action = args.args.first().map(String::as_str).unwrap_or("show");
+    let action = args.args.first().map_or("show", String::as_str);
     if matches!(action, "language" | "locale" | "ui-language") {
         return language_command(&args.args[1..]);
     }
@@ -4691,9 +4764,8 @@ pub fn config_command(args: &GenericArgs) -> Result<()> {
                 return Ok(());
             }
             println!("config file status: present");
-            let contents = std::fs::read_to_string(&config_path)?;
-            let value: serde_json::Value = serde_json::from_str(&contents)
-                .map_err(|error| anyhow::anyhow!("invalid configuration JSON: {error}"))?;
+            let value = read_config_display_value(&config_path)?
+                .with_context(|| format!("could not read {}", config_path.display()))?;
             print_safe_config_values(&value);
             Ok(())
         }
@@ -4798,7 +4870,7 @@ fn language_command(arguments: &[String]) -> Result<()> {
         bail!("usage: codeness config language [list|json|<locale>]");
     }
     let (current, source) = current_language_state();
-    let action = arguments.first().map(String::as_str).unwrap_or("show");
+    let action = arguments.first().map_or("show", String::as_str);
     match action {
         "show" | "status" => {
             println!("{}", language_report_text(current, source)?);
@@ -4912,17 +4984,21 @@ pub fn provider_command(args: &GenericArgs) -> Result<()> {
             Ok(())
         }
         Some("use") if args.args.len() == 2 => {
-            let index = provider_index(&args.args[1], providers)?;
-            let id = providers[index]
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .context("provider is missing id")?
-                .to_owned();
-            config.insert(
-                "current_provider_id".into(),
-                serde_json::Value::String(id.clone()),
-            );
-            write_json_object(&path, &config)?;
+            update_json_object(&path, |config| {
+                let providers = config
+                    .entry("providers")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .context("providers must be an array in Rust configuration")?;
+                let index = provider_index(&args.args[1], providers)?;
+                let id = providers[index]
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("provider is missing id")?
+                    .to_owned();
+                config.insert("current_provider_id".into(), serde_json::Value::String(id));
+                Ok(())
+            })?;
             println!("Switched to provider {}", args.args[1]);
             Ok(())
         }
@@ -4945,45 +5021,74 @@ pub fn provider_command(args: &GenericArgs) -> Result<()> {
                     .unwrap_or_default()
                     .as_millis()
             );
-            providers.push(serde_json::json!({
-                "id": id,
-                "name": name,
-                "api_format": format.replace('-', "_"),
-            }));
-            if current_id.is_none() {
-                config.insert(
-                    "current_provider_id".into(),
-                    serde_json::Value::String(id.clone()),
-                );
-            }
-            write_json_object(&path, &config)?;
+            update_json_object(&path, |config| {
+                let current_id = config
+                    .get("current_provider_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some();
+                let providers = config
+                    .entry("providers")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .context("providers must be an array in Rust configuration")?;
+                providers.push(serde_json::json!({
+                    "id": id.clone(),
+                    "name": name.clone(),
+                    "api_format": format.replace('-', "_"),
+                }));
+                if !current_id {
+                    config.insert(
+                        "current_provider_id".into(),
+                        serde_json::Value::String(id.clone()),
+                    );
+                }
+                Ok(())
+            })?;
             println!("Added provider {name}");
             Ok(())
         }
         Some("rename") if args.args.len() >= 3 => {
-            let index = provider_index(&args.args[1], providers)?;
             let name = args.args[2..].join(" ");
             if name.trim().is_empty() || name.chars().any(char::is_control) {
                 bail!("provider name must be nonempty and have no control characters");
             }
-            providers[index]["name"] = serde_json::Value::String(name.clone());
-            write_json_object(&path, &config)?;
+            update_json_object(&path, |config| {
+                let providers = config
+                    .entry("providers")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .context("providers must be an array in Rust configuration")?;
+                let index = provider_index(&args.args[1], providers)?;
+                providers[index]["name"] = serde_json::Value::String(name.clone());
+                Ok(())
+            })?;
             println!("Renamed provider to {name}");
             Ok(())
         }
         Some("remove") if args.args.len() == 2 => {
-            let index = provider_index(&args.args[1], providers)?;
-            let removed = providers.remove(index);
-            let removed_id = removed.get("id").and_then(serde_json::Value::as_str);
-            if removed_id == current_id.as_deref() {
-                let next = providers
-                    .first()
-                    .and_then(|provider| provider.get("id"))
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                config.insert("current_provider_id".into(), next);
-            }
-            write_json_object(&path, &config)?;
+            update_json_object(&path, |config| {
+                let current_id = config
+                    .get("current_provider_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let providers = config
+                    .entry("providers")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .context("providers must be an array in Rust configuration")?;
+                let index = provider_index(&args.args[1], providers)?;
+                let removed = providers.remove(index);
+                let removed_id = removed.get("id").and_then(serde_json::Value::as_str);
+                if removed_id == current_id.as_deref() {
+                    let next = providers
+                        .first()
+                        .and_then(|provider| provider.get("id"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    config.insert("current_provider_id".into(), next);
+                }
+                Ok(())
+            })?;
             println!("Removed provider {}", args.args[1]);
             Ok(())
         }
@@ -5231,67 +5336,69 @@ fn provider_set_command(args: &[String]) -> Result<()> {
     }
 
     let path = rust_config_file_path()?;
-    let mut config = read_json_object_or_default(&path)?;
-    let providers = config
-        .entry("providers")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let providers = providers
-        .as_array_mut()
-        .context("providers must be an array in Rust configuration")?;
-    let index = provider_index(target, providers)?;
-    let provider = providers
-        .get_mut(index)
-        .context("provider not found")?
-        .as_object_mut()
-        .context("provider must be an object")?;
+    let mut label = String::new();
+    update_json_object(&path, |config| {
+        let providers = config
+            .entry("providers")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let providers = providers
+            .as_array_mut()
+            .context("providers must be an array in Rust configuration")?;
+        let index = provider_index(target, providers)?;
+        let provider = providers
+            .get_mut(index)
+            .context("provider not found")?
+            .as_object_mut()
+            .context("provider must be an object")?;
 
-    if let Some(value) = name {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            bail!("provider name must be nonempty and have no control characters");
-        }
-        provider.insert("name".into(), serde_json::Value::String(trimmed.to_owned()));
-    }
-    if let Some(value) = api_format {
-        provider.insert("api_format".into(), serde_json::Value::String(value));
-    }
-    if let Some(value) = base_url {
-        provider.insert(
-            "base_url".into(),
-            value.map_or(serde_json::Value::Null, serde_json::Value::String),
-        );
-    }
-    if let Some(value) = model {
-        match value {
-            Some(model) => {
-                let model = model.trim().to_owned();
-                provider.insert("model".into(), serde_json::Value::String(model.clone()));
-                remember_saved_model(provider, &model)?;
+        if let Some(value) = name {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                bail!("provider name must be nonempty and have no control characters");
             }
-            None => {
-                provider.insert("model".into(), serde_json::Value::Null);
+            provider.insert("name".into(), serde_json::Value::String(trimmed.to_owned()));
+        }
+        if let Some(value) = api_format {
+            provider.insert("api_format".into(), serde_json::Value::String(value));
+        }
+        if let Some(value) = base_url {
+            provider.insert(
+                "base_url".into(),
+                value.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+        }
+        if let Some(value) = model {
+            match value {
+                Some(model) => {
+                    let model = model.trim().to_owned();
+                    provider.insert("model".into(), serde_json::Value::String(model.clone()));
+                    remember_saved_model(provider, &model)?;
+                }
+                None => {
+                    provider.insert("model".into(), serde_json::Value::Null);
+                }
             }
         }
-    }
-    if let Some(value) = max_tokens {
-        provider.insert(
-            "max_tokens".into(),
-            value.map_or(serde_json::Value::Null, serde_json::Value::from),
-        );
-    }
-    if let Some(value) = api_key_env {
-        provider.insert(
-            "api_key_env".into(),
-            value.map_or(serde_json::Value::Null, serde_json::Value::String),
-        );
-    }
-    let label = provider
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| provider.get("id").and_then(serde_json::Value::as_str))
-        .unwrap_or(target)
-        .to_owned();
-    write_json_object(&path, &config)?;
+        if let Some(value) = max_tokens {
+            provider.insert(
+                "max_tokens".into(),
+                value.map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
+        if let Some(value) = api_key_env {
+            provider.insert(
+                "api_key_env".into(),
+                value.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+        }
+        label = provider
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| provider.get("id").and_then(serde_json::Value::as_str))
+            .unwrap_or(target)
+            .to_owned();
+        Ok(())
+    })?;
     println!("Updated provider {label}");
     Ok(())
 }
@@ -5395,10 +5502,7 @@ pub fn status_text_for_session(session: Option<&crate::session::Session>) -> Res
         lines.push("session: none".into());
     }
     let config = rust_config_file_path()?;
-    if let Some(value) = std::fs::read_to_string(&config)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
-    {
+    if let Some(value) = read_config_display_value(&config).ok().flatten() {
         let provider = value
             .get("current_provider_id")
             .and_then(serde_json::Value::as_str)
@@ -5501,6 +5605,24 @@ pub fn context_text(session: &crate::session::Session) -> String {
     )
 }
 
+/// The panel hides nonpositive counts, so a large provider count must saturate
+/// before crossing from the counting API's unsigned type to the panel's i64.
+pub(crate) fn context_token_count(tokens: usize) -> i64 {
+    i64::try_from(tokens).unwrap_or(i64::MAX)
+}
+
+#[test]
+fn context_token_count_saturates_without_hiding_categories() {
+    assert_eq!(context_token_count(0), 0);
+    assert_eq!(context_token_count(4_200), 4_200);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(context_token_count(i64::MAX as usize), i64::MAX);
+        assert_eq!(context_token_count(i64::MAX as usize + 1), i64::MAX);
+        assert_eq!(context_token_count(usize::MAX), i64::MAX);
+    }
+}
+
 /// The per-category panel the `context` subcommand prints after
 /// [`context_text`].
 ///
@@ -5533,13 +5655,23 @@ pub fn context_panel_for_session(session: &crate::session::Session, options: &Op
             .and_then(|client| {
                 client.count_messages_tokens_with_api(&request.messages, &request.tools)
             })
-            .map(|tokens| tokens as i64)
+            .map(context_token_count)
     };
     let api_count = client
         .as_ref()
         .map(|_| &counter as &dyn Fn(&crate::context_breakdown::ApiCountRequest) -> Option<i64>);
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    context_panel_for_session_with_counter(session, options, &model, &cwd, api_count)
+    let origin = client
+        .as_ref()
+        .map(crate::api::ApiClient::deployment_origin);
+    context_panel_for_session_with_deployment_counter(
+        session,
+        options,
+        &model,
+        origin.as_deref(),
+        &cwd,
+        api_count,
+    )
 }
 
 /// [`context_panel_for_session`] with the counter injected, so the wiring —
@@ -5548,6 +5680,17 @@ pub(crate) fn context_panel_for_session_with_counter(
     session: &crate::session::Session,
     options: &Options,
     model: &str,
+    cwd: &std::path::Path,
+    api_count: Option<&dyn Fn(&crate::context_breakdown::ApiCountRequest) -> Option<i64>>,
+) -> String {
+    context_panel_for_session_with_deployment_counter(session, options, model, None, cwd, api_count)
+}
+
+fn context_panel_for_session_with_deployment_counter(
+    session: &crate::session::Session,
+    options: &Options,
+    model: &str,
+    deployment_origin: Option<&str>,
     cwd: &std::path::Path,
     api_count: Option<&dyn Fn(&crate::context_breakdown::ApiCountRequest) -> Option<i64>>,
 ) -> String {
@@ -5590,19 +5733,11 @@ pub(crate) fn context_panel_for_session_with_counter(
     let skills = crate::context_breakdown::skill_breakdown_inputs(crate::skills::discover_tagged(
         &crate::skills::skill_roots_tagged(cwd),
     ));
-    let context_window = crate::compact::model_context_window(model);
-    let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-        .ok()
-        .and_then(|raw| crate::compact::js_parse_int_radix10(&raw));
-    let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    let context_window =
+        crate::compact::model_context_window_for_deployment(model, deployment_origin);
     let auto_compact_enabled = crate::compact::is_auto_compact_enabled_for_process();
     let auto_compact_threshold = if auto_compact_enabled {
-        Some(crate::compact::auto_compact_threshold(
-            context_window,
-            crate::compact::model_max_output_tokens(model),
-            window_override,
-            percent_override.as_deref(),
-        ))
+        crate::compact::auto_compact_threshold_for_deployment(model, deployment_origin)
     } else {
         None
     };
@@ -5843,13 +5978,10 @@ pub fn hooks_text(project: &std::path::Path) -> Result<String> {
     }
 
     for path in candidates {
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Some(bytes) = read_hook_config_bytes(&path)? else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid hook config {}", path.display()))?;
         let Some(entries) = value.as_object() else {
             bail!("hook config {} must be a JSON object", path.display());
@@ -5869,6 +6001,45 @@ pub fn hooks_text(project: &std::path::Path) -> Result<String> {
         return Ok(lines.join("\n"));
     }
     Ok("No hook configuration found.".into())
+}
+
+/// Read hook configuration from one opened file handle. A file that grows
+/// after the metadata check is rejected after at most one byte beyond the cap.
+const MAX_HOOK_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn read_hook_config_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // The menu/display callers historically skipped any path that could
+        // not be stat'ed; preserve that fallback while avoiding a second open.
+        Err(_) => return Ok(None),
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Ok(None);
+    };
+    if !metadata.is_file() || metadata.len() > MAX_HOOK_CONFIG_BYTES {
+        return Ok(None);
+    }
+    read_hook_config_bytes_from_reader(file, metadata.len())
+}
+
+fn read_hook_config_bytes_from_reader(
+    mut reader: impl std::io::Read,
+    metadata_len: u64,
+) -> Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    if metadata_len > MAX_HOOK_CONFIG_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(MAX_HOOK_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_HOOK_CONFIG_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 /// Return a read-only text view of the current Git working-tree changes for
@@ -6809,18 +6980,6 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
             if add { "add-model" } else { "remove-model" }
         );
     }
-    let path = rust_config_file_path()?;
-    let mut config = read_json_object_or_default(&path)?;
-    let current_id = config
-        .get("current_provider_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let providers = config
-        .entry("providers")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let providers = providers
-        .as_array_mut()
-        .context("providers must be an array in Rust configuration")?;
     let mut provider_index_value = None;
     let model_start = if args.args.len() > 1
         && args.args[0]
@@ -6840,89 +6999,105 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
             if add { "add-model" } else { "remove-model" }
         );
     }
-    let index = match provider_index_value.as_deref() {
-        Some(value) => provider_index(value, providers)?,
-        None => current_id
-            .as_deref()
-            .and_then(|id| {
-                providers.iter().position(|provider| {
-                    provider.get("id").and_then(serde_json::Value::as_str) == Some(id)
-                })
-            })
-            .unwrap_or(0),
-    };
-    let provider = providers.get_mut(index).context("provider not found")?;
-    let provider = provider
-        .as_object_mut()
-        .context("provider must be an object")?;
-    if !provider.contains_key("saved_models") {
-        if let Some(legacy) = provider.remove("savedModels") {
-            provider.insert("saved_models".into(), legacy);
-        }
-    }
-    let provider_name = provider
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Provider {}", index + 1));
-    let model_is_current =
-        provider.get("model").and_then(serde_json::Value::as_str) == Some(model.as_str());
-    let models = provider
-        .entry("saved_models")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-        .as_array_mut()
-        .context("saved_models must be an array")?;
-    let label = format!("#{:03}", index + 1);
-    let existing = models
-        .iter()
-        .any(|entry| entry.as_str() == Some(model.as_str()));
-    let message = if add {
-        if !existing {
-            models.push(serde_json::Value::String(model.clone()));
-        }
-        // `add-model.ts:50-60` makes the added model the provider's current
-        // model even when it was already in the saved list.
-        provider.insert("model".into(), serde_json::Value::String(model.clone()));
-        format!("Added model {model} to {provider_name} ({label})")
-    } else {
-        if !existing {
-            bail!("saved model not found: {model}");
-        }
-        models.retain(|entry| entry.as_str() != Some(model.as_str()));
-        // `remove-model.ts:46-47`: removing the active model promotes the
-        // first remaining saved model, and removing the last one clears it.
-        if model_is_current {
-            let next = models
-                .first()
+    let path = rust_config_file_path()?;
+    let ((message, _, _), mirror_result) = update_native_config_with_mirror(
+        &path,
+        |config| {
+            let current_id = config
+                .get("current_provider_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            match next {
-                Some(next) => {
-                    provider.insert("model".into(), serde_json::Value::String(next));
-                }
-                None => {
-                    provider.remove("model");
+            let providers = config
+                .entry("providers")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            let providers = providers
+                .as_array_mut()
+                .context("providers must be an array in Rust configuration")?;
+            let index = match provider_index_value.as_deref() {
+                Some(value) => provider_index(value, providers)?,
+                None => current_id
+                    .as_deref()
+                    .and_then(|id| {
+                        providers.iter().position(|provider| {
+                            provider.get("id").and_then(serde_json::Value::as_str) == Some(id)
+                        })
+                    })
+                    .unwrap_or(0),
+            };
+            let provider = providers.get_mut(index).context("provider not found")?;
+            let provider = provider
+                .as_object_mut()
+                .context("provider must be an object")?;
+            if !provider.contains_key("saved_models") {
+                if let Some(legacy) = provider.remove("savedModels") {
+                    provider.insert("saved_models".into(), legacy);
                 }
             }
-        }
-        format!("Removed model {model} from {provider_name} ({label})")
-    };
-    let sync_target = provider_index_value
-        .clone()
-        .unwrap_or_else(|| (index + 1).to_string());
-    let create = add
-        && provider_index_value
-            .as_deref()
-            .is_none_or(|value| value.trim_start_matches('#') == "1");
-    // Validate the Codeness mirror BEFORE the native write. `Ok(false)` means the
-    // Codeness store exists but has no target entry (the mirror is a no-op, as
-    // before); an `Err` is the "model not in the saved list" rejection and
-    // must leave the native file untouched.
-    crate::config::codeness_provider_validate_model(&sync_target, &model, add, create)?;
-    write_json_object(&path, &config)?;
-    if let Some((provider, is_current)) =
-        crate::config::codeness_provider_update_model(&sync_target, &model, add, create)?
-    {
+            let provider_name = provider
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Provider {}", index + 1));
+            let model_is_current =
+                provider.get("model").and_then(serde_json::Value::as_str) == Some(model.as_str());
+            let models = provider
+                .entry("saved_models")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                .as_array_mut()
+                .context("saved_models must be an array")?;
+            let label = format!("#{:03}", index + 1);
+            let existing = models
+                .iter()
+                .any(|entry| entry.as_str() == Some(model.as_str()));
+            let message = if add {
+                if !existing {
+                    models.push(serde_json::Value::String(model.clone()));
+                }
+                // `add-model.ts:50-60` makes the added model the provider's current
+                // model even when it was already in the saved list.
+                provider.insert("model".into(), serde_json::Value::String(model.clone()));
+                format!("Added model {model} to {provider_name} ({label})")
+            } else {
+                if !existing {
+                    bail!("saved model not found: {model}");
+                }
+                models.retain(|entry| entry.as_str() != Some(model.as_str()));
+                // `remove-model.ts:46-47`: removing the active model promotes the
+                // first remaining saved model, and removing the last one clears it.
+                if model_is_current {
+                    let next = models
+                        .first()
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    match next {
+                        Some(next) => {
+                            provider.insert("model".into(), serde_json::Value::String(next));
+                        }
+                        None => {
+                            provider.remove("model");
+                        }
+                    }
+                }
+                format!("Removed model {model} from {provider_name} ({label})")
+            };
+            let sync_target = provider_index_value
+                .clone()
+                .unwrap_or_else(|| (index + 1).to_string());
+            let create = add
+                && provider_index_value
+                    .as_deref()
+                    .is_none_or(|value| value.trim_start_matches('#') == "1");
+            Ok((message, sync_target, create))
+        },
+        |(_, sync_target, create)| {
+            crate::config::codeness_provider_validate_model(sync_target, &model, add, *create)
+                .and_then(|valid| require_provider_model_mirror_validation(valid, &model))
+        },
+        |(_, sync_target, create)| {
+            crate::config::codeness_provider_update_model(sync_target, &model, add, *create)
+        },
+    )?;
+    if let Some((provider, is_current)) = mirror_result {
         if is_current {
             // Legacy sets or clears `ANTHROPIC_MODEL` when the target is the
             // current provider (`add-model.ts:63-66`, `remove-model.ts:62-68`).
@@ -6938,6 +7113,88 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
     }
     println!("{message}");
     Ok(())
+}
+
+/// Serialize a native config read/edit/commit with its mirrored provider update.
+/// The native config lock stays held while the Codeness mirror transaction runs,
+/// so concurrent `/add-model` and `/remove-model` invocations edit the newest
+/// document. If mirror validation or its journaled write fails after the native
+/// document was committed, restore the exact original native bytes before
+/// returning the error.
+fn update_native_config_with_mirror<T, U>(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T>,
+    validate_mirror: impl FnOnce(&T) -> Result<()>,
+    update_mirror: impl FnOnce(&T) -> Result<U>,
+) -> Result<(T, U)> {
+    config_transaction::run_resolved_target(path, |target| {
+        let original = config::read_public_config_bytes(target)?;
+        let mut config = match original.as_deref() {
+            Some(bytes) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(bytes).with_context(|| {
+                        format!("invalid configuration JSON at {}", target.display())
+                    })?;
+                value
+                    .as_object()
+                    .cloned()
+                    .context("Rust configuration must be a JSON object")?
+            }
+            None => serde_json::Map::new(),
+        };
+        let result = edit(&mut config)?;
+        validate_mirror(&result)?;
+        commit_native_document_with_mirror(target, original.as_deref(), &config, || {
+            update_mirror(&result).map(|mirror| (result, mirror))
+        })
+    })
+}
+
+fn commit_native_document_with_mirror<T>(
+    path: &std::path::Path,
+    original: Option<&[u8]>,
+    config: &serde_json::Map<String, serde_json::Value>,
+    update_mirror: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    write_json_object(path, config)?;
+    match update_mirror() {
+        Ok(mirror) => Ok(mirror),
+        Err(error) => match restore_native_config_document(path, original) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(error).context(format!(
+                "provider mirror update failed and native configuration rollback also failed: {rollback:#}"
+            )),
+        },
+    }
+}
+
+fn restore_native_config_document(path: &std::path::Path, original: Option<&[u8]>) -> Result<()> {
+    match original {
+        Some(contents) => crate::fs_atomic::write_atomic(
+            path,
+            contents,
+            &crate::fs_atomic::WriteOptions::default(),
+        )
+        .with_context(|| format!("could not restore native configuration {}", path.display())),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "could not remove new native configuration {}",
+                    path.display()
+                )
+            }),
+        },
+    }
+}
+
+fn require_provider_model_mirror_validation(valid: bool, model: &str) -> Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        bail!("Codeness provider mirror rejected model {model}")
+    }
 }
 
 fn rust_config_file_path() -> Result<std::path::PathBuf> {
@@ -6958,17 +7215,386 @@ fn rust_config_file_path() -> Result<std::path::PathBuf> {
 fn read_json_object_or_default(
     path: &std::path::Path,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            let value: serde_json::Value = serde_json::from_str(&contents)
+    match config::read_public_config_bytes(path) {
+        Ok(Some(contents)) => {
+            let value: serde_json::Value = serde_json::from_slice(&contents)
                 .with_context(|| format!("invalid configuration JSON at {}", path.display()))?;
             value
                 .as_object()
                 .cloned()
                 .context("Rust configuration must be a JSON object")
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Ok(None) => Ok(Default::default()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// Perform a complete read-modify-commit under the stable configuration lock.
+/// Callers must mutate the object supplied to the closure rather than a
+/// snapshot read before entering this helper. Provider model mirror updates use
+/// the dedicated coordinator above because they also need compensation if the
+/// second document transaction fails.
+fn update_json_object(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<()> {
+    config::recover_pending_provider_transaction_if_present(path)?;
+    config_transaction::update(
+        path,
+        |target| {
+            config::ensure_no_pending_provider_transaction_under_public_lock(target)?;
+            Ok(config_transaction::read_object(target)?
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())))
+        },
+        |value| {
+            let object = value
+                .as_object_mut()
+                .context("configuration document must be a JSON object")?;
+            edit(object)
+        },
+        |target, value| {
+            let object = value
+                .as_object()
+                .context("configuration document must be a JSON object")?;
+            write_json_object(target, object)
+        },
+    )
+}
+
+#[cfg(test)]
+mod commands_config_transaction_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn config_worker() {
+        let Some(path) = std::env::var_os("CODENESS_COMMAND_CONFIG_FIXTURE") else {
+            return;
+        };
+        let field = std::env::var("CODENESS_COMMAND_CONFIG_FIELD").unwrap();
+        for _ in 0..15 {
+            update_json_object(std::path::Path::new(&path), |config| {
+                let value = config
+                    .get(&field)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                config.insert(field.clone(), serde_json::Value::from(value + 1));
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn provider_model_config_worker() {
+        let Some(path) = std::env::var_os("CODENESS_PROVIDER_MODEL_CONFIG_FIXTURE") else {
+            return;
+        };
+        let field = std::env::var("CODENESS_PROVIDER_MODEL_CONFIG_FIELD").unwrap();
+        for _ in 0..10 {
+            update_native_config_with_mirror(
+                std::path::Path::new(&path),
+                |config| {
+                    let value = config
+                        .get(&field)
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    config.insert(field.clone(), serde_json::Value::from(value + 1));
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn separate_command_config_processes_preserve_all_updates_and_leaf_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        let alias = directory.path().join("config.json");
+        std::fs::write(&target, b"{}").unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &alias).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        let prefix = module_path!().split_once("::").unwrap().1;
+        let mut children = (0..3)
+            .map(|index| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        &format!("{prefix}::config_worker"),
+                        "--test-threads=1",
+                    ])
+                    .env("CODENESS_COMMAND_CONFIG_FIXTURE", &alias)
+                    .env("CODENESS_COMMAND_CONFIG_FIELD", format!("worker-{index}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for child in &mut children {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "command config workers timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            std::fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        for index in 0..3 {
+            assert_eq!(value[format!("worker-{index}")], 15);
+        }
+    }
+
+    #[test]
+    fn separate_provider_model_config_processes_preserve_all_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, b"{} ").unwrap();
+
+        let prefix = module_path!().split_once("::").unwrap().1;
+        let mut children = (0..4)
+            .map(|index| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        &format!("{prefix}::provider_model_config_worker"),
+                        "--test-threads=1",
+                    ])
+                    .env("CODENESS_PROVIDER_MODEL_CONFIG_FIXTURE", &path)
+                    .env(
+                        "CODENESS_PROVIDER_MODEL_CONFIG_FIELD",
+                        format!("worker-{index}"),
+                    )
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for child in &mut children {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "provider model config workers timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for index in 0..4 {
+            assert_eq!(value[format!("worker-{index}")], 10);
+        }
+    }
+
+    #[test]
+    fn provider_model_config_restores_exact_original_when_mirror_update_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let original = br#"{ "sentinel": true }
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        let mut next = serde_json::Map::new();
+        next.insert("sentinel".into(), serde_json::Value::Bool(false));
+        let error = commit_native_document_with_mirror(&path, Some(original), &next, || {
+            Err::<(), _>(anyhow::anyhow!("injected mirror failure"))
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("injected mirror failure"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn provider_model_config_removes_new_file_when_mirror_update_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let mut next = serde_json::Map::new();
+        next.insert("provider".into(), serde_json::Value::String("p1".into()));
+
+        let error = commit_native_document_with_mirror(&path, None, &next, || {
+            Err::<(), _>(anyhow::anyhow!("injected mirror failure"))
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("injected mirror failure"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn provider_model_config_rejects_mirror_validation_before_native_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let original = br#"{"sentinel":true}"#;
+        std::fs::write(&path, original).unwrap();
+        let mirror_update_called = std::cell::Cell::new(false);
+
+        let error = update_native_config_with_mirror(
+            &path,
+            |config| {
+                config.insert("sentinel".into(), serde_json::Value::Bool(false));
+                Ok(())
+            },
+            |_| Err(anyhow::anyhow!("injected mirror validation failure")),
+            |_| {
+                mirror_update_called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("injected mirror validation failure"));
+        assert!(!mirror_update_called.get());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn provider_model_config_rejects_false_mirror_validation_before_native_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let original = br#"{"sentinel":true}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let error = update_native_config_with_mirror(
+            &path,
+            |config| {
+                config.insert("sentinel".into(), serde_json::Value::Bool(false));
+                Ok(())
+            },
+            |_| require_provider_model_mirror_validation(false, "synthetic-model"),
+            |_| -> Result<()> { panic!("mirror update must not run after false validation") },
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("mirror rejected model synthetic-model"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+/// Display commands share the public configuration read budget. Callers keep
+/// their own error policy: `config show` reports failures, while status falls
+/// back to the default provider when configuration cannot be read or parsed.
+fn read_config_display_value(path: &std::path::Path) -> Result<Option<serde_json::Value>> {
+    let Some(contents) = config::read_public_config_bytes(path)? else {
+        return Ok(None);
+    };
+    let contents = String::from_utf8(contents)
+        .with_context(|| format!("configuration {} is not valid UTF-8", path.display()))?;
+    serde_json::from_str(&contents)
+        .map(Some)
+        .map_err(|error| anyhow::anyhow!("invalid configuration JSON: {error}"))
+}
+
+#[cfg(test)]
+mod commands_display_read_bounds_regressions {
+    use super::*;
+
+    #[test]
+    fn config_display_reader_preserves_errors_and_bounds_status_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        assert!(read_config_display_value(&path).unwrap().is_none());
+
+        std::fs::write(&path, br#"{"current_provider_id":"test-provider"}"#).unwrap();
+        let value = read_config_display_value(&path).unwrap().unwrap();
+        assert_eq!(value["current_provider_id"], "test-provider");
+
+        std::fs::write(&path, b"{").unwrap();
+        let error = read_config_display_value(&path).unwrap_err();
+        assert!(error.to_string().contains("invalid configuration JSON"));
+        assert!(read_config_display_value(&path).ok().flatten().is_none());
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(config::MAX_PUBLIC_CONFIG_BYTES + 1).unwrap();
+        let error = read_config_display_value(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("size limit"));
+        assert!(read_config_display_value(&path).ok().flatten().is_none());
+    }
+
+    #[test]
+    fn usage_cache_reader_accepts_exact_limit_and_skips_oversize_or_unreadable_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("usage.json");
+        assert!(read_usage_cache_value(&path, 7).unwrap().is_none());
+        std::fs::write(&path, br#"{"a":1}"#).unwrap();
+        assert_eq!(
+            read_usage_cache_value(&path, 7).unwrap().unwrap(),
+            serde_json::json!({"a": 1})
+        );
+        assert!(read_usage_cache_value(&path, 6).unwrap().is_none());
+
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_usage_cache_value(&path, 7).unwrap().is_none());
+        std::fs::write(&path, b"{").unwrap();
+        let error = read_usage_cache_value(&path, 7).unwrap_err();
+        assert!(error.to_string().contains("invalid usage cache"));
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_USAGE_CACHE_BYTES + 1).unwrap();
+        assert!(
+            read_usage_cache_value(&path, MAX_USAGE_CACHE_BYTES)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn editor_keybindings_rejects_oversize_and_invalid_utf8_without_replacing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("keybindings.json");
+        for (contents, limit, expected_error) in [
+            (b"[       ]".as_slice(), 8, "size limit"),
+            (b"\xff".as_slice(), 8, "not valid UTF-8"),
+            (b"[]".as_slice(), 2, "size limit"),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let error = install_vscode_shift_enter_at("VSCode", &path, limit).unwrap_err();
+            assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn editor_keybindings_at_exact_limit_still_detects_existing_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("keybindings.json");
+        let contents = br#"[{"key":"shift+enter","command":"workbench.action.terminal.sendSequence","when":"terminalFocus"}]"#;
+        std::fs::write(&path, contents).unwrap();
+        let result = install_vscode_shift_enter_at("VSCode", &path, contents.len() as u64).unwrap();
+        assert!(result.contains("Found existing VSCode terminal Shift+Enter key binding"));
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }
 
@@ -6976,21 +7602,25 @@ fn write_json_object(
     path: &std::path::Path,
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
+    write_json_object_with_limit(path, object, config::MAX_PUBLIC_CONFIG_BYTES)
+}
+
+fn write_json_object_with_limit(
+    path: &std::path::Path,
+    object: &serde_json::Map<String, serde_json::Value>,
+    max_bytes: u64,
+) -> Result<()> {
+    let contents = crate::json::to_string_pretty_js(object, 2)?.into_bytes();
+    if contents.len() as u64 > max_bytes {
+        bail!(
+            "configuration {} exceeds the {}-byte size limit",
+            path.display(),
+            max_bytes
+        );
+    }
     let parent = path.parent().context("configuration path has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(object, 2)?.into_bytes(),
-    )?;
-    std::fs::rename(&temporary, path).or_else(|error| {
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&temporary, path)
-        } else {
-            Err(error)
-        }
-    })?;
+    crate::fs_atomic::write_atomic(path, &contents, &crate::fs_atomic::WriteOptions::default())?;
     Ok(())
 }
 
@@ -7815,14 +8445,14 @@ fn format_timestamp(ts: u64) -> String {
         format!("{}m ago", diff / 60)
     } else if diff < 86400 {
         format!("{}h ago", diff / 3600)
-    } else if diff < 604800 {
+    } else if diff < 604_800 {
         format!("{}d ago", diff / 86400)
     } else {
-        format!("{}w ago", diff / 604800)
+        format!("{}w ago", diff / 604_800)
     }
 }
 
-const WORKSPACE_HELP: &str = r#"Usage: /workspace <command> [args...]
+const WORKSPACE_HELP: &str = "Usage: /workspace <command> [args...]
 
 Manage multiple project workspaces.
 
@@ -7842,7 +8472,7 @@ Examples:
   /workspace create myproject /path/to/project
   /workspace switch myproject
   /workspace delete oldproject
-"#;
+";
 
 fn server_command(args: &GenericArgs) -> Result<()> {
     match args.args.first().map(String::as_str) {
@@ -7856,9 +8486,12 @@ fn server_command(args: &GenericArgs) -> Result<()> {
         }
         Some("forget") if args.args.len() == 2 => {
             let path = server_index_path()?;
-            let mut index = read_server_index(&path)?;
-            let removed = index.remove(&args.args[1]).is_some();
-            write_server_index(&path, &index)?;
+            let mut removed = false;
+            config_transaction::run_resolved_target(&path, |target| {
+                let mut index = read_server_index(target)?;
+                removed = index.remove(&args.args[1]).is_some();
+                write_server_index(target, &index)
+            })?;
             println!(
                 "{}",
                 serde_json::json!({"session_id": args.args[1], "removed": removed})
@@ -7931,21 +8564,23 @@ fn server_command(args: &GenericArgs) -> Result<()> {
     let ws_url = session.config.ws_url.clone();
     let work_dir = session.work_dir.clone();
     let index_path = server_index_path()?;
-    let mut index = read_server_index(&index_path)?;
-    index.insert(
-        session_id.clone(),
-        serde_json::json!({
-            "session_id": session_id.clone(),
-            "server_url": server_url.clone(),
-            "ws_url": ws_url.clone(),
-            "work_dir": work_dir.clone(),
-            "created_at": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        }),
-    );
-    write_server_index(&index_path, &index)?;
+    config_transaction::run_resolved_target(&index_path, |target| {
+        let mut index = read_server_index(target)?;
+        index.insert(
+            session_id.clone(),
+            serde_json::json!({
+                "session_id": session_id.clone(),
+                "server_url": server_url.clone(),
+                "ws_url": ws_url.clone(),
+                "work_dir": work_dir.clone(),
+                "created_at": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            }),
+        );
+        write_server_index(target, &index)
+    })?;
     println!(
         "{}",
         crate::json::to_string_pretty_js(
@@ -8203,34 +8838,46 @@ fn server_index_path() -> Result<std::path::PathBuf> {
 fn read_server_index(
     path: &std::path::Path,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str(&contents)
+    match config::read_public_config_bytes(path) {
+        Ok(Some(contents)) => serde_json::from_slice(&contents)
             .with_context(|| format!("invalid server session index {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Ok(None) => Ok(Default::default()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/commands_config_read_bounds_regressions.rs"]
+mod commands_config_read_bounds_regressions;
+
+#[cfg(test)]
+#[path = "../tests/commands_mcp_read_bounds_regressions.rs"]
+mod commands_mcp_read_bounds_regressions;
 
 fn write_server_index(
     path: &std::path::Path,
     index: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
+    write_server_index_with_limit(path, index, config::MAX_PUBLIC_CONFIG_BYTES)
+}
+
+fn write_server_index_with_limit(
+    path: &std::path::Path,
+    index: &std::collections::BTreeMap<String, serde_json::Value>,
+    max_bytes: u64,
+) -> Result<()> {
+    let contents = crate::json::to_string_pretty_js(index, 2)?.into_bytes();
+    if contents.len() as u64 > max_bytes {
+        bail!(
+            "server session index {} exceeds the {}-byte size limit",
+            path.display(),
+            max_bytes
+        );
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(index, 2)?.into_bytes(),
-    )?;
-    std::fs::rename(&temporary, path).or_else(|error| {
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&temporary, path)
-        } else {
-            Err(error)
-        }
-    })?;
+    crate::fs_atomic::write_atomic(path, &contents, &crate::fs_atomic::WriteOptions::default())?;
     Ok(())
 }
 
@@ -8244,702 +8891,10 @@ fn safe_json_scalar(value: &serde_json::Value) -> String {
     }
 }
 
-/// CLI flag entries for the generated bash completion. Flags are kept here
-/// because the command registry owns commands, not options; nothing in this
-/// list is a second copy of a list that lives elsewhere.
-const COMPLETION_BASH_FLAGS: &str = "--help --version --print --model --base-url --api-format --output-format --input-format --resume --continue --effort --thinking --max-turns --tools --allowed-tools --disallowed-tools";
+#[path = "commands_completion.rs"]
+mod commands_completion;
 
-/// CLI flag entries for the generated zsh completion, already in zsh's
-/// `'flag[description]'` form.
-const COMPLETION_ZSH_FLAGS: &str = "'--help[Show help]' '--version[Show version]' '--print[Print one response]' \
-      '--model[Select model]' '--resume[Resume session]' '--continue[Continue session]' \
-      '--effort[Set reasoning effort]' '--thinking[Set thinking mode]' '--max-turns[Limit tool turns]'";
-
-/// CLI flag entries for the generated fish completion.
-const COMPLETION_FISH_FLAGS: &str = "complete -c codeness -l help -d 'Show help'
-complete -c codeness -l version -d 'Show version'
-complete -c codeness -l print -s p -d 'Print one response and exit'
-complete -c codeness -l model -d 'Select model'
-complete -c codeness -l resume -s r -d 'Resume a Rust session'
-complete -c codeness -l continue -s c -d 'Continue the latest Rust session'
-complete -c codeness -l effort -d 'Set reasoning effort'
-complete -c codeness -l thinking -d 'Set thinking mode'
-complete -c codeness -l max-turns -d 'Limit tool turns'
-";
-
-/// One command offered by a generated completion script.
-///
-/// `description` is `None` when nothing in the code describes the name: a CLI
-/// subcommand whose clap variant declares no help text, which is every one of
-/// them today (see `codeness --help`, where each subcommand's column is empty).
-/// Such an entry is offered bare rather than with invented wording, because a
-/// hand-typed label is exactly the second copy of the list that let five zsh
-/// labels go stale before commit 7dc3cf0.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CompletionEntry {
-    name: String,
-    description: Option<String>,
-}
-
-/// The completion labels of the two namespaces a shell can complete: the CLI
-/// subcommands clap accepts (`codeness <name>`) and the slash commands
-/// [`crate::command_registry`] advertises (`/name` inside the REPL).
-///
-/// They are not the same set, and the hand-typed lists this replaced silently
-/// mixed them: `mcp`, `server`, `ssh`, `worktree`, `completion` and friends are
-/// CLI subcommands the registry does not know, while `memory`, `cost`, `theme`
-/// and friends are slash commands clap does not accept (`codeness memory` is
-/// parsed as a prompt, not as a subcommand). Offering both is what the previous
-/// script did and what shells expect from a single word list; the source of
-/// every name is now code, so neither half can drift from it.
-fn completion_entries() -> Vec<CompletionEntry> {
-    use clap::CommandFactory;
-
-    let mut entries: Vec<CompletionEntry> = crate::command_registry::shown_names_and_aliases()
-        .into_iter()
-        .filter_map(|name| {
-            // `lookup` resolves an alias to its canonical spec. The label is
-            // taken only for the canonical name: an alias like `remote` shares
-            // its spelling with a CLI subcommand, and printing `/session`'s
-            // description against it would tell the user that `codeness remote`
-            // does something the CLI subcommand does not do.
-            let (spec, availability) = match crate::command_registry::lookup(name) {
-                Some(result) => result,
-                None => {
-                    // Registry inconsistency: advertised name not resolvable.
-                    // Skip this entry rather than crashing completions.
-                    return None;
-                }
-            };
-            let description = if spec.name == name {
-                Some(match availability {
-                    crate::command_registry::Availability::Ready => {
-                        crate::command_registry::builtin_description(spec.name)
-                    }
-                    // An unavailable command keeps offering its name but says so
-                    // in its own words, and those words come from the registry's
-                    // `Availability::Unavailable` reason -- the same text
-                    // `crate::slash` appends to a listing for this command. The
-                    // description is deliberately not used here: it records what
-                    // the command would do, which for `insights` is a promise
-                    // this build cannot keep (that is 7dc3cf0's point).
-                    crate::command_registry::Availability::Unavailable(reason) => {
-                        format!("unavailable: {reason}")
-                    }
-                })
-            } else {
-                None
-            };
-            Some(CompletionEntry {
-                name: name.to_owned(),
-                description,
-            })
-        })
-        .collect();
-
-    for subcommand in crate::cli_args::Options::command().get_subcommands() {
-        let name = subcommand.get_name();
-        if !entries.iter().any(|entry| entry.name == name) {
-            entries.push(CompletionEntry {
-                name: name.to_owned(),
-                description: None,
-            });
-        }
-    }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    entries
-}
-
-/// Quote one value as a zsh single-quoted literal. `_values` takes one literal
-/// per space-separated argument, so the apostrophe in a real description
-/// (`copy`'s "Copy Claude's last response…") has to survive as `'\''` or the
-/// whole script fails to parse.
-///
-/// Brackets pass through untouched on purpose: `_values` splits a spec at the
-/// FIRST `[`, so a description that contains brackets (`compact`, whose registry
-/// text ends "Optional: /compact [instructions for summarization]") stays whole
-/// apart from one trailing `]` that zsh itself strips. Rewriting the text to
-/// avoid that would break the one property this generator exists to guarantee —
-/// the label is the registry's string — so `completion_zsh_labels_match_the_registry`
-/// pins the bracket case round-tripping instead.
-fn quote_zsh(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// Escape one value for a fish double-quoted string. Fish expands `\` and `$`
-/// inside double quotes and ends the string at an unescaped `"`, so those three
-/// are the whole hazard set (a backtick is NOT special in fish). None of the
-/// registry's descriptions contains a `"` or a `$` today; escaping them anyway is
-/// what keeps a future description from terminating the literal early.
-fn quote_fish(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        if matches!(character, '\\' | '$' | '"') {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped.push('"');
-    escaped
-}
-
-/// Quote one value as a PowerShell single-quoted string, where an embedded
-/// apostrophe doubles.
-fn quote_powershell(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-/// Render the completion script for one shell. Split out of
-/// [`completion_command`] so a test can assert on the emitted text instead of
-/// only on the exit status.
-fn completion_script(shell: &str) -> Result<String> {
-    completion_script_from(shell, &completion_entries())
-}
-
-/// The renderer, with the entry table handed in.
-///
-/// The seam exists for the tests: [`completion_entries`] reads
-/// [`crate::command_registry::is_advertised`], which follows the legacy
-/// `USER_TYPE === 'ant'` gate at call time, so calling it once per shell would
-/// let another test's environment mutation change the table between shells and
-/// make a cross-shell comparison meaningless. Rendering every shell from one
-/// snapshot is what lets the tests assert on real emitted bytes.
-fn completion_script_from(shell: &str, entries: &[CompletionEntry]) -> Result<String> {
-    let script = match shell {
-        "bash" => {
-            let names = entries
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                r#"_codeness_complete() {{
-    local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    local commands="{names}"
-    COMPREPLY=( $(compgen -W "$commands {COMPLETION_BASH_FLAGS}" -- "$cur") )
-}}
-complete -F _codeness_complete codeness
-"#
-            )
-        }
-        "zsh" => {
-            let mut lines = Vec::with_capacity(entries.len() + 1);
-            for entry in entries {
-                lines.push(match &entry.description {
-                    Some(description) => {
-                        format!("{}", quote_zsh(&format!("{}[{}]", entry.name, description)))
-                    }
-                    None => quote_zsh(&entry.name),
-                });
-            }
-            let mut body = lines.join(" \\\n      ");
-            body.push_str(" \\\n      ");
-            body.push_str(COMPLETION_ZSH_FLAGS);
-            format!(
-                "#compdef codeness
-_arguments '*: :->args'
-case $state in
-  args)
-    _values 'codeness command' \\
-      {body}
-    ;;
-esac
-"
-            )
-        }
-        "fish" => {
-            // fish attaches a description to an entire `-a` word list, not to a
-            // word inside it, so one line cannot carry both halves of the table
-            // without either losing the descriptions or offering every
-            // described name twice. Described commands get one line each;
-            // undescribed CLI subcommands stay on the single aggregate line the
-            // previous script used, which is the only shape that offers them
-            // bare.
-            let mut script = String::new();
-            let bare = entries
-                .iter()
-                .filter(|entry| entry.description.is_none())
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>();
-            if !bare.is_empty() {
-                script.push_str(&format!(
-                    "complete -c codeness -f -a '{}'\n",
-                    bare.join(" ")
-                ));
-            }
-            // `-d` is only emitted where the registry actually describes the
-            // command, so a bare CLI subcommand stays bare instead of gaining a
-            // placeholder that reads like a description.
-            for entry in entries.iter().filter_map(|entry| {
-                entry
-                    .description
-                    .as_ref()
-                    .map(|description| (&entry.name, description))
-            }) {
-                let (name, description) = entry;
-                script.push_str(&format!(
-                    "complete -c codeness -f -a {} -d {}\n",
-                    quote_fish(name),
-                    quote_fish(description)
-                ));
-            }
-            script.push_str(COMPLETION_FISH_FLAGS);
-            script
-        }
-        "powershell" | "pwsh" => {
-            let names = entries
-                .iter()
-                .map(|entry| quote_powershell(&entry.name))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                "$codenessCommands = @({names})
-Register-ArgumentCompleter -Native -CommandName codeness -ScriptBlock {{
-    param($wordToComplete, $commandAst, $cursorPosition)
-    $codenessCommands | Where-Object {{ $_ -like \"$wordToComplete*\" }} |
-        ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
-}}
-"
-            )
-        }
-        _ => bail!("unsupported completion shell {shell}"),
-    };
-    Ok(script)
-}
-
-fn completion_command(args: &GenericArgs) -> Result<()> {
-    if args.args.len() > 1 {
-        bail!("usage: codeness completion [bash|zsh|fish|powershell]");
-    }
-    let shell = args
-        .args
-        .first()
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_else(|| "bash".to_owned());
-    let script = completion_script(&shell)?;
-    print!("{script}");
-    Ok(())
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+use commands_completion::completion_command;
 
 fn service_notice(name: &str, args: &GenericArgs) -> Result<()> {
     match name {
@@ -9285,7 +9240,11 @@ fn render_session_for_export(session: &crate::session::Session) -> String {
                     // Opaque by construction: there is no text to export.
                     crate::api::ContentBlock::RedactedThinking { .. } => {}
                     crate::api::ContentBlock::ResponsesReasoning(item) => {
-                        append_export_section(&mut output, "reasoning summary", &item.summary_text());
+                        append_export_section(
+                            &mut output,
+                            "reasoning summary",
+                            &item.summary_text(),
+                        );
                     }
                     crate::api::ContentBlock::ToolUse(call) => {
                         let input = crate::json::to_string_pretty_js(&call.input, 2)
@@ -9578,16 +9537,16 @@ pub fn remote_control_print_argv(argv: &[String]) -> Option<Vec<String>> {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remote_control_command(argv: &[String]) -> Result<String> {
-    let mut args = argv.iter().skip(1).cloned().collect::<Vec<_>>();
-    if args.first().is_some_and(|arg| {
+    let mut command_args = argv.iter().skip(1).cloned().collect::<Vec<_>>();
+    if command_args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
             "remote-control" | "rc" | "remote" | "sync" | "bridge"
         )
     }) {
-        args.remove(0);
+        command_args.remove(0);
     }
-    remote_control_args(&GenericArgs { args })
+    remote_control_args(&GenericArgs { args: command_args })
 }
 
 fn remote_control_args(args: &GenericArgs) -> Result<String> {
@@ -10104,75 +10063,6 @@ fn doctor_wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 fn doctor_persist_startup_config() -> Result<()> {
     let paths = crate::config::SettingsPaths::resolve()?;
     let file = paths.legacy_global_config_file();
@@ -10313,11 +10203,10 @@ pub fn doctor_report() -> Result<()> {
     let sandbox_host = SandboxHost::detect();
     let sandbox_views = resolved_paths.map(SandboxSettingsViews::read);
     // `checkUnreachableRules` passes `SandboxManager.isSandboxingEnabled() &&
-    // isAutoAllowBashIfSandboxedEnabled()`; both predicates already back the
-    // `/sandbox` status line.
-    let sandbox_auto_allow = sandbox_views.as_ref().is_some_and(|views| {
-        sandbox_is_effectively_enabled(views, &sandbox_host) && sandbox_auto_allow_enabled(views)
-    });
+    // isAutoAllowBashIfSandboxedEnabled()`; on Windows this is always false.
+    let sandbox_auto_allow = sandbox_views
+        .as_ref()
+        .is_some_and(|views| sandbox_effective_auto_allow(views, &sandbox_host));
     let unreachable = unreachable_permission_rules_lines(
         resolved_paths,
         &enabled_sources,
@@ -10404,9 +10293,9 @@ pub fn doctor_report() -> Result<()> {
         ),
     }
 
-    // The sandbox section is unchanged: it is legacy's own `SandboxDoctorSection`
-    // (`src/components/sandbox/SandboxDoctorSection.tsx:5-39`) and the shell that
-    // exits early on an unsupported platform.
+    // `SandboxDoctorSection` (`src/components/sandbox/SandboxDoctorSection.tsx:5-39`),
+    // extended on unsupported platforms (Windows) to emit an explicit warning
+    // when `sandbox.enabled` is configured true instead of silently omitting it.
     let sandbox_enabled = sandbox_views
         .as_ref()
         .map(|views| {
@@ -10477,83 +10366,6 @@ fn unreachable_permission_rules_lines(
     }
     lines
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// `MAX_MEMORY_CHARACTER_COUNT` (`src/utils/claudemd.ts:92`). Legacy measures
 /// JavaScript `String.length`; [`crate::session_memory::utf16_len`] is the same
@@ -10746,15 +10558,15 @@ fn mcp_health_line_with_gates(
         }
     }
 
-    let gated = crate::mcp::gate_mcp_servers(&entries, gates);
+    let gate_result = crate::mcp::gate_mcp_servers(&entries, gates);
     let configured = entries.len();
     let mut line = format!(
         "MCP servers: {configured} configured ({startup_count} startup config + {plugin_servers} \
          plugin; {} allowed by name/policy, {} disabled, {} blocked); live connection state not \
          probed here (doctor has no session registry)",
-        gated.allowed.len(),
-        gated.disabled.len(),
-        gated.blocked.len()
+        gate_result.allowed.len(),
+        gate_result.disabled.len(),
+        gate_result.blocked.len()
     );
     if !config_errors.is_empty() {
         line.push_str(&format!(
@@ -10842,7 +10654,14 @@ fn memory_health_lines(
             directory.write.join(crate::prompt_memory::ENTRYPOINT_NAME),
         ]
         .into_iter()
-        .find_map(|path| std::fs::read_to_string(path).ok());
+        .find_map(|path| {
+            crate::prompt_memory::read_entrypoint_file_bounded(
+                &path,
+                crate::prompt_memory::MAX_ENTRYPOINT_BYTES,
+            )
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        });
         match index {
             Some(content) => lines.push(format!(
                 "Auto memory: enabled (MEMORY.md index present, {} chars)",
@@ -11062,239 +10881,6 @@ fn ripgrep_vendored_location_text() -> String {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// `configured`/`missing` for a credential family: the FIRST non-empty variable
 /// in the list decides. Legacy reports presence, never the secret
 /// (`Doctor.tsx` prints nothing secret), so neither does this.
@@ -11412,7 +10998,7 @@ pub fn doctor_dialog_lines() -> Vec<String> {
     } else {
         "enabled".to_owned()
     };
-    vec![
+    let mut lines = vec![
         "Diagnostics".to_owned(),
         format!(
             "└ Currently running: {} ({})",
@@ -11438,675 +11024,34 @@ pub fn doctor_dialog_lines() -> Vec<String> {
         format!("└ Auto-updates: {auto_updates}"),
         "└ Auto-update channel: latest".to_owned(),
         "└ Failed to fetch versions".to_owned(),
-        "Press Enter to continue…".to_owned(),
-    ]
-}
-
-// ---------------------------------------------------------------------------
-// Sandbox
-//
-// Port of `src/commands/sandbox-toggle/sandbox-toggle.tsx:10-82` (the command
-// body) and `src/components/sandbox/SandboxDoctorSection.tsx:5-39` (the
-// `/doctor` section) on top of `rust/sandbox.rs`. Settings writes target the
-// local settings source, exactly where the legacy adapter's
-// `setSandboxSettings`/`addToExcludedCommands` write
-// (`updateSettingsForSource('localSettings', …)`,
-// src/utils/sandbox/sandbox-adapter.ts:679-690, 864-871).
-//
-// Class A for the settings: the mode changes and `exclude` really persist.
-// Class C for the interactive menu: legacy renders `<SandboxSettings>` when no
-// argument is given; this non-interactive CLI prints the same status line and
-// menu option labels, and takes the mode as an argument instead.
-// ---------------------------------------------------------------------------
-
-/// Host facts the sandbox surfaces read, mirroring `getPlatform()`
-/// (src/utils/platform.ts:11-49), `getWslVersion()` (src/utils/platform.ts:51-79),
-/// and `SandboxManager.isSupportedPlatform()` / `checkDependencies()`
-/// (@anthropic-ai/sandbox-runtime dist/sandbox/sandbox-manager.js:266-301, read
-/// through src/utils/sandbox/sandbox-adapter.ts:451-493).
-#[derive(Clone, Debug)]
-pub struct SandboxHost {
-    /// Legacy `getPlatform()`: `windows` on Windows, `wsl` for Linux under a
-    /// Microsoft kernel, else `linux`/`macos`/`unknown`.
-    pub platform: crate::sandbox::Platform,
-    /// `isSupportedPlatform()`: macOS, plain Linux and WSL2 are supported;
-    /// WSL1, Windows and unknown platforms are not.
-    pub supported_platform: bool,
-    /// `checkDependencies()`: `errors` block sandboxing, `warnings` degrade it.
-    pub dependency_check: crate::sandbox::SandboxDependencyCheck,
-}
-
-impl SandboxHost {
-    /// The real host answer for the machine this binary runs on — never a
-    /// guess. On Windows this reports `windows` and unsupported, which is what
-    /// legacy `shouldUseSandbox` then resolves to `false`.
-    pub fn detect() -> Self {
-        let platform = sandbox_host_platform();
-        let supported_platform = sandbox_supported_platform(platform);
-        Self {
-            platform,
-            supported_platform,
-            dependency_check: sandbox_check_dependencies(platform, supported_platform),
-        }
-    }
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-     
-}
-
-/// Windows-only build: the host is always Windows.
-pub fn sandbox_host_platform() -> crate::sandbox::Platform {
-    crate::sandbox::Platform::Windows
-}
-
-/// `isSupportedPlatform()` on the Windows-only build: Windows native is
-/// not a sandboxable platform (legacy's `sandbox_runtime` is mac/linux
-/// only), so this is always false.
-pub fn sandbox_supported_platform(_platform: crate::sandbox::Platform) -> bool {
-    false
-}
-
-/// Legacy `/sandbox` `isHidden` on this build
-/// (`src/commands/sandbox-toggle/index.ts:39-44`):
-/// `!SandboxManager.isSupportedPlatform() || !SandboxManager.isPlatformInEnabledList()`.
-///
-/// Both inputs are build constants here: [`sandbox_host_platform`] is always
-/// `Windows` and [`sandbox_supported_platform`] always `false`, so the first
-/// term decides and the answer is constant `true`. That is why the registry may
-/// treat this one runtime getter as a fixed display filter (see
-/// [`crate::command_registry::is_legacy_hidden`]) without contradicting its rule
-/// about per-host/per-session getters.
-///
-/// `isHidden` filters display only: legacy's dispatcher resolves against the
-/// unfiltered command array (`src/commands.ts:696-727`), so `/sandbox` stays
-/// registered, callable and on the SDK `slash_commands` wire.
-///
-/// The `enabledPlatforms` term is unreachable while platform support is a build
-/// constant. Whoever adds the first supported backend must add it here (it reads
-/// the merged settings, as `isPlatformInEnabledList` does) and revisit this
-/// constant in the same change.
-pub(crate) fn sandbox_command_hidden() -> bool {
-    !sandbox_supported_platform(sandbox_host_platform())
-}
-
-/// `checkDependencies()` on the Windows-only build: `supported_platform`
-/// is always false on Windows, so this always reports the single
-/// `Unsupported platform` error. The rg/bwrap/socat probing for supported
-/// hosts was deleted with the macOS/Linux sandbox code it served.
-pub fn sandbox_check_dependencies(
-    _platform: crate::sandbox::Platform,
-    supported_platform: bool,
-) -> crate::sandbox::SandboxDependencyCheck {
-    let _ = supported_platform;
-    crate::sandbox::SandboxDependencyCheck {
-        errors: vec!["Unsupported platform".to_owned()],
-        warnings: Vec::new(),
-    }
-}
-
-/// `whichSync` over `PATH` (and `PATHEXT` on Windows).
-/// The settings views the sandbox surfaces read: the merged chain
-/// (`getSettings_DEPRECATED()`), the local source
-/// (`getSettingsForSource('localSettings')`, the write target) and the two
-/// lock sources of `areSandboxSettingsLockedByPolicy`
-/// (src/utils/sandbox/sandbox-adapter.ts:679-690, 835-837, 519-526).
-struct SandboxSettingsViews {
-    merged: crate::sandbox::SettingsView,
-    local: Option<crate::sandbox::SettingsView>,
-    flag: Option<crate::sandbox::SettingsView>,
-    policy: Option<crate::sandbox::SettingsView>,
-    /// Which settings documents this load REFUSED, carried out of the loader
-    /// rather than thrown away with `.settings`. `read` used to end in
-    /// `.settings`, which discarded them — the same fail-open shape
-    /// r58-secfix closed on the `permissions` path (`config.rs:4236-4283`
-    /// carries the reasoning and the legacy lines).
-    ///
-    /// They are CARRIED HERE and NOT PRINTED, because [`SandboxSettingsViews::read`]
-    /// is not one surface but four: `doctor_details`, `sandbox_text_in`
-    /// (`/sandbox`), `sandbox_description` (the `/help` and `completion`
-    /// descriptions), and — through `command_registry::builtin_description` →
-    /// `DiscoveredCommand::builtin` → `main.rs:3599` — the session-start
-    /// command catalog. Printing from inside `read` would put a new stderr line
-    /// on all of them, including the headless session path that
-    /// `tests/api_key_helper_trust_fixture.rs::a_corrupt_arm_is_indistinguishable_from_no_settings_at_all`
-    /// pins byte-silent against a no-settings control. So each user-facing
-    /// caller that wants the news asks for it; the field exists so it can
-    /// without paying for a second settings load.
-    errors: Vec<crate::config::ValidationError>,
-}
-
-impl SandboxSettingsViews {
-    fn read(paths: &crate::config::SettingsPaths) -> Self {
-        // Remote/MDM/HKCU policy sources are not loaded on the slash surface;
-        // the managed settings file is still read through the policy source.
-        let policy_sources = crate::config::PolicySources::default();
-        let loaded = crate::config::load_settings_with_errors(
-            paths,
-            &crate::config::SettingSource::ALL,
-            &policy_sources,
-            None,
-        );
-        Self {
-            merged: crate::sandbox::SettingsView::new(loaded.settings),
-            errors: loaded.errors,
-            local: crate::config::settings_for_source(
-                paths,
-                crate::config::SettingSource::Local,
-                &policy_sources,
-            )
-            .map(crate::sandbox::SettingsView::new),
-            flag: crate::config::settings_for_source(
-                paths,
-                crate::config::SettingSource::Flag,
-                &policy_sources,
-            )
-            .map(crate::sandbox::SettingsView::new),
-            policy: crate::config::settings_for_source(
-                paths,
-                crate::config::SettingSource::Policy,
-                &policy_sources,
-            )
-            .map(crate::sandbox::SettingsView::new),
-        }
-    }
-}
-
-/// Say on stderr which settings documents the sandbox view load refused.
-///
-/// A deliberate no-op on every surface but `doctor_details`. `report_settings_errors`
-/// deduplicates per distinct set of lines (`config.rs:4295-4317`), so when the
-/// `permissions` verb has already reported the same refusals in the same process
-/// this prints nothing rather than repeating the news; when it has not — which is
-/// the case for `codeness doctor --details`, whose own load is the first — it prints
-/// `report_settings_errors`' exact bytes, i.e. one line per problem naming the
-/// document and the field path, then
-/// [`crate::config::SETTINGS_FILE_SKIPPED_NOTICE`].
-///
-/// That shape — field path + document + the verbatim "skipped entirely" line on
-/// stderr — is what r58-secfix shipped at [`effective_policy_settings`]
-/// (`commands.rs:3974-3984`), and this mirrors it rather than inventing a second
-/// disclosure format for the same loss.
-///
-/// # Why the doctor path, and why only it
-///
-/// Legacy's `/doctor` lists these refusals in two independent places:
-/// `src/screens/Doctor.tsx:123` collects them (`useSettingsErrors()`), `:134-136`
-/// filters them, and `:351` renders an "Invalid Settings" block; and
-/// `buildInstallationHealthDiagnostics` pushes
-/// `Found invalid settings files: ${fileList}. They will be ignored.`
-/// (`src/utils/status.tsx:181-188`, which `useSettingsErrors` is built on). So the
-/// command a user runs to ask "what is wrong with my setup" is exactly where legacy
-/// DOES say it. Silencing it here would be the anomaly, not surfacing it.
-///
-/// The other three callers of [`SandboxSettingsViews::read`] are held shut, and the
-/// asymmetry is load-bearing rather than timid:
-///
-///   * `sandbox_text_in` (`/sandbox`) and `sandbox_description` (the `/help` list and
-///     `codeness completion`) are status/description surfaces whose bytes existing
-///     fixtures compare;
-///   * and `sandbox_description` is reached a fourth way that settles it —
-///     `command_registry::builtin_description` runs for every builtin while building
-///     the `system/init` catalog at `main.rs:3599`, i.e. inside an ordinary `-p`
-///     session start. `tests/api_key_helper_trust_fixture.rs::
-///     a_corrupt_arm_is_indistinguishable_from_no_settings_at_all` (`:1037-1086`,
-///     stream comparison at `:1077-1083`) requires a run with schema-invalid settings
-///     to say NOTHING more than a run with no settings at all. Surfacing from inside
-///     `read` would have broken that pin through a path its author was checking —
-///     §1 and §4 of `.loop/r58-lanes/SECFIX-NEXT-SITE.md` treat them as separate
-///     collisions, and on this host they are the same one.
-fn report_sandbox_settings_refusals(views: &SandboxSettingsViews) {
-    if views.errors.is_empty() {
-        return;
-    }
-    crate::config::report_settings_errors(&crate::config::SettingsWithErrors {
-        // The document is already in `views.merged`; only the refusals are news,
-        // and `report_settings_errors` reads `.errors` alone.
-        settings: serde_json::Value::Null,
-        errors: views.errors.clone(),
-    });
-}
-
-/// All-default views, used when the settings chain cannot even be located.
-fn sandbox_default_views() -> SandboxSettingsViews {
-    SandboxSettingsViews {
-        merged: crate::sandbox::SettingsView::new(serde_json::json!({})),
-        local: None,
-        flag: None,
-        policy: None,
-        errors: Vec::new(),
-    }
-}
-
-/// `figures` glyphs, the values of the `tick`, `warning` and `circle` entries
-/// the legacy description getter uses.
-const SANDBOX_ICON_TICK: &str = "\u{2714}";
-const SANDBOX_ICON_WARNING: &str = "\u{26A0}";
-const SANDBOX_ICON_CIRCLE: &str = "\u{25EF}";
-
-/// `SandboxManager.isSandboxingEnabled()` as a boolean, with the real
-/// `supported_platform` and dependency results fed into the `rust/sandbox.rs`
-/// port.
-///
-/// THIS IS NOT THE ANSWER THE EXECUTOR GIVES. The predicate it ports reads
-/// platform support, the dependency check, `enabledPlatforms` and the
-/// `sandbox.enabled` setting — and nothing else (`rust/sandbox.rs:1216-1233`).
-/// It cannot see whether this build has a sandbox runtime, because legacy has
-/// no such gap: its `SandboxManager.initialize()` always produces a
-/// `wrapWithSandbox` before `shouldUseSandbox()` can answer `true`
-/// (`sandbox-adapter.ts:711-717` *throws* when initialization did not
-/// complete). The Rust port has no `initialize()` yet, so
-/// `install_sandbox_session` is called with `runtime: None` (`rust/main.rs:300-308`)
-/// and the per-command gate answers `false` for every command even while this
-/// function returns `true`. Pair every use of it with
-/// [`sandbox_session_wraps`] before anything is claimed to the user.
-fn sandbox_is_effectively_enabled(views: &SandboxSettingsViews, host: &SandboxHost) -> bool {
-    crate::sandbox::js_truthy(&crate::sandbox::is_sandboxing_enabled(
-        &views.merged,
-        host.supported_platform,
-        &host.dependency_check,
-        Some(&views.merged),
-        host.platform,
-    ))
-}
-
-/// Whether this process's installed sandbox gate will actually wrap a command.
-///
-/// This is the effective per-command decision, read back from the same seam the
-/// executor consults (`rust/tools/shell_tools.rs`: `SANDBOX_GATE.settings`), so
-/// it already folds in the `runtime: Option<SandboxRuntime>` input that
-/// [`sandbox_is_effectively_enabled`] structurally cannot see. `plan_sandbox_session`
-/// installs it from `SandboxSessionKind::gate_enabled()`, which is true only for
-/// `Wrapping` (`rust/tools/shell_tools.rs:636-638, 705-709`), and
-/// `confirm_install` rewrites it to `false` if the install did not land
-/// (`rust/tools/shell_tools.rs:723-741`). A detached gate (`None`) is `false`:
-/// with no settings installed, `evaluate` runs every command bare
-/// (`rust/tools/shell_tools.rs:514-519`).
-///
-/// Reading it is the whole fix for the label: the status line must not claim a
-/// sandbox that the gate will not apply, and this is the only input that
-/// distinguishes "the user asked for one" from "one is running".
-fn sandbox_session_wraps() -> bool {
-    crate::tools::shell_tools::sandbox_gate_settings()
-        .is_some_and(|settings| settings.sandboxing_enabled)
-}
-
-/// `SandboxManager.isAutoAllowBashIfSandboxedEnabled()`.
-fn sandbox_auto_allow_enabled(views: &SandboxSettingsViews) -> bool {
-    crate::sandbox::js_truthy(&crate::sandbox::is_auto_allow_bash_if_sandboxed_enabled(
-        &views.merged,
-    ))
-}
-
-/// The legacy `/sandbox` description getter
-/// (src/commands/sandbox-toggle/index.ts:7-37), verbatim *when the session's
-/// sandbox is actually being applied*.
-///
-/// The one place the port cannot stay byte-identical to legacy is the
-/// configured-but-unenforced state, and it exists only because this build is
-/// not legacy: see [`sandbox_is_effectively_enabled`] and
-/// [`sandbox_session_wraps`]. Legacy's `isSandboxingEnabled()` *is* the
-/// effective state there (no runtime, no `true` — `sandbox-adapter.ts:711-717`
-/// throws), so the extra clause it needs cannot be ported as text. It has to be
-/// added where the two answers diverge.
-fn sandbox_status_line(views: &SandboxSettingsViews, host: &SandboxHost) -> String {
-    sandbox_status_line_enforced(views, host, sandbox_session_wraps())
-}
-
-/// The status line with the enforcement answer supplied rather than read from
-/// the process-global gate, so both states are assertable without installing a
-/// `true` gate that a concurrently running `execute` test could see
-/// (`rust/tools/shell_tools.rs:1575-1582` records exactly that hazard).
-fn sandbox_status_line_enforced(
-    views: &SandboxSettingsViews,
-    host: &SandboxHost,
-    enforced: bool,
-) -> String {
-    let configured = sandbox_is_effectively_enabled(views, host);
-    let auto_allow = sandbox_auto_allow_enabled(views);
-    let allow_unsandboxed = crate::sandbox::js_truthy(
-        &crate::sandbox::are_unsandboxed_commands_allowed(&views.merged),
-    );
-    let locked = crate::sandbox::are_sandbox_settings_locked_by_policy(
-        views.flag.as_ref(),
-        views.policy.as_ref(),
-    );
-    // `configured && !enforced` is a security claim, so it does not get the
-    // tick: the same ⚠ [`crate::sandbox::startup_decision`] prints for
-    // "Commands will run WITHOUT sandboxing" is the honest glyph here.
-    //
-    // NOT wired to `crate::sandbox::sandbox_status`, and never will be as a
-    // *description*: its `PlatformUnsupported` arm is the invocation error
-    // (`sandbox-toggle.tsx:14-20`), not the `description` getter
-    // (`index.ts:7-37`), and mounting it here would put an "Error:" string on
-    // the SDK `slash_commands` wire and the hidden exact-name typeahead. The
-    // visibility decision that this comment used to gate is recorded in
-    // `.loop/24h-100/decisions/W2-D-sandbox.md`: `/sandbox` is hidden from
-    // human-facing advertisers where legacy hides it
-    // (`index.ts:39-44`, constant true on this Windows-only build), while this
-    // text stays the one legacy's getter would render on this host.
-    let icon = if !host.dependency_check.errors.is_empty() || (configured && !enforced) {
-        SANDBOX_ICON_WARNING
-    } else if configured {
-        SANDBOX_ICON_TICK
-    } else {
-        SANDBOX_ICON_CIRCLE
-    };
-    let mut status = "sandbox disabled".to_owned();
-    if configured {
-        status = if auto_allow {
-            "sandbox enabled (auto-allow)".to_owned()
-        } else {
-            "sandbox enabled".to_owned()
-        };
-        if allow_unsandboxed {
-            status.push_str(", fallback allowed");
-        }
-        if !enforced {
-            // The clause a reader must not be able to skim past: the settings
-            // ask for a sandbox, this session is not running one, so neither
-            // the network nor the filesystem restrictions apply.
-            status.push_str(", NOT ENFORCED (no sandbox runtime \u{2014} commands run direct)");
-        }
-    }
-    if locked {
-        status.push_str(" (managed)");
-    }
-    format!("{icon} {status} (\u{23CE} to configure)")
-}
-
-/// The `(mode, label)` pairs of the legacy mode menu
-/// (src/components/sandbox/SandboxSettings.tsx:61-96), verbatim.
-fn sandbox_mode_labels() -> [(&'static str, &'static str); 3] {
-    [
-        ("auto-allow", "Sandbox BashTool, with auto-allow"),
-        ("regular", "Sandbox BashTool, with regular permissions"),
-        ("disabled", "No Sandbox"),
-    ]
-}
-
-/// The non-interactive form of the legacy `<SandboxSettings>` menu: the status
-/// line plus the same option labels, with the current mode marked.
-///
-/// The mode marker is deliberately a *settings* answer (`which mode did the user
-/// pick`), while the status line above it is the *effective* answer (`is this
-/// session wrapping anything`). Collapsing the two is exactly how a configured
-/// sandbox came to be reported as an enforced one.
-fn sandbox_menu_text(views: &SandboxSettingsViews, host: &SandboxHost) -> String {
-    sandbox_menu_text_enforced(views, host, sandbox_session_wraps())
-}
-
-fn sandbox_menu_text_enforced(
-    views: &SandboxSettingsViews,
-    host: &SandboxHost,
-    enforced: bool,
-) -> String {
-    let enabled = sandbox_is_effectively_enabled(views, host);
-    let current = if !enabled {
-        "disabled"
-    } else if sandbox_auto_allow_enabled(views) {
-        "auto-allow"
-    } else {
-        "regular"
-    };
-    let mut lines = vec![
-        sandbox_status_line_enforced(views, host, enforced),
-        "Available modes:".to_owned(),
     ];
-    for (mode, label) in sandbox_mode_labels() {
-        lines.push(format!(
-            "  {mode} — {label}{}",
-            if mode == current { " (current)" } else { "" }
-        ));
-    }
-    lines.push(
-        "Use `/sandbox auto-allow|regular|disabled` to change the mode, or `/sandbox exclude \
-         \"command pattern\"` to exclude a command."
-            .to_owned(),
-    );
-    lines.join("\n")
-}
-
-/// `SandboxManager.setSandboxSettings` (sandbox-adapter.ts:669-691) plus the
-/// menu confirmation texts (SandboxSettings.tsx:119-137), verbatim.
-fn sandbox_apply_mode(
-    paths: &crate::config::SettingsPaths,
-    views: &SandboxSettingsViews,
-    mode: &str,
-) -> Result<String> {
-    let (enabled, auto_allow, confirmation) = match mode {
-        "auto-allow" => (
-            true,
-            true,
-            "\u{2713} Sandbox enabled with auto-allow for bash commands",
-        ),
-        "regular" => (
-            true,
-            false,
-            "\u{2713} Sandbox enabled with regular bash permissions",
-        ),
-        "disabled" => (false, false, "\u{25CB} Sandbox disabled"),
-        other => bail!("unknown sandbox mode {other}"),
-    };
-    let existing_sandbox = views
-        .local
-        .as_ref()
-        .and_then(|settings| settings.get(&["sandbox"]));
-    let merged = crate::sandbox::merge_sandbox_settings(
-        existing_sandbox,
-        &crate::sandbox::SandboxSettingsOptions {
-            enabled: Some(enabled),
-            auto_allow_bash_if_sandboxed: Some(auto_allow),
-            allow_unsandboxed_commands: None,
-        },
-    );
-    crate::config::update_settings_for_source(
-        paths,
-        crate::config::SettingSource::Local,
-        &serde_json::json!({ "sandbox": merged }),
-    )?;
-    Ok(confirmation.to_owned())
-}
-
-/// `commandPattern.replace(/^["']|["']$/g, '')`: one leading and one trailing
-/// quote come off (sandbox-toggle.tsx:61).
-fn sandbox_strip_quotes(value: &str) -> String {
-    let mut text = value;
-    if let Some(rest) = text.strip_prefix(['"', '\'']) {
-        text = rest;
-    }
-    if let Some(rest) = text.strip_suffix(['"', '\'']) {
-        text = rest;
-    }
-    text.to_owned()
-}
-
-/// The local settings path made relative to the working directory, with the
-/// host separator (Node `relative(cwd, …)`); the `.codeness` literal is the
-/// fallback for a missing path (sandbox-toggle.tsx:67-68).
-fn sandbox_local_settings_relative(paths: &crate::config::SettingsPaths) -> String {
-    let relative = paths
-        .project_settings_file(crate::config::SettingSource::Local)
-        .and_then(|file| {
-            file.strip_prefix(&paths.cwd)
-                .ok()
-                .map(|relative| relative.to_string_lossy().into_owned())
+    let sandbox_host = SandboxHost::detect();
+    let sandbox_enabled = resolved_paths
+        .map(SandboxSettingsViews::read)
+        .is_some_and(|views| {
+            crate::sandbox::js_truthy(&crate::sandbox::get_sandbox_enabled_setting(&views.merged))
         });
-    match relative {
-        Some(relative) if !relative.is_empty() => relative,
-        _ => ".codeness/settings.local.json".replace('/', std::path::MAIN_SEPARATOR_STR),
-    }
-}
-
-/// `addToExcludedCommands` (sandbox-adapter.ts:828-874) through the rust port,
-/// then the legacy confirmation with the settings path made relative
-/// (sandbox-toggle.tsx:51-70).
-fn sandbox_exclude_command(
-    paths: &crate::config::SettingsPaths,
-    views: &SandboxSettingsViews,
-    command_pattern: &str,
-) -> Result<String> {
-    let clean_pattern = sandbox_strip_quotes(command_pattern);
-    let existing = views
-        .local
-        .as_ref()
-        .map(crate::sandbox::SettingsView::as_value);
-    let result = crate::sandbox::add_to_excluded_commands(&clean_pattern, None, existing);
-    if let Some(updated_sandbox) = result.updated_sandbox_settings {
-        crate::config::update_settings_for_source(
-            paths,
-            crate::config::SettingSource::Local,
-            &serde_json::json!({ "sandbox": updated_sandbox }),
-        )?;
-    }
-    Ok(format!(
-        "Added \"{clean_pattern}\" to excluded commands in {}",
-        sandbox_local_settings_relative(paths)
-    ))
-}
-
-/// Windows-only build: sandboxing is unsupported on Windows, so this is
-/// the only message.
-fn sandbox_unsupported_platform_message(_platform: crate::sandbox::Platform) -> String {
-    "Error: Sandboxing is currently only supported on macOS, Linux, and WSL2.".to_owned()
-}
-
-/// `/sandbox [auto-allow|regular|disabled|exclude "command pattern"]` — port
-/// of `src/commands/sandbox-toggle/sandbox-toggle.tsx:10-82`.
-pub fn sandbox_text(state: &SlashState, args: &str) -> Result<String> {
-    sandbox_text_with_host(state, &SandboxHost::detect(), args)
-}
-
-/// Same, with the host facts supplied (tests, callers that already probed).
-pub fn sandbox_text_with_host(
-    state: &SlashState,
-    host: &SandboxHost,
-    args: &str,
-) -> Result<String> {
-    sandbox_text_in(&state.settings(), host, args)
-}
-
-/// Same, with the settings paths supplied.
-pub fn sandbox_text_in(
-    paths: &crate::config::SettingsPaths,
-    host: &SandboxHost,
-    args: &str,
-) -> Result<String> {
-    // sandbox-toggle.tsx:14-20. Checked before the settings chain is read; the
-    // legacy command returns the same message before touching anything.
-    if !host.supported_platform {
-        return Ok(sandbox_unsupported_platform_message(host.platform));
-    }
-    let views = SandboxSettingsViews::read(paths);
-    // sandbox-toggle.tsx:26-30 (undocumented `sandbox.enabledPlatforms`).
-    if !crate::sandbox::is_platform_in_enabled_list(Some(&views.merged), host.platform) {
-        return Ok(format!(
-            "Error: Sandboxing is disabled for this platform ({}) via the enabledPlatforms setting.",
-            host.platform.as_str()
-        ));
-    }
-    // sandbox-toggle.tsx:33-37.
-    if crate::sandbox::are_sandbox_settings_locked_by_policy(
-        views.flag.as_ref(),
-        views.policy.as_ref(),
+    if let Some(section) = sandbox_doctor_section(
+        sandbox_host.supported_platform,
+        sandbox_enabled,
+        &sandbox_host.dependency_check,
     ) {
-        return Ok(
-            "Error: Sandbox settings are overridden by a higher-priority configuration and \
-             cannot be changed locally."
-                .to_owned(),
-        );
+        lines.extend(section.lines().map(str::to_owned));
     }
-    let trimmed = crate::sandbox::js_trim(args);
-    if trimmed.is_empty() {
-        // Legacy shows `<SandboxSettings …/>` here; this CLI prints the same
-        // status line and mode labels instead.
-        return Ok(sandbox_menu_text(&views, host));
-    }
-    let subcommand = trimmed.split(' ').next().unwrap_or_default();
-    match subcommand {
-        "exclude" => {
-            let rest: String = trimmed.chars().skip("exclude ".chars().count()).collect();
-            let command_pattern = crate::sandbox::js_trim(&rest);
-            if command_pattern.is_empty() {
-                return Ok(
-                    "Error: Please provide a command pattern to exclude (e.g., /sandbox exclude \
-                     \"npm run test:*\")"
-                        .to_owned(),
-                );
-            }
-            sandbox_exclude_command(paths, &views, command_pattern)
-        }
-        "auto-allow" | "regular" | "disabled" => sandbox_apply_mode(paths, &views, subcommand),
-        // The legacy list is `Available subcommand: exclude`; the Rust CLI also
-        // takes the three menu modes, so the list names them.
-        other => Ok(format!(
-            "Error: Unknown subcommand \"{other}\". Available subcommands: auto-allow, regular, \
-             disabled, exclude"
-        )),
-    }
+    lines.push("Press Enter to continue…".to_owned());
+    lines
 }
 
-/// The `/sandbox` entry shown by `/help` and the suggestion list: the legacy
-/// dynamic description getter evaluated against the real host and settings.
-pub fn sandbox_description() -> String {
-    let host = SandboxHost::detect();
-    let views = crate::config::SettingsPaths::resolve()
-        .map(|paths| SandboxSettingsViews::read(&paths))
-        .unwrap_or_else(|_| sandbox_default_views());
-    sandbox_status_line(&views, &host)
-}
+#[path = "commands_sandbox.rs"]
+mod commands_sandbox;
 
-/// `SandboxDoctorSection` (src/components/sandbox/SandboxDoctorSection.tsx:5-39)
-/// as the plain-text block `/doctor` prints. `None` when the section is empty:
-/// unsupported platform, sandbox not enabled in settings, or a clean
-/// dependency check with no warnings.
-pub fn sandbox_doctor_section(
-    supported_platform: bool,
-    sandbox_enabled_in_settings: bool,
-    dependency_check: &crate::sandbox::SandboxDependencyCheck,
-) -> Option<String> {
-    if !supported_platform || !sandbox_enabled_in_settings {
-        return None;
-    }
-    let has_errors = !dependency_check.errors.is_empty();
-    let has_warnings = !dependency_check.warnings.is_empty();
-    if !has_errors && !has_warnings {
-        return None;
-    }
-    let status = if has_errors {
-        "Missing dependencies"
-    } else {
-        "Available (with warnings)"
-    };
-    let mut lines = vec!["Sandbox".to_owned(), format!("└ Status: {status}")];
-    lines.extend(
-        dependency_check
-            .errors
-            .iter()
-            .map(|error| format!("└ {error}")),
-    );
-    lines.extend(
-        dependency_check
-            .warnings
-            .iter()
-            .map(|warning| format!("└ {warning}")),
-    );
-    if has_errors {
-        lines.push("└ Run /sandbox for install instructions".to_owned());
-    }
-    Some(format!("{}\n", lines.join("\n")))
-}
+pub(crate) use commands_sandbox::sandbox_command_hidden;
+pub use commands_sandbox::{
+    SandboxHost, sandbox_description, sandbox_doctor_section, sandbox_text,
+};
+use commands_sandbox::{
+    SandboxSettingsViews, report_sandbox_settings_refusals, sandbox_effective_auto_allow,
+};
 
 // ---------------------------------------------------------------------------
 // Interactive slash-command surface.
@@ -12244,9 +11189,10 @@ pub fn config_value(key: &str) -> Option<serde_json::Value> {
 
 fn set_config_value(key: &str, value: serde_json::Value) -> Result<()> {
     let path = rust_config_file_path()?;
-    let mut config = read_json_object_or_default(&path)?;
-    config.insert(key.to_owned(), value);
-    write_json_object(&path, &config)
+    update_json_object(&path, |config| {
+        config.insert(key.to_owned(), value);
+        Ok(())
+    })
 }
 
 /// The value of the `--settings` flag as the process was started, or `None`.
@@ -12332,9 +11278,10 @@ pub fn set_config_editor_value(key: &str, value: &str) -> Result<String> {
         // (`Config.tsx:209-235`), i.e. "no override", not a model named
         // `default`. Remove the stored key instead of persisting it.
         let path = rust_config_file_path()?;
-        let mut config = read_json_object_or_default(&path)?;
-        config.remove("model");
-        write_json_object(&path, &config)?;
+        update_json_object(&path, |config| {
+            config.remove("model");
+            Ok(())
+        })?;
         return Ok(normalized);
     }
     let settings_source = match key {
@@ -12519,13 +11466,10 @@ pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>
         candidates.push(std::path::PathBuf::from(config_dir).join("hooks.json"));
     }
     for path in candidates {
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Some(bytes) = read_hook_config_bytes(&path)? else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid hook config {}", path.display()))?;
         let Some(entries) = value.as_object() else {
             bail!("hook config {} must be a JSON object", path.display());
@@ -12584,13 +11528,10 @@ pub fn hook_menu_details(project: &std::path::Path) -> Result<Vec<HookMenuDetail
     }
 
     for (path, source) in candidates {
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Some(bytes) = read_hook_config_bytes(&path)? else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid hook config {}", path.display()))?;
         let spec = value.get("hooks").unwrap_or(&value);
         let Some(events) = spec.as_object() else {
@@ -12789,12 +11730,15 @@ fn read_permission_settings_file(path: &std::path::Path) -> Result<serde_json::V
     if !path.is_file() {
         return Ok(serde_json::json!({}));
     }
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read raw settings from {}", path.display()))?;
-    if contents.trim().is_empty() {
+    let Some(contents) = config::read_public_config_bytes(path)
+        .with_context(|| format!("Failed to read raw settings from {}", path.display()))?
+    else {
+        return Ok(serde_json::json!({}));
+    };
+    if contents.iter().all(u8::is_ascii_whitespace) {
         return Ok(serde_json::json!({}));
     }
-    serde_json::from_str(&contents)
+    serde_json::from_slice(&contents)
         .with_context(|| format!("Invalid JSON syntax in settings file at {}", path.display()))
 }
 
@@ -13616,10 +12560,10 @@ fn settings_sources(project: &std::path::Path) -> Vec<std::path::PathBuf> {
 pub fn configured_additional_directories(project: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut directories = Vec::new();
     for path in settings_sources(project) {
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Ok(Some(contents)) = config::read_public_config_bytes(&path) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&contents) else {
             continue;
         };
         let Some(entries) = value
@@ -14081,10 +13025,7 @@ fn launch_external_editor(
         return false;
     };
     let invocation = build_editor_invocation(&editor, file_path, line);
-    
 
-
-     
     spawn_editor_invocation(&invocation)
 }
 
@@ -14098,279 +13039,6 @@ fn launch_external_editor(
 pub fn open_file_in_external_editor(path: &std::path::Path, line: Option<u32>) -> bool {
     launch_external_editor(external_editor_command(), path, line)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// `/keybindings` creates the user keybindings file with an exclusive create
 /// (so an existing file is never clobbered) and opens it in `$VISUAL`/`$EDITOR`.
@@ -14592,12 +13260,30 @@ fn random_suffix() -> String {
     format!("{nanos:08x}")
 }
 
+const MAX_VSCODE_KEYBINDINGS_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Install the VS Code-family Shift+Enter binding, preserving the legacy
 /// backup, duplicate-detection, and message contract.
 fn install_vscode_shift_enter(editor: &str) -> Result<String> {
     let path = vscode_user_keybindings_path(editor)
         .with_context(|| format!("cannot locate the {editor} user keybindings path"))?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    install_vscode_shift_enter_at(editor, &path, MAX_VSCODE_KEYBINDINGS_BYTES)
+}
+
+fn install_vscode_shift_enter_at(
+    editor: &str,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String> {
+    let existing = match crate::config_transaction::read_bounded_document(
+        path,
+        max_bytes,
+        "editor keybindings",
+    )? {
+        Some(bytes) => String::from_utf8(bytes)
+            .with_context(|| format!("{} is not valid UTF-8", path.display()))?,
+        None => String::new(),
+    };
     let stripped = strip_jsonc_comments(&existing);
     let mut entries: Vec<serde_json::Value> = if stripped.trim().is_empty() {
         Vec::new()
@@ -14617,16 +13303,6 @@ fn install_vscode_shift_enter(editor: &str) -> Result<String> {
             path.display()
         ));
     }
-    if path.is_file() {
-        let backup = path.with_extension(format!("json.{}.bak", random_suffix()));
-        if let Err(error) = std::fs::copy(&path, &backup) {
-            return Ok(format!(
-                "Error backing up existing {editor} terminal keybindings. Bailing out.\nSee {}\nBackup path: {} ({error})",
-                path.display(),
-                backup.display()
-            ));
-        }
-    }
     entries.push(serde_json::json!({
         "key": "shift+enter",
         "command": "workbench.action.terminal.sendSequence",
@@ -14639,6 +13315,23 @@ fn install_vscode_shift_enter(editor: &str) -> Result<String> {
     }
     let mut rendered = crate::json::to_string_pretty_js(&entries, 2)?;
     rendered.push('\n');
+    if rendered.len() as u64 > max_bytes {
+        bail!(
+            "editor keybindings {} exceed the {}-byte size limit after adding the binding",
+            path.display(),
+            max_bytes
+        );
+    }
+    if path.is_file() {
+        let backup = path.with_extension(format!("json.{}.bak", random_suffix()));
+        if let Err(error) = std::fs::copy(path, &backup) {
+            return Ok(format!(
+                "Error backing up existing {editor} terminal keybindings. Bailing out.\nSee {}\nBackup path: {} ({error})",
+                path.display(),
+                backup.display()
+            ));
+        }
+    }
     std::fs::write(&path, rendered)
         .with_context(|| format!("could not write {}", path.display()))?;
     set_config_value(
@@ -14750,35 +13443,6 @@ fn browser_command(url: &str, env_browser: Option<&str>) -> (String, Vec<String>
     }
 }
 
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
- 
-
 #[cfg(test)]
 thread_local! {
     // Test-only seam. When armed on the current thread, `open_browser` records
@@ -14823,16 +13487,7 @@ fn spawn_browser(program: &str, args: &[String]) -> Result<()> {
             ),
         };
     }
-    
 
-
-
-
-
-
-
-
-     
     #[cfg(not(test))]
     {
         let status = std::process::Command::new(program)
@@ -15049,75 +13704,16 @@ pub fn discover_ide_locks() -> Vec<IdeLock> {
             .collect::<Vec<_>>();
         paths.sort();
         for path in paths {
-            let Ok(contents) = std::fs::read_to_string(&path) else {
+            let Ok(Some(contents)) = read_ide_lockfile_bytes(&path, MAX_IDE_LOCKFILE_BYTES) else {
                 continue;
             };
-            let path_str = path.to_string_lossy().into_owned();
-            let parsed_lock =
-                crate::ide::read_ide_lockfile(&path_str, &crate::ide::RealIdeFs, cfg!(windows));
-            let value: serde_json::Value =
-                serde_json::from_str(&contents).unwrap_or(serde_json::Value::Null);
-            let name = parsed_lock
-                .as_ref()
-                .and_then(|info| info.ide_name.clone())
-                .or_else(|| {
-                    value
-                        .get("ideName")
-                        .or_else(|| value.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "unknown IDE".to_owned());
-            let pid = parsed_lock
-                .as_ref()
-                .and_then(|info| info.pid)
-                .map(|value| value as u32)
-                .or_else(|| {
-                    value
-                        .get("pid")
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|value| value as u32)
-                });
-            let port = value
-                .get("port")
-                .and_then(serde_json::Value::as_u64)
-                .map(|value| value as u16)
-                .or_else(|| {
-                    parsed_lock.as_ref().and_then(|info| {
-                        if crate::ide::js_number_truthy(info.port) && info.port <= u16::MAX as f64 {
-                            Some(info.port as u16)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .or_else(|| {
-                    path.file_stem()
-                        .and_then(|value| value.to_str())
-                        .and_then(|value| value.parse::<u16>().ok())
-                });
-            let workspace_folders = parsed_lock
-                .as_ref()
-                .and_then(|info| info.workspace_folders.as_array())
-                .or_else(|| {
-                    value
-                        .get("workspaceFolders")
-                        .and_then(serde_json::Value::as_array)
-                })
-                .map(|folders| {
-                    folders
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let transport = value
-                .get("transport")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let reachable = port.map(|port| {
+            let Ok(contents) = String::from_utf8(contents) else {
+                continue;
+            };
+            let Some(mut lock) = ide_lock_fields_from_snapshot(&path, &contents) else {
+                continue;
+            };
+            lock.reachable = lock.port.map(|port| {
                 crate::ide::check_ide_connection(
                     "127.0.0.1",
                     port as f64,
@@ -15125,29 +13721,240 @@ pub fn discover_ide_locks() -> Vec<IdeLock> {
                     &crate::ide::RealTcpConnectProbe,
                 )
             });
-            let auth_token = parsed_lock
-                .as_ref()
-                .and_then(|info| info.auth_token.as_ref())
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let use_websocket = parsed_lock
-                .as_ref()
-                .map(|info| info.use_websocket)
-                .unwrap_or(false);
-            locks.push(IdeLock {
-                name,
-                pid,
-                port,
-                workspace_folders,
-                transport,
-                reachable,
-                lock_path: path.display().to_string(),
-                auth_token,
-                use_websocket,
-            });
+            locks.push(lock);
         }
     }
     locks
+}
+
+const MAX_IDE_LOCKFILE_BYTES: u64 = 1024 * 1024;
+
+/// Read one lockfile through a single open handle, checking both its initial
+/// size and whether it grew while being read.
+fn read_ide_lockfile_bytes(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not read IDE lockfile {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not inspect IDE lockfile {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("IDE lockfile {} is not a regular file", path.display());
+    }
+    read_ide_lockfile_from_reader(file, metadata.len(), path, max_bytes).map(Some)
+}
+
+fn read_ide_lockfile_from_reader(
+    reader: impl std::io::Read,
+    initial_len: u64,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        bail!(
+            "IDE lockfile {} exceeds the {max_bytes}-byte size limit",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read IDE lockfile {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "IDE lockfile {} grew beyond the {max_bytes}-byte size limit while being read",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+/// Derive every lockfile field from one already-read strict UTF-8 snapshot.
+/// This keeps display parsing in sync with the legacy lockfile parser and
+/// avoids reopening a file between reading raw JSON and parsed lock fields.
+fn ide_lock_fields_from_snapshot(path: &Path, contents: &str) -> Option<IdeLock> {
+    let path_str = path.to_string_lossy().into_owned();
+    let parsed_lock = crate::ide::parse_ide_lockfile_content(&path_str, contents, cfg!(windows));
+    let value: serde_json::Value =
+        serde_json::from_str(&contents).unwrap_or(serde_json::Value::Null);
+    let name = parsed_lock
+        .as_ref()
+        .and_then(|info| info.ide_name.clone())
+        .or_else(|| {
+            value
+                .get("ideName")
+                .or_else(|| value.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown IDE".to_owned());
+    let pid = parsed_lock
+        .as_ref()
+        .and_then(|info| info.pid)
+        .map(|value| value as u32)
+        .or_else(|| {
+            value
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as u32)
+        });
+    let port = value
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .map(|value| value as u16)
+        .or_else(|| {
+            parsed_lock.as_ref().and_then(|info| {
+                if crate::ide::js_number_truthy(info.port) && info.port <= u16::MAX as f64 {
+                    Some(info.port as u16)
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse::<u16>().ok())
+        });
+    let workspace_folders = parsed_lock
+        .as_ref()
+        .and_then(|info| info.workspace_folders.as_array())
+        .or_else(|| {
+            value
+                .get("workspaceFolders")
+                .and_then(serde_json::Value::as_array)
+        })
+        .map(|folders| {
+            folders
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let transport = value
+        .get("transport")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let auth_token = parsed_lock
+        .as_ref()
+        .and_then(|info| info.auth_token.as_ref())
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let use_websocket = parsed_lock
+        .as_ref()
+        .map(|info| info.use_websocket)
+        .unwrap_or(false);
+    Some(IdeLock {
+        name,
+        pid,
+        port,
+        workspace_folders,
+        transport,
+        reachable: None,
+        lock_path: path.display().to_string(),
+        auth_token,
+        use_websocket,
+    })
+}
+
+#[cfg(test)]
+mod ide_lockfile_snapshot_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reader_accepts_exact_limit_and_rejects_initial_oversize() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("12345.lock");
+        std::fs::write(&path, b"four").unwrap();
+        assert_eq!(read_ide_lockfile_bytes(&path, 4).unwrap().unwrap(), b"four");
+
+        let error = read_ide_lockfile_bytes(&path, 3).unwrap_err();
+        assert!(format!("{error:#}").contains("size limit"));
+    }
+
+    #[test]
+    fn bounded_reader_consumes_only_limit_plus_one_after_growth() {
+        let max_bytes = 8;
+        let grown = b"0123456789abcdef";
+        let bytes = read_ide_lockfile_from_reader(
+            Cursor::new(grown),
+            2,
+            Path::new("12345.lock"),
+            max_bytes,
+        )
+        .unwrap_err();
+        assert!(format!("{bytes:#}").contains("grew beyond"));
+
+        // A reader that reports how many bytes were consumed verifies that the
+        // growth path stops at cap+1 instead of reading the replacement fully.
+        struct CountingReader {
+            bytes: Cursor<Vec<u8>>,
+            consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.bytes.read(buffer)?;
+                self.consumed
+                    .fetch_add(read, std::sync::atomic::Ordering::SeqCst);
+                Ok(read)
+            }
+        }
+        let consumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let error = read_ide_lockfile_from_reader(
+            CountingReader {
+                bytes: Cursor::new(grown.to_vec()),
+                consumed: consumed.clone(),
+            },
+            2,
+            Path::new("12345.lock"),
+            max_bytes,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("grew beyond"));
+        assert_eq!(consumed.load(std::sync::atomic::Ordering::SeqCst), 9);
+    }
+
+    #[test]
+    fn lock_display_fields_are_derived_from_one_snapshot() {
+        let contents = r#"{"ideName":"Fixture IDE","name":"Other","port":4321,"pid":17,"workspaceFolders":["C:/repo",""],"transport":"ws","authToken":"synthetic-token"}"#;
+        let lock = ide_lock_fields_from_snapshot(Path::new("4321.lock"), contents).unwrap();
+        assert_eq!(lock.name, "Fixture IDE");
+        assert_eq!(lock.port, Some(4321));
+        assert_eq!(lock.pid, Some(17));
+        assert_eq!(lock.workspace_folders, vec!["C:/repo"]);
+        assert_eq!(lock.transport.as_deref(), Some("ws"));
+        assert_eq!(lock.auth_token.as_deref(), Some("synthetic-token"));
+        assert!(lock.use_websocket);
+        assert_eq!(lock.reachable, None);
+    }
+
+    #[test]
+    fn null_and_invalid_json_keep_legacy_newline_format() {
+        for contents in ["null", "not json"] {
+            let lock = crate::ide::parse_ide_lockfile_content(
+                "/tmp/4321.lock",
+                &format!("{contents}\n /workspace \n"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(lock.port, 4321.0);
+            assert_eq!(
+                lock.workspace_folders,
+                serde_json::json!([contents, "/workspace", ""])
+            );
+        }
+    }
 }
 
 /// Legacy `/ide open` (`ide.tsx:431-470`): open the project in the selected
@@ -15397,11 +14204,9 @@ pub fn mcp_slash_text(argument: &str) -> Result<String> {
             let gates = crate::mcp::startup_mcp_gates(None);
             for path in mcp_config_candidates(&project) {
                 searched.push(path.clone());
-                let Ok(contents) = std::fs::read_to_string(&path) else {
+                let Ok(Some(value)) = read_mcp_candidate(&path) else {
                     continue;
                 };
-                let value: serde_json::Value = serde_json::from_str(&contents)
-                    .with_context(|| format!("invalid MCP config {}", path.display()))?;
                 let Some(servers) = value
                     .get("mcpServers")
                     .and_then(serde_json::Value::as_object)
@@ -15474,10 +14279,7 @@ pub fn mcp_slash_text(argument: &str) -> Result<String> {
         "get" => {
             let name = rest.first().context("usage: /mcp get <NAME>")?;
             for path in mcp_config_candidates(&project) {
-                let Ok(contents) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+                let Ok(Some(value)) = read_mcp_candidate(&path) else {
                     continue;
                 };
                 if value
@@ -15503,10 +14305,7 @@ pub fn mcp_slash_text(argument: &str) -> Result<String> {
         "remove" => {
             if rest.len() == 1 {
                 for path in mcp_config_candidates(&project) {
-                    let Ok(contents) = std::fs::read_to_string(&path) else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+                    let Ok(Some(value)) = read_mcp_candidate(&path) else {
                         continue;
                     };
                     if value
@@ -16357,6 +15156,29 @@ fn legacy_stats_lines(stats: &crate::stats_aggregate::ClaudeCodeStats) -> Vec<St
     lines
 }
 
+const MAX_USAGE_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_usage_cache_value(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Option<serde_json::Value>> {
+    // Preserve the display command's unreadable/missing-cache fallback. Size
+    // errors are read failures too; malformed readable JSON remains an error.
+    let Some(contents) =
+        crate::config_transaction::read_bounded_document(path, max_bytes, "usage cache")
+            .ok()
+            .flatten()
+    else {
+        return Ok(None);
+    };
+    let Ok(contents) = String::from_utf8(contents) else {
+        return Ok(None);
+    };
+    serde_json::from_str(&contents)
+        .with_context(|| format!("invalid usage cache {}", path.display()))
+        .map(Some)
+}
+
 /// `/usage` renders a usage cache when one exists and otherwise states plainly
 /// that plan limits are not queried by the Rust CLI, alongside real auth facts.
 ///
@@ -16380,11 +15202,9 @@ pub fn usage_text(state: &SlashState) -> Result<String> {
     let mut found_cache = false;
     for name in ["usage.json", "limits.json"] {
         let path = config_dir.join(name);
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Some(value) = read_usage_cache_value(&path, MAX_USAGE_CACHE_BYTES)? else {
             continue;
         };
-        let value: serde_json::Value = serde_json::from_str(&contents)
-            .with_context(|| format!("invalid usage cache {}", path.display()))?;
         found_cache = true;
         lines.push(format!("{}:", path.display()));
         lines.push(crate::json::to_string_pretty_js(&value, 2)?);
@@ -16500,26 +15320,32 @@ fn attribution_inputs<'a>(
     environment: &'a AttributionEnvironment,
 ) -> crate::attribution::AttributionInputs<'a> {
     let attribution = settings.get("attribution").filter(|value| !value.is_null());
+    let attribution = attribution.map(|value| crate::attribution::AttributionSettings {
+        commit: value.get("commit").and_then(|value| value.as_str()),
+        pr: value.get("pr").and_then(|value| value.as_str()),
+    });
     crate::attribution::AttributionInputs {
         user_type: environment.user_type.as_deref(),
         client_type: &environment.client_type,
         remote_session_id: environment.remote_session_id.as_deref(),
         session_ingress_url: environment.session_ingress_url.as_deref(),
-        cse_shim_enabled: true,
+        cse_shim: crate::attribution::CseShimSetting::from_enabled(true),
         model,
         repo_class: crate::attribution::RepoClass::Unknown,
-        one_m_context_disabled: environment.one_m_context_disabled,
-        has_attribution_object: attribution.is_some(),
-        attribution_commit: attribution
-            .and_then(|value| value.get("commit"))
-            .and_then(|value| value.as_str()),
-        attribution_pr: attribution
-            .and_then(|value| value.get("pr"))
-            .and_then(|value| value.as_str()),
+        one_m_context: if environment.one_m_context_disabled {
+            crate::attribution::OneMContextSetting::Disabled
+        } else {
+            crate::attribution::OneMContextSetting::Enabled
+        },
+        attribution,
         include_co_authored_by: settings
             .get("includeCoAuthoredBy")
             .and_then(|value| value.as_bool()),
-        undercover_env: environment.undercover_env,
+        undercover_override: if environment.undercover_env {
+            crate::attribution::UndercoverOverride::ForceOn
+        } else {
+            crate::attribution::UndercoverOverride::None
+        },
     }
 }
 
@@ -16870,7 +15696,10 @@ pub fn commit_push_pr_prompt(
     // otherwise a custom-`pr` run would pay transcript I/O on a path legacy never
     // touches. An empty custom `pr` is skipped, not returned, matching `:319-321`'s
     // truthiness test.
-    let custom_pr_short_circuits = inputs.attribution_pr.is_some_and(|value| !value.is_empty())
+    let custom_pr_short_circuits = inputs
+        .attribution
+        .and_then(|settings| settings.pr)
+        .is_some_and(|value| !value.is_empty())
         || inputs.include_co_authored_by == Some(false);
     let stats = match attribution_transcript_path() {
         Some(path) if !custom_pr_short_circuits => {
@@ -17430,14 +16259,16 @@ impl SlashState {
     }
 
     fn bump_config_counter(&self, key: &str) -> Result<u64> {
-        let mut config = self.read_config()?;
-        let next = config
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-            + 1;
-        config.insert(key.to_owned(), serde_json::Value::from(next));
-        self.write_config(&config)?;
+        let mut next = 0;
+        update_json_object(&self.config_file(), |config| {
+            next = config
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                + 1;
+            config.insert(key.to_owned(), serde_json::Value::from(next));
+            Ok(())
+        })?;
         Ok(next)
     }
 
@@ -18031,170 +16862,6 @@ impl SlashState {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// The Windows opener `openDeepLink` uses (`desktopDeepLink.ts:168-200`).
 /// The command is spawned through the same no-spawn seam as `open_browser`, so
 /// a test asserts the shape without launching anything.
@@ -18313,15 +16980,16 @@ pub fn passes_text(state: &SlashState) -> Result<String> {
     if state.non_interactive {
         bail!("/passes is unavailable in a non-interactive session; it opens the guest-pass dialog")
     }
-    let mut config = state.read_config()?;
-    if config
-        .get("hasVisitedPasses")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        config.insert("hasVisitedPasses".to_owned(), serde_json::Value::Bool(true));
-        state.write_config(&config)?;
-    }
+    update_json_object(&state.config_file(), |config| {
+        if config
+            .get("hasVisitedPasses")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            config.insert("hasVisitedPasses".to_owned(), serde_json::Value::Bool(true));
+        }
+        Ok(())
+    })?;
     Ok(
         "Guest passes are not currently available.\nThe Rust CLI does not call the referral service (src/services/api/referral.js), so eligibility, pass counts, and the referral link are not fetched."
             .to_owned(),
@@ -19382,7 +18050,7 @@ pub fn remote_env_text(state: &SlashState, argument: &str) -> Result<String> {
         .unwrap_or_default();
     let tokens: Vec<&str> = argument.split_whitespace().collect();
     match tokens.as_slice() {
-        [] | ["list"] | ["show"] => {
+        [] | ["list" | "show"] => {
             let mut lines = vec![
                 "Remote environment for teleport sessions".to_owned(),
                 format!(
@@ -19584,23 +18252,22 @@ fn store_grove_config_cache(
     grove_enabled: bool,
     timestamp: i64,
 ) {
-    let Ok(mut document) = state.read_config() else {
-        return;
-    };
-    let mut cache = document
-        .get("groveConfigCache")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    cache.insert(
-        account_uuid.to_owned(),
-        serde_json::json!({ "grove_enabled": grove_enabled, "timestamp": timestamp }),
-    );
-    document.insert(
-        "groveConfigCache".to_owned(),
-        serde_json::Value::Object(cache),
-    );
-    let _ = state.write_config(&document);
+    let _ = update_json_object(&state.config_file(), |document| {
+        let mut cache = document
+            .get("groveConfigCache")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        cache.insert(
+            account_uuid.to_owned(),
+            serde_json::json!({ "grove_enabled": grove_enabled, "timestamp": timestamp }),
+        );
+        document.insert(
+            "groveConfigCache".to_owned(),
+            serde_json::Value::Object(cache),
+        );
+        Ok(())
+    });
 }
 
 /// Legacy `getGroveNoticeConfig`'s response mapping (`grove.ts:257-272`):
@@ -19687,8 +18354,19 @@ fn grove_request_with_timeout(
     patch: Option<serde_json::Value>,
     timeout: std::time::Duration,
 ) -> std::result::Result<serde_json::Value, String> {
+    grove_request_with_limit(endpoint, token, patch, timeout, MAX_GROVE_RESPONSE_BYTES)
+}
+
+fn grove_request_with_limit(
+    endpoint: &str,
+    token: &str,
+    patch: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> std::result::Result<serde_json::Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("could not build the privacy request: {error}"))?;
     let url =
@@ -19705,6 +18383,9 @@ fn grove_request_with_timeout(
             format!("Network error. Please check your internet connection. ({error})")
         })?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(format!("API error: {status} (redirects are not followed)"));
+    }
     if !status.is_success() {
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
             "Authentication failed. Please check your API credentials.".to_owned()
@@ -19712,8 +18393,9 @@ fn grove_request_with_timeout(
             format!("API error: {status}")
         });
     }
-    response
-        .json::<serde_json::Value>()
+    let bytes = read_bounded_http_body(response, max_bytes, "privacy settings")
+        .map_err(|error| format!("unable to read the privacy settings response: {error}"))?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|error| format!("unable to read the privacy settings response: {error}"))
 }
 
@@ -19843,13 +18525,19 @@ fn mark_grove_notice_viewed(state: &SlashState) {
         return;
     };
     let endpoint = grove_notice_viewed_url(state);
+    mark_grove_notice_viewed_at(&endpoint, &token, std::time::Duration::from_secs(10));
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn mark_grove_notice_viewed_at(endpoint: &str, token: &str, timeout: std::time::Duration) {
     let Ok(client) = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return;
     };
-    let Ok(url) = reqwest::Url::parse(&endpoint) else {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
         return;
     };
     let _ = client
@@ -20052,52 +18740,6 @@ impl HeadlessApiError {
         bytes
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// `/ultrareview [args]` — legacy `src/commands/review.ts:48-54`.
 ///
@@ -20657,27 +19299,8 @@ fn reload_plugins_agent_count(
     loaded.all.len()
 }
 
-
-                                                                           
-
-
-
-
-
-
-
-
-
- 
-
 /// The roster [`reload_plugins_agent_count`] starts from.
 fn reload_agent_roster(state: &SlashState) -> crate::agents::AgentLoadResult {
-    
-
-
-
-
-     
     let home = crate::config::home_dir();
     let legacy_home = crate::session::legacy_config_home().ok();
     let managed = crate::config::managed_settings_dir();
@@ -20741,7 +19364,7 @@ fn hook_component_count(plugin: &crate::plugins::PluginDescriptor) -> usize {
 }
 
 fn manifest_entry_count(plugin: &crate::plugins::PluginDescriptor, key: &str) -> usize {
-    let Ok(contents) = std::fs::read_to_string(&plugin.manifest) else {
+    let Ok(contents) = read_manifest_text(&plugin.manifest) else {
         return 0;
     };
     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&contents) else {
@@ -21239,21 +19862,19 @@ fn chrome_facts_from(
 /// stored value differs. Legacy's `saveGlobalConfig` failure is an unhandled
 /// rejection inside a `void` promise, so this ignores the write error.
 fn save_cached_chrome_extension_installed(state: &SlashState, installed: bool) {
-    let Ok(mut config) = state.read_config() else {
-        return;
-    };
-    if config
-        .get("cachedChromeExtensionInstalled")
-        .and_then(serde_json::Value::as_bool)
-        == Some(installed)
-    {
-        return;
-    }
-    config.insert(
-        "cachedChromeExtensionInstalled".to_owned(),
-        serde_json::Value::Bool(installed),
-    );
-    let _ = state.write_config(&config);
+    let _ = update_json_object(&state.config_file(), |config| {
+        if config
+            .get("cachedChromeExtensionInstalled")
+            .and_then(serde_json::Value::as_bool)
+            != Some(installed)
+        {
+            config.insert(
+                "cachedChromeExtensionInstalled".to_owned(),
+                serde_json::Value::Bool(installed),
+            );
+        }
+        Ok(())
+    });
 }
 
 /// The legacy enable decision for this `/chrome` invocation
@@ -21390,338 +20011,6 @@ fn chrome_text_with(
     Ok(text)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// `/agents-platform` — legacy `src/commands/agents-platform/index.ts`.
 ///
 /// The restored legacy build keeps the command shell but not the backend, so
@@ -21794,9 +20083,9 @@ pub fn heapdump_text(_state: &SlashState) -> Result<String> {
     bail!("Failed to create heap dump: V8 heap snapshot unavailable in the Rust runtime")
 }
 
-/// The actual capture path is intentionally absent: there is no V8 heap in this
-/// process. Retaining a native-memory diagnostics writer here would not make a
-/// V8 snapshot possible and would give callers a misleading partial success.
+// The actual capture path is intentionally absent: there is no V8 heap in this
+// process. Retaining a native-memory diagnostics writer here would not make a
+// V8 snapshot possible and would give callers a misleading partial success.
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn timestamp_compact() -> String {
@@ -21915,17 +20204,12 @@ pub const WIPED_GLOBAL_KEYS: &[&str] = &[
 ];
 
 fn clear_custom_api_configuration(state: &SlashState) -> Result<()> {
-    let mut config = state.read_config()?;
-    let mut changed = false;
-    for key in WIPED_GLOBAL_KEYS {
-        if config.remove(*key).is_some() {
-            changed = true;
+    update_json_object(&state.config_file(), |config| {
+        for key in WIPED_GLOBAL_KEYS {
+            config.remove(*key);
         }
-    }
-    if changed {
-        state.write_config(&config)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `/advisor [<model>|off]` — legacy `src/commands/advisor.ts`.
@@ -23237,9263 +21521,6 @@ pub fn run_paste_sweep_once(
     Some(cleanup_old_pastes_in(&paste_dir, cutoff_ms))
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// Startup paste sweep — the once-per-process arm of legacy's housekeeping.
 ///
 /// Legacy: `startBackgroundHousekeeping()` (`src/utils/backgroundHousekeeping.ts:31-94`)
@@ -32631,1127 +21658,183 @@ pub(crate) fn spawn_paste_cleanup_sweep() {
         });
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod http_hardening_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    fn spawn_loopback_response(raw_response: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept loopback client");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut request_buf = [0u8; 4096];
+            let read = stream.read(&mut request_buf).unwrap_or(0);
+            let _ = stream.write_all(&raw_response);
+            let _ = stream.flush();
+            String::from_utf8_lossy(&request_buf[..read]).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn spawn_redirect_pair(
+        status_line: &str,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let _ = target_listener.set_nonblocking(true);
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&target_hits);
+        let target_handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nLocation: http://{target_addr}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let redirect_handle = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().expect("accept redirect client");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        (
+            format!("http://{redirect_addr}/start"),
+            target_hits,
+            redirect_handle,
+            target_handle,
+        )
+    }
+
+    #[test]
+    fn marketplace_fetch_rejects_redirect_without_following() {
+        let (url, target_hits, redirect_handle, target_handle) = spawn_redirect_pair("302 Found");
+        let parsed = reqwest::Url::parse(&url).expect("parse loopback URL");
+        let error = fetch_marketplace_json_bytes(
+            parsed,
+            None,
+            1024,
+            Duration::from_secs(5),
+            "marketplace URL",
+        )
+        .expect_err("redirect must be rejected");
+        redirect_handle.join().expect("redirect server");
+        target_handle.join().expect("target server");
+
+        assert!(
+            error.to_string().contains("redirect"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[test]
+    fn marketplace_fetch_rejects_oversized_body_without_content_length() {
+        let payload = format!("{{\"name\":\"{}\"}}", "x".repeat(256));
+        let raw = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}");
+        let (url, handle) = spawn_loopback_response(raw.into_bytes());
+        let parsed = reqwest::Url::parse(&url).expect("parse loopback URL");
+
+        let error = fetch_marketplace_json_bytes(
+            parsed,
+            None,
+            64,
+            Duration::from_secs(5),
+            "marketplace URL",
+        )
+        .expect_err("oversized body must be rejected");
+        let _ = handle.join().expect("server thread");
+
+        assert!(
+            error.to_string().contains("exceeds 64 bytes"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn grove_request_rejects_redirect_without_leaking_bearer_token() {
+        let (url, target_hits, redirect_handle, target_handle) =
+            spawn_redirect_pair("307 Temporary Redirect");
+        let error = grove_request_with_limit(
+            &url,
+            "synthetic-test-token",
+            None,
+            Duration::from_secs(5),
+            1024,
+        )
+        .expect_err("redirect must be rejected");
+        redirect_handle.join().expect("redirect server");
+        target_handle.join().expect("target server");
+
+        assert!(error.contains("redirects are not followed"), "got: {error}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must not receive bearer token"
+        );
+    }
+
+    #[test]
+    fn grove_request_rejects_oversized_response_body() {
+        let payload = format!("{{\"grove_enabled\":true,\"pad\":\"{}\"}}", "a".repeat(256));
+        let raw = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}");
+        let (url, handle) = spawn_loopback_response(raw.into_bytes());
+
+        let error = grove_request_with_limit(
+            &url,
+            "synthetic-test-token",
+            None,
+            Duration::from_secs(5),
+            64,
+        )
+        .expect_err("oversized response must be rejected");
+        let _ = handle.join().expect("server thread");
+
+        assert!(error.contains("exceeds 64 bytes"), "got: {error}");
+    }
+
+    #[test]
+    fn mark_grove_notice_viewed_does_not_follow_redirects() {
+        let (url, target_hits, redirect_handle, target_handle) =
+            spawn_redirect_pair("307 Temporary Redirect");
+        mark_grove_notice_viewed_at(&url, "synthetic-test-token", Duration::from_secs(5));
+        redirect_handle.join().expect("redirect server");
+        target_handle.join().expect("target server");
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "POST redirect target must not receive bearer token"
+        );
+    }
+}

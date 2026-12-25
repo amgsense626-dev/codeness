@@ -1,27 +1,13 @@
-//! Shared modules for the CodeNess CLI and external callers.
+//! Shared modules for the `CodeNess` CLI and external callers.
 
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
-
-                 
-
 // The pure production classifier's generated traces can run without compiling
 // the large CLI test binary. The integration target remains available to CI.
 
-
-                            
-
 // Exercise the production VT decoder and terminal-mode ownership state without
 // linking the complete CLI. The modules remain part of the actual TUI build.
-
-
-
-              
-
-
-
-                        
 
 // ── Leaf modules (no intra-crate `crate::` references) ───────────────────────
 

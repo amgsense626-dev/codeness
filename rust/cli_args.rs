@@ -1,4 +1,4 @@
-use std::{path::PathBuf, str::FromStr};
+use std::{fmt::Write as _, path::PathBuf, str::FromStr};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
@@ -149,10 +149,9 @@ fn value_next_for(arg: &clap::Arg) -> Option<PendingValue> {
     if !arg.get_action().takes_values() {
         return None;
     }
-    let (required, variadic) = arg
-        .get_num_args()
-        .map(|range| (range.min_values() >= 1, range.max_values() > 1))
-        .unwrap_or((true, false));
+    let (required, variadic) = arg.get_num_args().map_or((true, false), |range| {
+        (range.min_values() >= 1, range.max_values() > 1)
+    });
     Some(PendingValue {
         kind: if required {
             ValueNext::Required
@@ -223,10 +222,7 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
                 Some((name, value)) => (name, Some(value)),
                 None => (body, None),
             };
-            let Some(arg) = current
-                .get_arguments()
-                .find(|arg| arg.get_long() == Some(name))
-            else {
+            let Some(arg) = find_long(&current, name) else {
                 // Commander stops dispatching subcommands once a token lands in
                 // its unknown bucket; clap refuses that token first anyway, so
                 // the unchanged tail only has to keep its own spelling.
@@ -389,9 +385,12 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
     let mut unknown = false;
     let mut scanning_unknown_tail = false;
     let mut operand_seen = false;
-    let mut help: Option<(Vec<String>, bool)> = None;
+    let mut help = None;
+    let mut print_next = false;
+    let mut rc_index = None;
 
     while let Some(token) = queue.pop_front() {
+        let after_print = std::mem::take(&mut print_next);
         let option_shaped = token.len() > 1 && token.starts_with('-');
         if let Some(pending) = value_next.take() {
             variadic_active = pending.variadic;
@@ -419,7 +418,8 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
             }
             continue;
         }
-        if (token == "--help" || token == "-h") && !after_separator {
+        let expanded = path.is_empty() && token == "--help-all";
+        if (expanded || token == "--help" || token == "-h") && !after_separator {
             // After a separator with no earlier unknown token the flag is an
             // operand, not a request. Otherwise it is not a REGISTERED
             // commander option, so it lands in the same `unknown` bucket an
@@ -429,12 +429,22 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
             // help spelling decides the page.
             unknown = true;
             if help.is_none() {
-                help = Some((path.clone(), token == "--help"));
+                let page = if let Some(index) = rc_index {
+                    HelpPage::RemoteAlias(index)
+                } else if expanded {
+                    HelpPage::Expanded
+                } else if after_print && path.is_empty() {
+                    HelpPage::Print
+                } else {
+                    HelpPage::Standard
+                };
+                help = Some(EarlyExit::Help {
+                    path: path.clone(),
+                    long: token != "-h",
+                    page,
+                });
             }
             continue;
-        }
-        if (token == "--version" || token == "-v") && !scanning_unknown_tail && !after_separator {
-            return Some(EarlyExit::Version);
         }
         if after_separator || scanning_unknown_tail {
             // parseOptions stops interpreting the operand tail as options.
@@ -442,12 +452,20 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
             // ordinary operands after `--`.
             continue;
         }
+        // The bridge aliases handle their own tails (including -v for verbose).
+        // Other verbs still use the legacy version fallback on a parse error.
+        if matches!(token.as_str(), "--version" | "-v")
+            && rc_index.is_none()
+            && path != ["assistant"]
+        {
+            return Some(EarlyExit::Version);
+        }
+        // Only a parsed switch immediately before the first help counts.
+        // A required option may already have consumed this spelling as data.
+        print_next = matches!(token.as_str(), "-p" | "--print");
         if let Some(name) = token.strip_prefix("--") {
             let name = name.split('=').next().unwrap_or(name);
-            if let Some(arg) = current
-                .get_arguments()
-                .find(|arg| arg.get_long() == Some(name))
-            {
+            if let Some(arg) = find_long(&current, name) {
                 if !token.contains('=') {
                     value_next = value_next_for(arg);
                 }
@@ -483,13 +501,10 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
         // A bare word. Only the FIRST operand may select a subcommand:
         // commander's positional-options gate requires an empty operand and
         // unknown list before it dispatches.
-        if !operand_seen
-            && !unknown
-            && matches!(token.as_str(), "rc" | "sync" | "bridge" | "assistant")
-        {
-            // Bridge fast-path aliases have no clap subcommand variant; keeping
-            // them in the path makes `rc --help` a subcommand-first request, so
-            // the bridge host prints its own help instead of the top-level page.
+        if !operand_seen && !unknown && path.is_empty() && token == "rc" {
+            // Only canonicalize an alias that actually requested help. Making
+            // rc a clap alias also captures ordinary prompts after global flags.
+            rc_index = Some(argv.len() - queue.len() - 1);
             path.push(token);
             continue;
         }
@@ -507,7 +522,7 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
         operand_seen = true;
     }
 
-    help.map(|(path, long)| EarlyExit::Help { path, long })
+    help
 }
 
 /// Resolve a command path (`["mcp"]`) against the top-level command.
@@ -550,13 +565,26 @@ pub fn render_help_for_path(argv0: &str, path: &[String], long: bool) -> String 
     }
 }
 
+/// Page selected at the first help token, after option-value consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpPage {
+    Standard,
+    Print,
+    Expanded,
+    RemoteAlias(usize),
+}
+
 /// What commander would do before clap validates the whole argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EarlyExit {
     /// Print the help page of this subcommand path (empty = top level).
     /// `long` is the spelling that triggered the scan: `--help` → true,
     /// `-h` → false; clap renders different pages for the two.
-    Help { path: Vec<String>, long: bool },
+    Help {
+        path: Vec<String>,
+        long: bool,
+        page: HelpPage,
+    },
     /// Print the commander version label.
     Version,
 }
@@ -825,9 +853,16 @@ const LEGACY_CHOICES: &[(&str, bool, &str)] = &[
 ];
 
 fn find_long<'a>(command: &'a clap::Command, long: &str) -> Option<&'a clap::Arg> {
+    // Resolve aliases only on a miss: clap allocates a Vec for get_all_aliases.
     command
         .get_arguments()
         .find(|arg| arg.get_long() == Some(long))
+        .or_else(|| {
+            command.get_arguments().find(|arg| {
+                arg.get_all_aliases()
+                    .is_some_and(|aliases| aliases.contains(&long))
+            })
+        })
 }
 
 /// The `<placeholder>` legacy prints for `--{long}`.
@@ -838,8 +873,10 @@ fn legacy_value_name(command: &clap::Command, long: &str) -> String {
     find_long(command, long)
         .and_then(|arg| arg.get_value_names())
         .and_then(|names| names.first())
-        .map(|name| name.to_string().to_ascii_lowercase())
-        .unwrap_or_else(|| long.to_owned())
+        .map_or_else(
+            || long.to_owned(),
+            |name| name.to_string().to_ascii_lowercase(),
+        )
 }
 
 fn commander_missing_value(command: &clap::Command, long: &str) -> clap::Error {
@@ -850,11 +887,11 @@ fn commander_missing_value(command: &clap::Command, long: &str) -> clap::Error {
     let mut flags = String::new();
     if let Some(arg) = find_long(command, long) {
         if let Some(short) = arg.get_short() {
-            flags.push_str(&format!("-{short}, "));
+            let _ = write!(flags, "-{short}, ");
         }
         if let Some(aliases) = arg.get_visible_aliases() {
             for alias in aliases {
-                flags.push_str(&format!("--{alias}, "));
+                let _ = write!(flags, "--{alias}, ");
             }
         }
     }
@@ -895,7 +932,7 @@ fn commander_choice_error(command: &clap::Command, long: &str, value: &str) -> O
 fn commander_unknown_option(command: &clap::Command, token: &str) -> clap::Error {
     let mut message = format!("unknown option '{token}'");
     if let Some(suggestion) = legacy_suggestion(command, token) {
-        message.push_str(&format!("\n(Did you mean {suggestion}?)"));
+        let _ = write!(message, "\n(Did you mean {suggestion}?)");
     }
     message.push('\n');
     clap::Error::raw(clap::error::ErrorKind::UnknownArgument, message)
@@ -983,7 +1020,7 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
                 .chain(sub.get_all_aliases().map(str::to_owned))
         })
         .collect();
-    let mut pending: Option<(PendingValue, Option<String>)> = None;
+    let mut pending: Option<(PendingValue, Option<&str>)> = None;
     let mut variadic = false;
     let mut after_separator = false;
     let mut index = 1;
@@ -996,19 +1033,18 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
         let option_shaped = token.len() > 1 && token.starts_with('-');
         if let Some((value_next, flag)) = pending.take() {
             if value_next.kind == ValueNext::Required && is_strict_automation_option(token) {
-                let error = flag.as_deref().map_or_else(
-                    || {
-                        clap::Error::raw(
-                            clap::error::ErrorKind::InvalidValue,
-                            "option argument missing before '--strict-automation'\n",
-                        )
-                    },
-                    |long| commander_missing_value(command, long),
-                );
-                return Some(LegacyScan::MissingValueBeforeStrictAutomation(error));
+                let mut message =
+                    String::from("option argument missing before '--strict-automation'");
+                if let Some(long) = flag {
+                    let _ = write!(message, " (expected a value for '--{long}')");
+                }
+                message.push('\n');
+                return Some(LegacyScan::MissingValueBeforeStrictAutomation(
+                    clap::Error::raw(clap::error::ErrorKind::InvalidValue, message),
+                ));
             }
             if value_next.kind == ValueNext::Required || !option_shaped {
-                if let Some(flag) = flag.as_deref()
+                if let Some(flag) = flag
                     && let Some(error) = scanned_choice_error(command, flag, token)
                 {
                     return Some(LegacyScan::Invalid(error));
@@ -1043,6 +1079,8 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
                 None => (body, None),
             };
             if let Some(arg) = find_long(command, long) {
+                // Choice validation and diagnostics use the canonical option name.
+                let long = arg.get_long().unwrap_or(long);
                 if let Some(value) = inline {
                     if let Some(error) = scanned_choice_error(command, long, value) {
                         return Some(LegacyScan::Invalid(error));
@@ -1051,7 +1089,7 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
                     if value_next.kind == ValueNext::Required && index + 1 >= argv.len() {
                         return Some(LegacyScan::Invalid(commander_missing_value(command, long)));
                     }
-                    pending = Some((value_next, Some(long.to_owned())));
+                    pending = Some((value_next, Some(long)));
                 }
             }
             index += 1;
@@ -1074,7 +1112,7 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
                         return Some(LegacyScan::Invalid(commander_missing_value(command, long)));
                     }
                 }
-                pending = Some((value_next, arg.get_long().map(str::to_owned)));
+                pending = Some((value_next, arg.get_long()));
             }
             index += 1;
             continue;
@@ -1262,7 +1300,7 @@ fn commander_verb_unknown_option(
     None
 }
 
-#[derive(Debug, Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(
     name = "codeness",
     about = "Rust-native CLI with optional tools and incremental stream output",
@@ -1673,6 +1711,19 @@ pub struct Options {
         help = "Load MCP servers from JSON files or strings (space-separated)"
     )]
     pub mcp_config: Vec<String>,
+    /// Disable project-controlled executable extensions for non-interactive sessions.
+    ///
+    /// This Rust-native safety option is opt-in and hidden from the legacy help
+    /// snapshots. It restricts settings sources, skips plugin/Chrome/IDE
+    /// activation, blocks hooks and project/local MCP discovery, and refuses to
+    /// run in interactive mode. Explicit `--mcp-config` entries and the built-in
+    /// tool set remain available.
+    #[arg(
+        long = "strict-headless",
+        hide = true,
+        help = "Disable project-controlled executable extensions in headless/CI sessions"
+    )]
+    pub strict_headless: bool,
     /// Only use MCP servers from `--mcp-config`, ignoring every auto-discovered
     /// source (project `.mcp.json`, user settings, plugins, claude.ai proxies).
     ///
@@ -3003,1851 +3054,197 @@ pub fn all_hook_events_requested(include_hook_events: bool) -> bool {
     )
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod help_request_prefix_tests {
+    use super::{
+        EarlyExit, help_request_prefix, parse_with_explicit, strict_automation_value_preflight,
+        version_requested,
+    };
+    use crate::startup_dispatch::decide;
+
+    fn argv(arguments: &[&str]) -> Vec<String> {
+        std::iter::once("codeness")
+            .chain(arguments.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn commander_help_and_version_scan_order_is_preserved() {
+        let cases = [
+            (&["--help", "--version"][..], Some(EarlyExit::Version)),
+            (
+                &["--bogus", "--help"][..],
+                Some(EarlyExit::Help {
+                    path: Vec::new(),
+                    long: true,
+                    page: super::HelpPage::Standard,
+                }),
+            ),
+            (
+                &["--bogus", "--", "--help"][..],
+                Some(EarlyExit::Help {
+                    path: Vec::new(),
+                    long: true,
+                    page: super::HelpPage::Standard,
+                }),
+            ),
+            (&["--", "--help"][..], None),
+            (&["--name", "--help"][..], None),
+            (&["--allowedTools", "--version"][..], None),
+            (&["--permissionMode=invalid", "--help"][..], None),
+            (
+                &["mcp", "--bogus", "--help"][..],
+                Some(EarlyExit::Help {
+                    path: vec!["mcp".to_owned()],
+                    long: true,
+                    page: super::HelpPage::Standard,
+                }),
+            ),
+        ];
+
+        for (arguments, expected) in cases {
+            assert_eq!(
+                help_request_prefix(&argv(arguments)),
+                expected,
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_aliases_follow_the_declared_value_rules() {
+        let args = argv(&["--allowedTools", "--version", "--disallowedTools", "-v"]);
+        assert!(!version_requested(&args));
+        let (options, _) = parse_with_explicit(&args).unwrap();
+        assert_eq!(options.allowed_tools, ["--version"]);
+        assert_eq!(options.disallowed_tools, ["-v"]);
+
+        for flag in ["--permission-mode", "--permissionMode"] {
+            let args = argv(&[flag, "invalid", "--help"]);
+            assert_eq!(help_request_prefix(&args), None);
+            let error = parse_with_explicit(&args).unwrap_err().to_string();
+            assert!(error.contains("option '--permission-mode <mode>' argument 'invalid'"));
+        }
+    }
+
+    #[test]
+    fn strict_automation_missing_value_precedes_help_for_aliases_too() {
+        for flag in [
+            "--model",
+            "--allowedTools",
+            "--disallowedTools",
+            "--permissionMode",
+        ] {
+            let args = argv(&[flag, "--strict-automation", "--help"]);
+            let error = strict_automation_value_preflight(&args)
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("option argument missing before '--strict-automation'"),
+                "{error}"
+            );
+            assert_eq!(help_request_prefix(&args), None);
+        }
+
+        let args = argv(&["--allowedTools=--strict-automation"]);
+        assert!(strict_automation_value_preflight(&args).is_none());
+        let (options, _) = parse_with_explicit(&args).unwrap();
+        assert_eq!(options.allowed_tools, ["--strict-automation"]);
+        assert!(!options.strict_automation);
+    }
+
+    #[test]
+    fn optional_values_and_completed_tool_lists_leave_strict_switch_available() {
+        for args in [
+            argv(&["--resume", "--strict-automation"]),
+            argv(&["--debug", "--strict-automation"]),
+            argv(&["--allowedTools", "Read", "Edit", "--strict-automation"]),
+            argv(&["--permissionMode=plan", "--strict-automation"]),
+        ] {
+            assert!(
+                strict_automation_value_preflight(&args).is_none(),
+                "{args:?}"
+            );
+            let (options, _) = parse_with_explicit(&args).unwrap();
+            assert!(options.strict_automation, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn bare_tool_alias_help_stays_on_the_top_level_page() {
+        use crate::startup_dispatch::StartupDispatch;
+
+        for flag in ["--allowedTools", "--disallowedTools"] {
+            let args = argv(&[flag, "--help"]);
+            let dispatch = decide(&args);
+            assert_eq!(
+                dispatch,
+                StartupDispatch::TopLevelHelp { print_mode: false }
+            );
+        }
+    }
+
+    #[test]
+    fn values_and_later_flags_cannot_change_the_first_help_page() {
+        use crate::startup_dispatch::StartupDispatch::{ExpandedHelp, TopLevelHelp};
+
+        for args in [
+            &["--allowedTools", "-p", "--help"][..],
+            &["--disallowed-tools", "--print", "-h"],
+            &["--model", "--help-all", "--help"],
+            &["--help", "--", "-p", "--help"],
+            &["--help", "--help-all"],
+        ] {
+            assert_eq!(
+                decide(&argv(args)),
+                TopLevelHelp { print_mode: false },
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            decide(&argv(&["--model", "--help-all", "-p", "-h"])),
+            TopLevelHelp { print_mode: true }
+        );
+        assert_eq!(decide(&argv(&["--help-all", "--help"])), ExpandedHelp);
+    }
+
+    #[test]
+    fn assistant_help_depends_on_the_command_position() {
+        use crate::startup_dispatch::StartupDispatch::{AssistantHelpRefusal, TopLevelHelp};
+
+        assert_eq!(
+            decide(&argv(&["--permissionMode", "plan", "assistant", "-h"])),
+            AssistantHelpRefusal
+        );
+        assert_eq!(
+            decide(&argv(&["--model", "assistant", "--help"])),
+            TopLevelHelp { print_mode: false }
+        );
+    }
+
+    #[test]
+    fn remote_alias_help_keeps_the_verb_index_and_leaves_prompts_alone() {
+        use crate::startup_dispatch::StartupDispatch::{Continue, RemoteAliasHelp};
+
+        let args = argv(&["--model", "rc", "rc", "-v", "--help"]);
+        assert_eq!(decide(&args), RemoteAliasHelp(3));
+        assert_eq!(decide(&argv(&["--", "rc", "--help"])), Continue);
+        let args = argv(&["--strict-headless", "rc"]);
+        assert_eq!(decide(&args), Continue);
+        assert!(parse_with_explicit(&args).unwrap().0.command.is_none());
+    }
+
+    #[test]
+    fn non_bridge_verbs_retain_the_version_fallback() {
+        for verb in ["update", "upgrade", "agents", "install", "setup-token"] {
+            for flag in ["-v", "--version"] {
+                assert_eq!(
+                    help_request_prefix(&argv(&[verb, flag])),
+                    Some(EarlyExit::Version),
+                    "{verb} {flag}"
+                );
+            }
+        }
+    }
+}

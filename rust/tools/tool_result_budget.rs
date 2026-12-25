@@ -33,9 +33,9 @@ use serde_json::{Value, json};
 
 use crate::{
     api::{ContentBlock, RichMessage},
-    mcp::{MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PERSISTED_OUTPUT_TAG, persist_tool_result},
+    mcp::{MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PERSISTED_OUTPUT_TAG},
     session_memory::utf16_len,
-    tools::ToolResult,
+    tools::tool_result_offload::persist_result_preview,
 };
 
 /// Legacy `ContentReplacementState` (`toolResultStorage.ts:390-393`): the ids
@@ -46,7 +46,7 @@ use crate::{
 /// iteration over either map is deterministic. A fork must reach the same
 /// replacement decisions as its source, and a hash-order iteration would make
 /// that a property of the process rather than of the state.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContentReplacementState {
     pub seen_ids: BTreeSet<String>,
     pub replacements: BTreeMap<String, String>,
@@ -201,15 +201,6 @@ fn has_image_block(blocks: &[Value]) -> bool {
         .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
 }
 
-/// The wire value of a tool_result block's `content` (`ToolResultBlockParam`'s
-/// string-or-blocks union).
-fn wire_content(result: &ToolResult) -> Value {
-    match &result.content_blocks {
-        Some(blocks) => Value::Array(blocks.clone()),
-        None => Value::String(result.content.clone()),
-    }
-}
-
 /// `collectCandidatesFromMessage` (`toolResultStorage.ts:558-577`): non-empty,
 /// non-image, not-already-compacted tool_result blocks of one user message.
 ///
@@ -362,16 +353,6 @@ fn select_fresh_to_replace(
     selected
 }
 
-/// Legacy `buildReplacement` (`toolResultStorage.ts:733-742`) over the ported
-/// persist/build pair in `mcp.rs`.
-fn build_replacement(content: &Value, tool_use_id: &str, directory: &Path) -> Option<String> {
-    persist_tool_result(content, tool_use_id, directory)
-        .ok()
-        .map(|persisted| {
-            super::tool_result_offload::build_persisted_result_message(content, &persisted)
-        })
-}
-
 /// `enforceToolResultBudget` (`toolResultStorage.ts:769-904`).
 ///
 /// For each API-level user message whose tool_result blocks together exceed
@@ -472,12 +453,12 @@ pub fn enforce_tool_result_budget(
     // Legacy runs these concurrently (`Promise.all`); persistence is
     // independent per id, so sequential order cannot change the bytes.
     for candidate in to_persist {
-        let content = match &messages[candidate.message_index].content[candidate.block_index] {
-            ContentBlock::ToolResult(result) => wire_content(result),
-            _ => continue,
+        let ContentBlock::ToolResult(result) =
+            &mut messages[candidate.message_index].content[candidate.block_index]
+        else {
+            continue;
         };
-        let replacement = tool_results_dir
-            .and_then(|directory| build_replacement(&content, &candidate.tool_use_id, directory));
+        let replacement = tool_results_dir.and_then(|dir| persist_result_preview(result, dir));
         // Mark seen post-persist, atomically with replacements.set for success.
         // A failed persist is seen-but-unreplaced: the original content was
         // sent to the model, so freezing it going forward is correct.
@@ -589,6 +570,33 @@ pub fn reconstruct_content_replacement_state(
     state
 }
 
+/// Reconcile live replacement state with the tool-result candidates retained
+/// in the durable conversation history. Rewind and compaction can remove a
+/// result after BudgetSession::provision has populated the live state.
+/// Keeping those ids would make a future result look frozen even though its
+/// replacement record is no longer part of the retained transcript.
+///
+/// The retained set deliberately uses the same candidate walk as enforcement
+/// and reconstruction. Empty results, image results, and already persisted
+/// preview strings therefore do not keep an id alive. Returns the number of
+/// state entries removed across seen_ids and replacements.
+pub fn reconcile_content_replacement_state(
+    state: &mut ContentReplacementState,
+    messages: &[RichMessage],
+) -> usize {
+    let retained_ids: BTreeSet<String> = collect_candidates_by_message(messages)
+        .into_iter()
+        .flatten()
+        .map(|candidate| candidate.tool_use_id)
+        .collect();
+
+    let seen_before = state.seen_ids.len();
+    state.seen_ids.retain(|id| retained_ids.contains(id));
+    let replacements_before = state.replacements.len();
+    state.replacements.retain(|id, _| retained_ids.contains(id));
+    (seen_before - state.seen_ids.len()) + (replacements_before - state.replacements.len())
+}
+
 /// The per-conversation budget session held on `ToolRegistry`.
 ///
 /// Legacy keeps one `ContentReplacementState` per conversation thread
@@ -604,31 +612,117 @@ pub fn reconstruct_content_replacement_state(
 /// merged settings' cached GrowthBook features. `tool_results_dir` is resolved
 /// lazily (the process session id is only bound after registry open) and
 /// `None` when there is no legacy home or readable cwd.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BudgetSession {
     pub enabled: bool,
     pub limit_override: Option<f64>,
     pub tool_results_dir: Option<PathBuf>,
     pub state: Option<ContentReplacementState>,
+    /// Context recovery is independent of the optional aggregate budget. Its
+    /// records use the same durable replacement channel so resume preserves the
+    /// exact wire preview and the canonical history keeps the full result.
+    pub context_state: ContentReplacementState,
+    /// Whether the context-recovery state has been seeded for this conversation.
+    /// Unlike `state`, this remains active when the optional aggregate budget is
+    /// disabled, because oversized results still need a request-side preview.
+    pub(crate) context_provisioned: bool,
+    /// A provider-reported context limit learned from a prompt-too-long error.
+    /// Opaque deployments have no proactive model window, but their error still
+    /// gives us enough information to bound the next request-side preview.
+    pub(crate) context_limit_override: Option<usize>,
 }
 
+/// A per-request safety valve, not a per-tool output-size limit. The context
+/// threshold halves this further, so results that fit comfortably are unchanged.
+pub const DEFAULT_CONTEXT_RECOVERY_RESULT_LIMIT: usize = 200_000;
+
 impl BudgetSession {
+    /// Reset both live replacement tracks before adopting a different session.
+    pub fn reset_for_session(&mut self) {
+        self.tool_results_dir = None;
+        self.state = None;
+        self.context_state = ContentReplacementState::default();
+        self.context_provisioned = false;
+        self.context_limit_override = None;
+    }
+
+    /// Use a provider-reported limit for unknown deployments after a PTL error.
+    pub fn set_context_limit_override(&mut self, limit: Option<usize>) {
+        self.context_limit_override = limit.filter(|limit| *limit > 0);
+    }
+
+    pub fn has_context_limit_override(&self) -> bool {
+        self.context_limit_override.is_some()
+    }
+
+    pub fn has_context_replacements(&self) -> bool {
+        !self.context_state.replacements.is_empty()
+    }
+
+    /// Resolve the request-side recovery limit from a known threshold or a
+    /// provider-reported fallback learned during reactive recovery. Existing
+    /// persisted previews must be re-applied even when the new process has no
+    /// proactive model window to report.
+    pub fn context_recovery_limit(&self, context_threshold: i64) -> usize {
+        self.context_limit_override
+            .or_else(|| (context_threshold > 0).then_some(context_threshold as usize))
+            .unwrap_or_else(|| {
+                self.has_context_replacements()
+                    .then_some(DEFAULT_CONTEXT_RECOVERY_RESULT_LIMIT)
+                    .unwrap_or(0)
+            })
+            .min(DEFAULT_CONTEXT_RECOVERY_RESULT_LIMIT)
+    }
+
     /// Provision the state once for this conversation thread. Prior messages
     /// are frozen; with an empty transcript this is a fresh state. `records`
     /// are the `content-replacement` decisions already persisted in the
     /// session transcript (`Session::content_replacement_records`), which
     /// populate the replacement map so a resumed thread re-applies the exact
-    /// preview bytes from its first run. No-op when the feature is off or the
-    /// thread was already provisioned.
+    /// preview bytes from its first run. The optional aggregate state is only
+    /// provisioned when enabled; context recovery is always seeded.
     pub fn provision(
         &mut self,
         initial_messages: &[RichMessage],
         records: &[ToolResultReplacementRecord],
     ) {
-        if !self.enabled || self.state.is_some() {
-            return;
+        if self.enabled && self.state.is_none() {
+            self.state = provision_content_replacement_state(true, initial_messages, records);
         }
-        self.state = provision_content_replacement_state(true, initial_messages, records);
+        if !self.context_provisioned {
+            self.context_state = reconstruct_content_replacement_state(initial_messages, records);
+            self.context_provisioned = true;
+        }
+    }
+
+    /// Persist just the newest large result when the pending request nears its
+    /// context window. Ordinary `Read` output remains exempt from `apply_to`.
+    pub fn apply_context_recovery_to(
+        &mut self,
+        messages: &mut [RichMessage],
+        limit: usize,
+    ) -> EnforcementReport {
+        enforce_tool_result_budget(
+            messages,
+            &mut self.context_state,
+            &BTreeSet::new(),
+            limit,
+            self.tool_results_dir.as_deref(),
+        )
+    }
+
+    /// Merge newly-created recovery previews into the ordinary replacement map.
+    /// Without this, an enabled aggregate budget could restore the full Read on
+    /// the next request instead of reapplying its recovery preview.
+    pub fn record_context_replacements(&mut self, records: &[ToolResultReplacementRecord]) {
+        if let Some(state) = self.state.as_mut() {
+            for record in records {
+                state.seen_ids.insert(record.tool_use_id.clone());
+                state
+                    .replacements
+                    .insert(record.tool_use_id.clone(), record.replacement.clone());
+            }
+        }
     }
 
     /// `applyToolResultBudget` at the query loop: no-op while the state is
@@ -646,795 +740,208 @@ impl BudgetSession {
             self.tool_results_dir.as_deref(),
         )
     }
+
+    /// Drop live decisions for tool results no longer retained by the durable
+    /// conversation. Both aggregate and context-recovery tracks must follow the
+    /// retained rich history; otherwise a compacted id can affect later turns.
+    pub fn reconcile_to_messages(&mut self, messages: &[RichMessage]) -> usize {
+        let aggregate = self
+            .state
+            .as_mut()
+            .map(|state| reconcile_content_replacement_state(state, messages))
+            .unwrap_or(0);
+        let context = reconcile_content_replacement_state(&mut self.context_state, messages);
+        aggregate + context
+    }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolResult;
+
+    #[test]
+    fn budget_persists_text_blocks_and_restores_rejected_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = json!({"type": "text", "text": "over budget"});
+        let valid = ToolResult::blocks("valid", "summary", vec![text.clone()]);
+        let mixed = ToolResult::blocks("mixed", "summary", vec![text, json!({"type": "other"})]);
+        let mut messages = [RichMessage::tool_results([valid.clone(), mixed.clone()])];
+        let mut state = create_content_replacement_state();
+        let report = enforce_tool_result_budget(
+            &mut messages,
+            &mut state,
+            &BTreeSet::new(),
+            1,
+            Some(dir.path()),
+        );
+        assert_eq!(report.failed_persists, 1);
+        assert_eq!(report.newly_replaced.len(), 1);
+        let saved = std::fs::read(dir.path().join("valid.json")).unwrap();
+        let blocks: Vec<Value> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(Some(blocks), valid.content_blocks);
+        let preview = &state.replacements["valid"];
+        assert!(preview.starts_with(PERSISTED_OUTPUT_TAG));
+        assert_eq!(
+            messages[0],
+            RichMessage::tool_results([ToolResult::success("valid", preview), mixed])
+        );
+    }
+
+    #[test]
+    fn context_recovery_previews_read_without_enabling_aggregate_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = format!("src/main.rs\n{}\nfailed; rerun tests", "x".repeat(40_000));
+        let mut budget = BudgetSession {
+            tool_results_dir: Some(dir.path().to_owned()),
+            ..BudgetSession::default()
+        };
+        budget.provision(&[], &[]);
+        assert!(budget.state.is_none(), "aggregate budget remains disabled");
+        let call = crate::tools::ToolCall {
+            id: "read-large".into(),
+            name: "Read".into(),
+            input: json!({"file_path": "src/main.rs"}),
+        };
+        let mut messages = vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(call)],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("read-large", &original)]),
+        ];
+
+        let report = budget.apply_context_recovery_to(&mut messages, 10_000);
+
+        assert_eq!(report.newly_replaced.len(), 1);
+        let ContentBlock::ToolResult(preview) = &messages[1].content[0] else {
+            panic!("tool result was removed");
+        };
+        assert_ne!(preview.content, original);
+        assert!(preview.content.contains("read-large"));
+        assert!(preview.content.starts_with(PERSISTED_OUTPUT_TAG));
+        let saved = std::fs::read_to_string(dir.path().join("read-large.txt")).unwrap();
+        assert_eq!(saved, original);
+        let mut resumed = messages.clone();
+        budget.apply_context_recovery_to(&mut resumed, 10_000);
+        assert_eq!(resumed, messages, "resume reuses the same preview");
+    }
+
+    #[test]
+    fn context_recovery_previews_each_result_in_one_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = format!("first marker\n{}", "x".repeat(40_000));
+        let second = format!("second marker\n{}", "y".repeat(40_000));
+        let mut budget = BudgetSession {
+            tool_results_dir: Some(dir.path().to_owned()),
+            ..BudgetSession::default()
+        };
+        budget.provision(&[], &[]);
+        let mut messages = vec![RichMessage::tool_results([
+            ToolResult::success("read-first", &first),
+            ToolResult::success("read-second", &second),
+        ])];
+
+        let report = budget.apply_context_recovery_to(&mut messages, 10_000);
+
+        assert_eq!(report.newly_replaced.len(), 2);
+        let ids: Vec<_> = messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["read-first", "read-second"]);
+        for block in &messages[0].content {
+            let ContentBlock::ToolResult(result) = block else {
+                panic!("tool result was removed");
+            };
+            assert!(result.content.starts_with(PERSISTED_OUTPUT_TAG));
+            assert!(result.content.contains(&result.id));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("read-first.txt")).unwrap(),
+            first
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("read-second.txt")).unwrap(),
+            second
+        );
+
+        let preview = messages.clone();
+        let report = budget.apply_context_recovery_to(&mut messages, 10_000);
+        assert_eq!(report, EnforcementReport::default());
+        assert_eq!(messages, preview, "resume reuses both previews in order");
+    }
+
+    #[test]
+    fn context_recovery_leaves_small_read_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut budget = BudgetSession {
+            tool_results_dir: Some(dir.path().to_owned()),
+            ..BudgetSession::default()
+        };
+        budget.provision(&[], &[]);
+        let mut messages = vec![RichMessage::tool_results([ToolResult::success(
+            "read-small",
+            "unchanged",
+        )])];
+        let original = messages.clone();
+        let report = budget.apply_context_recovery_to(&mut messages, 10_000);
+        assert_eq!(report, EnforcementReport::default());
+        assert_eq!(messages, original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reconcile_prunes_seen_and_replacement_ids_not_in_retained_candidates() {
+        let keep = ToolResult::success("keep", "full result");
+        let empty = ToolResult::success("empty", "");
+        let image = ToolResult::blocks(
+            "image",
+            "summary",
+            vec![json!({"type": "image", "source": {"type": "base64"}})],
+        );
+        let messages = [RichMessage::tool_results([keep, empty, image])];
+        let mut state = ContentReplacementState {
+            seen_ids: ["keep", "empty", "image", "stale"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            replacements: [
+                ("keep".to_owned(), "preview keep".to_owned()),
+                ("empty".to_owned(), "preview empty".to_owned()),
+                ("image".to_owned(), "preview image".to_owned()),
+                ("stale".to_owned(), "preview stale".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let removed = reconcile_content_replacement_state(&mut state, &messages);
+
+        assert_eq!(removed, 6);
+        assert_eq!(state.seen_ids, BTreeSet::from(["keep".to_owned()]));
+        assert_eq!(
+            state.replacements,
+            BTreeMap::from([("keep".to_owned(), "preview keep".to_owned())])
+        );
+    }
+
+    #[test]
+    fn budget_session_reconcile_is_noop_before_provisioning() {
+        let mut budget = BudgetSession {
+            enabled: true,
+            ..BudgetSession::default()
+        };
+        let messages = [RichMessage::tool_results([ToolResult::success(
+            "keep", "result",
+        )])];
+
+        assert_eq!(budget.reconcile_to_messages(&messages), 0);
+        assert!(budget.state.is_none());
+    }
+}

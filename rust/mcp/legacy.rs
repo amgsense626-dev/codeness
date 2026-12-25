@@ -3,16 +3,17 @@
 //! The module keeps protocol details here: callers receive normalized tool
 //! definitions/results and never need to inspect JSON-RPC or transport frames.
 //!
-//! Three transports are implemented against the legacy TypeScript behavior in
+//! Four transports are implemented against the legacy TypeScript behavior in
 //! `src/services/mcp/`:
 //!
 //! * `stdio`  — newline-delimited JSON-RPC over a child process' stdio pipes.
 //! * `http`   — streamable HTTP: one POST per JSON-RPC message, replies either
-//!              as `application/json` or as a `text/event-stream` body. The
-//!              `Mcp-Session-Id` response header is echoed on later requests.
+//!   as `application/json` or as a `text/event-stream` body. The
+//!   `Mcp-Session-Id` response header is echoed on later requests.
 //! * `sse`    — legacy HTTP+SSE: a long-lived `GET` event stream that first
-//!              announces the message endpoint, then carries replies; requests
-//!              are POSTed to that endpoint.
+//!   announces the message endpoint, then carries replies; requests
+//!   are `POST`ed to that endpoint.
+//! * `ws`     — JSON-RPC over a WebSocket connection.
 //!
 //! Tool names use the legacy `mcp__{server}__{tool}` namespace produced by
 //! `normalizeNameForMCP`, so two servers may expose the same native tool name
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -72,6 +74,25 @@ pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
 /// (60s, `:459`-adjacent const). Collapsing them would make a wedged server hang
 /// startup for a minute.
 pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Configuration JSON is kept below the session payload cap. Reads use an
+/// opened handle and one extra byte so concurrent growth cannot bypass this
+/// limit after a metadata check.
+const MAX_MCP_CONFIG_BYTES: u64 = crate::config::MAX_PUBLIC_CONFIG_BYTES;
+
+fn read_mcp_config_text(path: &Path) -> Result<Option<String>> {
+    let Some(bytes) = crate::config_transaction::read_bounded_document(
+        path,
+        MAX_MCP_CONFIG_BYTES,
+        "MCP configuration",
+    )?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("MCP configuration {} is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
 /// Deadline for one remote (HTTP / SSE / WS) request. Legacy wraps every
 /// non-GET fetch with the same 60s `wrapFetchWithTimeout`
 /// (`src/services/mcp/client.ts:469-530`, `MCP_REQUEST_TIMEOUT_MS = 60000`), so
@@ -103,7 +124,11 @@ const MCP_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// `WouldBlock`/`TimedOut` as a poll tick, exactly as
 /// [`WsMcpClient::note_socket_error`] already documents.
 const MCP_WS_READ_POLL: Duration = Duration::from_millis(50);
-
+/// Bound automatic control writes during a blocking read and the final
+/// cancellation notification. Explicit sends use nonblocking I/O so a
+/// partial write can be resumed at a known offset until the deadline.
+/// Timed-out or cancelled sends permanently discard their connection.
+const MCP_WS_WRITE_POLL: Duration = Duration::from_millis(50);
 /// Default deadline for one MCP *tool* call, matching
 /// `DEFAULT_MCP_TOOL_TIMEOUT_MS` (effectively infinite -- ~27.8 hours). A tool
 /// call is a long-running unit of work, so it deliberately does not share the
@@ -156,7 +181,7 @@ pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 pub const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(1_000);
 /// Ceiling for the doubling delay, matching `MAX_BACKOFF_MS`
 /// (`useManageMCPConnections.ts:90`).
-pub const MAX_RECONNECT_BACKOFF: Duration = Duration::from_millis(30_000);
+pub const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 /// How many servers' prompt listings [`RegistryPromptSource`] memoizes, matching
 /// legacy `MCP_FETCH_CACHE_SIZE` (`client.ts:1721`), which bounds the
 /// `memoizeWithLRU` around `fetchToolsForClient` / `fetchCommandsForClient` /
@@ -515,7 +540,7 @@ pub fn normalize_prompt(server: &str, value: &Value) -> Result<McpPrompt> {
     let arguments = object
         .get("arguments")
         .and_then(Value::as_array)
-        .map(|arguments| {
+        .map_or_else(Vec::new, |arguments| {
             arguments
                 .iter()
                 .filter_map(|argument| {
@@ -533,8 +558,7 @@ pub fn normalize_prompt(server: &str, value: &Value) -> Result<McpPrompt> {
                     })
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Ok(McpPrompt {
         server: server.to_owned(),
         name: public_tool_name(server, name),
@@ -602,8 +626,8 @@ pub fn prompt_arguments(arg_names: &[String], arguments: &str) -> Value {
     Value::Object(object)
 }
 
-/// Server capabilities reported by `initialize`. Used to reject
-/// `resources/read` on servers that never advertised resources.
+/// Server capabilities reported by `initialize`. Each server can offer tools,
+/// resources and prompts independently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCapabilities {
     pub tools: bool,
@@ -1177,11 +1201,11 @@ pub trait McpClient: Send {
         }
     }
     fn list_tool_definitions(&mut self) -> Result<Vec<McpToolDefinition>> {
-        let server = self.server_name().to_owned();
-        self.list_tools()?
-            .into_iter()
-            .map(|tool| normalize_tool(&server, tool))
-            .collect()
+        if !self.capabilities().tools {
+            return Ok(Vec::new());
+        }
+        let tools = self.list_tools()?;
+        normalize_tools(self.server_name(), tools)
     }
     /// Normalize a `tools/call` reply into an [`McpToolResult`].
     ///
@@ -1232,6 +1256,30 @@ pub trait McpClient: Send {
         }
         Ok(result)
     }
+    /// Execute a cancellation-aware tool call with an explicit wall-clock
+    /// deadline. The default provides a late-result guard for compatibility
+    /// clients; transports with timeout-aware I/O should override this method.
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
+        }
+        let deadline = Instant::now() + timeout;
+        let result = self.call_tool_cancelable(call_id, name, arguments, cancelled)?;
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
+        Ok(result)
+    }
     /// Clear transport state that made a request fail and report whether the
     /// next call must re-run `initialize`. Stateless transports keep the
     /// default, while a streamable-HTTP client clears its expired session.
@@ -1270,7 +1318,7 @@ pub trait McpClient: Send {
 ///
 /// `Err` is legacy's throw: `transformMCPResult` answers
 /// `MCP server "…" tool "…": unexpected response format` (`:2693-2698`) rather than
-/// an empty success, and the dispatcher surfaces that as a failed tool_result the
+/// an empty success, and the dispatcher surfaces that as a failed `tool_result` the
 /// model can see. Pinned black-box by
 /// `tests/mcp_content_normalization_fixture.rs`.
 ///
@@ -1320,6 +1368,73 @@ fn tool_result_from_reply(
         meta,
         structured_content,
     })
+}
+
+/// Fetch one complete tool snapshot. All pages share the transport's original
+/// list deadline. A failed page discards the partial snapshot so a refresh
+/// can keep serving the previous tools and retry from the beginning.
+fn list_tool_pages(
+    tools_supported: bool,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    mut request: impl FnMut(Value, Duration) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    let deadline = Instant::now() + timeout;
+    let remaining = || {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(McpErrorKind::Cancelled, "MCP tools/list cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(error(McpErrorKind::Transport, "MCP tools/list timed out"));
+        }
+        Ok(remaining)
+    };
+    if !tools_supported {
+        remaining()?;
+        return Ok(Vec::new());
+    }
+
+    let mut tools = Vec::new();
+    let mut cursors = BTreeSet::new();
+    let mut params = Value::Null;
+    loop {
+        let mut response = request(params, remaining()?)?;
+        remaining()?;
+        let page = response
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| {
+                error(
+                    McpErrorKind::Protocol,
+                    "MCP tools/list response requires tools array",
+                )
+            })?;
+        tools.append(page);
+        let Some(next) = response.get("nextCursor") else {
+            return Ok(tools);
+        };
+        let cursor = next.as_str().ok_or_else(|| {
+            error(
+                McpErrorKind::Protocol,
+                "MCP tools/list nextCursor must be a string",
+            )
+        })?;
+        if !cursors.insert(cursor.to_owned()) {
+            return Err(error(
+                McpErrorKind::Protocol,
+                "MCP tools/list returned a repeated nextCursor",
+            ));
+        }
+        params = json!({"cursor":cursor});
+    }
+}
+
+fn normalize_tools(server: &str, tools: Vec<Value>) -> Result<Vec<McpToolDefinition>> {
+    tools
+        .into_iter()
+        .map(|tool| normalize_tool(server, tool))
+        .collect()
 }
 
 fn normalize_tool(server: &str, value: Value) -> Result<McpToolDefinition> {
@@ -1505,9 +1620,10 @@ fn monotonic_nonce() -> u64 {
 
 /// Directory where binary MCP payloads are written.
 pub fn mcp_output_dir() -> PathBuf {
-    std::env::var_os("CODENESS_MCP_OUTPUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("codeness-mcp-output"))
+    std::env::var_os("CODENESS_MCP_OUTPUT_DIR").map_or_else(
+        || std::env::temp_dir().join("codeness-mcp-output"),
+        PathBuf::from,
+    )
 }
 
 /// `isBinaryContentType` (`mcpOutputStorage.ts:110-124`): text-ish types
@@ -1663,7 +1779,7 @@ pub fn format_file_size(size_in_bytes: usize) -> String {
     // `bytes / 1024 < 1` is exactly `size < 1024`, and that tier prints the raw
     // integer followed by "bytes".
     if size_in_bytes < 1024 {
-        return format!("{} bytes", size_in_bytes);
+        return format!("{size_in_bytes} bytes");
     }
     const KIB: u128 = 1024;
     const MIB: u128 = 1024 * 1024;
@@ -1758,13 +1874,13 @@ pub const BYTES_PER_TOKEN: usize = 4;
 pub const MAX_TOOL_RESULT_BYTES: usize = MAX_TOOL_RESULT_TOKENS * BYTES_PER_TOKEN;
 
 /// `MAX_TOOL_RESULTS_PER_MESSAGE_CHARS` (`toolLimits.ts:49`): aggregate cap for
-/// the tool_result blocks of one API-level user message, enforced by
+/// the `tool_result` blocks of one API-level user message, enforced by
 /// `enforceToolResultBudget` by persisting the largest fresh results first.
 pub const MAX_TOOL_RESULTS_PER_MESSAGE_CHARS: usize = 200_000;
 
 /// `isToolResultContentEmpty`'s replacement text (`toolResultStorage.ts:287-295`):
 /// an empty result is sent as this marker rather than as empty content, because
-/// empty tool_result content makes some models terminate the turn with no
+/// empty `tool_result` content makes some models terminate the turn with no
 /// output (inc-4586).
 pub fn tool_completed_with_no_output(tool_name: &str) -> String {
     format!("({tool_name} completed with no output)")
@@ -1990,7 +2106,9 @@ pub(crate) fn tail_utf16(content: &str, units: usize) -> String {
         kept.push_back((character, width));
         kept_units += width;
         while kept_units > units {
-            let (_, dropped) = kept.pop_front().expect("kept is non-empty while over budget");
+            let (_, dropped) = kept
+                .pop_front()
+                .expect("kept is non-empty while over budget");
             kept_units -= dropped;
         }
     }
@@ -3211,9 +3329,8 @@ fn is_valid_requested_schema(schema: &Value) -> bool {
 /// `ElicitRequestParamsSchema` (the union of the form and URL schemas).
 ///
 /// Returns `None` when the params fail validation; the caller answers
-/// `-32603` (the code the SDK's wrapped handler produces for an invalid
-/// request). URL validation uses `reqwest::Url` as the `z.string().url()`
-/// check.
+/// `-32602` (JSON-RPC InvalidParams). URL validation uses `reqwest::Url` as
+/// the `z.string().url()` check.
 pub fn parse_elicitation_request(params: Option<&Value>) -> Option<ElicitationRequest> {
     let params = params?.as_object()?;
     let message = params.get("message")?.as_str()?.to_owned();
@@ -3384,6 +3501,52 @@ pub fn install_elicitation_responder(
 /// that thread's (empty) slot rather than the original.
 pub struct ElicitationResponderGuard {
     previous: Option<Arc<InstalledSurface>>,
+}
+
+#[derive(Clone)]
+pub struct TerminalElicitationContext {
+    surface: Option<Arc<InstalledSurface>>,
+    hooks: Option<InstalledHooks>,
+}
+
+impl TerminalElicitationContext {
+    pub fn capture() -> Self {
+        Self {
+            surface: current_elicitation_surface(),
+            hooks: SESSION_HOOKS.with(|slot| slot.borrow().clone()),
+        }
+    }
+
+    pub fn install(
+        self,
+    ) -> (
+        ElicitationResponderGuard,
+        Option<SessionElicitationHooksGuard>,
+    ) {
+        let surface = ELICITATION_SURFACE.with(|slot| {
+            let previous = slot.borrow().clone();
+            *slot.borrow_mut() = self.surface;
+            previous
+        });
+        let hooks = SESSION_HOOKS.with(|slot| {
+            let previous = slot.borrow().clone();
+            *slot.borrow_mut() = self.hooks;
+            previous
+        });
+        (
+            ElicitationResponderGuard { previous: surface },
+            Some(SessionElicitationHooksGuard { previous: hooks }),
+        )
+    }
+
+    pub fn with_responder(mut self, responder: Arc<dyn ElicitationResponder>) -> Self {
+        let hooks = self
+            .surface
+            .as_ref()
+            .and_then(|surface| surface.hooks.clone());
+        self.surface = Some(Arc::new(InstalledSurface { responder, hooks }));
+        self
+    }
 }
 
 impl Drop for ElicitationResponderGuard {
@@ -3742,655 +3905,6 @@ pub fn resolve_elicitation_result_hook(
             final_result.action.as_str()
         ),
     ))
-}
-
-// ---------------------------------------------------------------------------
-// form elicitation input validation (`elicitationValidation.ts`)
-// ---------------------------------------------------------------------------
-
-/// Outcome of `validateElicitationInput`: the coerced primitive on success,
-/// or the legacy error text on failure. Mirrors the `{value?, isValid, error?}`
-/// shape exactly — `error` is `None` on success, and a failed validation
-/// carries no `value`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ElicitationValidation {
-    pub value: Option<Value>,
-    pub is_valid: bool,
-    pub error: Option<String>,
-}
-
-impl ElicitationValidation {
-    fn ok(value: Value) -> Self {
-        Self {
-            value: Some(value),
-            is_valid: true,
-            error: None,
-        }
-    }
-    fn err(message: impl Into<String>) -> Self {
-        Self {
-            value: None,
-            is_valid: false,
-            error: Some(message.into()),
-        }
-    }
-}
-
-/// Plural helper for the min/max-length error text (`"character"` vs
-/// `"characters"`), matching `plural()` in `stringUtils.ts`.
-fn length_unit(n: f64) -> &'static str {
-    if n == 1.0 { "character" } else { "characters" }
-}
-
-/// Legacy's string branch interpolates the raw schema number
-/// (`elicitationValidation.ts:147` for `minLength`, `:152` for `maxLength`), so an
-/// integral length renders the way JS `${n}` does — `2`, never `2.0`. This is
-/// deliberately NOT `format_num(n, false)`: the `.0` rule there belongs to the
-/// number/integer branch (`:187-188`), which the string branch never calls.
-fn length_literal(n: f64) -> String {
-    if n.is_finite() && n.fract() == 0.0 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
-}
-
-/// `formatNum` from `getZodSchema`: integers render without a decimal point,
-/// except non-integer-typed numbers with an integral value render as `N.0`.
-/// Here `is_integer` says whether the schema type is `integer`.
-fn format_num(n: f64, is_integer: bool) -> String {
-    if n.is_finite() && n.fract() == 0.0 && !is_integer {
-        format!("{n:.1}")
-    } else {
-        // `String(n)` in JS prints integers without `.0`; f64 `Display` does the
-        // same for integral values.
-        if n.fract() == 0.0 && n.is_finite() {
-            format!("{}", n as i64)
-        } else {
-            format!("{n}")
-        }
-    }
-}
-
-/// Range message for number/integer schemas, matching `rangeMsg` in
-/// `getZodSchema` byte for byte.
-fn number_range_msg(schema: &Value) -> String {
-    let is_integer = schema.get("type").and_then(Value::as_str) == Some("integer");
-    let type_label = if is_integer { "an integer" } else { "a number" };
-    let minimum = schema.get("minimum").and_then(Value::as_f64);
-    let maximum = schema.get("maximum").and_then(Value::as_f64);
-    match (minimum, maximum) {
-        (Some(min), Some(max)) => format!(
-            "Must be {type_label} between {} and {}",
-            format_num(min, is_integer),
-            format_num(max, is_integer)
-        ),
-        (Some(min), None) => {
-            format!("Must be {type_label} >= {}", format_num(min, is_integer))
-        }
-        (None, Some(max)) => {
-            format!("Must be {type_label} <= {}", format_num(max, is_integer))
-        }
-        (None, None) => format!("Must be {type_label}"),
-    }
-}
-
-/// ECMAScript `Number()` coercion, which `z.coerce.number()` applies to the
-/// raw string. `None` models the NaN result zod rejects with `rangeMsg`.
-/// Observed edge cases (probed against the legacy TS): `""` → 0, `" 5 "` → 5,
-/// `"0x10"` → 16, `"0b101"` → 5, `"0o17"` → 15, `"5."` → 5, `".5"` → 0.5,
-/// `"1e3"` → 1000, `"Infinity"`/`"NaN"` → rejected.
-fn js_number_coerce(raw: &str) -> Option<f64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Some(0.0);
-    }
-    // Hex / binary / octal integers (JS Number() grammar; a leading sign on
-    // these is a syntax error, matching `-0x10` being rejected).
-    let lower = s.to_ascii_lowercase();
-    for (prefix, radix) in [("0x", 16), ("0b", 2), ("0o", 8)] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            return u64::from_str_radix(rest, radix).ok().map(|v| v as f64);
-        }
-    }
-    // Decimal / exponent form. Rust rejects a leading `+`, which JS accepts,
-    // and rejects trailing dots — handle those; everything else defers to the
-    // standard parser, then rejects non-finite results (zod rejects
-    // NaN/Infinity with the generic range message).
-    let cleaned = s.strip_prefix('+').unwrap_or(s);
-    let parsed: f64 = cleaned.parse().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    Some(parsed)
-}
-
-/// RFC-3339-ish date check matching zod v4's `z.date()` string format:
-/// exactly `YYYY-MM-DD` with a real calendar date (incl. leap years).
-fn is_valid_date_string(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    let digit = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_digit());
-    if !(digit(0)
-        && digit(1)
-        && digit(2)
-        && digit(3)
-        && digit(5)
-        && digit(6)
-        && digit(8)
-        && digit(9))
-    {
-        return false;
-    }
-    let month: u32 = s[5..7].parse().unwrap_or(0);
-    let day: u32 = s[8..10].parse().unwrap_or(0);
-    let year: i64 = s[0..4].parse().unwrap_or(0);
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    };
-    day >= 1 && day <= days_in_month
-}
-
-/// zod v4 `z.datetime({ offset: true })`: ISO-8601 datetime with an explicit
-/// offset (`Z` or `±HH:MM`) mandatory (`2024-03-15T14:30:00` without one is
-/// rejected). Seconds are OPTIONAL, as `ZodISODateTime`'s
-/// `(?:[0-5]\d(?::([0-5]\d)(\.\d+)?)?)?` allows `HH:MM` to stand alone —
-/// measured, not read: `.tmp-vim-probe/r98-datetime-probe.ts` drives legacy's own
-/// zod and reports `2024-03-15T14:30Z` → ok, `2024-03-15T14:30:00.000Z` → ok,
-/// `2024-03-15T14:30:00` → rejected. Case-sensitive: lowercase `t`/`z` are rejected.
-fn is_valid_datetime_string(s: &str) -> bool {
-    // Split date and time on 'T'.
-    let Some((date, time)) = s.split_once('T') else {
-        return false;
-    };
-    if !is_valid_date_string(date) {
-        return false;
-    }
-    // Offset: trailing 'Z' or '±HH:MM'.
-    let (clock, offset_ok) = if let Some(clock) = time.strip_suffix('Z') {
-        (clock, true)
-    } else if time.len() >= 6 {
-        let (clock, offset) = time.split_at(time.len() - 6);
-        let sign_ok = offset.starts_with('+') || offset.starts_with('-');
-        let offset_shape = offset.len() == 6
-            && offset.as_bytes()[3] == b':'
-            && offset[1..3].chars().all(|c| c.is_ascii_digit())
-            && offset[4..6].chars().all(|c| c.is_ascii_digit());
-        (clock, sign_ok && offset_shape)
-    } else {
-        (time, false)
-    };
-    if !offset_ok {
-        return false;
-    }
-    // Clock: HH:MM or HH:MM:SS[.fraction] — seconds optional, per the probe above.
-    let parts: Vec<&str> = clock.split(':').collect();
-    if parts.len() != 2 && parts.len() != 3 {
-        return false;
-    }
-    let hh: u32 = match parts[0].parse() {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let mm: u32 = match parts[1].parse() {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    if parts[0].len() != 2 || parts[1].len() != 2 || hh > 23 || mm > 59 {
-        return false;
-    }
-    if parts.len() == 2 {
-        return true;
-    }
-    let (secs, _frac) = match parts[2].split_once('.') {
-        Some((secs, frac)) => {
-            if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-            (secs, Some(frac))
-        }
-        None => (parts[2], None),
-    };
-    if secs.len() != 2 {
-        return false;
-    }
-    match secs.parse::<u32>() {
-        Ok(ss) => ss <= 59,
-        Err(_) => false,
-    }
-}
-
-/// zod v4 `z.email()`-compatible check for the cases the legacy suite
-/// exercises: exactly one `@`, a dotted domain whose labels are non-empty
-/// alphanumeric/hyphen, and a TLD of at least two letters. (`a@b` and
-/// `a@c.d` are both rejected; `a@b.co` is accepted.)
-fn is_valid_email_string(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('@').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-    let (local, domain) = (parts[0], parts[1]);
-    if local.is_empty() || local.contains(char::is_whitespace) {
-        return false;
-    }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for (i, label) in labels.iter().enumerate() {
-        if label.is_empty() {
-            return false;
-        }
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return false;
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        if i == labels.len() - 1
-            && (label.len() < 2 || !label.chars().all(|c| c.is_ascii_alphabetic()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// zod v4 `z.url()`-compatible check: an absolute URL with a scheme, a host,
-/// and no whitespace.
-fn is_valid_uri_string(s: &str) -> bool {
-    if s.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return false;
-    };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return false;
-    }
-    if rest.is_empty() {
-        return false;
-    }
-    // Host is everything up to the first '/', '?' or '#'.
-    let host = rest
-        .split(|c| c == '/' || c == '?' || c == '#')
-        .next()
-        .unwrap_or("");
-    if host.is_empty() {
-        return false;
-    }
-    // Strip an optional :port.
-    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
-        if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
-            h
-        } else {
-            host
-        }
-    });
-    if host.is_empty() {
-        return false;
-    }
-    // Hostname labels, or an IPv4-ish dotted host, or `localhost`-style hosts
-    // are all accepted; reject obvious junk characters.
-    host.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']' | ':'))
-}
-
-/// Enum values from a primitive schema, in legacy order: `oneOf[].const`
-/// wins over `enum`. Returns `None` when the schema declares no enum at all.
-fn enum_values(schema: &Value) -> Option<Vec<String>> {
-    if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
-        return Some(
-            one_of
-                .iter()
-                .filter_map(|item| item.get("const").and_then(Value::as_str).map(str::to_owned))
-                .collect(),
-        );
-    }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        return Some(
-            values
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-        );
-    }
-    None
-}
-
-fn invalid_option_error(values: &[String]) -> String {
-    values
-        .iter()
-        .map(|v| format!("\"{v}\""))
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-/// Validate a form-elicitation string answer against its primitive schema,
-/// mirroring `validateElicitationInput` (`src/utils/mcp/elicitationValidation.ts`)
-/// including the zod coercion quirks probed on the legacy binary:
-///
-/// * `boolean` is `z.coerce.boolean()`: every non-empty string is `true`,
-///   only `""` is `false`.
-/// * `number`/`integer` is `z.coerce.number()`: JS `Number()` semantics
-///   (see [`js_number_coerce`]), non-finite results rejected with the range
-///   message, integers additionally rejected when non-integral.
-/// * `string` enums (`enum` or `oneOf`) are checked before length/format;
-///   an empty enum is `z.never()` and always fails.
-/// * Unsupported schema types (`array`, `object`, …) are not a validation
-///   result in legacy — `getZodSchema` throws `Unsupported schema: …`. This
-///   function returns that same text as the error so the caller can surface
-///   it the same way.
-pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> ElicitationValidation {
-    let schema_type = schema.get("type").and_then(Value::as_str).unwrap_or("");
-
-    // Enum check first — matches getZodSchema handling before the type switch.
-    if schema_type == "string" {
-        if let Some(values) = enum_values(schema) {
-            if values.is_empty() {
-                return ElicitationValidation::err(
-                    "Invalid input: expected never, received string",
-                );
-            }
-            if values.iter().any(|v| v == string_value) {
-                return ElicitationValidation::ok(Value::String(string_value.to_owned()));
-            }
-            return ElicitationValidation::err(format!(
-                "Invalid option: expected one of {}",
-                invalid_option_error(&values)
-            ));
-        }
-    }
-
-    match schema_type {
-        "string" => {
-            let len = string_value.chars().count() as f64;
-            if let Some(min) = schema.get("minLength").and_then(Value::as_f64) {
-                if len < min {
-                    return ElicitationValidation::err(format!(
-                        "Must be at least {} {}",
-                        length_literal(min),
-                        length_unit(min)
-                    ));
-                }
-            }
-            if let Some(max) = schema.get("maxLength").and_then(Value::as_f64) {
-                if len > max {
-                    return ElicitationValidation::err(format!(
-                        "Must be at most {} {}",
-                        length_literal(max),
-                        length_unit(max)
-                    ));
-                }
-            }
-            match schema.get("format").and_then(Value::as_str) {
-                Some("email") if !is_valid_email_string(string_value) => {
-                    ElicitationValidation::err(
-                        "Must be a valid email address, e.g. user@example.com",
-                    )
-                }
-                Some("uri") if !is_valid_uri_string(string_value) => {
-                    ElicitationValidation::err("Must be a valid URI, e.g. https://example.com")
-                }
-                Some("date") if !is_valid_date_string(string_value) => ElicitationValidation::err(
-                    "Must be a valid date, e.g. 2024-03-15, today, next Monday",
-                ),
-                Some("date-time") if !is_valid_datetime_string(string_value) => {
-                    ElicitationValidation::err(
-                        "Must be a valid date-time, e.g. 2024-03-15T14:30:00Z, tomorrow at 3pm",
-                    )
-                }
-                _ => ElicitationValidation::ok(Value::String(string_value.to_owned())),
-            }
-        }
-        "number" | "integer" => {
-            let is_integer = schema_type == "integer";
-            let range_msg = number_range_msg(schema);
-            let Some(n) = js_number_coerce(string_value) else {
-                return ElicitationValidation::err(range_msg);
-            };
-            if is_integer && n.fract() != 0.0 {
-                return ElicitationValidation::err(range_msg);
-            }
-            if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
-                if n < min {
-                    return ElicitationValidation::err(range_msg);
-                }
-            }
-            if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
-                if n > max {
-                    return ElicitationValidation::err(range_msg);
-                }
-            }
-            if is_integer {
-                ElicitationValidation::ok(json!(n as i64))
-            } else if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
-                // JS has one number type: legacy's `z.coerce.number()` yields 16 for
-                // "0x10", and a JS 16 serialises to `16`, never `16.0`. serde_json
-                // keeps f64 and i64 distinct, so an integral value must be emitted as
-                // an integer or the elicitation result reaches the wire with a
-                // divergent spelling. The bound is 2^53, past which an f64 is no
-                // longer exactly representable as an integer anyway.
-                ElicitationValidation::ok(json!(n as i64))
-            } else {
-                ElicitationValidation::ok(json!(n))
-            }
-        }
-        "boolean" => {
-            // z.coerce.boolean(): only "" is falsy; every other string is true.
-            ElicitationValidation::ok(json!(!string_value.is_empty()))
-        }
-        _ => ElicitationValidation::err(format!(
-            "Unsupported schema: {}",
-            crate::json::stringify_js(schema)
-        )),
-    }
-}
-
-/// Placeholder hint for a form field, mirroring `getFormatHint`:
-/// `"<description>, e.g. <example>"` for known string formats,
-/// `"(number between …)"` / `"(integer, e.g. 42)"` for numeric ranges,
-/// and `None` for everything else.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn elicitation_format_hint(schema: &Value) -> Option<String> {
-    let schema_type = schema.get("type").and_then(Value::as_str).unwrap_or("");
-    if schema_type == "string" {
-        let format = schema.get("format").and_then(Value::as_str)?;
-        let (description, example) = match format {
-            "email" => ("email address", "user@example.com"),
-            "uri" => ("URI", "https://example.com"),
-            "date" => ("date", "2024-03-15"),
-            "date-time" => ("date-time", "2024-03-15T14:30:00Z"),
-            _ => return None,
-        };
-        return Some(format!("{description}, e.g. {example}"));
-    }
-    if schema_type == "number" || schema_type == "integer" {
-        let is_integer = schema_type == "integer";
-        let minimum = schema.get("minimum").and_then(Value::as_f64);
-        let maximum = schema.get("maximum").and_then(Value::as_f64);
-        return Some(match (minimum, maximum) {
-            (Some(min), Some(max)) => format!(
-                "({schema_type} between {} and {})",
-                format_num(min, is_integer),
-                format_num(max, is_integer)
-            ),
-            (Some(min), None) => {
-                format!("({schema_type} >= {})", format_num(min, is_integer))
-            }
-            (None, Some(max)) => {
-                format!("({schema_type} <= {})", format_num(max, is_integer))
-            }
-            (None, None) => {
-                if is_integer {
-                    format!("({schema_type}, e.g. 42)")
-                } else {
-                    format!("({schema_type}, e.g. 3.14)")
-                }
-            }
-        });
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// elicitation date/time edges (`src/utils/mcp/dateTimeParser.ts`)
-// ---------------------------------------------------------------------------
-
-/// `looksLikeISO8601` (`dateTimeParser.ts:100-105`): `^\d{4}-\d{2}-\d{2}(T|$)`
-/// after a trim. The date is not range-checked here — that is the sync
-/// validator's job — so `9999-99-99T…` still looks ISO-shaped.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn looks_like_iso8601(input: &str) -> bool {
-    let trimmed = input.trim();
-    let bytes = trimmed.as_bytes();
-    bytes.len() >= 10
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && bytes[4] == b'-'
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[7] == b'-'
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
-        && (bytes.len() == 10 || bytes[10] == b'T')
-}
-
-/// `isDateTimeSchema` (`elicitationValidation.ts:270-278`): a string schema
-/// whose `format` is `date` or `date-time`, returned as that format.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn elicitation_date_time_format(schema: &Value) -> Option<&'static str> {
-    if schema.get("type").and_then(Value::as_str) != Some("string") {
-        return None;
-    }
-    match schema.get("format").and_then(Value::as_str) {
-        Some("date") => Some("date"),
-        Some("date-time") => Some("date-time"),
-        _ => None,
-    }
-}
-
-/// The `+HH:MM` offset `parseNaturalLanguageDateTime` interpolates
-/// (`dateTimeParser.ts:31-35`). The argument is legacy's
-/// `-new Date().getTimezoneOffset()`: minutes east of UTC, so `-420` is
-/// `-07:00` and `330` is `+05:30`.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn iso_timezone_offset(offset_minutes: i32) -> String {
-    let sign = if offset_minutes >= 0 { '+' } else { '-' };
-    let magnitude = offset_minutes.unsigned_abs();
-    format!("{sign}{:02}:{:02}", magnitude / 60, magnitude % 60)
-}
-
-/// The eight system-prompt lines of `parseNaturalLanguageDateTime`
-/// (`dateTimeParser.ts:43-52`), in legacy order.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn date_time_parser_system_prompt() -> [&'static str; 8] {
-    [
-        "You are a date/time parser that converts natural language into ISO 8601 format.",
-        "You MUST respond with ONLY the ISO 8601 formatted string, with no explanation or additional text.",
-        "If the input is ambiguous, prefer future dates over past dates.",
-        "For times without dates, use today's date.",
-        "For dates without times, do not include a time component.",
-        "If the input is incomplete or you cannot confidently parse it into a valid date, respond with exactly \"INVALID\" (nothing else).",
-        "Examples of INVALID input: partial dates like \"2025-01-\", lone numbers like \"13\", gibberish.",
-        "Examples of valid natural language: \"tomorrow\", \"next Monday\", \"jan 1st 2025\", \"in 2 hours\", \"yesterday\".",
-    ]
-}
-
-/// The user prompt of `parseNaturalLanguageDateTime` (`dateTimeParser.ts:54-81`).
-/// `current_iso` is `new Date().toISOString()`, `timezone` is
-/// [`iso_timezone_offset`], and `day_of_week` is legacy's long English weekday.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn date_time_parser_user_prompt(
-    input: &str,
-    format: &str,
-    current_iso: &str,
-    timezone: &str,
-    day_of_week: &str,
-) -> String {
-    let format_description = if format == "date" {
-        "YYYY-MM-DD (date only, no time)".to_string()
-    } else {
-        format!("YYYY-MM-DDTHH:MM:SS{timezone} (full date-time with timezone)")
-    };
-    format!(
-        "Current context:\n\
-         - Current date and time: {current_iso} (UTC)\n\
-         - Local timezone: {timezone}\n\
-         - Day of week: {day_of_week}\n\
-         \n\
-         User input: \"{input}\"\n\
-         \n\
-         Output format: {format_description}\n\
-         \n\
-         Parse the user's input into ISO 8601 format. Return ONLY the formatted string, or \"INVALID\" if the input is incomplete or unparseable."
-    )
-}
-
-/// The Haiku response half of `parseNaturalLanguageDateTime`
-/// (`dateTimeParser.ts:84-102`): the text is trimmed, `INVALID`/empty and a
-/// missing four-digit year are the same failure, and the success value is the
-/// trimmed text.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn parse_date_time_response(parsed_text: &str) -> Result<String, String> {
-    let trimmed = parsed_text.trim();
-    if trimmed.is_empty() || trimmed == "INVALID" {
-        return Err("Unable to parse date/time from input".to_string());
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_digit) {
-        return Err("Unable to parse date/time from input".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-/// `validateElicitationInputAsync` (`elicitationValidation.ts:288-309`) over
-/// the Haiku seam. The sync check runs first and is returned unchanged unless
-/// the schema is `date`/`date-time`, the input is not already ISO-shaped, and
-/// `parser` produces a value the sync check accepts. `parser` maps legacy's
-/// failed parse (its `success: false` arm) to `None`; legacy never surfaces
-/// that arm's error text, so the sync error is kept.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn validate_elicitation_input_with_parser(
-    string_value: &str,
-    schema: &Value,
-    parser: &dyn Fn(&str, &str) -> Option<String>,
-) -> ElicitationValidation {
-    let sync_result = validate_elicitation_input(string_value, schema);
-    if sync_result.is_valid {
-        return sync_result;
-    }
-    if let Some(format) = elicitation_date_time_format(schema) {
-        if !looks_like_iso8601(string_value) {
-            if let Some(parsed) = parser(string_value, format) {
-                let validated = validate_elicitation_input(&parsed, schema);
-                if validated.is_valid {
-                    return validated;
-                }
-            }
-        }
-    }
-    sync_result
 }
 
 // ---------------------------------------------------------------------------
@@ -5497,20 +5011,56 @@ pub trait OAuthFetch {
     }
 }
 
+/// Cap on one MCP OAuth/XAA discovery, registration, token, or revocation
+/// response body so a hostile or broken endpoint cannot exhaust memory.
+const MCP_OAUTH_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// The real fetch: `reqwest` blocking with the legacy 30 s per-request timeout
-/// (`makeXaaFetch`, `xaa.ts:42-52`).
+/// (`makeXaaFetch`, `xaa.ts:42-52`), redirects disabled, and bounded response
+/// bodies.
 pub struct HttpOAuthFetch {
     client: reqwest::blocking::Client,
+    max_response_bytes: usize,
 }
 
-impl Default for HttpOAuthFetch {
-    fn default() -> Self {
-        Self {
-            client: reqwest::blocking::Client::builder()
-                .timeout(XAA_REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+impl HttpOAuthFetch {
+    /// Construct a hardened blocking HTTP client for MCP OAuth/XAA exchanges.
+    ///
+    /// Fails closed rather than falling back to `Client::new()` so the
+    /// request timeout and no-redirect policy can never be dropped silently.
+    pub fn new() -> Result<Self> {
+        Self::with_max_response_bytes(MCP_OAUTH_MAX_RESPONSE_BYTES)
+    }
+
+    fn with_max_response_bytes(max_response_bytes: usize) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(XAA_REQUEST_TIMEOUT)
+            .build()
+            .context("could not create MCP OAuth HTTP client")?;
+        Ok(Self {
+            client,
+            max_response_bytes,
+        })
+    }
+
+    fn finish_response(
+        &self,
+        url: &str,
+        response: reqwest::blocking::Response,
+    ) -> Result<OAuthHttpResponse> {
+        let status = response.status();
+        if status.is_redirection() {
+            bail!(
+                "OAuth HTTP request to {} refused redirect ({status})",
+                redact_url_for_error(url)
+            );
         }
+        let body = read_http_body_limited(response, self.max_response_bytes)?;
+        Ok(OAuthHttpResponse {
+            status: status.as_u16(),
+            body,
+        })
     }
 }
 
@@ -5521,19 +5071,12 @@ impl OAuthFetch for HttpOAuthFetch {
         form: &[(String, String)],
         headers: &BTreeMap<String, String>,
     ) -> Result<OAuthHttpResponse> {
-        let mut request = self.client.post(url);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
+        let request = apply_headers(self.client.post(url), headers)?;
         let response = request
             .form(form)
             .send()
-            .with_context(|| format!("request to {url} failed"))?;
-        let status = response.status().as_u16();
-        Ok(OAuthHttpResponse {
-            status,
-            body: response.text().unwrap_or_default(),
-        })
+            .with_context(|| format!("request to {} failed", redact_url_for_error(url)))?;
+        self.finish_response(url, response)
     }
 
     fn get_json(
@@ -5541,18 +5084,11 @@ impl OAuthFetch for HttpOAuthFetch {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<OAuthHttpResponse> {
-        let mut request = self.client.get(url);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
+        let request = apply_headers(self.client.get(url), headers)?;
         let response = request
             .send()
-            .with_context(|| format!("request to {url} failed"))?;
-        let status = response.status().as_u16();
-        Ok(OAuthHttpResponse {
-            status,
-            body: response.text().unwrap_or_default(),
-        })
+            .with_context(|| format!("request to {} failed", redact_url_for_error(url)))?;
+        self.finish_response(url, response)
     }
 
     fn post_json(
@@ -5561,18 +5097,11 @@ impl OAuthFetch for HttpOAuthFetch {
         body: &Value,
         headers: &BTreeMap<String, String>,
     ) -> Result<OAuthHttpResponse> {
-        let mut request = self.client.post(url).json(body);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
+        let request = apply_headers(self.client.post(url).json(body), headers)?;
         let response = request
             .send()
-            .with_context(|| format!("request to {url} failed"))?;
-        let status = response.status().as_u16();
-        Ok(OAuthHttpResponse {
-            status,
-            body: response.text().unwrap_or_default(),
-        })
+            .with_context(|| format!("request to {} failed", redact_url_for_error(url)))?;
+        self.finish_response(url, response)
     }
 }
 
@@ -5651,9 +5180,9 @@ fn well_known_url_insert(base: &str, kind: &str) -> Option<String> {
     let pathname = trimmed_trailing_slash(parsed.path());
     let mut url = format!("{}://{}", parsed.scheme(), parsed.host_str()?);
     if let Some(port) = parsed.port() {
-        url.push_str(&format!(":{port}"));
+        let _ = write!(url, ":{port}");
     }
-    url.push_str(&format!("/.well-known/{kind}"));
+    let _ = write!(url, "/.well-known/{kind}");
     if !pathname.is_empty() && pathname != "/" {
         url.push_str(&pathname);
     }
@@ -5671,10 +5200,10 @@ fn well_known_url_append(base: &str, kind: &str) -> Option<String> {
     let pathname = trimmed_trailing_slash(parsed.path());
     let mut url = format!("{}://{}", parsed.scheme(), parsed.host_str()?);
     if let Some(port) = parsed.port() {
-        url.push_str(&format!(":{port}"));
+        let _ = write!(url, ":{port}");
     }
     url.push_str(&pathname);
-    url.push_str(&format!("/.well-known/{kind}"));
+    let _ = write!(url, "/.well-known/{kind}");
     Some(url)
 }
 
@@ -5682,7 +5211,7 @@ fn origin_root_url(base: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(base).ok()?;
     let mut url = format!("{}://{}", parsed.scheme(), parsed.host_str()?);
     if let Some(port) = parsed.port() {
-        url.push_str(&format!(":{port}"));
+        let _ = write!(url, ":{port}");
     }
     Some(url)
 }
@@ -7295,13 +6824,19 @@ pub fn mcp_config_item_document(item: &str) -> Result<Value> {
             return Ok(value);
         }
     }
-    let text = std::fs::read_to_string(item).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("MCP config file not found: {item}")
-        } else {
-            anyhow::anyhow!("Failed to read file: {error}")
-        }
-    })?;
+    let path = Path::new(item);
+    let text = read_mcp_config_text(path)
+        .map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+            {
+                anyhow::anyhow!("MCP config file not found: {item}")
+            } else {
+                anyhow::anyhow!("Failed to read file: {error}")
+            }
+        })?
+        .ok_or_else(|| anyhow::anyhow!("MCP config file not found: {item}"))?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| anyhow::anyhow!("MCP config is not a valid JSON"))
 }
@@ -8260,11 +7795,26 @@ impl HeadersHelperContext {
 /// (`headersHelper.ts:63`).
 pub const HEADERS_HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// execa's `maxBuffer` default (100 MB), which is what legacy gets because it
-/// passes no `maxBuffer` to `execFileNoThrowWithCwd`. A helper that floods
-/// stdout fails to parse in legacy instead of being buffered without bound
-/// here.
-const HEADERS_HELPER_MAX_OUTPUT: u64 = 100_000_000;
+/// Dynamic HTTP headers should be small. Keep a generous compatibility margin
+/// for large bearer tokens and custom metadata, while preventing a helper from
+/// allocating execa's 100 MB default buffer for data that must parse as one
+/// JSON object of header strings.
+const HEADERS_HELPER_MAX_OUTPUT: usize = 1024 * 1024;
+
+fn read_headers_helper_output(mut stdout: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    stdout
+        .by_ref()
+        .take((HEADERS_HELPER_MAX_OUTPUT + 1) as u64)
+        .read_to_end(&mut buffer)?;
+    if buffer.len() > HEADERS_HELPER_MAX_OUTPUT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "headersHelper output exceeded the 1 MiB limit",
+        ));
+    }
+    Ok(buffer)
+}
 
 /// The shell Node's `shell: true` resolves to: `process.env.ComSpec` on
 /// Windows, falling back to `cmd.exe`.
@@ -8317,17 +7867,21 @@ fn run_headers_helper_with_timeout(
     #[cfg(windows)]
     let job = crate::lifecycle::windows_process::JobHandle::kill_on_close().ok()?;
     #[cfg(windows)]
-    let mut child = job.spawn_helper(&mut command).ok()?;
+    // Preserve the shell's windowsHide flag alongside the helper's required
+    // suspended/no-window flags. `CommandExt` cannot read previously set flags,
+    // so call sites pass this value explicitly.
+    let mut child = job
+        .spawn_helper(
+            &mut command,
+            crate::lifecycle::windows_process::PROCESS_CREATE_NO_WINDOW,
+        )
+        .ok()?;
     #[cfg(not(windows))]
     let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
+    let (output_sender, output_receiver) = std::sync::mpsc::sync_channel(1);
     let reader = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout
-            .by_ref()
-            .take(HEADERS_HELPER_MAX_OUTPUT)
-            .read_to_end(&mut buffer);
-        buffer
+        let _ = output_sender.send(read_headers_helper_output(stdout));
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -8357,7 +7911,15 @@ fn run_headers_helper_with_timeout(
         return None;
     }
     let status = status?;
-    let stdout = reader.join().ok()?;
+    // Waiting for EOF must share the helper's deadline. A shell can exit while
+    // a descendant still owns its inherited stdout pipe; joining the reader
+    // without a deadline would then hang this startup path forever. On Windows
+    // the job above closes that tree first. Elsewhere we stop waiting at the
+    // same deadline and detach the blocked reader, so the caller remains
+    // bounded even when the platform cannot reap the descendant as a tree.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = output_receiver.recv_timeout(remaining).ok()?.ok()?;
+    let _ = reader.join();
     if !status.success() {
         return None;
     }
@@ -8650,32 +8212,6 @@ impl SelectionSink {
         )
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// Records `notifications/progress` frames for the `tools/call` in flight, and
 /// stamps the matching `_meta.progressToken` on the way out.
@@ -9074,14 +8610,19 @@ fn sse_event_name(block: &str) -> Option<String> {
     })
 }
 
+fn validate_http_header(name: &str, value: &str) -> Result<()> {
+    if name.is_empty() || name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+        bail!("MCP HTTP header names and values must not contain newlines");
+    }
+    Ok(())
+}
+
 fn apply_headers(
     mut request: reqwest::blocking::RequestBuilder,
     headers: &BTreeMap<String, String>,
 ) -> Result<reqwest::blocking::RequestBuilder> {
     for (name, value) in headers {
-        if name.is_empty() || name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
-            bail!("MCP HTTP header names and values must not contain newlines");
-        }
+        validate_http_header(name, value)?;
         request = request.header(name.as_str(), value.as_str());
     }
     Ok(request)
@@ -9089,12 +8630,18 @@ fn apply_headers(
 
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(MCP_REMOTE_REQUEST_TIMEOUT + MCP_HTTP_TIMEOUT_SLACK)
         .build()
         .context("could not create MCP HTTP client")
 }
 
 fn read_http_body_limited(response: reqwest::blocking::Response, limit: usize) -> Result<String> {
+    if let Some(content_length) = response.content_length() {
+        if content_length > limit as u64 {
+            bail!("MCP HTTP response exceeded the maximum frame size");
+        }
+    }
     let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
     response
         .take(limit.saturating_add(1) as u64)
@@ -9109,19 +8656,25 @@ fn read_http_body_limited(response: reqwest::blocking::Response, limit: usize) -
 fn validate_remote_url(url: &str, label: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url)
         .with_context(|| format!("invalid MCP {label} URL: {}", redact_url_for_error(url)))?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         bail!("MCP {label} URL must use http/https without embedded credentials");
     }
     Ok(parsed)
 }
 
 fn redact_url_for_error(url: &str) -> String {
-    get_logging_safe_mcp_base_url(url)
-        .or_else(|| {
-            let head = url.split(['?', '#']).next().unwrap_or_default();
-            (!head.is_empty()).then(|| head.to_owned())
-        })
-        .unwrap_or_else(|| "<redacted-url>".to_owned())
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "<invalid-url>".to_owned();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let rendered = parsed.to_string();
+    rendered.strip_suffix('/').unwrap_or(&rendered).to_owned()
 }
 
 /// Read one line without allowing a server to grow the buffer past the MCP
@@ -9169,6 +8722,43 @@ fn read_bounded_utf8_line<R: BufRead + ?Sized>(
 // stdio transport
 // ---------------------------------------------------------------------------
 
+/// Baseline credential variable names enforced via
+/// [`crate::security::SUBPROCESS_CREDENTIAL_ENV_VARS`] and
+/// [`crate::security::is_subprocess_credential_env_name`] (which normalizes
+/// `strip_prefix("INPUT_")` and matches credential word pairs like `["API", "KEY"]`).
+#[cfg(test)]
+const MCP_CHILD_SECRET_ENV_VARS: &[&str] = &[
+    "CODENESS_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_CLIENT_SECRET",
+    "GITHUB_TOKEN",
+];
+
+#[cfg(test)]
+fn is_mcp_child_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name(name)
+}
+
+/// Scrub inherited ambient credentials from an MCP stdio child command before
+/// upstream proxy settings and explicit per-server `transport.env` entries are
+/// applied.
+fn scrub_mcp_child_environment(command: &mut Command) {
+    use crate::lifecycle::windows_process::subprocess_env::{self, SubprocessEnvMode};
+    match subprocess_env::current_subprocess_env_policy().mode {
+        SubprocessEnvMode::Compatibility => {
+            crate::security::scrub_command_credential_env(command);
+        }
+        SubprocessEnvMode::StrictAutomation => {
+            subprocess_env::apply_mcp_environment(command);
+        }
+    }
+}
+
 enum StdioWriteCommand {
     Frame {
         bytes: Vec<u8>,
@@ -9179,6 +8769,11 @@ enum StdioWriteCommand {
 pub struct StdioMcpClient {
     name: String,
     child: Child,
+    /// Owns the complete MCP server process tree on Windows. The launcher is
+    /// created suspended and assigned before it can start descendants, and
+    /// closing this handle reaps any process that inherited the stdio pipes.
+    #[cfg(windows)]
+    process_job: Option<crate::lifecycle::windows_process::JobHandle>,
     write_sender: Option<mpsc::SyncSender<StdioWriteCommand>>,
     writer: Option<thread::JoinHandle<()>>,
     responses: mpsc::Receiver<io::Result<String>>,
@@ -9209,7 +8804,7 @@ impl StdioMcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        crate::lifecycle::windows_process::subprocess_env::apply_mcp_environment(&mut command);
+        scrub_mcp_child_environment(&mut command);
         // The upstreamproxy map goes in BEFORE the explicit `env`, so a
         // server's own entry still wins (`subprocessEnv()` spreads the map into
         // the inherited environment, and a per-server `env` overrides it).
@@ -9218,6 +8813,18 @@ impl StdioMcpClient {
             command.envs(proxy_env);
         }
         command.envs(&config.transport.env);
+        #[cfg(windows)]
+        let (mut child, process_job) = {
+            use crate::lifecycle::windows_process::JobHandle;
+            let job = JobHandle::kill_on_close().with_context(|| {
+                format!("MCP server {} failed to create a process job", config.name)
+            })?;
+            let child = job
+                .spawn_helper(&mut command, 0)
+                .with_context(|| format!("could not start MCP server {}", config.name))?;
+            (child, Some(job))
+        };
+        #[cfg(not(windows))]
         let mut child = command
             .spawn()
             .with_context(|| format!("could not start MCP server {}", config.name))?;
@@ -9271,6 +8878,8 @@ impl StdioMcpClient {
         Ok(Self {
             name: config.name.clone(),
             child,
+            #[cfg(windows)]
+            process_job,
             write_sender: Some(write_sender),
             writer: Some(writer),
             responses,
@@ -9283,6 +8892,17 @@ impl StdioMcpClient {
             list_changed,
             progress: ProgressSink::default(),
         })
+    }
+
+    fn list_tools_with_cancel(&mut self, cancelled: Option<&AtomicBool>) -> Result<Vec<Value>> {
+        list_tool_pages(
+            self.capabilities.tools,
+            MCP_REQUEST_TIMEOUT,
+            cancelled,
+            |params, remaining| {
+                self.request_with_cancel("tools/list", params, remaining, cancelled)
+            },
+        )
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -9305,15 +8925,13 @@ impl StdioMcpClient {
         // unblocks one that is already stuck inside a pipe write.
         self.write_sender.take();
         #[cfg(windows)]
-        {
-            // MCP stdio servers often launch a shell or interpreter which then
-            // spawns helpers. Kill the tree so inherited stdout/stderr handles
-            // do not keep the reader thread (and the user's tool call) alive.
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(job) = self.process_job.take() {
+            // Terminate all descendants before waiting for the launcher: one
+            // may have inherited stdout and otherwise keep the reader open.
+            // Dropping the kill-on-close job remains the fallback if explicit
+            // termination races with a process exiting on its own.
+            let _ = job.terminate(1);
+            drop(job);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -9568,9 +9186,27 @@ impl StdioMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         if cancelled.load(Ordering::Acquire) {
             return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
         }
+        let deadline = Instant::now() + timeout;
         // Legacy's tool deadline, not the short per-request one: `tools/call` is
         // the ONE request wrapped in `getMcpToolTimeoutMs()` (`client.ts:3064`).
         // `expect`/`finish` add and drop the `_meta.progressToken` the way the
@@ -9579,13 +9215,16 @@ impl StdioMcpClient {
         let result = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
             self.terminate();
-            return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
         }
         // `and_then`, not `map`: the transform can itself reject a malformed reply
         // (legacy's `unexpected response format` throw, `client.ts:2693-2698`), so a
@@ -9596,16 +9235,7 @@ impl StdioMcpClient {
 
 impl McpClient for StdioMcpClient {
     fn list_tools(&mut self) -> Result<Vec<Value>> {
-        self.request("tools/list", Value::Null)?
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })
+        self.list_tools_with_cancel(None)
     }
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         // The compatibility call is still a `tools/call`: it takes the tool
@@ -9776,6 +9406,18 @@ impl McpClient for StdioMcpClient {
     ) -> Result<McpToolResult> {
         StdioMcpClient::call_tool_cancelable(self, call_id, name, arguments, cancelled)
     }
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        StdioMcpClient::call_tool_cancelable_with_timeout(
+            self, call_id, name, arguments, timeout, cancelled,
+        )
+    }
     fn take_list_changed(&mut self) -> Vec<ListChangedKind> {
         declared_list_changes(self.list_changed.take(), &self.capabilities)
     }
@@ -9823,26 +9465,8 @@ impl McpClient for StdioMcpClient {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Vec<McpToolDefinition>> {
-        let response = self.request_with_cancel(
-            "tools/list",
-            Value::Null,
-            MCP_REQUEST_TIMEOUT,
-            Some(cancelled),
-        )?;
-        let tools = response
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })?;
-        tools
-            .iter()
-            .cloned()
-            .map(|tool| normalize_tool(&self.name, tool))
-            .collect()
+        let tools = self.list_tools_with_cancel(Some(cancelled))?;
+        normalize_tools(&self.name, tools)
     }
     fn server_name(&self) -> &str {
         &self.name
@@ -9877,15 +9501,16 @@ impl Drop for StdioMcpClient {
 enum HttpReply {
     /// No body: `202 Accepted`, or an empty `200 OK`.
     Accepted,
-    /// Raw JSON-RPC frames, either a single JSON document or SSE `data:` events.
-    Frames(Vec<String>),
+    Json(String),
+    /// A server may wait for our answer to a request before sending more events.
+    EventStream(reqwest::Response),
 }
 
 pub struct HttpMcpClient {
     name: String,
     url: String,
     headers: BTreeMap<String, String>,
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     session_id: Option<String>,
     protocol_version: String,
     next_id: AtomicU64,
@@ -9942,7 +9567,13 @@ impl HttpMcpClient {
             name: config.name.clone(),
             url: config.transport.url.clone(),
             headers,
-            client: build_http_client()?,
+            // The SSE reader shortens its deadline after the matching reply.
+            // A blocking response has a fixed timeout for its entire lifetime.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(MCP_REMOTE_REQUEST_TIMEOUT + MCP_HTTP_TIMEOUT_SLACK)
+                .build()
+                .context("could not create MCP HTTP client")?,
             session_id: None,
             protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             next_id: AtomicU64::new(0),
@@ -9977,15 +9608,8 @@ impl HttpMcpClient {
         self.initialize_cancelable(cancelled)
     }
 
-    /// POST one JSON-RPC message. `stop_id` lets an SSE body return as soon as
-    /// the reply for that request id has arrived instead of waiting for the
-    /// server to close a long-lived stream.
-    fn post(
-        &mut self,
-        message: &Value,
-        timeout: Duration,
-        stop_id: Option<u64>,
-    ) -> Result<HttpReply> {
+    /// POST a JSON-RPC message and leave event streams open for the request loop.
+    fn post(&mut self, message: &Value, timeout: Duration) -> Result<HttpReply> {
         if self.closed {
             return Err(error(McpErrorKind::Transport, "MCP server is closed"));
         }
@@ -9998,16 +9622,20 @@ impl HttpMcpClient {
             .header("mcp-protocol-version", &self.protocol_version)
             .timeout(timeout)
             .body(body);
-        request = apply_headers(request, &self.headers)?;
+        for (name, value) in &self.headers {
+            validate_http_header(name, value)?;
+            request = request.header(name, value);
+        }
         if let Some(session) = &self.session_id {
             request = request.header("mcp-session-id", session.as_str());
         }
-        let response = request.send().with_context(|| {
-            format!(
-                "MCP HTTP request to {} failed",
-                redact_url_for_error(&self.url)
-            )
-        })?;
+        let response =
+            crate::runtime::block_on_io(async { request.send().await }).with_context(|| {
+                format!(
+                    "MCP HTTP request to {} failed",
+                    redact_url_for_error(&self.url)
+                )
+            })?;
         if let Some(session) = response
             .headers()
             .get("mcp-session-id")
@@ -10024,26 +9652,22 @@ impl HttpMcpClient {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if content_type.contains("text/event-stream") {
-                // A Content-Length bounds the stream, so every frame in it is
-                // safe to drain even after the reply. A chunked/long-lived SSE
-                // response has no such bound: stop after the batch carrying the
-                // reply rather than waiting for a server that intentionally
-                // keeps the stream open.
-                let drain_finite_stream = response.content_length().is_some();
-                return Ok(HttpReply::Frames(read_sse_frames(
-                    response,
-                    stop_id,
-                    drain_finite_stream,
-                )?));
+                return Ok(HttpReply::EventStream(response));
             }
-            let text = read_http_body_limited(response, MCP_MAX_FRAME_BYTES)?;
+            let text = read_streamable_body_limited(response, MCP_MAX_FRAME_BYTES)?;
             if text.trim().is_empty() {
                 return Ok(HttpReply::Accepted);
             }
-            return Ok(HttpReply::Frames(vec![text]));
+            return Ok(HttpReply::Json(text));
         }
         if status == reqwest::StatusCode::ACCEPTED {
             return Ok(HttpReply::Accepted);
+        }
+        if status.is_redirection() {
+            return Err(error(
+                McpErrorKind::Transport,
+                format!("MCP HTTP request refused redirect ({status})"),
+            ));
         }
         // Read the error body before deciding: a 404 is only an expired session
         // when it also carries JSON-RPC `-32001`, matching
@@ -10058,7 +9682,8 @@ impl HttpMcpClient {
                 ),
             ));
         }
-        let body = read_http_body_limited(response, MCP_HTTP_ERROR_BODY_BYTES).unwrap_or_default();
+        let body =
+            read_streamable_body_limited(response, MCP_HTTP_ERROR_BODY_BYTES).unwrap_or_default();
         if is_mcp_session_expired_error(Some(status.as_u16()), &body) {
             self.session_id = None;
             return Err(error(
@@ -10080,9 +9705,12 @@ impl HttpMcpClient {
         ))
     }
 
-    fn reply_to(&mut self, message: &Value) -> Result<()> {
-        self.post(message, MCP_REMOTE_REQUEST_TIMEOUT, None)
-            .map(|_| ())
+    fn send_one_way(&mut self, message: &Value, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        if let HttpReply::EventStream(response) = self.post(message, timeout)? {
+            read_sse_frames(response, deadline, |_, _| Ok(false))?;
+        }
+        Ok(())
     }
 
     fn exchange(
@@ -10101,24 +9729,16 @@ impl HttpMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
-        let reply = self.post(&request, timeout, Some(id))?;
-        let frames = match reply {
-            HttpReply::Accepted => {
-                return Err(error(
-                    McpErrorKind::Protocol,
-                    format!("MCP {method} reply is missing from the HTTP response"),
-                ));
-            }
-            HttpReply::Frames(frames) => frames,
-        };
+        let deadline = Instant::now() + timeout;
+        let reply = self.post(&request, timeout)?;
         let mut last_error = None;
         let mut found = None;
-        for raw in frames {
-            let frame = match decode_frame(&raw) {
+        let mut route = |raw: &str, route_deadline: Instant| -> Result<bool> {
+            let frame = match decode_frame(raw) {
                 Ok(frame) => frame,
                 Err(frame_error) => {
                     last_error = Some(frame_error);
-                    continue;
+                    return Ok(false);
                 }
             };
             let mut pending_replies: Vec<Value> = Vec::new();
@@ -10136,7 +9756,10 @@ impl HttpMcpClient {
                 },
             );
             for pending in pending_replies {
-                if let Err(reply_error) = self.reply_to(&pending) {
+                let remaining = route_deadline.saturating_duration_since(Instant::now());
+                if let Err(reply_error) =
+                    self.send_one_way(&pending, remaining.min(MCP_REMOTE_REQUEST_TIMEOUT))
+                {
                     // A trailing server request must not retroactively fail a
                     // tool call whose reply already arrived.
                     if found.is_none() {
@@ -10147,20 +9770,29 @@ impl HttpMcpClient {
                     ));
                 }
             }
-            match routed {
-                Ok(Some(result)) => {
-                    if found.is_none() {
-                        found = Some(result);
-                    }
-                }
-                Ok(None) => continue,
-                Err(frame_error) => {
-                    // Once the reply is in hand, a malformed trailing frame
-                    // must not retroactively fail the call. It still cannot be
-                    // delivered as a notification, so it is ignored.
-                    if found.is_none() {
-                        last_error = Some(frame_error);
-                        break;
+            // Each peer allocates its own ids. A server request can share our
+            // id, so only a routed response can complete this exchange.
+            if found.is_none() {
+                found = routed?;
+            }
+            Ok(found.is_some())
+        };
+        match reply {
+            HttpReply::Accepted => {}
+            HttpReply::Json(raw) => {
+                route(&raw, deadline)?;
+            }
+            HttpReply::EventStream(response) => {
+                let stream = read_sse_frames(response, deadline, route);
+                // A limit or read failure still stops the stream immediately.
+                // Only failures before the matching response fail the call.
+                if found.is_none() {
+                    stream?;
+                    if last_error.is_none() {
+                        return Err(error(
+                            McpErrorKind::Transport,
+                            format!("MCP HTTP event stream closed before replying to {method}"),
+                        ));
                     }
                 }
             }
@@ -10178,8 +9810,18 @@ impl HttpMcpClient {
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         let notification = mcp_notification_frame(method, params);
-        self.post(&notification, MCP_REMOTE_REQUEST_TIMEOUT, None)
-            .map(|_| ())
+        self.send_one_way(&notification, MCP_REMOTE_REQUEST_TIMEOUT)
+    }
+
+    fn list_tools_with_cancel(&mut self, cancelled: Option<&AtomicBool>) -> Result<Vec<Value>> {
+        list_tool_pages(
+            self.capabilities.tools,
+            MCP_REMOTE_REQUEST_TIMEOUT,
+            cancelled,
+            |params, remaining| {
+                self.request_with_cancel("tools/list", params, remaining, cancelled)
+            },
+        )
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -10203,33 +9845,45 @@ impl HttpMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
-        // `getMcpToolTimeoutMs()`, not the per-request `MCP_REQUEST_TIMEOUT_MS`:
-        // a long-running tool outlives a discovery request by design
-        // (`client.ts:3062-3111`).
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         self.progress.expect(name);
+        let deadline = Instant::now() + timeout;
         let value = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
         tool_result_from_reply(&self.name, call_id, name, value?)
     }
 }
 
 impl McpClient for HttpMcpClient {
     fn list_tools(&mut self) -> Result<Vec<Value>> {
-        self.request("tools/list", Value::Null)?
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })
+        self.list_tools_with_cancel(None)
     }
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         // The compatibility call is still a `tools/call`: tool deadline and
@@ -10343,6 +9997,18 @@ impl McpClient for HttpMcpClient {
     ) -> Result<McpToolResult> {
         HttpMcpClient::call_tool_cancelable(self, call_id, name, arguments, cancelled)
     }
+    fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        HttpMcpClient::call_tool_cancelable_with_timeout(
+            self, call_id, name, arguments, timeout, cancelled,
+        )
+    }
     fn take_list_changed(&mut self) -> Vec<ListChangedKind> {
         declared_list_changes(self.list_changed.take(), &self.capabilities)
     }
@@ -10390,26 +10056,8 @@ impl McpClient for HttpMcpClient {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Vec<McpToolDefinition>> {
-        let response = self.request_with_cancel(
-            "tools/list",
-            Value::Null,
-            MCP_REMOTE_REQUEST_TIMEOUT,
-            Some(cancelled),
-        )?;
-        let tools = response
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })?;
-        tools
-            .iter()
-            .cloned()
-            .map(|tool| normalize_tool(&self.name, tool))
-            .collect()
+        let tools = self.list_tools_with_cancel(Some(cancelled))?;
+        normalize_tools(&self.name, tools)
     }
     fn server_name(&self) -> &str {
         &self.name
@@ -10442,7 +10090,7 @@ impl McpClient for HttpMcpClient {
                     request = request.header(name, value);
                 }
             }
-            let _ = request.send();
+            let _ = crate::runtime::block_on_io(async { request.send().await });
         }
         self.closed = true;
         Ok(())
@@ -10454,66 +10102,100 @@ impl Drop for HttpMcpClient {
     }
 }
 
-/// Read an SSE body, returning one raw payload per `data:` event.
-///
-/// A long-lived/chunked stream stops after the batch carrying `stop_id` so a
-/// server that intentionally keeps the response open cannot hang the call. A
-/// finite body (one with `Content-Length`) is drained completely, preserving
-/// notifications that arrive after the reply in the same stream.
-fn read_sse_frames(
-    mut response: reqwest::blocking::Response,
-    stop_id: Option<u64>,
-    drain_finite_stream: bool,
-) -> Result<Vec<String>> {
-    let mut frames = Vec::new();
-    let mut frame_bytes = 0usize;
-    let mut decoder = crate::remote_transport::SseByteDecoder::new();
-    let mut chunk = [0u8; 8192];
-    let mut stop_seen = false;
-    loop {
-        let size = response
-            .read(&mut chunk)
-            .context("MCP HTTP event stream read failed")?;
-        if size == 0 {
-            break;
-        }
-        for frame in decoder.push(&chunk[..size]) {
-            let Some(data) = frame.data else {
-                continue;
-            };
-            frame_bytes = frame_bytes.saturating_add(data.len());
-            if frame_bytes > MCP_MAX_FRAME_BYTES {
-                return Err(error(
-                    McpErrorKind::Protocol,
-                    "MCP HTTP event stream exceeded the maximum aggregate size",
-                ));
+fn read_streamable_body_limited(mut response: reqwest::Response, limit: usize) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        bail!("MCP HTTP response exceeded the maximum frame size");
+    }
+    crate::runtime::block_on_io(async {
+        let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("MCP HTTP response body read failed")?
+        {
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                bail!("MCP HTTP response exceeded the maximum frame size");
             }
-            let done = stop_id.is_some_and(|id| frame_matches_id(&data, id));
-            frames.push(data);
-            stop_seen |= done;
+            bytes.extend_from_slice(&chunk);
         }
-        if stop_seen && !drain_finite_stream {
-            return Ok(frames);
-        }
-        if decoder.pending_text().len() > MCP_MAX_FRAME_BYTES {
-            return Err(error(
-                McpErrorKind::Protocol,
-                "MCP HTTP event stream exceeded the maximum frame size",
-            ));
-        }
-    }
-    let (tail, _) = crate::remote_transport::parse_sse_frames(decoder.pending_text());
-    if let Some(data) = tail.into_iter().find_map(|frame| frame.data) {
-        frames.push(data);
-    }
-    Ok(frames)
+        String::from_utf8(bytes).context("MCP HTTP response was not valid UTF-8")
+    })
 }
 
-fn frame_matches_id(raw: &str, id: u64) -> bool {
-    serde_json::from_str::<Value>(raw.trim())
-        .ok()
-        .and_then(|frame| frame.get("id").and_then(Value::as_u64))
-        == Some(id)
+/// A finite body may carry trailing notifications and server requests. Share a
+/// short grace period across all tail reads and replies, reserving at least half
+/// the remaining call budget for returning the result through the registry.
+const MCP_HTTP_SSE_TAIL_GRACE: Duration = Duration::from_millis(100);
+
+fn read_sse_frames(
+    mut response: reqwest::Response,
+    mut deadline: Instant,
+    mut route: impl FnMut(&str, Instant) -> Result<bool>,
+) -> Result<()> {
+    let drain_finite_stream = response.content_length().is_some();
+    let mut frame_bytes = 0usize;
+    let mut decoder = crate::remote_transport::SseByteDecoder::with_limit(MCP_MAX_FRAME_BYTES);
+    let mut replied = false;
+    loop {
+        let next = crate::runtime::block_on_io(async {
+            tokio::time::timeout_at(deadline.into(), response.chunk()).await
+        });
+        let bytes = match next {
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Err(read_error)) => {
+                return Err(error(
+                    McpErrorKind::Transport,
+                    format!("MCP HTTP event stream read failed: {read_error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(error(
+                    McpErrorKind::Transport,
+                    "MCP HTTP event stream timed out",
+                ));
+            }
+        };
+        for chunk in bytes.chunks(8192) {
+            let frames = decoder.push_checked(chunk).map_err(|_| {
+                error(
+                    McpErrorKind::Protocol,
+                    "MCP HTTP event stream exceeded the maximum frame size",
+                )
+            })?;
+            for frame in frames {
+                let Some(data) = frame.data else {
+                    continue;
+                };
+                frame_bytes = frame_bytes.saturating_add(data.len());
+                if frame_bytes > MCP_MAX_FRAME_BYTES {
+                    return Err(error(
+                        McpErrorKind::Protocol,
+                        "MCP HTTP event stream exceeded the maximum aggregate size",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(error(
+                        McpErrorKind::Transport,
+                        "MCP HTTP event stream timed out",
+                    ));
+                }
+                if !data.trim().is_empty() && route(&data, deadline)? && !replied {
+                    replied = true;
+                    let now = Instant::now();
+                    let remaining = deadline.saturating_duration_since(now);
+                    deadline = now + MCP_HTTP_SSE_TAIL_GRACE.min(remaining / 2);
+                }
+            }
+            if replied && !drain_finite_stream {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -10690,7 +10372,10 @@ impl SseMcpClient {
                                 return;
                             }
                         }
-                        Some("ping") | Some("keep-alive") => {}
+                        Some("ping" | "keep-alive") => {}
+                        // Empty priming events carry no JSON-RPC message. The
+                        // reader reserves an empty channel value for real EOF.
+                        _ if data.trim().is_empty() => {}
                         _ => {
                             if sender.send(Ok(data)).is_err() {
                                 return;
@@ -10797,24 +10482,71 @@ impl SseMcpClient {
         }
     }
 
+    /// Send one frame through tungstenite's blocking `write` + `flush` path.
+    ///
+    /// The per-call deadline/cancellation loop in `request_with_cancel` starts
+    /// only after this returns, and tungstenite exposes no per-write deadline
+    /// or interruptible send API. A socket write timeout alone is not a safe
+    /// workaround: tungstenite can retain a partially written frame in its
+    /// internal output buffer, so returning to normal requests after a timed
+    /// out write could append another message to an incomplete frame. A real
+    /// bounded write needs a single-owner nonblocking/async write pump that
+    /// selects on the deadline/cancel signal and drops/poisons the socket if a
+    /// frame was only partly sent. Until then, a backpressured peer can hold
+    /// this call past its advertised request deadline.
     fn send(&mut self, message: &Value) -> Result<()> {
+        self.send_with_timeout(message, MCP_REMOTE_REQUEST_TIMEOUT, None)
+    }
+
+    /// Send one SSE POST with a request-scoped wall-clock bound. The request
+    /// builder timeout covers connection, response headers, and response body;
+    /// in particular, it must not inherit only the transport's 60 second
+    /// default when a permission prompt supplied a shorter deadline.
+    fn send_with_timeout(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Err(error(McpErrorKind::Transport, "MCP server is closed"));
         }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(McpErrorKind::Cancelled, "MCP SSE request cancelled"));
+        }
+        if timeout.is_zero() {
+            return Err(error(McpErrorKind::Transport, "MCP SSE request timed out"));
+        }
+        let deadline = Instant::now() + timeout;
         let body = crate::json::to_string_js(message)?.into_bytes();
         let mut request = self
             .client
             .post(&self.endpoint)
             .header("content-type", "application/json")
-            .timeout(MCP_REMOTE_REQUEST_TIMEOUT)
+            .timeout(timeout)
             .body(body);
         request = apply_headers(request, &self.headers)?;
-        let response = request.send().with_context(|| {
-            format!(
-                "MCP SSE message POST to {} failed",
-                redact_url_for_error(&self.endpoint)
-            )
+        let response = request.send().map_err(|send_error| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                error(McpErrorKind::Cancelled, "MCP SSE request cancelled")
+            } else if send_error.is_timeout() || Instant::now() >= deadline {
+                error(McpErrorKind::Transport, "MCP SSE request timed out")
+            } else {
+                error(
+                    McpErrorKind::Transport,
+                    format!(
+                        "MCP SSE message POST to {} failed: {send_error}",
+                        redact_url_for_error(&self.endpoint)
+                    ),
+                )
+            }
         })?;
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(McpErrorKind::Cancelled, "MCP SSE request cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(error(McpErrorKind::Transport, "MCP SSE request timed out"));
+        }
         if !response.status().is_success() {
             return Err(error(
                 McpErrorKind::Transport,
@@ -10831,17 +10563,33 @@ impl SseMcpClient {
         timeout: Duration,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(error(
                 McpErrorKind::Cancelled,
                 format!("MCP {method} cancelled"),
             ));
         }
+        if timeout.is_zero() {
+            return Err(error(
+                McpErrorKind::Transport,
+                format!("MCP {method} timed out"),
+            ));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
-        self.send(&request)?;
-        let deadline = Instant::now() + timeout;
+        self.send_with_timeout(
+            &request,
+            deadline.saturating_duration_since(Instant::now()),
+            cancelled,
+        )?;
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                format!("MCP {method} cancelled"),
+            ));
+        }
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(error(
@@ -10897,7 +10645,11 @@ impl SseMcpClient {
                 },
             );
             for pending in pending_replies {
-                self.send(&pending)?;
+                self.send_with_timeout(
+                    &pending,
+                    deadline.saturating_duration_since(Instant::now()),
+                    cancelled,
+                )?;
             }
             match routed {
                 Ok(Some(result)) => return Ok(result),
@@ -10910,6 +10662,17 @@ impl SseMcpClient {
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         let notification = mcp_notification_frame(method, params);
         self.send(&notification)
+    }
+
+    fn list_tools_with_cancel(&mut self, cancelled: Option<&AtomicBool>) -> Result<Vec<Value>> {
+        list_tool_pages(
+            self.capabilities.tools,
+            MCP_REMOTE_REQUEST_TIMEOUT,
+            cancelled,
+            |params, remaining| {
+                self.request_with_cancel("tools/list", params, remaining, cancelled)
+            },
+        )
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -10933,33 +10696,45 @@ impl SseMcpClient {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
-        // `getMcpToolTimeoutMs()`, not the per-request `MCP_REQUEST_TIMEOUT_MS`:
-        // a long-running tool outlives a discovery request by design
-        // (`client.ts:3062-3111`).
+        self.call_tool_cancelable_with_timeout(
+            call_id,
+            name,
+            arguments,
+            mcp_tool_timeout(),
+            cancelled,
+        )
+    }
+
+    pub fn call_tool_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
         self.progress.expect(name);
+        let deadline = Instant::now() + timeout;
         let value = self.request_with_cancel(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            mcp_tool_timeout(),
+            timeout,
             Some(cancelled),
         );
         self.progress.finish();
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
         tool_result_from_reply(&self.name, call_id, name, value?)
     }
 }
 
 impl McpClient for SseMcpClient {
     fn list_tools(&mut self) -> Result<Vec<Value>> {
-        self.request("tools/list", Value::Null)?
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })
+        self.list_tools_with_cancel(None)
     }
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         // The compatibility call is still a `tools/call`: tool deadline and
@@ -11122,26 +10897,8 @@ impl McpClient for SseMcpClient {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Vec<McpToolDefinition>> {
-        let response = self.request_with_cancel(
-            "tools/list",
-            Value::Null,
-            MCP_REMOTE_REQUEST_TIMEOUT,
-            Some(cancelled),
-        )?;
-        let tools = response
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })?;
-        tools
-            .iter()
-            .cloned()
-            .map(|tool| normalize_tool(&self.name, tool))
-            .collect()
+        let tools = self.list_tools_with_cancel(Some(cancelled))?;
+        normalize_tools(&self.name, tools)
     }
     fn server_name(&self) -> &str {
         &self.name
@@ -11232,6 +10989,33 @@ fn set_ws_read_poll_timeout(
         // blocking reads and the deadline check stays at the loop boundary.
         _ => {}
     }
+}
+
+fn set_ws_write_poll_timeout(
+    socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    timeout: Duration,
+) {
+    use tungstenite::stream::MaybeTlsStream;
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_write_timeout(Some(timeout));
+        }
+        MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_write_timeout(Some(timeout));
+        }
+        _ => {}
+    }
+}
+
+fn is_ws_write_poll_error(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+    )
 }
 
 /// One newline-delimited JSON-RPC WebSocket transport, matching the legacy
@@ -11377,6 +11161,7 @@ impl WsMcpClient {
         // arm the stream so a silent peer cannot block past it (see
         // [`MCP_WS_READ_POLL`]).
         set_ws_read_poll_timeout(&socket, MCP_WS_READ_POLL);
+        set_ws_write_poll_timeout(&socket, MCP_WS_WRITE_POLL);
         Ok(Self {
             name,
             socket,
@@ -11419,22 +11204,125 @@ impl WsMcpClient {
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        self.send_frame_with_deadline(
+            tungstenite::Message::Text(message.to_string().into()),
+            Instant::now() + MCP_REMOTE_REQUEST_TIMEOUT,
+            None,
+        )
+    }
+
+    fn abort_connection(&mut self) {
+        self.closed = true;
+        use std::net::Shutdown;
+        use tungstenite::stream::MaybeTlsStream;
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            MaybeTlsStream::Rustls(stream) => {
+                let _ = stream.sock.shutdown(Shutdown::Both);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_socket_nonblocking(&mut self, nonblocking: bool) -> Result<()> {
+        use tungstenite::stream::MaybeTlsStream;
+        let result = match self.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.set_nonblocking(nonblocking),
+            MaybeTlsStream::Rustls(stream) => stream.sock.set_nonblocking(nonblocking),
+            _ => Err(io::Error::other("unsupported MCP WebSocket transport")),
+        };
+        if let Err(err) = result {
+            self.abort_connection();
+            return Err(anyhow::Error::new(err).context("MCP WebSocket mode change failed"));
+        }
+        Ok(())
+    }
+
+    fn send_frame_with_deadline(
+        &mut self,
+        message: tungstenite::Message,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Err(error(McpErrorKind::Transport, "MCP server is closed"));
         }
-        let sent = self
-            .socket
-            .send(tungstenite::Message::Text(message.to_string().into()));
-        if let Err(write_error) = sent {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            self.abort_connection();
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP WebSocket write cancelled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            self.abort_connection();
+            return Err(error(
+                McpErrorKind::Transport,
+                "MCP WebSocket write timed out",
+            ));
+        }
+
+        // A Windows blocking send may time out after the OS has queued bytes.
+        // Retrying that flush can replay a frame. Nonblocking sends report how
+        // much was accepted, so tungstenite can retain only the unsent suffix.
+        self.set_socket_nonblocking(true)?;
+        if let Err(write_error) = self.socket.write(message)
+            && !is_ws_write_poll_error(&write_error)
+        {
             self.note_socket_error(&write_error);
+            self.abort_connection();
             return Err(anyhow::Error::new(write_error).context("MCP WebSocket write failed"));
         }
-        Ok(())
+        loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                self.abort_connection();
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP WebSocket write cancelled",
+                ));
+            }
+            if Instant::now() >= deadline {
+                self.abort_connection();
+                return Err(error(
+                    McpErrorKind::Transport,
+                    "MCP WebSocket write timed out",
+                ));
+            }
+            match self.socket.flush() {
+                Ok(()) => return self.set_socket_nonblocking(false),
+                Err(write_error) if is_ws_write_poll_error(&write_error) => {
+                    thread::sleep(
+                        Duration::from_millis(5)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(write_error) => {
+                    self.note_socket_error(&write_error);
+                    self.abort_connection();
+                    return Err(
+                        anyhow::Error::new(write_error).context("MCP WebSocket write failed")
+                    );
+                }
+            }
+        }
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         let notification = mcp_notification_frame(method, params);
         self.send(&notification)
+    }
+
+    fn list_tools_with_cancel(&mut self, cancelled: Option<&AtomicBool>) -> Result<Vec<Value>> {
+        list_tool_pages(
+            self.capabilities.tools,
+            self.read_timeout,
+            cancelled,
+            |params, remaining| {
+                self.request_with_cancel("tools/list", params, remaining, cancelled)
+            },
+        )
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -11457,20 +11345,31 @@ impl WsMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
-        self.send(&request)?;
         let deadline = Instant::now() + timeout;
+        self.send_frame_with_deadline(
+            tungstenite::Message::Text(request.to_string().into()),
+            deadline,
+            cancelled,
+        )?;
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                let _ = self.notify(
+                let notification = mcp_notification_frame(
                     "notifications/cancelled",
                     json!({"requestId": id, "reason": "client cancelled"}),
                 );
+                let _ = self.send_frame_with_deadline(
+                    tungstenite::Message::Text(notification.to_string().into()),
+                    Instant::now() + MCP_WS_WRITE_POLL,
+                    None,
+                );
+                self.abort_connection();
                 return Err(error(
                     McpErrorKind::Cancelled,
                     format!("MCP {method} cancelled"),
                 ));
             }
             if Instant::now() >= deadline {
+                self.abort_connection();
                 return Err(error(
                     McpErrorKind::Transport,
                     format!("MCP {method} timed out"),
@@ -11540,7 +11439,11 @@ impl WsMcpClient {
                 },
             );
             for pending in pending_replies {
-                self.send(&pending)?;
+                self.send_frame_with_deadline(
+                    tungstenite::Message::Text(pending.to_string().into()),
+                    deadline,
+                    cancelled,
+                )?;
             }
             match routed {
                 Ok(Some(result)) => return Ok(result),
@@ -11579,16 +11482,7 @@ impl WsMcpClient {
 
 impl McpClient for WsMcpClient {
     fn list_tools(&mut self) -> Result<Vec<Value>> {
-        self.request("tools/list", Value::Null)?
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })
+        self.list_tools_with_cancel(None)
     }
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         // The compatibility call is still a `tools/call`: tool deadline and
@@ -11738,26 +11632,8 @@ impl McpClient for WsMcpClient {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Vec<McpToolDefinition>> {
-        let response = self.request_with_cancel(
-            "tools/list",
-            Value::Null,
-            self.read_timeout,
-            Some(cancelled),
-        )?;
-        let tools = response
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                error(
-                    McpErrorKind::Protocol,
-                    "MCP tools/list response requires tools array",
-                )
-            })?;
-        tools
-            .iter()
-            .cloned()
-            .map(|tool| normalize_tool(&self.name, tool))
-            .collect()
+        let tools = self.list_tools_with_cancel(Some(cancelled))?;
+        normalize_tools(&self.name, tools)
     }
     fn server_name(&self) -> &str {
         &self.name
@@ -11774,11 +11650,12 @@ impl McpClient for WsMcpClient {
         }
         // Legacy calls `ws.close()` with no arguments, which `ws` turns into
         // code 1000 with an empty reason.
-        let _ = self.socket.close(Some(tungstenite::protocol::CloseFrame {
+        let close = tungstenite::Message::Close(Some(tungstenite::protocol::CloseFrame {
             code: tungstenite::protocol::frame::coding::CloseCode::Normal,
             reason: String::new().into(),
         }));
-        self.closed = true;
+        let _ = self.send_frame_with_deadline(close, Instant::now() + MCP_SHUTDOWN_TIMEOUT, None);
+        self.abort_connection();
         Ok(())
     }
 }
@@ -11867,6 +11744,10 @@ pub struct McpAuthCache {
     entries: BTreeMap<String, i64>,
 }
 
+/// The needs-auth cache is a small map keyed by MCP server name. Bound the
+/// best-effort read so a damaged cache cannot force an unbounded allocation.
+const MAX_MCP_AUTH_CACHE_BYTES: u64 = 1024 * 1024;
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpAuthCache {
     pub fn new() -> Self {
@@ -11938,10 +11819,14 @@ impl McpAuthCache {
     /// Best-effort `getMcpAuthCache()` read (`client.ts:267-274`): a missing
     /// or unparsable file is the empty cache.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|data| Self::from_json(&serde_json::from_str(&data).unwrap_or(Value::Null)))
-            .unwrap_or_default()
+        let Ok(Some(bytes)) = crate::config_transaction::read_bounded_document(
+            path,
+            MAX_MCP_AUTH_CACHE_BYTES,
+            "MCP auth cache",
+        ) else {
+            return Self::default();
+        };
+        Self::from_json(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
     /// Best-effort `setMcpAuthCacheEntry` write (`client.ts:289-305`):
@@ -12887,7 +12772,7 @@ impl McpRegistry {
     pub fn register(
         &mut self,
         name: impl Into<String>,
-        mut client: Box<dyn McpClient>,
+        client: Box<dyn McpClient>,
     ) -> Result<Vec<McpToolDefinition>> {
         let server = name.into();
         if self.clients.contains_key(&server) {
@@ -12896,9 +12781,7 @@ impl McpRegistry {
                 format!("MCP server {server} is already registered"),
             ));
         }
-        client.initialize()?;
-        let definitions = client.list_tool_definitions()?;
-        self.install(server, client, definitions)
+        self.initialize_and_install(&server, client)
     }
 
     pub fn register_cancelable(
@@ -13792,18 +13675,38 @@ impl McpRegistry {
         arguments: Value,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
+        self.call_cancelable_with_timeout(call_id, name, arguments, mcp_tool_timeout(), cancelled)
+    }
+
+    pub fn call_cancelable_with_timeout(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<McpToolResult> {
+        let deadline = Instant::now() + timeout;
         // Legacy's production tool path is `callMCPToolWithUrlElicitationRetry`
         // (`client.ts:2807-3020`), which wraps the call in the `-32042` loop.
         // The resolver installed by the TUI answers through the URL consent
         // dialog; a headless run answers `cancel`, whose legacy text the loop
         // already renders.
-        self.call_with_elicitation_source(
+        let result = self.call_with_elicitation_source(
             call_id,
             name,
             arguments,
             cancelled,
+            deadline,
             resolve_url_elicitation,
-        )
+        );
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(error(
+                McpErrorKind::Cancelled,
+                "MCP tool call cancelled or timed out",
+            ));
+        }
+        result
     }
 
     /// One registry tool call with the session-recovery retry, without the
@@ -13813,12 +13716,19 @@ impl McpRegistry {
         call_id: &str,
         name: &str,
         arguments: Value,
+        deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         self.poll_pending_auth();
         self.sync_list_changed();
         for session_attempt in 0..=MAX_SESSION_RETRIES {
-            match self.call_cancelable_once(call_id, name, arguments.clone(), cancelled) {
+            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP tool call cancelled or timed out",
+                ));
+            }
+            match self.call_cancelable_once(call_id, name, arguments.clone(), deadline, cancelled) {
                 Ok(result) => return Ok(result),
                 Err(call_error)
                     if error_kind(&call_error) == Some(McpErrorKind::SessionExpired)
@@ -13846,6 +13756,7 @@ impl McpRegistry {
         call_id: &str,
         name: &str,
         arguments: Value,
+        deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<McpToolResult> {
         let definition = self.tools.get(name).cloned().ok_or_else(|| {
@@ -13858,7 +13769,13 @@ impl McpRegistry {
             .clients
             .get_mut(&definition.server)
             .context("MCP server registry entry disappeared")?
-            .call_tool_cancelable(call_id, &definition.native_name, arguments, cancelled)?;
+            .call_tool_cancelable_with_timeout(
+                call_id,
+                &definition.native_name,
+                arguments,
+                deadline.saturating_duration_since(Instant::now()),
+                cancelled,
+            )?;
         result.server = definition.server;
         result.name = definition.name;
         result.call_id = call_id.to_owned();
@@ -13892,11 +13809,13 @@ impl McpRegistry {
     where
         F: FnMut(&str, &UrlElicitation) -> ElicitationAction,
     {
+        let deadline = Instant::now() + mcp_tool_timeout();
         self.call_with_elicitation_source(
             call_id,
             name,
             arguments,
             cancelled,
+            deadline,
             |server, elicitation| {
                 (
                     handle_elicitation(server, elicitation),
@@ -13912,16 +13831,24 @@ impl McpRegistry {
         name: &str,
         arguments: Value,
         cancelled: &AtomicBool,
+        deadline: Instant,
         mut handle_elicitation: F,
     ) -> Result<McpToolResult>
     where
         F: FnMut(&str, &UrlElicitation) -> (ElicitationAction, ElicitationSource),
     {
         for attempt in 0..=MAX_URL_ELICITATION_RETRIES {
+            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(error(
+                    McpErrorKind::Cancelled,
+                    "MCP tool call cancelled or timed out",
+                ));
+            }
             match self.call_cancelable_with_session_retry(
                 call_id,
                 name,
                 arguments.clone(),
+                deadline,
                 cancelled,
             ) {
                 Ok(result) => return Ok(result),
@@ -14533,8 +14460,8 @@ impl McpRegistry {
     }
 
     /// `/mcp reconnect <name>` (`reconnectMcpServerImpl`,
-    /// `src/services/mcp/client.ts:2131-2149`): teardown, fresh connect,
-    /// initialize and re-list tools. The auth cache is deliberately untouched;
+    /// `src/services/mcp/client.ts:2131-2149`): connect, initialize and re-list
+    /// tools before swapping clients. The auth cache is deliberately untouched;
     /// that leg belongs to [`Self::complete_auth_reconnect`].
     ///
     /// This stays a single attempt. The close-triggered budget in
@@ -14558,14 +14485,14 @@ impl McpRegistry {
         server: &str,
         connect: impl FnOnce() -> Result<Box<dyn McpClient>>,
     ) -> Result<Vec<McpToolDefinition>> {
-        self.remove_server(server);
+        // Keep the working client and tools until install validates every page.
         let client = connect()?;
         self.initialize_and_install(server, client)
     }
 
     /// Initialize a freshly built client, list its tools and install it.
     ///
-    /// Shared by the manual reconnect and every backoff attempt because both
+    /// Registration, manual reconnect, auth reconnect and synchronous backoff
     /// run exactly `reconnectMcpServerImpl`'s connected arm
     /// (`client.ts:2164-2196`): handshake, `fetchToolsForClient`, then the
     /// state swap. Returning the advertised definitions lets the loop count
@@ -15163,10 +15090,7 @@ impl McpRegistry {
         self.clear_mcp_auth_cache(cache_path);
         self.clear_auth_required(server);
         self.remove_server(server);
-        let mut client = connect()?;
-        client.initialize()?;
-        let definitions = client.list_tool_definitions()?;
-        self.install(server.to_owned(), client, definitions)
+        self.initialize_and_install(server, connect()?)
     }
 
     /// Definitions for the MCP family tools this session should advertise.
@@ -15446,8 +15370,10 @@ pub fn load_server_configs(path: &Path) -> Result<Vec<McpServerEntry>> {
 pub fn load_server_configs_with_missing_env(
     path: &Path,
 ) -> Result<(Vec<McpServerEntry>, Vec<MissingServerEnvVars>)> {
-    let text = std::fs::read_to_string(path)
+    let text = read_mcp_config_text(path)
         .with_context(|| format!("could not read MCP config {}", path.display()))?;
+    let text =
+        text.ok_or_else(|| anyhow::anyhow!("could not read MCP config {}", path.display()))?;
     let value: Value = serde_json::from_str(&text).context("MCP config must be JSON")?;
     parse_server_configs_with_missing_env(&value)
 }
@@ -15906,12 +15832,34 @@ pub fn server_config_matches_schema(name: &str, config: &Value) -> Result<()> {
 /// the two it got instead of appearing to have no servers at all.
 #[must_use]
 pub fn does_enterprise_mcp_config_exist(path: &Path) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-            Ok(value) => is_valid_enterprise_mcp_document(&value),
-            Err(_) => false,
-        },
-        Err(_) => false,
+    read_enterprise_mcp_document(path).is_some()
+}
+
+/// Read and validate one bounded enterprise document. The returned value is a
+/// startup snapshot: callers that need both the exclusivity decision and the
+/// server list should retain it rather than reopening `managed-mcp.json`.
+fn read_enterprise_mcp_document(path: &Path) -> Option<EnterpriseMcpDocument> {
+    let text = read_mcp_config_text(path).ok()??;
+    let value = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    is_valid_enterprise_mcp_document(&value).then_some(EnterpriseMcpDocument(value))
+}
+
+/// Validated enterprise MCP config retained for one startup decision. Its
+/// contents may include bearer tokens or helper configuration, so Debug
+/// intentionally redacts the document rather than exposing it through a gate
+/// snapshot's derived debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnterpriseMcpDocument(Value);
+
+impl std::fmt::Debug for EnterpriseMcpDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EnterpriseMcpDocument(<redacted>)")
+    }
+}
+
+impl EnterpriseMcpDocument {
+    fn value(&self) -> &Value {
+        &self.0
     }
 }
 
@@ -15926,18 +15874,21 @@ pub fn does_enterprise_mcp_config_exist(path: &Path) -> bool {
 /// and the call site has since landed, so the annotation became a false claim.
 #[must_use]
 pub fn enterprise_mcp_servers(path: &Path) -> Option<Vec<McpServerEntry>> {
-    if !does_enterprise_mcp_config_exist(path) {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    let value = read_enterprise_mcp_document(path)?;
+    Some(enterprise_mcp_servers_from_document(value.value()))
+}
+
+/// Decode one already-validated enterprise document. Keeping this separate
+/// from [`enterprise_mcp_servers`] lets startup carry the exact bounded read
+/// used for the exclusivity gate through discovery and diagnostics.
+fn enterprise_mcp_servers_from_document(value: &Value) -> Vec<McpServerEntry> {
     // Every server legacy accepts, only some of which the Rust registry can
     // drive. Unsupported arms are dropped rather than turning the whole file
     // into a load error: their absence must not be read as "no enterprise
     // config", or the exclusivity gate would vanish for a valid file.
     let mut entries = Vec::new();
     let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
-        return Some(entries);
+        return entries;
     };
     for (name, config) in servers {
         let kind = config
@@ -15955,7 +15906,39 @@ pub fn enterprise_mcp_servers(path: &Path) -> Option<Vec<McpServerEntry>> {
             entries.push(entry);
         }
     }
-    Some(entries)
+    entries
+}
+
+/// Decode the enterprise snapshot and retain the same missing-environment
+/// diagnostics used by startup discovery. Unsupported legacy transports are
+/// skipped just as [`enterprise_mcp_servers`] does.
+fn enterprise_mcp_snapshot_from_document(
+    value: &Value,
+) -> (Vec<McpServerEntry>, Vec<MissingServerEnvVars>) {
+    let mut entries = Vec::new();
+    let mut reports = Vec::new();
+    let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
+        return (entries, reports);
+    };
+    for (name, config) in servers {
+        let kind = config
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio");
+        if !matches!(kind, "stdio" | "http" | "sse" | "ws") {
+            continue;
+        }
+        let one = json!({"mcpServers": {name: config}});
+        let Ok((mut loaded, missing)) = parse_server_configs_with_missing_env(&one) else {
+            continue;
+        };
+        reports.extend(missing);
+        for mut entry in loaded.drain(..) {
+            entry.set_scope(McpScope::Enterprise);
+            entries.push(entry);
+        }
+    }
+    (entries, reports)
 }
 
 /// `areMcpConfigsAllowedWithEnterpriseMcpConfig` (`config.ts:1494-1504`):
@@ -16675,6 +16658,12 @@ pub struct McpGates {
     /// empty path, which only matters when `enterprise_locked` is true -- and a
     /// default `McpGates` has it false.
     pub enterprise_config_path: PathBuf,
+    /// The bounded, schema-validated enterprise document captured while the
+    /// gates were resolved. Startup discovery reuses this snapshot for the
+    /// exclusive server list and missing-environment diagnostics, so a file
+    /// replacement cannot mix the gate from one version with servers from
+    /// another. `None` means the enterprise lock was not active.
+    pub enterprise_config_document: Option<EnterpriseMcpDocument>,
 }
 
 /// What the gates decided about a set of candidate servers.
@@ -16927,7 +16916,8 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
     // load in [`discover_startup_servers`] must read the SAME file, so the
     // second must not re-derive the directory.
     let enterprise_config_path = enterprise_mcp_config_path(&paths.managed_dir);
-    let enterprise_locked = does_enterprise_mcp_config_exist(&enterprise_config_path);
+    let enterprise_config_document = read_enterprise_mcp_document(&enterprise_config_path);
+    let enterprise_locked = enterprise_config_document.is_some();
     Ok(McpGates {
         enablement: McpEnablement::from_project_config(&project),
         policy: McpPolicy::from_documents(&merged, policy_document.as_ref()),
@@ -16943,6 +16933,7 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
         ),
         enterprise_locked,
         enterprise_config_path,
+        enterprise_config_document,
     })
 }
 
@@ -16956,13 +16947,17 @@ pub fn resolve_mcp_gates_in(paths: &crate::config::SettingsPaths) -> Result<McpG
 /// servers stopped starting. Getting the key right is the difference between that
 /// gate working and it quietly denying everything.
 fn read_project_config(paths: &crate::config::SettingsPaths) -> Value {
-    let Ok(raw) = std::fs::read_to_string(paths.legacy_global_config_file()) else {
+    read_project_config_file(&paths.legacy_global_config_file(), &paths.cwd)
+}
+
+fn read_project_config_file(path: &Path, cwd: &Path) -> Value {
+    let Ok(Some(raw)) = read_mcp_config_text(path) else {
         return Value::Null;
     };
     let Ok(value) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
         return Value::Null;
     };
-    let cwd = paths.cwd.clone();
+    let cwd = cwd.to_path_buf();
     let key = crate::config::project_path_for_config(
         &cwd,
         Some(&crate::prompt_memory::canonical_git_root(&cwd)),
@@ -17557,22 +17552,14 @@ fn discover_startup_servers_with_reports_and_local(
     // and is the total lockout legacy produces, preserved by returning it
     // rather than falling through.
     if gates.enterprise_locked {
-        // `enterprise_mcp_servers` delegates to `parse_server_configs`, which
-        // expands env vars, but it discards the report; an admin file's unset
-        // `${VAR}` is the same warning as any other source's, so it is collected
-        // here from the same document rather than left silent.
-        let reports = std::fs::read_to_string(&gates.enterprise_config_path)
-            .ok()
-            .and_then(|text| {
-                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
-            })
-            .and_then(|document| parse_server_configs_with_missing_env(&document).ok())
-            .map(|(_, reports)| reports)
+        // Reuse the bounded, schema-validated snapshot captured by gate
+        // resolution. Reopening the path here could combine the lock decision
+        // from one file version with servers or diagnostics from another.
+        return gates
+            .enterprise_config_document
+            .as_ref()
+            .map(|snapshot| enterprise_mcp_snapshot_from_document(snapshot.value()))
             .unwrap_or_default();
-        return (
-            enterprise_mcp_servers(&gates.enterprise_config_path).unwrap_or_default(),
-            reports,
-        );
     }
     let mut taken: Vec<String> = manual_names.to_vec();
     let mut entries: Vec<McpServerEntry> = Vec::new();
@@ -19905,10 +19892,6 @@ fn record_value(invocation: &mut McpInvocation, flag: &McpFlagSpec, value: Strin
 /// port's own. What parity is about here is the SHAPE written into it — the
 /// `projects[<key>].mcpServers` / top-level `mcpServers` split, which is tested.
 pub fn global_config_file() -> Option<PathBuf> {
-    
-
-
-     
     Some(
         crate::config::SettingsPaths::resolve()
             .ok()?
@@ -19917,35 +19900,14 @@ pub fn global_config_file() -> Option<PathBuf> {
     )
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
- 
-
 /// Read the global config document, tolerating an absent file the way
 /// `getGlobalConfig` does on a fresh install.
 pub fn read_global_document() -> Result<Value> {
     let path =
         global_config_file().context("cannot locate the CodeNess home directory for MCP config")?;
-    if !path.is_file() {
+    let Some(contents) = read_mcp_config_text(&path)? else {
         return Ok(Value::Object(serde_json::Map::new()));
-    }
-    let contents = std::fs::read_to_string(&path)
-        .with_context(|| format!("could not read MCP config {}", path.display()))?;
+    };
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     Ok(serde_json::from_str(stripped)
         .with_context(|| format!("invalid MCP config JSON {}", path.display()))?)
@@ -19961,19 +19923,25 @@ pub fn write_global_document(document: &Value) -> Result<PathBuf> {
 
 /// `writeFileSync` + rename, shared by the document and `.mcp.json` writers.
 pub fn write_json_document(path: &Path, document: &Value) -> Result<PathBuf> {
+    write_json_document_bounded(path, document, MAX_MCP_CONFIG_BYTES)
+}
+
+fn write_json_document_bounded(path: &Path, document: &Value, max_bytes: u64) -> Result<PathBuf> {
+    let contents = serialize_mcp_document(document, max_bytes)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    let temporary = path.with_extension("json.lane14tmp");
-    std::fs::write(
-        &temporary,
-        crate::json::to_string_pretty_js(document, 2)?.into_bytes(),
-    )
-    .with_context(|| format!("could not write {}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .with_context(|| format!("could not commit {}", path.display()))?;
+    crate::fs_atomic::write_atomic(path, &contents, &crate::fs_atomic::WriteOptions::default())?;
     Ok(path.to_path_buf())
+}
+
+fn serialize_mcp_document(document: &Value, max_bytes: u64) -> Result<Vec<u8>> {
+    let contents = crate::json::to_string_pretty_js(document, 2)?.into_bytes();
+    if contents.len() as u64 > max_bytes {
+        bail!("MCP config document exceeds the {max_bytes}-byte size limit");
+    }
+    Ok(contents)
 }
 
 /// `getProjectPathForConfig()` — the GIT ROOT when there is one, else cwd, in
@@ -20062,11 +20030,9 @@ fn object_map(value: Option<&Value>) -> BTreeMap<String, Value> {
 }
 
 fn read_json_if_present(path: &Path) -> Result<Option<Value>> {
-    if !path.is_file() {
+    let Some(contents) = read_mcp_config_text(path)? else {
         return Ok(None);
-    }
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
+    };
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     Ok(Some(serde_json::from_str(stripped).with_context(|| {
         format!("invalid JSON in {}", path.display())
@@ -21080,6 +21046,8 @@ pub enum McpServeRequest {
     },
     /// A notification: never answered.
     Notification { method: String },
+    /// Cancel a pending tool call with the same typed JSON-RPC id.
+    Cancellation { request_id: Value },
     /// Not a JSON-RPC object this server understands.
     Malformed,
 }
@@ -21144,6 +21112,14 @@ pub fn parse_serve_line(line: &str) -> McpServeRequest {
                 id: object.get("id").cloned().unwrap_or(Value::Null),
                 method: method.to_owned(),
                 params: object.get("params").cloned(),
+            }
+        }
+        None if method == "notifications/cancelled"
+            && is_request_id(value["params"].get("requestId"))
+            && value["params"].get("reason").is_none_or(Value::is_string) =>
+        {
+            McpServeRequest::Cancellation {
+                request_id: value["params"]["requestId"].clone(),
             }
         }
         Some(Value::Null) | None => McpServeRequest::Notification {
@@ -21707,7 +21683,7 @@ pub fn serve_handle_request(request: &McpServeRequest, tools: &[Value]) -> Resul
             Some(Some(Value::String(_))) => serve_tools_list_result(tools),
             Some(Some(_)) => return Ok(Some(serve_invalid_params(id, "cursor", "params"))),
         },
-        "tools/call" => return serve_call_tool(id, params.as_ref(), tools).map(Some),
+        "tools/call" => return serve_call_tool(id, params.as_ref(), tools, || false).map(Some),
         _ => return Ok(Some(serve_error(id, -32601, "Method not found"))),
     };
     Ok(Some(serve_success(id, result)))
@@ -21782,7 +21758,12 @@ fn serve_invalid_params(id: &Value, field: &str, parent: &str) -> Value {
 /// `BashOutputTool` both reach their tools' `validateInput` (`.loop/r52-lanes/
 /// probe-alias.sh`, ids 2/3), so a pool that advertises `aliases` must also
 /// dispatch on them.
-fn serve_call_tool(id: &Value, params: Option<&Value>, tools: &[Value]) -> Result<Value> {
+fn serve_call_tool(
+    id: &Value,
+    params: Option<&Value>,
+    tools: &[Value],
+    cancelled: impl Fn() -> bool,
+) -> Result<Value> {
     let Some(params) = params.and_then(Value::as_object) else {
         // Legacy's zod rejects a missing `params` with a pretty-printed issue
         // list (probe: `"path":["params"]` inside a -32603 message). The code is
@@ -21826,8 +21807,10 @@ fn serve_call_tool(id: &Value, params: Option<&Value>, tools: &[Value]) -> Resul
     if serve_pool_matches_canonical(name, TOOL_SEARCH_TOOL_NAME) {
         return Ok(serve_tool_search_call(id, &arguments, tools));
     }
+    // LocalTools persists large results by tool call id. A fresh id keeps
+    // separate pages for JSON-RPC ids like 7 and "7" and for later reuse.
     let call = crate::tools::ToolCall {
-        id: format!("mcp-serve-{}", serve_display_id(id)),
+        id: serve_tool_call_id(),
         name: name.to_owned(),
         input: arguments,
     };
@@ -21845,7 +21828,7 @@ fn serve_call_tool(id: &Value, params: Option<&Value>, tools: &[Value]) -> Resul
         .map(str::to_owned)
         .collect();
     local.set_advertised_tools(advertised);
-    let result = local.execute_with_cancel(&call, || false);
+    let result = local.execute_with_cancel(&call, cancelled);
     Ok(serve_tool_result_frame(
         id,
         &result.content,
@@ -21957,12 +21940,8 @@ fn serve_pool_matches_canonical(name: &str, canonical: &str) -> bool {
         || serve_tool_metadata(canonical).is_some_and(|metadata| metadata.aliases.contains(&name))
 }
 
-/// The id as it appears in a generated string (`null` never reaches here).
-fn serve_display_id(id: &Value) -> String {
-    match id {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
+fn serve_tool_call_id() -> String {
+    format!("mcp-serve-{}-{}", crate::api::new_uuid(), monotonic_nonce())
 }
 
 /// A JSON-RPC success frame: the three keys `sendResponse` builds.
@@ -22423,7 +22402,7 @@ pub fn cu_serve_handle_request(
         },
         "ping" => json!({}),
         "tools/list" => match params.as_ref().map(|p| p.get("cursor")) {
-            None | Some(None) | Some(Some(Value::String(_))) => {
+            None | Some(None | Some(Value::String(_))) => {
                 cu_serve_tools_list_result(caps, coordinate_mode, installed_app_names)
             }
             Some(Some(_)) => return Ok(Some(serve_invalid_params(id, "cursor", "params"))),
@@ -22492,25 +22471,147 @@ pub fn cu_serve_stdio(
 
 /// Serve the MCP protocol over this process' stdio until stdin closes.
 ///
-/// The loop is one line in, one line out, in request order — which is what
-/// [`serve_respond`] does and why the ordering rule is a test rather than a
-/// comment. Legacy's `StdioServerTransport` is concurrent, so a slow `tools/call`
-/// can overtake a fast `ping` there; nothing here can be slow before the executor
-/// call, and the executor call is synchronous, so the two agree on this port.
-///
-/// `tools` is resolved ONCE at startup, as legacy's `getTools(...)` is inside
-/// each handler — no: legacy calls `getTools` per request, so a caller that wants
-/// freshness re-resolves. Passing the array in keeps this function free of the
-/// provider configuration a live tool pool needs, and the `tools/call` path is
-/// the only part that needs an executor.
+/// Tools execute serially in request order. A reader thread can signal a
+/// cancellation even while the executor waits for a search process.
 pub fn serve_stdio(tools: &[Value]) -> Result<()> {
-    let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    serve_io(stdin.lock(), &mut out, tools)
+    serve_io(io::stdin(), &mut out, tools)
 }
 
-/// The loop itself, over borrowed handles, so a test can drive a whole session
+const MCP_SERVE_BUSY: i64 = -32002;
+type ServeReply = (Result<Value>, Arc<AtomicBool>);
+
+type PendingServeRequest = (Value, bool, std::sync::Weak<AtomicBool>);
+
+fn cancel_serve_tool(pending: &[PendingServeRequest], request_id: &Value) {
+    for (id, tool, flag) in pending {
+        if *tool
+            && id == request_id
+            && let Some(flag) = flag.upgrade()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+// An overload response can block behind a full output pipe. Dispatch complete
+// cancellations already in our buffer before waiting. Stop at the first other
+// frame so an id cannot be cancelled across a later request reusing it.
+fn cancel_buffered_serve_tools(input: &mut BufReader<impl Read>, pending: &[PendingServeRequest]) {
+    while let Some(end) = input.buffer().iter().position(|byte| *byte == b'\n') {
+        let Ok(line) = std::str::from_utf8(&input.buffer()[..end]) else {
+            break;
+        };
+        let McpServeRequest::Cancellation { request_id } = parse_serve_line(line) else {
+            break;
+        };
+        cancel_serve_tool(pending, &request_id);
+        input.consume(end + 1);
+    }
+}
+
+fn read_serve_requests(
+    input: impl Read,
+    requests: mpsc::SyncSender<(McpServeRequest, Arc<AtomicBool>)>,
+    replies: mpsc::SyncSender<ServeReply>,
+) -> io::Result<()> {
+    // The two bounded channels and the in-flight reader, executor and writer
+    // own the strong references. Keep an id reserved until its reply is sent.
+    let mut pending = Vec::<PendingServeRequest>::new();
+    let mut input = BufReader::new(input);
+    while let Some(line) = read_bounded_utf8_line(&mut input, MCP_MAX_FRAME_BYTES)? {
+        let request = parse_serve_line(&line);
+        let (id, tool, ping) = match &request {
+            McpServeRequest::Cancellation { request_id } => {
+                cancel_serve_tool(&pending, request_id);
+                continue;
+            }
+            McpServeRequest::Request { id, method, .. } => {
+                (id.clone(), method == "tools/call", method == "ping")
+            }
+            _ => continue,
+        };
+        pending.retain(|(_, _, flag)| flag.strong_count() > 0);
+        // An outstanding id cannot identify a second request unambiguously.
+        // A duplicate must neither start a second tool nor reply for the first.
+        if pending.iter().any(|(in_flight, _, _)| *in_flight == id) {
+            continue;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::downgrade(&cancelled);
+        match requests.try_send((request, cancelled)) {
+            Ok(()) => pending.push((id, tool, flag)),
+            Err(mpsc::TrySendError::Disconnected(_)) => break,
+            Err(mpsc::TrySendError::Full((_, cancelled))) => {
+                // Never wait for a tool slot: the next input may cancel the
+                // running tool. Only a saturated output pipe backpressures us.
+                let frame = if ping {
+                    serve_success(&id, json!({}))
+                } else {
+                    serve_error(&id, MCP_SERVE_BUSY, "Server busy: request queue full")
+                };
+                if let Err(error) = replies.try_send((Ok(frame), cancelled)) {
+                    let mpsc::TrySendError::Full(reply) = error else {
+                        break;
+                    };
+                    cancel_buffered_serve_tools(&mut input, &pending);
+                    if replies.send(reply).is_err() {
+                        break;
+                    }
+                }
+                pending.push((id, false, flag));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_serve_requests(
+    requests: mpsc::Receiver<(McpServeRequest, Arc<AtomicBool>)>,
+    replies: mpsc::SyncSender<ServeReply>,
+    tools: &[Value],
+    stopped: &AtomicBool,
+) {
+    while !stopped.load(Ordering::Acquire) {
+        // If writing failed while stdin was idle, the reader may still be
+        // blocked in read(). Wake up to release the borrowed tool registry.
+        let (request, flag) = match requests.recv_timeout(Duration::from_millis(50)) {
+            Ok(call) => call,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let cancelled = || stopped.load(Ordering::Acquire) || flag.load(Ordering::Acquire);
+        if cancelled() {
+            continue;
+        }
+        let reply = match &request {
+            McpServeRequest::Request { id, method, params } if method == "tools/call" => {
+                Some(serve_call_tool(id, params.as_ref(), tools, cancelled))
+            }
+            _ => serve_respond(&request, tools).transpose(),
+        };
+        if let Some(reply) = reply {
+            let failed = reply.is_err();
+            if replies.send((reply, flag)).is_err() || failed {
+                break;
+            }
+        }
+    }
+}
+
+fn write_serve_replies(replies: mpsc::Receiver<ServeReply>, out: &mut impl Write) -> Result<()> {
+    for (reply, flag) in replies {
+        let reply = reply?;
+        if !flag.load(Ordering::Acquire) {
+            writeln!(out, "{}", serve_frame_line(&reply))?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// The loop itself, over a reader and a borrowed writer, so a test can drive a whole session
 /// without spawning a process.
 ///
 /// This indirection exists because the first version of the serve tests spawned
@@ -22523,20 +22624,34 @@ pub fn serve_stdio(tools: &[Value]) -> Result<()> {
 /// An in-process loop cannot go stale that way, which is the whole point.
 pub fn serve_io<R, W>(input: R, out: &mut W, tools: &[Value]) -> Result<()>
 where
-    R: io::BufRead,
+    R: io::Read + Send + 'static,
     W: io::Write,
 {
-    for line in input.lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let request = parse_serve_line(&line);
-        if let Some(reply) = serve_respond(&request, tools)? {
-            writeln!(out, "{}", serve_frame_line(&reply))?;
-            out.flush()?;
-        }
-    }
+    let (tx, requests) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+    let (responses, replies) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+    let immediate = responses.clone();
+    let reader = thread::Builder::new()
+        .name("mcp-serve-reader".into())
+        .spawn(move || read_serve_requests(input, tx, immediate))?;
+    let stopped = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let executor = thread::Builder::new()
+            .name("mcp-serve-executor".into())
+            .spawn_scoped(scope, || {
+                execute_serve_requests(requests, responses, tools, &stopped)
+            })?;
+        // One writer keeps frames intact even when an overload reply or ping
+        // overtakes a tool. Dropping the receiver wakes blocked senders.
+        let result = write_serve_replies(replies, out);
+        stopped.store(true, Ordering::Release);
+        executor
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP serve executor panicked"))?;
+        result
+    })?;
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("MCP serve reader panicked"))??;
     Ok(())
 }
 
@@ -22828,7 +22943,7 @@ fn mcp_server_health(name: &str, server: &ScopedMcpServer) -> &'static str {
 /// cue, but it can hand this function a typed error.
 pub fn health_for_error(error: &anyhow::Error) -> &'static str {
     match error_kind(error) {
-        Some(McpErrorKind::Auth) | Some(McpErrorKind::SessionExpired) => MCP_HEALTH_NEEDS_AUTH,
+        Some(McpErrorKind::Auth | McpErrorKind::SessionExpired) => MCP_HEALTH_NEEDS_AUTH,
         // A transport failure is `✗ Failed to connect`, NOT `✗ Connection error`.
         // Measured: legacy's `mcp get`/`mcp list` on
         // `{"type":"sse","url":"https://x.invalid"}` print `✗ Failed to connect`
@@ -22850,11 +22965,7 @@ pub fn health_for_error(error: &anyhow::Error) -> &'static str {
 }
 
 /// `mcpGetHandler` (`mcp.tsx:193-283`).
-fn mcp_get_report(
-    name: &str,
-    cwd: &Path,
-    explicit_settings: Option<&str>,
-) -> Result<CliReport> {
+fn mcp_get_report(name: &str, cwd: &Path, explicit_settings: Option<&str>) -> Result<CliReport> {
     let Some(server) = get_server_by_name(name, cwd)? else {
         return Ok(CliReport::err(format!(
             "No MCP server found with name: {name}"
@@ -23220,23239 +23331,6 @@ fn mcp_add_from_desktop_report(invocation: &McpInvocation) -> Result<CliReport> 
         "Unsupported platform - Claude Desktop integration only works on macOS and WSL.",
     ))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 // ---------------------------------------------------------------------------
 // MCP OAuth browser login (src/services/mcp/auth.ts:847-1360 +
@@ -47757,7 +24635,15 @@ where
             resource_metadata_url: resource_metadata_url.as_deref(),
             xaa_enabled,
         };
-        let mut fetch = HttpOAuthFetch::default();
+        let mut fetch = match HttpOAuthFetch::new() {
+            Ok(fetch) => fetch,
+            Err(error) => {
+                let message = format!("could not create MCP OAuth HTTP client: {error:#}");
+                let _ = startup_tx.send(Err(message));
+                on_complete(Err(error));
+                return;
+            }
+        };
         let result = if wants_xaa {
             // Legacy's XAA branch never creates the MCP AS loopback: the only
             // listener is `acquireIdpIdToken`'s IdP one, bound on
@@ -48209,3 +25095,1737 @@ pub fn revoke_oauth_server_tokens(
 // ---------------------------------------------------------------------------
 // end MCP OAuth browser login
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    struct ToolDiscoveryFixture {
+        capabilities: McpCapabilities,
+        replies: std::vec::IntoIter<Value>,
+        changed: bool,
+    }
+
+    impl ToolDiscoveryFixture {
+        fn new(capabilities: Value, replies: Vec<Value>) -> Self {
+            Self {
+                capabilities: McpCapabilities::from_initialize(
+                    &json!({"capabilities": capabilities}),
+                ),
+                replies: replies.into_iter(),
+                changed: false,
+            }
+        }
+    }
+
+    impl McpClient for ToolDiscoveryFixture {
+        fn capabilities(&self) -> McpCapabilities {
+            self.capabilities
+        }
+
+        fn list_tools(&mut self) -> Result<Vec<Value>> {
+            assert!(self.capabilities.tools, "unexpected tools/list");
+            list_tool_pages(true, MCP_REQUEST_TIMEOUT, None, |_, _| {
+                Ok(self.replies.next().expect("unexpected page request"))
+            })
+        }
+
+        fn take_list_changed(&mut self) -> Vec<ListChangedKind> {
+            if std::mem::take(&mut self.changed) {
+                vec![ListChangedKind::Tools]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn list_prompts(&mut self) -> Result<Vec<Value>> {
+            Ok(vec![json!({"name":"review"})])
+        }
+
+        fn list_resources(&mut self) -> Result<Vec<Value>> {
+            Ok(vec![json!({"uri":"test://guide"})])
+        }
+
+        fn call_tool(&mut self, _: &str, _: Value) -> Result<Value> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn tool_discovery_registers_resource_and_prompt_only_servers_without_listing_tools() {
+        let mut registry = McpRegistry::new();
+        let resources = || Box::new(ToolDiscoveryFixture::new(json!({"resources":{}}), vec![]));
+        let prompts = || Box::new(ToolDiscoveryFixture::new(json!({"prompts":{}}), vec![]));
+        assert!(
+            registry
+                .register("resources", resources())
+                .unwrap()
+                .is_empty()
+        );
+        let cancelled = AtomicBool::new(false);
+        assert!(
+            registry
+                .register_cancelable("prompts", prompts(), &cancelled)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            registry.list_resources(None).unwrap()[0].uri,
+            "test://guide"
+        );
+        assert_eq!(
+            registry.list_prompts(None).unwrap()[0].native_name,
+            "review"
+        );
+        registry
+            .reconnect_with_connect("resources", || Ok(prompts()))
+            .unwrap();
+        assert!(registry.list_resources(None).unwrap().is_empty());
+        assert_eq!(registry.list_prompts(Some("resources")).unwrap().len(), 1);
+        assert!(
+            list_tool_pages(false, MCP_REQUEST_TIMEOUT, Some(&cancelled), |_, _| {
+                panic!("transport must skip tools/list")
+            })
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_discovery_preserves_opaque_cursors_and_order_across_empty_pages() {
+        let mut requests = Vec::new();
+        let mut replies = [
+            json!({"tools":[{"name":"first"}],"nextCursor":" +/= 测试 "}),
+            json!({"tools":[],"nextCursor":""}),
+            json!({"tools":[{"name":"last"}]}),
+        ]
+        .into_iter();
+        let tools = list_tool_pages(true, MCP_REQUEST_TIMEOUT, None, |params, remaining| {
+            assert!(!remaining.is_zero() && remaining <= MCP_REQUEST_TIMEOUT);
+            requests.push(mcp_request_frame(
+                requests.len() as u64,
+                "tools/list",
+                params,
+            ));
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(tools, vec![json!({"name":"first"}), json!({"name":"last"})]);
+        assert!(requests[0].get("params").is_none());
+        assert_eq!(requests[1]["params"], json!({"cursor":" +/= 测试 "}));
+        assert_eq!(requests[2]["params"], json!({"cursor":""}));
+    }
+
+    #[test]
+    fn tool_discovery_rejects_malformed_pages_and_cursor_cycles() {
+        for bad_page in [
+            json!({"tools":{}}),
+            json!({"tools":[],"nextCursor":7}),
+            json!({"tools":[],"nextCursor":"a"}),
+        ] {
+            let mut replies = [
+                json!({"tools":[{"name":"partial"}],"nextCursor":"a"}),
+                json!({"tools":[],"nextCursor":"b"}),
+                bad_page,
+            ]
+            .into_iter();
+            let failure = list_tool_pages(true, MCP_REQUEST_TIMEOUT, None, |_, _| {
+                Ok(replies.next().unwrap())
+            })
+            .unwrap_err();
+            assert_eq!(error_kind(&failure), Some(McpErrorKind::Protocol));
+        }
+    }
+
+    #[test]
+    fn tool_discovery_honors_the_deadline_and_cancellation_even_on_the_last_page() {
+        let expired =
+            list_tool_pages(true, Duration::ZERO, None, |_, _| unreachable!()).unwrap_err();
+        assert_eq!(error_kind(&expired), Some(McpErrorKind::Transport));
+        let cancelled = AtomicBool::new(false);
+        for reply in [json!({"tools":[],"nextCursor":"more"}), json!({"tools":[]})] {
+            cancelled.store(false, Ordering::Release);
+            let failure =
+                list_tool_pages(true, MCP_REQUEST_TIMEOUT, Some(&cancelled), |params, _| {
+                    assert!(params.is_null());
+                    cancelled.store(true, Ordering::Release);
+                    Ok(reply.clone())
+                })
+                .unwrap_err();
+            assert_eq!(error_kind(&failure), Some(McpErrorKind::Cancelled));
+        }
+    }
+
+    #[test]
+    fn tool_discovery_reconnect_replaces_old_tools_only_after_validating_all_pages() {
+        let client = |replies| Box::new(ToolDiscoveryFixture::new(json!({"tools":{}}), replies));
+        let mut registry = McpRegistry::new();
+        registry
+            .register("mcp", client(vec![json!({"tools":[{"name":"old"}]})]))
+            .unwrap();
+        let first = json!({"tools":[{"name":"new"}],"nextCursor":"more"});
+        registry
+            .reconnect_with_connect("mcp", || {
+                Ok(client(vec![first.clone(), json!({"tools":[{}]})]))
+            })
+            .unwrap_err();
+        assert!(registry.has_server("mcp"));
+        assert_eq!(registry.server_tool_count("mcp"), 1);
+        assert!(registry.tools.contains_key(&public_tool_name("mcp", "old")));
+        let tools = registry
+            .reconnect_with_connect("mcp", || {
+                Ok(client(vec![first, json!({"tools":[{"name":"other"}]})]))
+            })
+            .unwrap();
+        assert_eq!(tools.len(), 2);
+        assert!(!registry.tools.contains_key(&public_tool_name("mcp", "old")));
+    }
+
+    #[test]
+    fn tool_discovery_refresh_keeps_old_tools_on_late_failure_then_retries_all_pages() {
+        let mut client = ToolDiscoveryFixture::new(
+            json!({"tools":{"listChanged":true}}),
+            vec![
+                json!({"tools":[{"name":"old"}]}),
+                json!({"tools":[{"name":"partial"}],"nextCursor":"more"}),
+                json!({"tools":null}),
+                json!({"tools":[{"name":"first"}],"nextCursor":"more"}),
+                json!({"tools":[{"name":"last"}]}),
+            ],
+        );
+        client.changed = true;
+        let mut registry = McpRegistry::new();
+        registry.register("mcp", Box::new(client)).unwrap();
+        let refresh = registry.sync_list_changed();
+        assert!(matches!(refresh[0].tools, Some(Err(_))));
+        assert_eq!(registry.server_tool_count("mcp"), 1);
+        assert!(registry.tools.contains_key(&public_tool_name("mcp", "old")));
+        let retry = registry.sync_list_changed();
+        let tools = retry[0].tools.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].native_name, "first");
+        assert_eq!(tools[1].native_name, "last");
+        assert!(registry.sync_list_changed().is_empty());
+    }
+
+    #[test]
+    fn remote_url_rejects_password_with_empty_username_without_leaking_it() {
+        let error = validate_remote_url("https://:synthetic-secret@example.invalid/mcp", "HTTP")
+            .expect_err("password userinfo must be rejected even with an empty username");
+        let message = format!("{error:#}");
+
+        assert!(message.contains("without embedded credentials"));
+        assert!(!message.contains("synthetic-secret"));
+        assert!(!message.contains("example.invalid/mcp"));
+    }
+
+    #[test]
+    fn remote_url_accepts_http_without_userinfo() {
+        assert!(validate_remote_url("https://example.invalid/mcp", "HTTP").is_ok());
+    }
+
+    #[test]
+    fn remote_url_error_redaction_removes_userinfo_query_and_fragment() {
+        let redacted = redact_url_for_error(
+            "https://synthetic-user:synthetic-secret@example.invalid/mcp?token=query-secret#fragment-secret",
+        );
+
+        assert_eq!(redacted, "https://example.invalid/mcp");
+        assert!(!redacted.contains("synthetic-user"));
+        assert!(!redacted.contains("synthetic-secret"));
+        assert!(!redacted.contains("query-secret"));
+        assert!(!redacted.contains("fragment-secret"));
+    }
+
+    #[test]
+    fn malformed_remote_url_error_does_not_echo_input() {
+        let error = validate_remote_url("https://synthetic-secret@[", "HTTP")
+            .expect_err("malformed MCP URL must be rejected");
+        let message = format!("{error:#}");
+
+        assert!(!message.contains("synthetic-secret"));
+        assert!(message.contains("<invalid-url>"));
+    }
+
+    #[test]
+    fn oversized_sparse_mcp_auth_cache_uses_the_empty_cache_fallback() {
+        let directory = tempfile::tempdir().expect("create MCP auth cache fixture");
+        let path = directory.path().join("mcp-needs-auth-cache.json");
+        let file = std::fs::File::create(&path).expect("create sparse MCP auth cache");
+        file.set_len(MAX_MCP_AUTH_CACHE_BYTES + 1)
+            .expect("extend sparse MCP auth cache");
+
+        assert!(McpAuthCache::load(&path).is_empty());
+    }
+
+    #[test]
+    fn bounded_mcp_document_writer_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact = Value::String("x".repeat(16));
+        let encoded = serialize_mcp_document(&exact, u64::MAX).expect("encode exact fixture");
+        assert!(
+            serialize_mcp_document(&exact, encoded.len() as u64).is_ok(),
+            "document at the byte limit should be accepted"
+        );
+        assert!(
+            serialize_mcp_document(&exact, encoded.len() as u64 - 1).is_err(),
+            "document one byte above the limit should be rejected"
+        );
+    }
+
+    #[test]
+    fn oversized_mcp_document_write_preserves_existing_file() {
+        let directory = tempfile::tempdir().expect("create MCP write fixture");
+        let path = directory.path().join("mcp.json");
+        std::fs::write(&path, b"previous config").expect("write original file");
+        let result = write_json_document_bounded(&path, &Value::String("x".repeat(16)), 8);
+
+        assert!(result.is_err(), "oversized JSON should be rejected");
+        assert_eq!(
+            std::fs::read(&path).expect("read preserved original"),
+            b"previous config"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list directory")
+                .count(),
+            1,
+            "rejecting before mutation must not leave a temp file"
+        );
+    }
+
+    #[test]
+    fn oversized_mcp_config_file_is_rejected_by_startup_and_enterprise_loaders() {
+        let directory = tempfile::tempdir().expect("create MCP config fixture");
+        let path = directory.path().join("oversized.json");
+        let file = std::fs::File::create(&path).expect("create sparse MCP config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse MCP config");
+
+        let cli_error = mcp_config_item_document(path.to_str().expect("UTF-8 test path"))
+            .expect_err("oversized --mcp-config file should fail closed");
+        assert!(cli_error.to_string().contains("size limit"));
+
+        let startup_error = load_server_configs_with_missing_env(&path)
+            .expect_err("oversized startup MCP config should fail closed");
+        assert!(format!("{startup_error:#}").contains("size limit"));
+        assert!(!does_enterprise_mcp_config_exist(&path));
+        assert!(enterprise_mcp_servers(&path).is_none());
+    }
+
+    #[test]
+    fn enterprise_startup_discovery_uses_the_gate_snapshot_after_file_replacement() {
+        let directory = tempfile::tempdir().expect("create enterprise snapshot fixture");
+        let path = directory.path().join("managed-mcp.json");
+        let original = json!({
+            "mcpServers": {
+                "original": {"type": "stdio", "command": "original-command"}
+            }
+        });
+        let replacement = json!({
+            "mcpServers": {
+                "replacement": {"type": "stdio", "command": "replacement-command"}
+            }
+        });
+        std::fs::write(&path, original.to_string()).expect("write original enterprise config");
+        let root = directory.path();
+        let paths = crate::config::SettingsPaths::from_parts(
+            root.join("home"),
+            root.join("legacy"),
+            root.join("workspace"),
+            root,
+        );
+        let gates = resolve_mcp_gates_in(&paths).expect("resolve gates from original snapshot");
+        assert!(gates.enterprise_locked);
+        assert_eq!(
+            gates
+                .enterprise_config_document
+                .as_ref()
+                .map(EnterpriseMcpDocument::value),
+            Some(&original)
+        );
+
+        // Simulate an atomic admin replacement after gate resolution and before
+        // discovery. The startup operation must remain internally consistent
+        // and use the document that engaged the lock.
+        std::fs::write(&path, replacement.to_string())
+            .expect("replace enterprise config between startup phases");
+        let (entries, reports) = discover_startup_servers_with_reports(
+            Path::new("."),
+            &ProjectMcpApproval::default(),
+            &[],
+            &gates,
+        );
+        assert!(reports.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name(), "original");
+    }
+
+    #[test]
+    fn oversized_global_config_is_rejected_by_active_scope_reader() {
+        let directory = tempfile::tempdir().expect("create MCP global config fixture");
+        let _env = crate::env_guard::EnvGuard::set(
+            "CODENESS_CONFIG_DIR",
+            directory.path().to_string_lossy().as_ref(),
+        );
+        let path = directory.path().join("config.json");
+        let file = std::fs::File::create(&path).expect("create sparse global MCP config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse global MCP config");
+
+        let error =
+            read_global_document().expect_err("oversized global scope config must fail closed");
+        assert!(format!("{error:#}").contains("size limit"), "{error:#}");
+    }
+
+    #[test]
+    fn oversized_global_config_does_not_approve_project_mcp_servers() {
+        let directory = tempfile::tempdir().expect("create project config fixture");
+        let path = directory.path().join(".claude.json");
+        let file = std::fs::File::create(&path).expect("create sparse global config");
+        file.set_len(MAX_MCP_CONFIG_BYTES + 1)
+            .expect("extend sparse global config");
+
+        assert_eq!(read_project_config_file(&path, Path::new(".")), Value::Null);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_close_and_drop_reap_launcher_and_descendant_holding_pipes() {
+        const SERVER: &str = r##"
+import json, os, subprocess, sys
+pid_path = sys.argv[1]
+def read_message(stream):
+    line = stream.readline()
+    return json.loads(line.decode('utf-8')) if line else None
+def write(payload):
+    body = json.dumps(payload).encode('utf-8')
+    sys.stdout.buffer.write(body + b'\n')
+    sys.stdout.buffer.flush()
+while True:
+    message = read_message(sys.stdin.buffer)
+    if message is None: break
+    method = message.get('method')
+    if method == 'initialize':
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        with open(pid_path, 'w', encoding='ascii') as handle:
+            handle.write(str(os.getpid()) + ',' + str(child.pid))
+        write({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+            'protocolVersion': '2025-11-25', 'capabilities': {}}})
+    elif method == 'exit':
+        break
+    elif 'id' in message:
+        write({'jsonrpc': '2.0', 'id': message['id'], 'result': None})
+"##;
+        let root = tempfile::tempdir().expect("create MCP stdio fixture");
+        let script = root.path().join("stdio_descendant.py");
+        std::fs::write(&script, SERVER).expect("write MCP fixture server");
+
+        for explicitly_close in [true, false] {
+            let pid_path = root.path().join(if explicitly_close {
+                "close-pids.txt"
+            } else {
+                "drop-pids.txt"
+            });
+            let config = McpServerConfig {
+                name: "stdio-process-job-test".to_owned(),
+                transport: StdioConfig {
+                    command: "python".to_owned(),
+                    args: vec![
+                        script.to_string_lossy().into_owned(),
+                        pid_path.to_string_lossy().into_owned(),
+                    ],
+                    env: HashMap::new(),
+                },
+                scope: None,
+            };
+            let mut client = StdioMcpClient::connect(&config).expect("start MCP stdio server");
+            client
+                .initialize()
+                .expect("complete MCP initialize handshake");
+            let pids = std::fs::read_to_string(&pid_path).expect("server published process IDs");
+            let (launcher_pid, descendant_pid) = pids
+                .trim()
+                .split_once(',')
+                .expect("PID pair is comma separated");
+            let launcher_pid = launcher_pid
+                .parse::<u32>()
+                .expect("launcher PID is numeric");
+            let descendant_pid = descendant_pid
+                .parse::<u32>()
+                .expect("descendant PID is numeric");
+            assert!(
+                crate::lifecycle::windows_process::presence(launcher_pid)
+                    .expect("query MCP launcher"),
+                "launcher should be alive after stdio handshake"
+            );
+            assert!(
+                crate::lifecycle::windows_process::presence(descendant_pid)
+                    .expect("query MCP descendant"),
+                "descendant should be alive and holding inherited pipes"
+            );
+
+            if explicitly_close {
+                client.close().expect("close MCP stdio client");
+            } else {
+                drop(client);
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let launcher_alive = crate::lifecycle::windows_process::presence(launcher_pid)
+                    .expect("query MCP launcher after close");
+                let descendant_alive = crate::lifecycle::windows_process::presence(descendant_pid)
+                    .expect("query MCP descendant after close");
+                if !launcher_alive && !descendant_alive {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "MCP stdio teardown left processes alive: launcher={launcher_alive}, descendant={descendant_alive}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn negotiated_protocol_version_accepts_only_supported_strings() {
+        for version in MCP_SUPPORTED_PROTOCOL_VERSIONS {
+            let response = json!({"protocolVersion": version});
+            assert_eq!(
+                negotiated_protocol_version(&response).unwrap(),
+                version,
+                "supported protocol version should be preserved"
+            );
+        }
+
+        let invalid_responses = [
+            ("missing", json!({}), "requires protocolVersion"),
+            (
+                "null",
+                json!({"protocolVersion": null}),
+                "requires protocolVersion",
+            ),
+            (
+                "number",
+                json!({"protocolVersion": 2025}),
+                "requires protocolVersion",
+            ),
+            (
+                "array",
+                json!({"protocolVersion": []}),
+                "requires protocolVersion",
+            ),
+            (
+                "empty",
+                json!({"protocolVersion": ""}),
+                "unsupported protocol version",
+            ),
+            (
+                "unknown revision",
+                json!({"protocolVersion": "2023-10-01"}),
+                "unsupported protocol version",
+            ),
+            (
+                "whitespace-padded revision",
+                json!({"protocolVersion": " 2025-11-25 "}),
+                "unsupported protocol version",
+            ),
+        ];
+
+        for (case, response, expected_error) in invalid_responses {
+            let error = negotiated_protocol_version(&response)
+                .expect_err("invalid protocol version must fail closed");
+            assert!(
+                error.to_string().contains(expected_error),
+                "{case}: unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdio_scope_uses_attached_provenance_and_source_kind() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "name": "synthetic-server",
+            "command": "synthetic-command",
+            "scope": "project",
+        }))
+        .unwrap();
+        let mut entry = McpServerEntry::Stdio(config);
+        assert_eq!(entry.scope(), None);
+        assert_eq!(mcp_server_source_kind(&entry), McpSourceKind::Dynamic);
+        for (scope, source) in [
+            (McpScope::Local, McpSourceKind::Local),
+            (McpScope::Project, McpSourceKind::Project),
+            (McpScope::Enterprise, McpSourceKind::Enterprise),
+            (McpScope::Managed, McpSourceKind::Enterprise),
+            (McpScope::User, McpSourceKind::User),
+            (McpScope::ClaudeAi, McpSourceKind::User),
+            (McpScope::Dynamic, McpSourceKind::Dynamic),
+        ] {
+            entry.set_scope(scope);
+            assert_eq!(entry.scope(), Some(scope));
+            assert_eq!(mcp_server_source_kind(&entry), source);
+        }
+    }
+
+    #[test]
+    fn serve_tool_calls_preserve_independent_persisted_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let save = |text: &str| {
+            persist_tool_result(&json!(text), &serve_tool_call_id(), directory.path())
+                .unwrap()
+                .filepath
+        };
+        let first = save("first page");
+        let second = save("second page");
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "first page");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "second page");
+    }
+
+    #[test]
+    fn serve_cancellation_only_marks_matching_outstanding_tool_calls() {
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","id":"7","method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#,
+            "\n",
+        );
+        let (tx, calls) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+        let (out, replies) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+        read_serve_requests(wire.as_bytes(), tx, out).unwrap();
+        assert!(replies.into_iter().next().is_none());
+        let flags: Vec<_> = calls
+            .into_iter()
+            .map(|(_, flag)| flag.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(flags, [false, true, false, false]);
+    }
+
+    #[test]
+    fn serve_full_queue_keeps_reading_cancellation_and_replies_once_per_typed_id() {
+        let mut wire = String::new();
+        for id in 0..MCP_MAX_PENDING_FRAMES {
+            let frame = json!({"jsonrpc":"2.0", "method":"tools/call", "id":id});
+            writeln!(wire, "{frame}").unwrap();
+        }
+        for frame in [
+            json!({"jsonrpc":"2.0", "method":"tools/call", "id":0}),
+            json!({"jsonrpc":"2.0", "method":"tools/call", "id":"0"}),
+            json!({"jsonrpc":"2.0", "method":"tools/call", "id":-1}),
+            json!({"jsonrpc":"2.0", "method":"ping", "id":-1}),
+            json!({"jsonrpc":"2.0", "method":"ping", "id":"probe"}),
+            json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":0}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":-1}}),
+        ] {
+            writeln!(wire, "{frame}").unwrap();
+        }
+        let (tx, calls) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+        let (out, replies) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+        read_serve_requests(wire.as_bytes(), tx, out).unwrap();
+        let calls: Vec<_> = calls.into_iter().collect();
+        assert_eq!(calls.len(), MCP_MAX_PENDING_FRAMES);
+        for (index, (call, flag)) in calls.into_iter().enumerate() {
+            assert!(matches!(call, McpServeRequest::Request { id, .. } if id == index));
+            assert_eq!(flag.load(Ordering::Acquire), index == 0);
+        }
+        let mut output = Vec::new();
+        write_serve_replies(replies, &mut output).unwrap();
+        let frames: Vec<Value> = output
+            .as_slice()
+            .lines()
+            .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["id"], "0");
+        assert_eq!(frames[1]["id"], -1);
+        for frame in &frames[..2] {
+            assert_eq!(frame["error"]["code"], MCP_SERVE_BUSY);
+        }
+        assert_eq!(frames[2], serve_success(&json!("probe"), json!({})));
+    }
+
+    #[test]
+    fn serve_output_backpressure_only_consumes_adjacent_complete_cancellations() {
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}"#,
+            "\r\n",
+            r#"{"jsonrpc":"2.0","id":"7","method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"7"}}"#,
+        );
+        let mut input = BufReader::new(wire.as_bytes());
+        let flags: [_; 3] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+        let pending = [
+            (json!(7), true, Arc::downgrade(&flags[0])),
+            (json!(8), true, Arc::downgrade(&flags[1])),
+            (json!("7"), true, Arc::downgrade(&flags[2])),
+        ];
+        input.fill_buf().unwrap();
+        cancel_buffered_serve_tools(&mut input, &pending);
+        assert!(flags[0].load(Ordering::Acquire));
+        assert!(flags[1].load(Ordering::Acquire));
+        assert!(!flags[2].load(Ordering::Acquire));
+        let line = read_bounded_utf8_line(&mut input, MCP_MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(parse_serve_line(&line), McpServeRequest::Request { id, .. } if id == "7")
+        );
+        let partial = input.buffer().to_vec();
+        cancel_buffered_serve_tools(&mut input, &pending);
+        assert_eq!(input.buffer(), partial);
+        assert!(!flags[2].load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn parse_serve_line_classifies_json_rpc_envelopes() {
+        let cases = [
+            (
+                r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#,
+                McpServeRequest::Request {
+                    id: json!("abc"),
+                    method: "ping".to_owned(),
+                    params: None,
+                },
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"cursor":"next"}}"#,
+                McpServeRequest::Request {
+                    id: json!(7),
+                    method: "tools/list".to_owned(),
+                    params: Some(json!({"cursor": "next"})),
+                },
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                McpServeRequest::Notification {
+                    method: "notifications/initialized".to_owned(),
+                },
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#,
+                McpServeRequest::Notification {
+                    method: "notifications/initialized".to_owned(),
+                },
+            ),
+            ("not json", McpServeRequest::Malformed),
+            ("[]", McpServeRequest::Malformed),
+            (r#"{"id":1,"method":"ping"}"#, McpServeRequest::Malformed),
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":4.5,"method":"ping"}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":5,"method":"ping","extra":1}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#,
+                McpServeRequest::Malformed,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}"#,
+                McpServeRequest::Malformed,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1}"#, McpServeRequest::Malformed),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":3}"#,
+                McpServeRequest::Malformed,
+            ),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(
+                parse_serve_line(line),
+                expected,
+                "unexpected classification for {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_elicitation_request_uses_invalid_params_code() {
+        let server_id = json!(17);
+        let mut replies = Vec::new();
+        let mut handler = |_| panic!("invalid elicitation must not invoke the handler");
+        let mut reply = |value: &Value| {
+            replies.push(value.clone());
+            Ok(())
+        };
+
+        answer_elicitation_request(&server_id, None, None, &mut handler, &mut reply).unwrap();
+        drop(reply);
+
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["error"]["code"], -32602);
+        assert_eq!(replies[0]["id"], server_id);
+    }
+
+    #[test]
+    fn mcp_serve_records_plugin_tool_reexposure_gap() {
+        let plugin_tool_name = "mcp__codeness_fixture__fixture_echo";
+        let plugin_tool = crate::tools::ToolDefinition::new(
+            plugin_tool_name,
+            "Synthetic plugin MCP tool",
+            json!({"type": "object", "properties": {}}),
+        );
+
+        let explicitly_supplied = serve_advertise_tools_with_gate(&[plugin_tool], false);
+        assert_eq!(explicitly_supplied.len(), 1);
+        assert_eq!(explicitly_supplied[0]["name"], plugin_tool_name);
+
+        let default_serve_pool = serve_advertisement_for(false, None, false);
+        assert!(
+            !default_serve_pool
+                .iter()
+                .any(|tool| tool["name"] == plugin_tool_name),
+            "the default serve composition only receives built-in definitions"
+        );
+
+        assert_eq!(
+            serve_setup_gaps(),
+            vec!["plugin_prefetch_and_hook_hot_reload"],
+            "the audit table must keep the plugin-tool omission visible"
+        );
+    }
+
+    #[test]
+    fn headers_helper_context_allows_matches_session_and_scope_matrix() {
+        let contexts = [
+            ("non-interactive", HeadersHelperContext::non_interactive()),
+            ("trusted", HeadersHelperContext::trusted()),
+            ("untrusted", HeadersHelperContext::untrusted()),
+        ];
+        let scopes = [
+            ("project", Some(McpScope::Project)),
+            ("local", Some(McpScope::Local)),
+            ("user", Some(McpScope::User)),
+            ("dynamic", Some(McpScope::Dynamic)),
+            ("absent", None),
+        ];
+
+        for (context_name, context) in contexts {
+            for (scope_name, scope) in scopes {
+                let expected =
+                    context_name != "untrusted" || !matches!(scope_name, "project" | "local");
+                assert_eq!(
+                    context.allows(scope),
+                    expected,
+                    "headersHelper gate mismatch for {context_name} context and {scope_name} scope"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headers_helper_output_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let at_limit = vec![b'x'; HEADERS_HELPER_MAX_OUTPUT];
+        assert_eq!(
+            read_headers_helper_output(at_limit.as_slice())
+                .unwrap()
+                .len(),
+            HEADERS_HELPER_MAX_OUTPUT
+        );
+
+        let over_limit = vec![b'x'; HEADERS_HELPER_MAX_OUTPUT + 1];
+        let error = read_headers_helper_output(over_limit.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("1 MiB limit"));
+    }
+
+    fn read_http_request_head(stream: &mut std::net::TcpStream) -> String {
+        read_http_request(stream).0
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut header_end = None;
+        while header_end.is_none() {
+            let Ok(read) = stream.read(&mut buf) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..read]);
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        let head_len = header_end.unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..head_len]).into_owned();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut remaining = content_length.saturating_sub(raw.len().saturating_sub(head_len));
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            let Ok(read) = stream.read(&mut buf[..to_read]) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..read]);
+            remaining -= read;
+        }
+        (head, raw.split_off(head_len))
+    }
+
+    #[test]
+    fn mcp_child_env_scrubber_delegates_to_security_contract() {
+        for name in MCP_CHILD_SECRET_ENV_VARS {
+            assert!(
+                crate::security::SUBPROCESS_CREDENTIAL_ENV_VARS.contains(name),
+                "expected crate::security::SUBPROCESS_CREDENTIAL_ENV_VARS to include {name}"
+            );
+            assert!(
+                is_mcp_child_secret_env_name(name),
+                "expected {name} to be classified as secret"
+            );
+            let input_prefixed = format!("INPUT_{name}");
+            assert_eq!(input_prefixed.strip_prefix("INPUT_"), Some(*name));
+            assert!(
+                is_mcp_child_secret_env_name(&input_prefixed),
+                "expected {input_prefixed} to be classified as secret"
+            );
+        }
+        let custom_api_key = ["SYNTHETIC", "API", "KEY"].join("_");
+        assert!(is_mcp_child_secret_env_name(&custom_api_key));
+        for safe in ["PATH", "HTTP_PROXY", "NO_PROXY", "CLAUDE_PLUGIN_ROOT"] {
+            assert!(
+                !is_mcp_child_secret_env_name(safe),
+                "expected {safe} to remain preserved"
+            );
+        }
+
+        let mut command = Command::new("synthetic-mcp-server");
+        command.env("SYNTHETIC_MCP_API_KEY", "synthetic-secret");
+        command.env("AWS_PROFILE", "synthetic-profile");
+        command.env("CODENESS_MCP_SAFE_MARKER", "synthetic-safe");
+        scrub_mcp_child_environment(&mut command);
+
+        let staged: BTreeMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(staged.get("SYNTHETIC_MCP_API_KEY"), Some(&None));
+        assert_eq!(staged.get("AWS_PROFILE"), Some(&None));
+        assert_eq!(
+            staged.get("CODENESS_MCP_SAFE_MARKER"),
+            Some(&Some("synthetic-safe".to_owned()))
+        );
+    }
+
+    #[test]
+    fn http_oauth_fetch_refuses_302_redirect_without_following() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_in_server = Arc::clone(&redirect_target_hits);
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept loopback client");
+                let head = read_http_request_head(&mut stream);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/redirected" {
+                    hits_in_server.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"leaked\":true}\n",
+                    );
+                } else {
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+        });
+
+        let mut fetch = HttpOAuthFetch::new().expect("create hardened HttpOAuthFetch");
+        let start_url = format!("http://127.0.0.1:{port}/start");
+        let headers = BTreeMap::from([(
+            "Authorization".to_owned(),
+            "Bearer synthetic-oauth-token".to_owned(),
+        )]);
+
+        let get_err = fetch
+            .get_json(&start_url, &headers)
+            .expect_err("GET 302 must be refused");
+        assert!(
+            get_err.to_string().contains("refused redirect") && get_err.to_string().contains("302"),
+            "unexpected GET redirect error: {get_err:#}"
+        );
+
+        let form_err = fetch
+            .post_form(
+                &start_url,
+                &[("grant_type".to_owned(), "refresh_token".to_owned())],
+                &headers,
+            )
+            .expect_err("POST form 302 must be refused");
+        assert!(
+            form_err.to_string().contains("refused redirect")
+                && form_err.to_string().contains("302"),
+            "unexpected POST form redirect error: {form_err:#}"
+        );
+
+        let json_err = fetch
+            .post_json(&start_url, &json!({"client_name": "synthetic"}), &headers)
+            .expect_err("POST JSON 302 must be refused");
+        assert!(
+            json_err.to_string().contains("refused redirect")
+                && json_err.to_string().contains("302"),
+            "unexpected POST JSON redirect error: {json_err:#}"
+        );
+
+        server.join().expect("join loopback server");
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "HttpOAuthFetch must never follow HTTP 302 redirects"
+        );
+    }
+
+    #[test]
+    fn http_oauth_fetch_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. Oversized body without Content-Length (tests `.take(limit + 1)`).
+            let (mut stream, _) = listener.accept().expect("accept unbounded client");
+            let _ = read_http_request_head(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            );
+            let payload = vec![b'a'; 512];
+            let _ = stream.write_all(&payload);
+            drop(stream);
+
+            // 2. Oversized Content-Length header.
+            let (mut stream, _) = listener.accept().expect("accept content-length client");
+            let _ = read_http_request_head(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&payload);
+            drop(stream);
+
+            // 3. Valid small JSON body within cap.
+            let (mut stream, _) = listener.accept().expect("accept valid client");
+            let _ = read_http_request_head(&mut stream);
+            let body = b"{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        });
+
+        let mut fetch =
+            HttpOAuthFetch::with_max_response_bytes(128).expect("create bounded HttpOAuthFetch");
+        let url = format!("http://127.0.0.1:{port}/metadata");
+        let headers = BTreeMap::new();
+
+        let stream_err = fetch
+            .get_json(&url, &headers)
+            .expect_err("oversized streaming body must be rejected");
+        assert!(
+            stream_err
+                .to_string()
+                .contains("exceeded the maximum frame size"),
+            "unexpected oversized streaming error: {stream_err:#}"
+        );
+
+        let header_err = fetch
+            .get_json(&url, &headers)
+            .expect_err("oversized Content-Length body must be rejected");
+        assert!(
+            header_err
+                .to_string()
+                .contains("exceeded the maximum frame size"),
+            "unexpected oversized Content-Length error: {header_err:#}"
+        );
+
+        let ok = fetch
+            .get_json(&url, &headers)
+            .expect("small valid body should succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, "{\"ok\":true}");
+
+        server.join().expect("join loopback server");
+    }
+
+    #[test]
+    fn http_mcp_client_refuses_302_redirect_and_bounds_response_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. 302 redirect on MCP HTTP POST.
+            let (mut stream, _) = listener.accept().expect("accept mcp redirect client");
+            let head = read_http_request_head(&mut stream);
+            assert!(head.starts_with("POST /mcp "));
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            drop(stream);
+
+            // 2. Oversized streaming response checked via `build_http_client` + `read_http_body_limited`.
+            let (mut stream, _) = listener.accept().expect("accept oversized body client");
+            let head = read_http_request_head(&mut stream);
+            assert!(
+                head.starts_with("GET /oversized "),
+                "expected the explicit GET /oversized request after rejecting the redirect"
+            );
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            );
+            let payload = vec![b'x'; 256];
+            let _ = stream.write_all(&payload);
+        });
+
+        let config = HttpServerConfig {
+            name: "synthetic-mcp".to_owned(),
+            transport: HttpConfig {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                scope: Some(McpScope::User),
+            },
+        };
+        let mut client = HttpMcpClient::connect_with_headers(
+            &config,
+            BTreeMap::from([(
+                "Authorization".to_owned(),
+                "Bearer synthetic-mcp-token".to_owned(),
+            )]),
+        )
+        .expect("connect HttpMcpClient");
+
+        let Err(redirect_err) = client.post(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            Duration::from_secs(5),
+        ) else {
+            panic!("MCP HTTP 302 must be refused");
+        };
+        assert!(
+            redirect_err.to_string().contains("refused redirect")
+                && redirect_err.to_string().contains("302"),
+            "unexpected MCP HTTP redirect error: {redirect_err:#}"
+        );
+
+        let http_client = build_http_client().expect("build hardened MCP HTTP client");
+        let response = http_client
+            .get(format!("http://127.0.0.1:{port}/oversized"))
+            .send()
+            .expect("send request to oversized loopback endpoint");
+        let size_err = read_http_body_limited(response, 64)
+            .expect_err("oversized MCP HTTP response must be rejected");
+        assert!(
+            size_err
+                .to_string()
+                .contains("exceeded the maximum frame size"),
+            "unexpected oversized MCP HTTP body error: {size_err:#}"
+        );
+
+        server.join().expect("join loopback server");
+    }
+
+    // Finish handshake and runtime setup before timing the tool call. Reuse
+    // the connection and check that the request under test reached the peer.
+    fn read_prompt_post(stream: &mut std::net::TcpStream, path: &str) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (headers, body) = read_http_request(stream);
+        assert!(headers.starts_with(path));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["method"],
+            "notifications/initialized"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        let (headers, body) = read_http_request(stream);
+        assert!(headers.starts_with(path));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["method"],
+            "tools/call"
+        );
+    }
+
+    #[test]
+    fn http_mcp_cancelable_call_applies_prompt_deadline_to_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let (release, hold) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept MCP client");
+            read_prompt_post(&mut stream, "POST /mcp ");
+            let body = br#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"allow"}]}}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).expect("write headers");
+            // Release the late Allow only after the caller times out.
+            hold.recv_timeout(Duration::from_secs(2)).unwrap();
+            let _ = stream.write_all(body);
+        });
+
+        let config = HttpServerConfig {
+            name: "synthetic-mcp".to_owned(),
+            transport: HttpConfig {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                scope: Some(McpScope::User),
+            },
+        };
+        let mut client = HttpMcpClient::connect_with_headers(&config, BTreeMap::new())
+            .expect("connect HttpMcpClient");
+        client
+            .notify("notifications/initialized", Value::Null)
+            .unwrap();
+        let mut registry = McpRegistry::new();
+        registry
+            .clients
+            .insert("synthetic-mcp".to_owned(), Box::new(client));
+        let definition = normalize_tool(
+            "synthetic-mcp",
+            json!({"name":"prompt","inputSchema":{"type":"object"}}),
+        )
+        .expect("normalize synthetic prompt tool");
+        let public_name = definition.name.clone();
+        registry.tools.insert(public_name.clone(), definition);
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = registry.call_cancelable_with_timeout(
+            "permission-prompt",
+            &public_name,
+            json!({}),
+            Duration::from_millis(60),
+            &cancelled,
+        );
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert!(result.is_err(), "a late Allow response must be rejected");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "the short prompt deadline must cap HTTP response-body waiting ({elapsed:?})"
+        );
+        server.join().expect("join loopback server");
+    }
+
+    #[test]
+    fn mcp_sse_empty_events_do_not_signal_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut events, _) = listener.accept().unwrap();
+            assert!(read_http_request_head(&mut events).starts_with("GET /sse "));
+            events
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                      id: 1\r\ndata:\r\n\r\nevent: endpoint\r\ndata: /message\r\n\r\n",
+                )
+                .unwrap();
+            let (mut post, _) = listener.accept().unwrap();
+            assert!(read_http_request_head(&mut post).starts_with("POST /message "));
+            post.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            events
+                .write_all(
+                    b"data: \n\ndata: {\"jsonrpc\":\"2.0\",\"id\":0,\ndata: \"result\":{\"ok\":true}}\n\n",
+                )
+                .unwrap();
+        });
+        let mut client = SseMcpClient::connect_headers_with_timeout(
+            "synthetic-sse".to_owned(),
+            format!("http://{address}/sse"),
+            BTreeMap::new(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let result = client.exchange("ping", Value::Null, Duration::from_secs(3), None);
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), json!({"ok":true}));
+        client.reader.take().unwrap().join().unwrap();
+        assert!(client.take_close_event());
+        assert!(!client.take_close_event());
+    }
+
+    fn http_sse_fixture() -> (HttpMcpClient, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = HttpServerConfig {
+            name: "synthetic-http-sse".to_owned(),
+            transport: HttpConfig {
+                url: format!("http://{}/mcp", listener.local_addr().unwrap()),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                scope: Some(McpScope::User),
+            },
+        };
+        (HttpMcpClient::connect(&config).unwrap(), listener)
+    }
+
+    fn http_sse_tool_registry(client: HttpMcpClient) -> (McpRegistry, String) {
+        let definition = normalize_tool(
+            &client.name,
+            json!({"name":"echo","inputSchema":{"type":"object"}}),
+        )
+        .unwrap();
+        let public_name = definition.name.clone();
+        let mut registry = McpRegistry::new();
+        registry
+            .clients
+            .insert(client.name.clone(), Box::new(client));
+        registry.tools.insert(public_name.clone(), definition);
+        (registry, public_name)
+    }
+
+    const SSE_TOOL_RESULT: &str =
+        r#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"done"}]}}"#;
+
+    #[test]
+    fn mcp_sse_http_registry_preserves_reply_before_stalled_tail_or_pong() {
+        for (ping, cancel) in [(false, false), (true, false), (true, true)] {
+            let (client, listener) = http_sse_fixture();
+            let changes = client.list_changed.clone();
+            let (mut registry, name) = http_sse_tool_registry(client);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let signal = cancelled.clone();
+            let (finish, hold) = mpsc::channel::<()>();
+            let server = thread::spawn(move || {
+                let (mut events, _) = listener.accept().unwrap();
+                let (_, body) = read_http_request(&mut events);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap()["method"],
+                    "tools/call"
+                );
+                write!(events,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\ndata: {SSE_TOOL_RESULT}\n\n"
+                ).unwrap();
+                // Cross a read boundary before sending the trailing notification.
+                thread::sleep(Duration::from_millis(10));
+                events.write_all(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n").unwrap();
+                let _pong = if ping {
+                    events
+                        .write_all(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":0}\n\n")
+                        .unwrap();
+                    let (mut pong, _) = listener.accept().unwrap();
+                    let (_, body) = read_http_request(&mut pong);
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"jsonrpc":"2.0","id":0,"result":{}})
+                    );
+                    signal.store(cancel, Ordering::Release);
+                    Some(pong)
+                } else {
+                    None
+                };
+                // Hold the finite response and any pong acknowledgement until the call returns.
+                let _ = hold.recv_timeout(Duration::from_secs(2));
+            });
+            let result = registry.call_cancelable_with_timeout(
+                "test",
+                &name,
+                json!({}),
+                Duration::from_millis(600),
+                &cancelled,
+            );
+            drop(finish);
+            if cancel {
+                assert_eq!(
+                    error_kind(&result.unwrap_err()),
+                    Some(McpErrorKind::Cancelled)
+                );
+            } else {
+                assert_eq!(result.unwrap().content[0]["text"], "done");
+            }
+            assert_eq!(changes.take(), vec![ListChangedKind::Tools]);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn mcp_sse_http_registry_enforces_limits_up_to_the_reply() {
+        for fits in [true, false] {
+            let (client, listener) = http_sse_fixture();
+            let changes = client.list_changed.clone();
+            let (mut registry, name) = http_sse_tool_registry(client);
+            let server = thread::spawn(move || {
+                let (mut events, _) = listener.accept().unwrap();
+                read_http_request_head(&mut events);
+                // Count the priming event against the aggregate. The reply ends
+                // exactly at the limit or one byte beyond it. The final event
+                // always exceeds the budget and must never be routed.
+                let padding =
+                    " ".repeat(MCP_MAX_FRAME_BYTES - SSE_TOOL_RESULT.len() + usize::from(!fits));
+                let body = format!(
+                    "data: {padding}\n\ndata: {SSE_TOOL_RESULT}\n\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\n\n"
+                );
+                write!(events,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).unwrap();
+            });
+            let result = registry.call_cancelable_with_timeout(
+                "test",
+                &name,
+                json!({}),
+                Duration::from_secs(10),
+                &AtomicBool::new(false),
+            );
+            server.join().unwrap();
+            if fits {
+                assert_eq!(result.unwrap().content[0]["text"], "done");
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(error_kind(&failure), Some(McpErrorKind::Protocol));
+                assert!(failure.to_string().contains("aggregate size"));
+            }
+            assert!(changes.take().is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_sse_http_answers_same_id_ping_before_waiting_for_reply() {
+        let (mut client, listener) = http_sse_fixture();
+        let server = thread::spawn(move || {
+            let (mut events, _) = listener.accept().unwrap();
+            assert!(read_http_request_head(&mut events).starts_with("POST /mcp "));
+            events
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                      id: 1\r\ndata:\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}\r\n\r\n",
+                )
+                .unwrap();
+            // The server waits for its own request to finish before resuming the stream.
+            let (mut pong, _) = listener.accept().unwrap();
+            let (_, body) = read_http_request(&mut pong);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"jsonrpc":"2.0","id":0,"result":{}})
+            );
+            pong.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            events
+                .write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":0,\r\ndata: \"result\":{\"tools\":[]}}\r\n\r\n")
+                .unwrap();
+        });
+        let result = client.exchange("tools/list", Value::Null, Duration::from_secs(3), None);
+        assert_eq!(result.unwrap(), json!({"tools":[]}));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_sse_http_disconnect_respects_completed_replies() {
+        // Exercise both an ordinary EOF and a truncated Content-Length body.
+        let truncated = "Content-Length: 4096\r\n";
+        for (replied, length) in [(false, ""), (false, truncated), (true, truncated)] {
+            let (mut client, listener) = http_sse_fixture();
+            let server = thread::spawn(move || {
+                let (mut events, _) = listener.accept().unwrap();
+                read_http_request_head(&mut events);
+                write!(
+                    events,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{length}Connection: close\r\n\r\n"
+                )
+                .unwrap();
+                if replied {
+                    events
+                        .write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}\n\n")
+                        .unwrap();
+                }
+                events
+                    .write_all(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\ndata: {\"id\":")
+                    .unwrap();
+            });
+            let result = client.exchange("ping", Value::Null, Duration::from_secs(3), None);
+            server.join().unwrap();
+            if replied {
+                assert_eq!(result.unwrap(), json!({}));
+            } else {
+                assert_eq!(
+                    error_kind(&result.unwrap_err()),
+                    Some(McpErrorKind::Transport)
+                );
+            }
+            assert_eq!(client.list_changed.take(), vec![ListChangedKind::Tools]);
+        }
+    }
+
+    #[test]
+    fn sse_mcp_cancelable_call_applies_prompt_deadline_to_post_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let (release, hold) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept SSE event stream");
+            let stream_request = read_http_request_head(&mut event_stream);
+            assert!(stream_request.starts_with("GET /sse "));
+            event_stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\nevent: endpoint\ndata: /message\n\n",
+                )
+                .expect("announce SSE message endpoint");
+
+            let (mut post, _) = listener.accept().expect("accept SSE message POST");
+            read_prompt_post(&mut post, "POST /message ");
+            // Withhold the acknowledgement until the client returns.
+            hold.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(post);
+            drop(event_stream);
+        });
+
+        let mut client = SseMcpClient::connect_headers_with_timeout(
+            "synthetic-sse".to_owned(),
+            format!("http://127.0.0.1:{port}/sse"),
+            BTreeMap::new(),
+            Duration::from_secs(1),
+        )
+        .expect("connect synthetic SSE client");
+        client
+            .notify("notifications/initialized", Value::Null)
+            .unwrap();
+        let timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        let result = client.exchange(
+            "tools/call",
+            json!({"name":"prompt","arguments":{}}),
+            timeout,
+            None,
+        );
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        let failure = result.expect_err("held SSE POST must time out");
+        assert!(failure.to_string().contains("timed out"), "{failure:#}");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "SSE POST must use the caller deadline instead of the transport default ({elapsed:?})"
+        );
+        client.shutdown();
+        server.join().expect("join SSE loopback server");
+    }
+
+    fn loopback_websocket(
+        peer: impl FnOnce(tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+    ) -> (WsMcpClient, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback WebSocket");
+        let address = listener.local_addr().expect("WebSocket listener address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept WebSocket connection");
+            let socket = tungstenite::accept_hdr(
+                stream,
+                |_: &tungstenite::http::Request<()>,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+                        tungstenite::http::HeaderValue::from_static("mcp"),
+                    );
+                    Ok(response)
+                },
+            )
+            .expect("accept WebSocket upgrade");
+            peer(socket);
+        });
+        let client = WsMcpClient::connect_headers(
+            "synthetic-websocket".to_owned(),
+            format!("ws://{address}/mcp"),
+            BTreeMap::new(),
+        )
+        .expect("connect loopback WebSocket client");
+        (client, server)
+    }
+
+    fn stalled_websocket_client() -> (WsMcpClient, thread::JoinHandle<()>) {
+        let (mut client, server) = loopback_websocket(|socket| {
+            // Keep the upgraded peer alive without draining the receive window.
+            thread::sleep(Duration::from_secs(1));
+            drop(socket);
+        });
+        // Windows can queue an entire first frame even on a stalled socket.
+        // Establish backpressure before starting the timed write, up to 16 MiB.
+        let frame = large_websocket_frame();
+        for _ in 0..64 {
+            match client.socket.send(frame.clone()) {
+                Ok(()) => continue,
+                Err(tungstenite::Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return (client, server);
+                }
+                Err(err) => panic!("failed to prime stalled WebSocket: {err}"),
+            }
+        }
+        panic!("loopback WebSocket still writable after 16 MiB");
+    }
+
+    fn large_websocket_frame() -> tungstenite::Message {
+        tungstenite::Message::Text("x".repeat(256 * 1024).into())
+    }
+
+    #[test]
+    fn websocket_write_resumes_once_and_restores_read_poll() {
+        for pause in [Duration::ZERO, Duration::from_millis(220)] {
+            let (release, hold) = mpsc::channel::<()>();
+            let (mut client, server) = loopback_websocket(move |mut socket| {
+                socket
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                thread::sleep(pause);
+                // A repeated frame has the previous length. Read the following
+                // request too, so a duplicate of the last frame also fails.
+                for seq in 0..4 {
+                    assert_eq!(socket.read().unwrap().len(), 256 * 1024 + seq);
+                }
+                let request = socket.read().unwrap().into_text().unwrap();
+                let request: Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(request["method"], "tools/list");
+                let _ = hold.recv_timeout(Duration::from_secs(2));
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for seq in 0..4 {
+                let payload = "x".repeat(256 * 1024 + seq);
+                client
+                    .send_frame_with_deadline(
+                        tungstenite::Message::Text(payload.into()),
+                        deadline,
+                        None,
+                    )
+                    .unwrap();
+            }
+            // A leaked nonblocking setting would return WouldBlock immediately.
+            let started = Instant::now();
+            assert!(
+                matches!(client.socket.read(), Err(tungstenite::Error::Io(err))
+                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+            );
+            assert!(started.elapsed() >= MCP_WS_READ_POLL / 2);
+            let started = Instant::now();
+            let error = client
+                .request_with_cancel("tools/list", Value::Null, Duration::from_millis(150), None)
+                .unwrap_err();
+            drop(release);
+            assert!(error.to_string().contains("timed out"));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(client.closed);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn websocket_write_timeout_covers_send_and_permanently_closes_connection() {
+        // Build the payload before both the peer's lifetime and our write deadline start.
+        let frame = large_websocket_frame();
+        let (mut client, server) = stalled_websocket_client();
+        let started = Instant::now();
+        let result =
+            client.send_frame_with_deadline(frame, started + Duration::from_millis(120), None);
+
+        let error = result.expect_err("a peer that does not read must hit the write deadline");
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            client.closed,
+            "a partially written frame invalidates its connection"
+        );
+        let follow_up = client.request("tools/list", Value::Null);
+        assert!(follow_up.is_err(), "timed-out WebSocket must not be reused");
+        assert!(format!("{}", follow_up.unwrap_err()).contains("closed"));
+        server.join().expect("join stalled WebSocket server");
+    }
+
+    #[test]
+    fn websocket_write_cancellation_closes_stalled_connection() {
+        let frame = large_websocket_frame();
+        let (mut client, server) = stalled_websocket_client();
+        let cancelled = AtomicBool::new(false);
+        let cancel_flag = &cancelled;
+        let cancel_thread = thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                cancel_flag.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let result = client.send_frame_with_deadline(
+                frame,
+                started + Duration::from_secs(3),
+                Some(&cancelled),
+            );
+            let elapsed = started.elapsed();
+            handle.join().expect("join cancellation signal");
+            (result, elapsed)
+        });
+
+        let (result, elapsed) = cancel_thread;
+        let error = result.expect_err("cancelled WebSocket write must stop");
+        assert!(error.to_string().contains("cancelled"));
+        assert!(elapsed < Duration::from_secs(1));
+        assert!(
+            client.closed,
+            "cancelled partial frame invalidates its connection"
+        );
+        let follow_up = client.request("tools/list", Value::Null);
+        assert!(follow_up.is_err(), "cancelled WebSocket must not be reused");
+        assert!(format!("{}", follow_up.unwrap_err()).contains("closed"));
+        server.join().expect("join stalled WebSocket server");
+    }
+}

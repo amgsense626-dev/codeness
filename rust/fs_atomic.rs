@@ -30,6 +30,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+type AclCallback<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
 /// How [`write_atomic`] should commit one document.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct WriteOptions<'a> {
@@ -43,10 +45,10 @@ pub(crate) struct WriteOptions<'a> {
     /// Optional callback run against the temp path after the bytes are written
     /// and flushed, before the commit. This is the seam for an ACL or
     /// ownership policy that a Windows `Permissions` value cannot express.
-    pub acl: Option<&'a dyn Fn(&Path) -> io::Result<()>>,
+    pub acl: Option<AclCallback<'a>>,
 }
 
-impl<'a> Default for WriteOptions<'a> {
+impl Default for WriteOptions<'_> {
     fn default() -> Self {
         Self {
             fsync: true,
@@ -54,6 +56,26 @@ impl<'a> Default for WriteOptions<'a> {
             acl: None,
         }
     }
+}
+
+/// Prepare both paths together so streaming writers and no-clobber commits
+/// also pass verbatim paths for both arguments to Windows' MoveFileExW.
+pub(crate) fn temporary_sibling(path: &Path) -> Result<(PathBuf, tempfile::NamedTempFile)> {
+    let destination = persist_destination(path).with_context(|| {
+        format!(
+            "could not resolve the parent directory for {}",
+            path.display()
+        )
+    })?;
+    let parent = destination_parent(&destination);
+    let temporary = tempfile::NamedTempFile::new_in(&parent).with_context(|| {
+        format!(
+            "could not create a temporary file beside {} in {}",
+            path.display(),
+            parent.display()
+        )
+    })?;
+    Ok((destination, temporary))
 }
 
 /// Atomically replace `path` with `bytes`.
@@ -64,28 +86,15 @@ impl<'a> Default for WriteOptions<'a> {
 /// file that failed (`could not write …`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>) -> Result<()> {
-    let destination = persist_destination(path).with_context(|| {
-        format!(
-            "could not resolve the parent directory for {}",
-            path.display()
-        )
-    })?;
-    let parent = destination_parent(&destination);
-    let mut temporary = tempfile::NamedTempFile::new_in(&parent).with_context(|| {
-        format!(
-            "could not create a temporary file beside {} in {}",
-            path.display(),
-            parent.display()
-        )
-    })?;
+    let (destination, mut temporary) = temporary_sibling(path)?;
 
-    if options.preserve_permissions {
-        if let Ok(existing) = fs::metadata(&destination) {
-            // Best-effort, like `auth.rs:766-774`: a temp that cannot carry the
-            // flag must not fail the write. On Windows this is the read-only
-            // bit; on Unix it carries the mode bits.
-            let _ = temporary.as_file().set_permissions(existing.permissions());
-        }
+    if options.preserve_permissions
+        && let Ok(existing) = fs::metadata(&destination)
+    {
+        // Best-effort, like `auth.rs:766-774`: a temp that cannot carry the
+        // flag must not fail the write. On Windows this is the read-only
+        // bit; on Unix it carries the mode bits.
+        let _ = temporary.as_file().set_permissions(existing.permissions());
     }
 
     {
@@ -122,8 +131,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>
 
 /// Prepare the destination spelling passed to tempfile's Windows FFI.
 ///
-/// tempfile 3.27 forwards both paths as raw UTF-16 to SetFileAttributesW and
-/// MoveFileExW. std::fs can create an ordinary long path that those calls then
+/// tempfile 3.27 forwards both paths as raw UTF-16 to `SetFileAttributesW` and
+/// `MoveFileExW`. `std::fs` can create an ordinary long path that those calls then
 /// reject. Canonicalize only the EXISTING parent: this gives both the temp and
 /// destination a verbatim prefix, while leaving a missing/existing/symlink leaf
 /// untouched. Callers still own parent creation and final-leaf symlink policy.

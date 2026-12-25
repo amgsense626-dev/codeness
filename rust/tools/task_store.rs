@@ -32,9 +32,11 @@ use crate::hooks::{
     task_completed_hook_message, task_created_hook_message,
 };
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::AtomicBool,
@@ -59,6 +61,83 @@ pub const DEFAULT_TASKS_MODE_TASK_LIST_ID: &str = "tasklist";
 
 const HIGH_WATER_MARK_FILE: &str = ".highwatermark";
 const LOCK_FILE: &str = ".lock";
+const MAX_TASK_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HIGH_WATER_MARK_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn read_bounded_task_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document is not a regular file",
+        ));
+    }
+    read_bounded_task_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_bounded_task_reader(
+    reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "task document exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod task_document_bounds_tests {
+    use super::read_bounded_task_reader;
+    use std::io::{self, Read};
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let end = (self.pos + out.len()).min(self.bytes.len());
+            let n = end - self.pos;
+            out[..n].copy_from_slice(&self.bytes[self.pos..end]);
+            self.pos = end;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn task_reader_accepts_exact_limit_and_rejects_one_over() {
+        assert_eq!(
+            read_bounded_task_reader(std::io::Cursor::new(b"1234"), 4, 4).unwrap(),
+            b"1234"
+        );
+        assert!(read_bounded_task_reader(std::io::Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn task_reader_growth_consumes_only_cap_plus_one() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 9],
+            pos: 0,
+        };
+        assert!(read_bounded_task_reader(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.pos, 5);
+    }
+}
 /// How long to wait for another process to release a task-list lock.
 ///
 /// Legacy's `proper-lockfile` config is 30 retries at 5-100 ms backoff, and its
@@ -167,6 +246,53 @@ pub struct TaskData {
     pub metadata: Option<Map<String, Value>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingTaskAssignment {
+    pub delivery_id: String,
+    pub owner: String,
+    pub from: String,
+    pub text: String,
+    pub timestamp: String,
+    pub color: Option<String>,
+}
+
+impl PendingTaskAssignment {
+    fn mailbox_message(&self) -> super::team::MailboxMessage {
+        super::team::MailboxMessage {
+            from: self.from.clone(),
+            text: self.text.clone(),
+            timestamp: self.timestamp.clone(),
+            color: self.color.clone(),
+            summary: None,
+        }
+    }
+}
+
+fn read_pending_assignments(path: &Path) -> Result<Vec<PendingTaskAssignment>> {
+    let bytes = match read_bounded_task_file(path, MAX_TASK_DOCUMENT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("could not read task assignment outbox"),
+    };
+    serde_json::from_slice(&bytes).context("task assignment outbox is invalid")
+}
+
+fn write_pending_assignments(path: &Path, pending: &[PendingTaskAssignment]) -> Result<()> {
+    if pending.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("could not clear task assignment outbox"),
+        }
+    }
+    let bytes = serde_json::to_vec(pending)?;
+    if bytes.len() as u64 > MAX_TASK_DOCUMENT_BYTES {
+        bail!("task assignment outbox exceeds the {MAX_TASK_DOCUMENT_BYTES}-byte size limit");
+    }
+    write_atomic(path, &bytes, &WriteOptions::default())
+        .context("could not persist task assignment outbox")
+}
+
 /// `updateTask(taskListId, taskId, updates)`'s patch object. Each field is
 /// `Option`, and `None` means "do not touch" — so a value that must be removed
 /// (legacy passes `owner: undefined`, which `...existing` treats as a present
@@ -244,6 +370,7 @@ struct CommittedToolUpdate {
 }
 
 enum ToolUpdateDecision {
+    Blocked(String),
     NeedsCompletionHook(TaskData),
     Committed(CommittedToolUpdate),
 }
@@ -384,11 +511,7 @@ impl FileLock {
         loop {
             let held_error = match create_task_lock_file(&path) {
                 Ok(file) => {
-                    let recorded = (|| {
-                        
-                                                                       
-                        writeln_sync(&file, &bytes)
-                    })();
+                    let recorded = (|| writeln_sync(&file, &bytes))();
                     if let Err(error) = recorded {
                         // `file` remains open through this error path. Its close
                         // deletes its own object, never a successor at `path`.
@@ -434,8 +557,7 @@ impl FileLock {
                     }
                 }
             };
-            
-                                            
+
             let now = Instant::now();
             if now >= deadline {
                 if let Some(error) = held_error {
@@ -474,6 +596,21 @@ enum DependencyChange {
     Missing,
     Unchanged,
     Changed,
+}
+
+struct PreparedTaskWrite {
+    path: PathBuf,
+    document: String,
+}
+
+impl PreparedTaskWrite {
+    fn commit(self) -> Result<()> {
+        write_atomic(
+            &self.path,
+            self.document.as_bytes(),
+            &WriteOptions::default(),
+        )
+    }
 }
 
 impl TaskStore {
@@ -530,13 +667,18 @@ impl TaskStore {
 
     fn read_high_water_mark(&self) -> Result<u64> {
         let path = self.high_water_mark_path();
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {}", path.display()));
-            }
-        };
+        let content =
+            match read_bounded_task_file(&path, MAX_HIGH_WATER_MARK_BYTES).and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            }) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not read {}", path.display()));
+                }
+            };
         content
             .trim()
             .parse::<u64>()
@@ -593,6 +735,10 @@ impl TaskStore {
     }
 
     fn write_task(&self, id: &str, data: &TaskData) -> Result<()> {
+        self.prepare_task_write(id, data)?.commit()
+    }
+
+    fn prepare_task_write(&self, id: &str, data: &TaskData) -> Result<PreparedTaskWrite> {
         // Key order is `createTask`'s `{ id, ...taskData }` literal, and an
         // update keeps that order because `{ ...existing, ...updates }` only
         // rewrites values for keys that already exist. `metadata`'s own keys are
@@ -611,18 +757,53 @@ impl TaskStore {
             Some(metadata) => object.set("metadata", from_value(&Value::Object(metadata.clone()))),
             None => object,
         };
-        write_atomic(
-            &self.task_path(id),
-            object.to_pretty_string().as_bytes(),
-            &WriteOptions::default(),
-        )
+        let pending_path = self.task_outbox_path(id);
+        let pending = read_pending_assignments(&pending_path)?;
+        let object = if pending.is_empty() {
+            object
+        } else {
+            object.set(
+                "_pendingAssignments",
+                crate::tools::json_ordered::Json::Array(
+                    pending
+                        .iter()
+                        .map(|assignment| {
+                            Object::new()
+                                .set("deliveryId", assignment.delivery_id.clone())
+                                .set("owner", assignment.owner.clone())
+                                .set("from", assignment.from.clone())
+                                .set("text", assignment.text.clone())
+                                .set("timestamp", assignment.timestamp.clone())
+                                .set_some("color", assignment.color.clone())
+                                .finish()
+                        })
+                        .collect(),
+                ),
+            )
+        };
+        // Check the final bytes, including JSON escaping and indentation, before
+        // replacing a readable task with a document that get() would skip.
+        let document = object.to_pretty_string();
+        if document.len() as u64 > MAX_TASK_DOCUMENT_BYTES {
+            bail!("task #{id} exceeds the {MAX_TASK_DOCUMENT_BYTES}-byte size limit");
+        }
+        Ok(PreparedTaskWrite {
+            path: self.task_path(id),
+            document,
+        })
+    }
+
+    fn task_outbox_path(&self, id: &str) -> PathBuf {
+        self.tasks_dir()
+            .join(format!("{}.assignments.json", sanitize_path_component(id)))
     }
 
     /// `getTask` — `None` for a missing file or a file that fails the schema
     /// (legacy logs and returns null in both cases).
     pub fn get(&self, task_id: &str) -> Option<(String, TaskData)> {
         let path = self.task_path(task_id);
-        let content = fs::read_to_string(path).ok()?;
+        let bytes = read_bounded_task_file(&path, MAX_TASK_DOCUMENT_BYTES).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
         let value: Value = serde_json::from_str(&content).ok()?;
         let object = value.as_object()?;
         let string_field = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -674,13 +855,50 @@ impl TaskStore {
         let Some((_, existing)) = self.get(task_id) else {
             return Ok(None);
         };
-        
-                                  
+
         let (next, result) = mutation(&existing)?;
         if let Some(next) = next {
             self.write_task(task_id, &next)?;
         }
         Ok(Some(result))
+    }
+
+    fn commit_tool_update(
+        &self,
+        task_id: &str,
+        mutation: impl FnOnce(&TaskData) -> Result<(Option<TaskData>, ToolUpdateDecision)>,
+        context: &TaskToolsContext,
+    ) -> Result<Option<ToolUpdateDecision>> {
+        if self.get(task_id).is_none() {
+            return Ok(None);
+        }
+        let _lock = FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
+        let Some((_, existing)) = self.get(task_id) else {
+            return Ok(None);
+        };
+        let (next, decision) = mutation(&existing)?;
+        let ToolUpdateDecision::Committed(committed) = &decision else {
+            return Ok(Some(decision));
+        };
+        if let Some(mut next) = next {
+            if committed.patch.owner.is_some() && task_swarms_enabled(context) {
+                if let Some(owner) = committed
+                    .patch
+                    .owner
+                    .as_deref()
+                    .filter(|owner| !owner.is_empty())
+                {
+                    let assignment =
+                        make_pending_assignment(&committed.before, task_id, owner, context)?;
+                    let outbox_path = self.task_outbox_path(task_id);
+                    let mut pending = read_pending_assignments(&outbox_path)?;
+                    pending.push(assignment);
+                    write_pending_assignments(&outbox_path, &pending)?;
+                }
+            }
+            self.write_task(task_id, &next)?;
+        }
+        Ok(Some(decision))
     }
 
     /// Retire the id and remove the task under list -> task locks. Keep the
@@ -752,35 +970,51 @@ impl TaskStore {
             return Ok(DependencyChange::Missing);
         }
         self.ensure_dir()?;
-        // Graph mutations serialize with deletion/reset. The order is always
-        // list -> at most one task; no path holding a task lock takes the list.
+        // Take the list lock before any sidecars, as in reset_then. Ordinary
+        // updates take just one sidecar, so retain both in stable path order
+        // through preflight and commit to keep the checked snapshots current.
         let _list_lock = FileLock::acquire(self.list_lock_path())?;
-        if self.get(from).is_none() || self.get(to).is_none() {
-            return Ok(DependencyChange::Missing);
-        }
-        // Merge each addition under the same sidecar lock update() uses; a
-        // replacement vector built before locking can discard another edge.
-        // Hold only one task lock at a time, preserving the existing lock
-        // ordering and allowing reciprocal edges and self-edges without a
-        // nested acquisition. As before, the two writes are not a transaction.
-        let mut change = DependencyChange::Unchanged;
-        for (task_id, other_id, outgoing) in [(from, to, true), (to, from, false)] {
-            let _lock = FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
+        // A self-edge needs one lock and one document containing both changes.
+        let mut endpoints = vec![from, to];
+        endpoints.dedup_by_key(|id| sanitize_path_component(id).to_ascii_lowercase());
+        let self_edge = endpoints.len() == 1;
+        let mut sidecars = endpoints
+            .iter()
+            .map(|id| self.task_path(id).with_extension("json.lock"))
+            .collect::<Vec<_>>();
+        sidecars.sort_unstable();
+        let _locks = sidecars
+            .into_iter()
+            .map(FileLock::acquire)
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut pending = Vec::new();
+        for task_id in endpoints {
             let Some((_, mut task)) = self.get(task_id) else {
                 return Ok(DependencyChange::Missing);
             };
-            let edges = if outgoing {
-                &mut task.blocks
-            } else {
-                &mut task.blocked_by
-            };
-            if !edges.iter().any(|id| id == other_id) {
-                edges.push(other_id.to_owned());
-                self.write_task(task_id, &task)?;
-                change = DependencyChange::Changed;
+            let mut changed = false;
+            if task_id == from && !task.blocks.iter().any(|id| id == to) {
+                task.blocks.push(to.to_owned());
+                changed = true;
+            }
+            if (task_id == to || self_edge) && !task.blocked_by.iter().any(|id| id == from) {
+                task.blocked_by.push(from.to_owned());
+                changed = true;
+            }
+            if changed {
+                pending.push(self.prepare_task_write(task_id, &task)?);
             }
         }
-        Ok(change)
+        if pending.is_empty() {
+            return Ok(DependencyChange::Unchanged);
+        }
+        // Both documents fit. A later I/O error can still require a retry,
+        // which prepares only the missing side of an already partial edge.
+        for write in pending {
+            write.commit()?;
+        }
+        Ok(DependencyChange::Changed)
     }
 
     /// `listTasks` — every readable task file, in directory order. Legacy does
@@ -822,11 +1056,17 @@ impl TaskStore {
         let dir = self.tasks_dir();
         let quarantine = dir.join(".team-reset-pending");
         match fs::symlink_metadata(&quarantine) {
-            Ok(_) => bail!("previous task reset needs recovery at {}", quarantine.display()),
+            Ok(_) => bail!(
+                "previous task reset needs recovery at {}",
+                quarantine.display()
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("could not inspect task reset directory {}", quarantine.display())
+                    format!(
+                        "could not inspect task reset directory {}",
+                        quarantine.display()
+                    )
                 });
             }
         }
@@ -840,9 +1080,9 @@ impl TaskStore {
                 match reserve_task_for_reset(&path) {
                     Ok(reservation) => pending.push((path, reservation)),
                     Err(error)
-                        if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
-                            cause.kind() == std::io::ErrorKind::NotFound
-                        }) =>
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
                     {
                         continue;
                     }
@@ -864,7 +1104,10 @@ impl TaskStore {
         // Do not use a TempDir here: an interrupted or failed rollback must
         // leave any remaining files available for recovery.
         fs::create_dir(&quarantine).with_context(|| {
-            format!("could not create task reset staging directory {}", quarantine.display())
+            format!(
+                "could not create task reset staging directory {}",
+                quarantine.display()
+            )
         })?;
         let mut moved = Vec::with_capacity(pending.len());
         let result = (|| {
@@ -909,11 +1152,17 @@ impl TaskStore {
             if let Err(error) = fs::remove_file(&staged)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("Task reset committed; could not remove {}: {error}", staged.display());
+                eprintln!(
+                    "Task reset committed; could not remove {}: {error}",
+                    staged.display()
+                );
             }
         }
         if let Err(error) = fs::remove_dir(&quarantine) {
-            eprintln!("Task reset committed; could not remove {}: {error}", quarantine.display());
+            eprintln!(
+                "Task reset committed; could not remove {}: {error}",
+                quarantine.display()
+            );
         }
         Ok(value)
     }
@@ -1175,6 +1424,28 @@ impl TaskStore {
         Self::unresolved_blocked_by_in(&self.list(), task)
     }
 
+    /// As in TaskList, only a confirmed completion releases a dependency.
+    /// Look up each referenced task once, preserving edge order and keeping
+    /// missing or unreadable blockers visible during a partial graph repair.
+    fn open_tool_blockers<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a String>,
+        claiming: Option<&str>,
+    ) -> Vec<&'a str> {
+        let mut seen = std::collections::HashSet::new();
+        ids.map(String::as_str)
+            .filter(|id| seen.insert(*id))
+            .filter(|id| {
+                // A self-edge cannot be satisfied by the old completed state
+                // of a task that the same update is about to reopen.
+                Some(*id) == claiming
+                    || self
+                        .get(id)
+                        .is_none_or(|(_, task)| task.status != TaskStatus::Completed)
+            })
+            .collect()
+    }
+
     /// The snapshot-taking form: `all` is the one `listTasks` read the caller
     /// already performed. Legacy's busy-check path computes both the blocker
     /// set and the agent-busy set from the same `allTasks` array
@@ -1274,7 +1545,9 @@ impl TaskStore {
         // config.json`, and EVERY error — ENOENT, bad JSON, missing members —
         // is `null` at this layer.
         let team_file = super::team::TeamStore::new(self.home.clone()).team_file(team_name);
-        let content = fs::read_to_string(team_file).ok()?;
+        let bytes =
+            super::task_store::read_bounded_task_file(&team_file, MAX_TASK_DOCUMENT_BYTES).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
         let value: Value = serde_json::from_str(&content).ok()?;
         let members = value.get("members")?.as_array()?;
 
@@ -1519,6 +1792,59 @@ fn write_task_assignment(
     )
 }
 
+fn make_pending_assignment(
+    task: &TaskData,
+    task_id: &str,
+    owner: &str,
+    context: &TaskToolsContext,
+) -> Result<PendingTaskAssignment> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).context("could not generate task assignment delivery id")?;
+    let delivery_id = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let sender = context
+        .agent_name
+        .clone()
+        .unwrap_or_else(|| "team-lead".to_owned());
+    let text = json!({
+        "type": "task_assignment",
+        "taskId": task_id,
+        "subject": task.subject,
+        "description": task.description,
+        "assignedBy": sender,
+        "timestamp": iso_timestamp(),
+    })
+    .to_string();
+    Ok(PendingTaskAssignment {
+        delivery_id,
+        owner: owner.to_owned(),
+        from: sender,
+        text,
+        timestamp: iso_timestamp(),
+        color: context.teammate_color.clone(),
+    })
+}
+
+fn deliver_pending_assignments(store: &TaskStore, task_id: &str) -> Result<()> {
+    let sidecar = store.task_path(task_id).with_extension("json.lock");
+    let _lock = FileLock::acquire(sidecar)?;
+    let outbox_path = store.task_outbox_path(task_id);
+    let mut pending = read_pending_assignments(&outbox_path)?;
+    while let Some(assignment) = pending.first().cloned() {
+        super::team::TeamStore::new(store.home().to_path_buf()).write_task_assignment_once(
+            &assignment.owner,
+            &assignment.mailbox_message(),
+            store.list_id(),
+            &assignment.delivery_id,
+        )?;
+        pending.remove(0);
+        write_pending_assignments(&outbox_path, &pending)?;
+    }
+    Ok(())
+}
+
 /// `TaskCreateTool.call` + `mapToolResultToToolResultBlockParam`.
 ///
 /// The plain entry point: no session services, so no hooks fire. `TaskCreate`
@@ -1590,11 +1916,9 @@ pub fn get(store: &TaskStore, input: &Value) -> Result<String> {
         format!("Status: {}", task.status.as_str()),
         format!("Description: {}", task.description),
     ];
-    if !task.blocked_by.is_empty() {
-        lines.push(format!(
-            "Blocked by: {}",
-            join_prefixed(task.blocked_by.iter().map(String::as_str))
-        ));
+    let open = store.open_tool_blockers(task.blocked_by.iter(), None);
+    if !open.is_empty() {
+        lines.push(format!("Blocked by: {}", join_prefixed(open)));
     }
     if !task.blocks.is_empty() {
         lines.push(format!(
@@ -1608,26 +1932,21 @@ pub fn get(store: &TaskStore, input: &Value) -> Result<String> {
 /// `TaskListTool.call` + result mapping.
 pub fn list(store: &TaskStore, input: &Value) -> Result<String> {
     Workspace::validate_input(input, &[], &[])?;
-    let all: Vec<(String, TaskData)> = store
-        .list()
-        .into_iter()
+    let all = store.list();
+    // An internal task can satisfy a dependency without having a visible row.
+    let resolved: std::collections::HashSet<&str> = all
+        .iter()
+        .filter(|(_, data)| data.status == TaskStatus::Completed)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let lines = all
+        .iter()
         .filter(|(_, data)| {
             !data
                 .metadata
                 .as_ref()
                 .is_some_and(|meta| meta.get("_internal").is_some_and(|v| *v == json!(true)))
         })
-        .collect();
-    if all.is_empty() {
-        return Ok("No tasks found".to_owned());
-    }
-    let resolved: Vec<&String> = all
-        .iter()
-        .filter(|(_, data)| data.status == TaskStatus::Completed)
-        .map(|(id, _)| id)
-        .collect();
-    let lines = all
-        .iter()
         .map(|(id, data)| {
             let owner = data
                 .owner
@@ -1637,7 +1956,7 @@ pub fn list(store: &TaskStore, input: &Value) -> Result<String> {
             let open: Vec<&String> = data
                 .blocked_by
                 .iter()
-                .filter(|blocker| !resolved.contains(blocker))
+                .filter(|blocker| !resolved.contains(blocker.as_str()))
                 .collect();
             let blocked = if open.is_empty() {
                 String::new()
@@ -1654,6 +1973,9 @@ pub fn list(store: &TaskStore, input: &Value) -> Result<String> {
             )
         })
         .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return Ok("No tasks found".to_owned());
+    }
     Ok(lines.join("\n"))
 }
 
@@ -1706,8 +2028,6 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         }
     };
 
-    
-                                         
     // Validate every relationship input before the ordinary patch commits.
     // This prevents malformed input from partially applying the subject or
     // other fields; the subsequent cross-task graph writes are still separate
@@ -1733,6 +2053,21 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         }
         let decision = store.mutate_task(&task_id, |current| {
             let (patch, fields) = prepare_tool_update(map, current, requested_status, context)?;
+            // Check the actual assignment (including auto-owner) under the task
+            // sidecar, before any write, hook or mailbox delivery. The edge
+            // writes follow this patch, so include incoming edges in this call.
+            let assigns = patch.owner.as_deref().is_some_and(|name| !name.is_empty());
+            if assigns || patch.status == Some(TaskStatus::InProgress) {
+                let blockers = current
+                    .blocked_by
+                    .iter()
+                    .chain(&add_blocked_by)
+                    .chain(add_blocks.iter().filter(|to| *to == &task_id));
+                let open = store.open_tool_blockers(blockers, Some(&task_id));
+                if !open.is_empty() {
+                    return Ok((None, ToolUpdateDecision::Blocked(join_prefixed(open))));
+                }
+            }
             if requested_status == Some(TaskStatus::Completed)
                 && current.status != TaskStatus::Completed
                 && context.hooks.is_some()
@@ -1755,6 +2090,11 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         })?;
         match decision {
             None => return Ok("Task not found".to_owned()),
+            Some(ToolUpdateDecision::Blocked(ids)) => {
+                return Ok(format!(
+                    "Task #{task_id} is blocked by {ids}. Complete the blocking tasks before claiming it."
+                ));
+            }
             Some(ToolUpdateDecision::Committed(committed)) => break committed,
             Some(ToolUpdateDecision::NeedsCompletionHook(snapshot)) => {
                 // Hooks may execute arbitrary tools or update this same task.
@@ -2320,2717 +2660,387 @@ fn join_prefixed<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
         .join(", ")
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{TaskData, TaskPatch, TaskStatus, TaskStore, TaskToolsContext};
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn task_create_and_update_respect_the_serialized_read_limit() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "task-write-limit");
+        // Measure the on-disk overhead using another single-digit task ID.
+        let first = store.create(&TaskData::default())?;
+        let overhead = std::fs::metadata(store.task_path(&first))?.len();
+        let mut task = TaskData {
+            description: "x".repeat((super::MAX_TASK_DOCUMENT_BYTES - overhead).try_into()?),
+            ..TaskData::default()
+        };
+        let id = store.create(&task)?;
+        let size = std::fs::metadata(store.task_path(&id))?.len();
+        assert_eq!(size, super::MAX_TASK_DOCUMENT_BYTES);
+
+        let input = serde_json::json!({"taskId": id, "subject": "x"});
+        let error = super::update(&store, &input, &super::TaskToolsContext::default()).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+        assert!(store.get(&id).is_some_and(|(_, current)| current == task));
+
+        task.subject.push('x');
+        assert!(store.create(&task).is_err());
+        assert_eq!(store.create(&TaskData::default())?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_size_limit_checks_both_ends_before_writing() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "dependency-write-limit");
+        let context = super::TaskToolsContext::default();
+        let small = store.create(&TaskData::default())?;
+        let before_small = std::fs::read(store.task_path(&small))?;
+        let full = store.create(&TaskData {
+            description: "x".repeat(super::MAX_TASK_DOCUMENT_BYTES as usize - before_small.len()),
+            ..TaskData::default()
+        })?;
+        let before_full = std::fs::read(store.task_path(&full))?;
+        assert_eq!(before_full.len() as u64, super::MAX_TASK_DOCUMENT_BYTES);
+
+        // Both tool spellings can put the full document first or second.
+        for input in [
+            serde_json::json!({"taskId": small, "addBlocks": [full]}),
+            serde_json::json!({"taskId": full, "addBlockedBy": [small]}),
+            serde_json::json!({"taskId": full, "addBlocks": [small]}),
+            serde_json::json!({"taskId": small, "addBlockedBy": [full]}),
+        ] {
+            let error = super::update(&store, &input, &context).unwrap_err();
+            assert!(
+                error.root_cause().to_string().contains("size limit"),
+                "{error:#}"
+            );
+            assert!(std::fs::read(store.task_path(&small))? == before_small);
+            assert!(std::fs::read(store.task_path(&full))? == before_full);
+        }
+
+        let retry =
+            serde_json::json!({"taskId": full, "description": "short", "addBlockedBy": [small]});
+        assert!(super::update(&store, &retry, &context)?.contains("blockedBy"));
+        assert!(!super::update(&store, &retry, &context)?.contains("blockedBy"));
+        assert_eq!(store.get(&small).unwrap().1.blocks, [full.as_str()]);
+        assert_eq!(store.get(&full).unwrap().1.blocked_by, [small]);
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_and_concurrent_update_compete_for_the_same_space() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "concurrent-dependency-limit");
+        let from = store.create(&TaskData::default())?;
+        let to = store.create(&TaskData::default())?;
+        let overhead = std::fs::metadata(store.task_path(&to))?.len();
+        let fill = TaskPatch {
+            description: Some("x".repeat((super::MAX_TASK_DOCUMENT_BYTES - overhead).try_into()?)),
+            ..TaskPatch::default()
+        };
+        let start = std::sync::Barrier::new(2);
+        let (edge, update) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                store.update(&to, &fill)
+            });
+            start.wait();
+            (store.block(&from, &to), worker.join().unwrap())
+        });
+        // Either writer may win. The other must see the winner's committed data.
+        let target = store.get(&to).unwrap().1;
+        let error = match (edge, update) {
+            (Ok(true), Err(error)) => {
+                assert_eq!(target.blocked_by, [from]);
+                assert!(target.description.is_empty());
+                error
+            }
+            (Err(error), Ok(true)) => {
+                assert!(target.blocked_by.is_empty());
+                assert!(Some(target.description) == fill.description);
+                error
+            }
+            results => panic!("expected exactly one successful writer, got {results:?}"),
+        };
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+        assert_dependency_graph_is_reciprocal(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn self_dependency_checks_the_combined_document() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "self-dependency-limit");
+        let first = store.create(&TaskData::default())?;
+        let second = store.create(&TaskData::default())?;
+        assert!(store.block(&first, &second)?);
+        // Leave exactly enough room for blocks alone, but not blockedBy too.
+        let overhead = std::fs::metadata(store.task_path(&first))?.len();
+        let id = store.create(&TaskData {
+            description: "x".repeat((super::MAX_TASK_DOCUMENT_BYTES - overhead).try_into()?),
+            ..TaskData::default()
+        })?;
+        let before = std::fs::read(store.task_path(&id))?;
+        let error = store.block(&id, &id).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+        assert!(std::fs::read(store.task_path(&id))? == before);
+        assert!(store.block(&first, &first)?);
+        assert_eq!(store.get(&first).unwrap().1.blocked_by, [first]);
+        assert_dependency_graph_is_reciprocal(&store);
+        Ok(())
+    }
+
+    fn assert_dependency_graph_is_reciprocal(store: &TaskStore) {
+        let tasks = store.list();
+        let by_id = tasks
+            .iter()
+            .map(|(id, task)| (id.as_str(), task))
+            .collect::<std::collections::HashMap<_, _>>();
+
+        for (id, task) in &tasks {
+            let outgoing = task.blocks.iter().collect::<HashSet<_>>();
+            assert_eq!(
+                outgoing.len(),
+                task.blocks.len(),
+                "duplicate outgoing edge for task #{id}"
+            );
+            let incoming = task.blocked_by.iter().collect::<HashSet<_>>();
+            assert_eq!(
+                incoming.len(),
+                task.blocked_by.len(),
+                "duplicate incoming edge for task #{id}"
+            );
+
+            for blocked_id in &task.blocks {
+                let blocked = by_id.get(blocked_id.as_str()).unwrap_or_else(|| {
+                    panic!("task #{id} references missing blocked task #{blocked_id}")
+                });
+                assert!(
+                    blocked.blocked_by.iter().any(|candidate| candidate == id),
+                    "task #{id} blocks #{blocked_id}, but the reverse edge is missing"
+                );
+            }
+
+            for blocker_id in &task.blocked_by {
+                let blocker = by_id.get(blocker_id.as_str()).unwrap_or_else(|| {
+                    panic!("task #{id} references missing blocker task #{blocker_id}")
+                });
+                assert!(
+                    blocker.blocks.iter().any(|candidate| candidate == id),
+                    "task #{id} is blocked by #{blocker_id}, but the reverse edge is missing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_graph_mutation_sequence_stays_reciprocal_across_reopens() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let list_id = "dependency-sequence";
+        let initial = TaskStore::new(home.path(), list_id);
+        let task = TaskData {
+            subject: "Graph node".to_owned(),
+            ..TaskData::default()
+        };
+        let ids = (0..4)
+            .map(|_| initial.create(&task))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let operations = [
+            (0, 1),
+            (0, 2),
+            (1, 3),
+            (2, 3),
+            (0, 1), // Repeating an edge must remain idempotent.
+            (3, 0),
+            (1, 2),
+        ];
+        for (from, to) in operations {
+            let store = TaskStore::new(home.path(), list_id);
+            assert!(store.block(&ids[from], &ids[to])?);
+            drop(store);
+
+            let reopened = TaskStore::new(home.path(), list_id);
+            assert_dependency_graph_is_reciprocal(&reopened);
+        }
+
+        let before_delete = TaskStore::new(home.path(), list_id);
+        assert!(before_delete.delete(&ids[1])?);
+        drop(before_delete);
+
+        let reopened = TaskStore::new(home.path(), list_id);
+        assert!(reopened.get(&ids[1]).is_none());
+        assert_dependency_graph_is_reciprocal(&reopened);
+        Ok(())
+    }
+
+    #[test]
+    fn task_get_and_list_track_open_blockers_across_reopen() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "effective-dependencies");
+        let hidden = TaskData {
+            status: TaskStatus::Completed,
+            metadata: Some(serde_json::from_value(json!({"_internal": true}))?),
+            ..TaskData::default()
+        };
+        store.create(&hidden)?;
+        assert_eq!(super::list(&store, &json!({}))?, "No tasks found");
+        store.create(&TaskData::default())?;
+        store.create(&TaskData::default())?;
+        assert!(store.block("1", "3")?);
+        assert!(store.block("2", "3")?);
+        let query = json!({"taskId": "3"});
+        let context = TaskToolsContext::default();
+        for (status, visible) in [
+            ("in_progress", true),
+            ("completed", false),
+            ("pending", true),
+        ] {
+            super::update(&store, &json!({"taskId": "2", "status": status}), &context)?;
+            let detail = super::get(&store, &query)?;
+            let list = super::list(&store, &json!({}))?;
+            assert_eq!(detail.contains("Blocked by: #2"), visible, "{detail}");
+            assert_eq!(list.contains("[blocked by #2]"), visible, "{list}");
+            assert!(!detail.contains("#1") && !list.contains("#1"));
+            assert_eq!(store.get("3").unwrap().1.blocked_by, ["1", "2"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn task_update_waits_for_blocker_before_assignment_and_notifies_once() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "blocked-assignment");
+        let team = super::super::team::TeamStore::new(home.path());
+        let context = TaskToolsContext {
+            agent_name: Some("worker".into()),
+            swarms_enabled: Some(true),
+            ..TaskToolsContext::default()
+        };
+        store.create(&TaskData::default())?;
+        store.create(&TaskData::default())?;
+        assert!(store.block("1", "2")?);
+        let before = store.get("2").unwrap().1;
+        let start = json!({"taskId": "2", "status": "in_progress"});
+        for input in [
+            json!({"taskId": "2", "owner": "worker"}),
+            json!({"taskId": "2", "status": "in_progress", "owner": "worker", "subject": "early"}),
+            start.clone(),
+        ] {
+            let result = super::update(&store, &input, &context)?;
+            assert!(result.contains("blocked by #1"), "{result}");
+            assert_eq!(store.get("2").unwrap().1, before);
+            assert!(!team.inbox_path("worker", store.list_id()).exists());
+        }
+        let complete = json!({"taskId": "1", "status": "completed"});
+        super::update(&store, &complete, &context)?;
+        for _ in 0..2 {
+            super::update(&store, &start, &context)?;
+            let task = store.get("2").unwrap().1;
+            assert_eq!(task.status, TaskStatus::InProgress);
+            assert_eq!(task.owner.as_deref(), Some("worker"));
+            assert_eq!(team.read_mailbox("worker", store.list_id()).len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn task_update_checks_incoming_edges_before_committing_any_fields() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "claim-with-edge");
+        let context = TaskToolsContext::default();
+        store.create(&TaskData::default())?;
+        store.create(&TaskData::default())?;
+        for input in [
+            json!({"taskId": "2", "owner": "early", "addBlockedBy": ["1"]}),
+            json!({"taskId": "2", "status": "in_progress", "addBlocks": ["2"]}),
+        ] {
+            let result = super::update(&store, &input, &context)?;
+            assert!(result.contains("blocked by"), "{result}");
+            assert_eq!(store.get("1").unwrap().1, TaskData::default());
+            assert_eq!(store.get("2").unwrap().1, TaskData::default());
+        }
+        let outgoing = json!({"taskId": "1", "status": "in_progress", "addBlocks": ["2"]});
+        super::update(&store, &outgoing, &context)?;
+        assert_eq!(store.get("1").unwrap().1.status, TaskStatus::InProgress);
+        let edit = json!({"taskId": "2", "description": "waiting"});
+        super::update(&store, &edit, &context)?;
+        let waiting = store.get("2").unwrap().1;
+        assert_eq!(waiting.blocked_by, ["1"]);
+        assert_eq!(waiting.description, "waiting");
+        let done = json!({"taskId": "1", "status": "completed"});
+        super::update(&store, &done, &context)?;
+        let reopen = json!({"taskId": "1", "status": "in_progress", "addBlockedBy": ["1"]});
+        assert!(super::update(&store, &reopen, &context)?.contains("blocked by #1"));
+        assert_eq!(store.get("1").unwrap().1.status, TaskStatus::Completed);
+        Ok(())
+    }
+
+    #[test]
+    fn claim_rejects_unresolved_blockers_then_allows_pending_task() -> anyhow::Result<()> {
+        for check_agent_busy in [false, true] {
+            let home = tempfile::tempdir()?;
+            let store = TaskStore::new(home.path(), "claim-blocked");
+            let task = TaskData {
+                subject: "Waiting task".to_owned(),
+                ..TaskData::default()
+            };
+            let blocker = TaskData {
+                subject: "Blocking task".to_owned(),
+                ..TaskData::default()
+            };
+            let blocker_id = store.create(&blocker)?;
+            let task_id = store.create(&task)?;
+            assert!(store.block(&blocker_id, &task_id)?);
+
+            let rejected = store.claim_task(&task_id, "worker", check_agent_busy);
+            assert!(!rejected.success);
+            assert_eq!(rejected.reason, Some("blocked"));
+            assert_eq!(
+                rejected.blocked_by_tasks.as_deref(),
+                Some(std::slice::from_ref(&blocker_id))
+            );
+            assert_eq!(store.get(&task_id).unwrap().1.owner, None);
+
+            store.update(
+                &blocker_id,
+                &TaskPatch {
+                    status: Some(TaskStatus::Completed),
+                    ..TaskPatch::default()
+                },
+            )?;
+            let claimed = store.claim_task(&task_id, "worker", check_agent_busy);
+            assert!(claimed.success);
+            assert_eq!(claimed.reason, None);
+            assert_eq!(claimed.task.unwrap().owner.as_deref(), Some("worker"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clears_tasks_and_preserves_high_water_mark() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = TaskStore::new(home.path(), "reset-test");
+        let task = TaskData {
+            subject: "Synthetic task".to_owned(),
+            ..TaskData::default()
+        };
+        assert_eq!(store.create(&task)?, "1");
+        assert_eq!(store.create(&task)?, "2");
+        assert_eq!(store.list().len(), 2);
+
+        store.reset()?;
+        let reopened = TaskStore::new(home.path(), store.list_id());
+        assert!(reopened.list().is_empty());
+        assert_eq!(reopened.read_high_water_mark()?, 2);
+
+        reopened.reset()?;
+        assert_eq!(reopened.create(&task)?, "3");
+        assert_eq!(reopened.list(), vec![("3".to_owned(), task)]);
+        Ok(())
+    }
+}

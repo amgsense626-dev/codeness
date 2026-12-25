@@ -32,12 +32,11 @@
 //!   legacy's `processUserInput` does it. The contract owns the *dispatch*, not
 //!   the attachment reads.
 
-
-                      
-
 use super::prompt_editor::{self, PastedContents};
 use super::trailing_backslashes;
 use crate::attachments;
+
+use super::{busy_turn::LocalPanelRequest, local_slash_command_starts_turn};
 
 /// The handler an arm is handed to. Tests assert this directly; the live TUI
 /// maps `Slash` and `Prompt` onto the same [`super::InteractiveOutcome::Submit`]
@@ -102,6 +101,7 @@ pub(crate) struct PromptSubmit<'a> {
     pub pasted_contents: &'a PastedContents,
     /// `queryGuard.isActive || isExternalLoading` in legacy (`:314`).
     pub busy: bool,
+    pub project: &'a std::path::Path,
 }
 
 /// The contract's result. The three non-dispatch arms are legacy's silent
@@ -146,16 +146,22 @@ pub(crate) fn handle_prompt_submit(request: PromptSubmit<'_>) -> SubmitDecision 
         Some(_) => Vec::new(),
         None => attachments::extract_at_mentioned_files(&text),
     };
-    // Legacy's order: an immediate local-jsx command may run while the guard is
-    // active, and every other active submit is queued (`:248-351`). The TUI has
-    // no immediate-command arm on this keystroke path, so busy always wins —
-    // the same result the live `submit` produced before this seam.
-    let handler = if request.busy {
-        SubmitHandler::Queue
-    } else if slash.is_some() {
-        SubmitHandler::Slash
-    } else {
-        SubmitHandler::Prompt
+    // Local slash commands belong to the still-mounted prompt, not the prompt
+    // queue. Model-backed commands remain ordinary submissions so the host can
+    // queue their expanded prompt instead of starting a nested turn.
+    let handler = match &slash {
+        Some(invocation) if request.busy => {
+            let panel = invocation.args.is_empty()
+                && LocalPanelRequest::from_name(&invocation.name).is_some();
+            if panel || !local_slash_command_starts_turn(request.project, &invocation.name) {
+                SubmitHandler::Slash
+            } else {
+                SubmitHandler::Queue
+            }
+        }
+        Some(_) => SubmitHandler::Slash,
+        None if request.busy => SubmitHandler::Queue,
+        None => SubmitHandler::Prompt,
     };
     let (pasted_texts, pasted_text_bytes) = pasted_text_stats(trimmed, request.pasted_contents);
     let images = retained_image_count(trimmed, request.pasted_contents);
@@ -225,362 +231,3 @@ fn retained_image_count(text: &str, pasted: &PastedContents) -> usize {
         })
         .count()
 }
-
-
-
-
-
-
-
- 
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -145,17 +145,31 @@ fn content_size(result: &ToolResult) -> usize {
     }
 }
 
-/// The wire value of a result (`ToolResultBlockParam['content']`'s
-/// string-or-blocks union), which is what legacy hands `persistToolResult`.
-/// Built only after the size gate, so an under-cap result is never copied.
-fn wire_content(result: &ToolResult) -> Value {
-    match &result.content_blocks {
-        Some(blocks) => Value::Array(blocks.clone()),
-        None => Value::String(result.content.clone()),
+/// Move the wire payload into the value required by `persist_tool_result`.
+fn take_wire_content(result: &mut ToolResult) -> Value {
+    match result.content_blocks.take() {
+        Some(blocks) => Value::Array(blocks),
+        None => Value::String(std::mem::take(&mut result.content)),
     }
 }
 
-pub(super) fn build_persisted_result_message(
+/// Both offload paths need the original payload on failure. The aggregate
+/// budget also applies successful replacements in a separate pass, so put
+/// the same buffers back before returning either outcome.
+pub(super) fn persist_result_preview(result: &mut ToolResult, directory: &Path) -> Option<String> {
+    let content = take_wire_content(result);
+    let preview = persist_tool_result(&content, &result.id, directory)
+        .ok()
+        .map(|persisted| build_persisted_result_message(&content, &persisted));
+    match content {
+        Value::Array(blocks) => result.content_blocks = Some(blocks),
+        Value::String(text) => result.content = text,
+        _ => unreachable!("tool result content is a string or block array"),
+    }
+    preview
+}
+
+fn build_persisted_result_message(
     content: &Value,
     persisted: &crate::mcp::PersistedToolResult,
 ) -> String {
@@ -217,6 +231,10 @@ pub fn maybe_persist_large_tool_result(
         result.content_blocks = None;
         return result;
     }
+    let threshold = tool_result_threshold(tool_name);
+    if threshold == PersistenceThreshold::Never {
+        return result;
+    }
     if result
         .content_blocks
         .as_deref()
@@ -224,27 +242,18 @@ pub fn maybe_persist_large_tool_result(
     {
         return result;
     }
-    if !crate::mcp::should_persist_tool_result(
-        content_size(&result),
-        tool_result_threshold(tool_name),
-    ) {
+    if !crate::mcp::should_persist_tool_result(content_size(&result), threshold) {
         return result;
     }
 
     let Some(directory) = resolve_directory() else {
         return result;
     };
-    let content = wire_content(&result);
-    match persist_tool_result(&content, &result.id, &directory) {
-        Ok(persisted) => {
-            result.content = build_persisted_result_message(&content, &persisted);
-            // The persisted message is a single string, so a block-array result
-            // is no longer an array on the wire (legacy's `content: message`).
-            result.content_blocks = None;
-            result
-        }
-        Err(_) => result,
+    if let Some(preview) = persist_result_preview(&mut result, &directory) {
+        result.content = preview;
+        result.content_blocks = None;
     }
+    result
 }
 
 /// `getToolResultsDir()` (`toolResultStorage.ts:104-106`) for this process:
@@ -309,596 +318,40 @@ pub fn reconstruct_for_subagent_resume(
     Some(state)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_content_reuses_the_original_buffers() {
+        let mut text = ToolResult::success("text", "output");
+        let text_ptr = text.content.as_ptr();
+        let wire = take_wire_content(&mut text);
+        assert_eq!(wire.as_str().unwrap().as_ptr(), text_ptr);
+
+        let blocks = vec![json!({"type": "text", "text": "output"})];
+        let blocks_ptr = blocks.as_ptr();
+        let mut result = ToolResult::blocks("blocks", "summary", blocks);
+        let wire = take_wire_content(&mut result);
+        assert_eq!(wire.as_array().unwrap().as_ptr(), blocks_ptr);
+        assert_eq!(result.content, "summary");
+    }
+
+    #[test]
+    fn offload_preserves_utf16_boundary_and_restores_failed_text() {
+        let text = "🦀".repeat(GREP_MAX_RESULT_SIZE_CHARS / 2);
+        let result = ToolResult::sent("grep", text, true);
+        let mut result = maybe_persist_large_tool_result("Grep", result, || panic!("at cap"));
+        result.content.push('x');
+        let original = result.clone();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut attempted = false;
+        let result = maybe_persist_large_tool_result("Grep", result, || {
+            attempted = true;
+            Some(file.path().to_owned())
+        });
+        assert!(attempted);
+        assert_eq!(result, original);
+    }
+}

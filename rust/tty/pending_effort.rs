@@ -53,11 +53,12 @@ impl EffortMirror {
     pub(crate) fn capture(
         session: RequestEffort,
         report: impl Fn(&RichOptions) -> EffortReport,
+        managed_effort: Option<EffortEnv>,
     ) -> Self {
         publish_session_effort(&session);
         Self::new(
             session,
-            EffortEnv::from_env(),
+            managed_effort,
             std::env::var("CLAUDE_CODE_DISABLE_THINKING")
                 .is_ok_and(|v| crate::config::is_env_truthy(&v)),
             report,
@@ -130,10 +131,16 @@ impl EffortMirror {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EffortEdit {
+    level: &'static str,
+    persist: bool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     mirror: EffortMirror,
-    levels: VecDeque<&'static str>,
+    levels: VecDeque<EffortEdit>,
     enabled: Option<bool>,
     sent: Option<EffortReport>,
     last_usage: crate::tokens::ReportedOutputUsage,
@@ -143,7 +150,7 @@ struct State {
 impl State {
     fn next(&self) -> RequestEffort {
         self.mirror
-            .resolve(self.levels.back().copied(), self.enabled)
+            .resolve(self.levels.back().map(|edit| edit.level), self.enabled)
     }
 
     fn feedback(&self) -> String {
@@ -154,8 +161,8 @@ impl State {
             .get(&fields)
             .unwrap_or(&EffortReport::Unavailable);
         let mut line = format!("Effort for next request: {}", report.label());
-        if let Some(setting) = self.levels.back() {
-            line.push_str(&format!(" (session setting: {setting})"));
+        if let Some(edit) = self.levels.back() {
+            line.push_str(&format!(" (session setting: {})", edit.level));
         }
         if let Some(enabled) = self.enabled {
             line.push_str(if enabled {
@@ -199,6 +206,10 @@ impl PendingEffort {
     }
 
     pub(crate) fn command(&self, argument: &str) -> String {
+        self.select(argument, true)
+    }
+
+    pub(super) fn select(&self, argument: &str, persist: bool) -> String {
         let mut state = self.state();
         let argument = argument.trim().to_ascii_lowercase();
         match argument.as_str() {
@@ -211,9 +222,15 @@ impl PendingEffort {
                 text.push_str(&state.prompt_usage.status(state.last_usage));
                 return text;
             }
-            "unset" => state.levels.push_back("auto"),
+            "unset" => state.levels.push_back(EffortEdit {
+                level: "auto",
+                persist,
+            }),
             value => match LEVELS.into_iter().find(|level| *level == value) {
-                Some(level) => state.levels.push_back(level),
+                Some(level) => state.levels.push_back(EffortEdit {
+                    level,
+                    persist: persist && level != "max",
+                }),
                 None => return USAGE.into(),
             },
         }
@@ -226,6 +243,11 @@ impl PendingEffort {
             state.enabled = Some(state.next().thinking.as_deref() == Some("disabled"));
         }
         state.feedback()
+    }
+
+    pub(crate) fn has_pending_edits(&self) -> bool {
+        let state = self.state();
+        !state.levels.is_empty() || state.enabled.is_some()
     }
 
     pub(super) fn next_change(&self) -> Option<String> {
@@ -252,8 +274,10 @@ impl PendingEffort {
         sent
     }
 
-    pub(crate) fn apply_to_new_child(&self, options: &mut RichOptions) {
-        self.state().next().apply(options);
+    pub(crate) fn apply_to_new_child(&self, options: &mut RichOptions) -> bool {
+        let state = self.state();
+        state.next().apply(options);
+        state.mirror.env.is_none() && !state.levels.is_empty()
     }
 
     pub(crate) fn begin_request(&self, mirror: EffortMirror, options: &mut RichOptions) {
@@ -264,14 +288,14 @@ impl PendingEffort {
 
     pub(crate) fn commit<E>(
         &self,
-        mut persist: impl FnMut(Option<&str>) -> Result<(), E>,
+        mut apply: impl FnMut(Option<&str>, bool) -> Result<(), E>,
     ) -> Result<Option<String>, E> {
         let mut state = self.state();
         let mode = state.enabled.and_then(|_| state.next().thinking);
         // Preserve command order: a session-only max must leave an earlier saved level on disk.
         // Do not acknowledge a failed write; the next request and a later fold still see the edit.
-        while let Some(&level) = state.levels.front() {
-            persist((level != "auto").then_some(level))?;
+        while let Some(&EffortEdit { level, persist }) = state.levels.front() {
+            apply((level != "auto").then_some(level), persist)?;
             state.levels.pop_front();
         }
         state.enabled = None;
@@ -279,261 +303,65 @@ impl PendingEffort {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod pending_effort_tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_only_uncommitted_edits_and_their_persistence_flags() {
+        let pending = PendingEffort::default();
+        pending.command("high");
+        pending.select("low", false);
+        pending.command("medium");
+        pending.select("auto", false);
+        let mut attempts = Vec::new();
+        let first = pending.commit(|level, persist| {
+            attempts.push((level.map(str::to_owned), persist));
+            if level == Some("medium") {
+                Err("write failed")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(first, Err("write failed"));
+        assert_eq!(
+            attempts,
+            [
+                (Some("high".into()), true),
+                (Some("low".into()), false),
+                (Some("medium".into()), true)
+            ]
+        );
+        attempts.clear();
+        pending
+            .commit(|level, persist| {
+                attempts.push((level.map(str::to_owned), persist));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(attempts, [(Some("medium".into()), true), (None, false)]);
+        assert!(!pending.apply_to_new_child(&mut RichOptions::default()));
+    }
+
+    #[test]
+    fn explicit_auto_reaches_children_unless_managed() {
+        for managed in [false, true] {
+            let pending = PendingEffort::default();
+            let session = RequestEffort {
+                level: Some("medium".into()),
+                ..Default::default()
+            };
+            let policy = managed.then(|| EffortEnv::Level("medium".into()));
+            pending.refresh(EffortMirror::new(session, policy, false, |_| {
+                EffortReport::Unavailable
+            }));
+            pending.select("auto", false);
+            let mut child = RichOptions::default();
+            assert_eq!(pending.apply_to_new_child(&mut child), !managed);
+            assert_eq!(
+                child.reasoning_effort.as_deref(),
+                managed.then_some("medium")
+            );
+        }
+    }
+}

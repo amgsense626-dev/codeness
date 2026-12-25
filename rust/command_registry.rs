@@ -547,8 +547,7 @@ fn current_model_label() -> String {
 
 fn provider_model_from_config() -> Option<String> {
     let home = crate::config::codeness_home()?;
-    let contents = std::fs::read_to_string(home.join("config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&contents).ok()?;
+    let config = read_codeness_config_document(&home.join("config.json"))?;
     let current_id = config
         .get("current_provider_id")
         .and_then(serde_json::Value::as_str)
@@ -593,8 +592,7 @@ fn provider_model_from_config() -> Option<String> {
 /// unconfigured tier renders `Default`.
 fn model_tier_description() -> String {
     let config = crate::config::codeness_home()
-        .and_then(|home| std::fs::read_to_string(home.join("config.json")).ok())
-        .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok());
+        .and_then(|home| read_codeness_config_document(&home.join("config.json")));
     let explicit = std::env::var("ANTHROPIC_MODEL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -629,6 +627,51 @@ fn model_tier_description() -> String {
         tier("balance"),
         tier("quality")
     )
+}
+
+/// Read the user config through the shared file-handle size guard. These
+/// display-only consumers intentionally remain tolerant: a missing, malformed,
+/// unreadable, or oversized document simply falls back to their existing
+/// environment/catalog defaults.
+fn read_codeness_config_document(path: &Path) -> Option<serde_json::Value> {
+    let bytes = crate::config_transaction::read_bounded_document(
+        path,
+        crate::config::MAX_PUBLIC_CONFIG_BYTES,
+        "configuration",
+    )
+    .ok()
+    .flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod config_read_bounds_tests {
+    use super::{read_codeness_config_document, skill_usage_book_from_config};
+    use std::fs::File;
+
+    #[test]
+    fn oversized_user_config_uses_the_existing_tolerant_fallback() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let path = directory.path().join("config.json");
+        File::create(&path)
+            .expect("create sparse config fixture")
+            .set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("extend sparse config fixture");
+
+        assert!(read_codeness_config_document(&path).is_none());
+    }
+
+    #[test]
+    fn oversized_skill_usage_config_uses_the_existing_empty_book_fallback() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let path = directory.path().join(".claude.json");
+        File::create(&path)
+            .expect("create sparse config fixture")
+            .set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("extend sparse config fixture");
+
+        assert!(skill_usage_book_from_config(&path).usage.is_empty());
+    }
 }
 
 /// Legacy's `argumentHint` for a built-in command, verbatim from the module
@@ -917,12 +960,11 @@ pub fn shown_names_for(context: &CommandContext) -> Vec<&'static str> {
 /// inspection remains model/tool-driven, matching the TypeScript command.
 pub fn review_prompt(arguments: &str) -> String {
     format!(
-        r#"You are an expert code reviewer. Follow these steps:
+        r"You are an expert code reviewer. Follow these steps:
 
-1. If no PR number is provided, run `gh pr list` to show open pull requests.
-2. If a PR number is provided, run `gh pr view <number>` to get its details.
-3. Run `gh pr diff <number>` to inspect the changes.
-4. Analyze the changes and provide a concise but thorough review covering:
+1. Use the PR number below when it is present. If it is empty, run `gh pr list --state open --json number,title,headRefName --limit 100`. If there are no open pull requests, report that and stop. If exactly one is listed, select it. If several are listed, ask the user which number to review and wait for their choice before running another PR command. Never guess which PR to review.
+2. Once a PR number is selected, run `gh pr view <number>` and `gh pr diff <number>` for that same number.
+3. Analyze the changes and provide a concise but thorough review covering:
    - what the PR does
    - correctness, code quality, and project conventions
    - performance and security risks
@@ -930,9 +972,98 @@ pub fn review_prompt(arguments: &str) -> String {
 
 Format the review with clear sections and actionable bullet points.
 
-PR number: {}"#,
+PR number: {}",
         arguments.trim()
     )
+}
+
+#[cfg(test)]
+mod review_prompt_tests {
+    use super::{review_prompt, security_review_prompt};
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git must be installed for the repository regression suite");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn review_prompt_resolves_missing_and_explicit_pull_request_numbers() {
+        let missing_number = review_prompt("  ");
+        assert!(
+            missing_number
+                .contains("gh pr list --state open --json number,title,headRefName --limit 100")
+        );
+        assert!(missing_number.contains(
+            "If several are listed, ask the user which number to review and wait for their choice"
+        ));
+        assert!(missing_number.contains("Never guess which PR to review."));
+        assert!(missing_number.contains("PR number: "));
+
+        let explicit_number = review_prompt("  42  ");
+        assert!(explicit_number.contains("gh pr view <number>"));
+        assert!(explicit_number.contains("gh pr diff <number>"));
+        assert!(explicit_number.ends_with("PR number: 42"));
+    }
+
+    #[test]
+    fn security_review_prompt_expands_local_git_evidence() {
+        let repo = tempfile::tempdir().expect("temporary repository");
+        let repo_path = repo.path();
+        git(repo_path, &["init", "-b", "main"]);
+        git(repo_path, &["config", "user.name", "Fixture Reviewer"]);
+        git(
+            repo_path,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+
+        std::fs::create_dir_all(repo_path.join("src")).expect("create fixture source directory");
+        std::fs::write(repo_path.join("src/base.rs"), "pub fn base() {}\n")
+            .expect("write base source");
+        git(repo_path, &["add", "src/base.rs"]);
+        git(repo_path, &["commit", "-m", "base fixture"]);
+        let base = git(repo_path, &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        git(repo_path, &["update-ref", "refs/remotes/origin/main", base]);
+        git(
+            repo_path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        std::fs::write(
+            repo_path.join("src/change.rs"),
+            "pub fn security_review_fixture() {}\n",
+        )
+        .expect("write changed source");
+        git(repo_path, &["add", "src/change.rs"]);
+        git(repo_path, &["commit", "-m", "Add fixture change"]);
+
+        let expanded = security_review_prompt(repo_path).expect("expand local review prompt");
+        assert!(expanded.contains("On branch main"), "{expanded}");
+        assert!(expanded.contains("src/change.rs"), "{expanded}");
+        assert!(expanded.contains("Add fixture change"), "{expanded}");
+        assert!(
+            expanded.contains("+pub fn security_review_fixture() {}"),
+            "{expanded}"
+        );
+        assert!(!expanded.contains("!`"), "raw inline shell block remains");
+        assert!(!expanded.contains("```!"), "raw fenced shell block remains");
+    }
 }
 
 /// The legacy `/security-review` Markdown, verbatim: the frontmatter grant and
@@ -968,20 +1099,20 @@ pub fn statusline_prompt(arguments: &str) -> String {
 }
 
 pub fn init_verifiers_prompt() -> &'static str {
-    r#"Use the repository inspection and file tools to create one or more verifier skills under `.claude/skills/` for functional verification of this project.
+    r"Use the repository inspection and file tools to create one or more verifier skills under `.claude/skills/` for functional verification of this project.
 
 First detect distinct project areas and their application types (CLI, web UI, API, or other). Identify real start commands, URLs, readiness signals, and existing verification tools from manifests, README, CI, and configuration. Do not invent commands.
 
 For each area that benefits from verification, create a folder whose name contains `verifier` and a `SKILL.md` with concise project context, setup, authentication requirements, exact verification steps, PASS/FAIL reporting, cleanup, and a minimal self-update rule for changed commands or readiness signals.
 
-Do not create verifiers for ordinary unit tests or typechecking. Do not install packages, modify credentials, or claim a verifier was created unless the file was actually written and validated."#
+Do not create verifiers for ordinary unit tests or typechecking. Do not install packages, modify credentials, or claim a verifier was created unless the file was actually written and validated."
 }
 
 /// The legacy `/init` command is a model prompt, not a local file-write
 /// success path. The interactive questionnaire variant remains separate.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn init_prompt() -> &'static str {
-    r#"Please analyze this codebase and create or improve a CLAUDE.md file for future Claude Code sessions.
+    r"Please analyze this codebase and create or improve a CLAUDE.md file for future Claude Code sessions.
 
 Include concrete repository-specific guidance: common build, test, and lint commands (including focused tests), high-level architecture, non-obvious workflow constraints, and important instructions from README.md, AGENTS.md, .cursor/rules, or .github/copilot-instructions.md when present.
 
@@ -989,7 +1120,7 @@ Do not invent commands or generic software advice. If CLAUDE.md already exists, 
 
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository."#
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository."
 }
 
 /// Render release notes from a local changelog cache when one is available.
@@ -1011,20 +1142,19 @@ pub fn release_notes_text(project: &Path) -> String {
     if let Some(config_dir) = release_notes_config_dir() {
         candidates.push(config_dir.join("cache/changelog.md"));
     }
+    release_notes_from_candidates(candidates)
+}
 
+fn release_notes_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> String {
     let mut seen = HashSet::new();
     for path in candidates {
         let key = path.to_string_lossy().to_ascii_lowercase();
         if !seen.insert(key) {
             continue;
         }
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > MAX_CHANGELOG_BYTES {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Ok(contents) =
+            read_bounded_markdown_text(&path, MAX_CHANGELOG_BYTES, "changelog exceeds 2 MiB")
+        else {
             continue;
         };
         let notes = parse_release_notes(&contents);
@@ -1381,10 +1511,11 @@ pub fn skill_usage_book_for_current_home() -> SkillUsageBook {
     let Some(path) = skill_usage_file() else {
         return SkillUsageBook::default();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return SkillUsageBook::default();
-    };
-    let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
+    skill_usage_book_from_config(&path)
+}
+
+fn skill_usage_book_from_config(path: &Path) -> SkillUsageBook {
+    let Some(document) = read_codeness_config_document(path) else {
         return SkillUsageBook::default();
     };
     SkillUsageBook::from_value(
@@ -1398,29 +1529,127 @@ pub fn skill_usage_book_for_current_home() -> SkillUsageBook {
 /// global config. The debounce is process-local, so two calls inside one
 /// minute update the in-memory book once.
 pub fn record_skill_usage(skill_name: &str) {
-    static BOOK: std::sync::LazyLock<std::sync::Mutex<SkillUsageBook>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(skill_usage_book_for_current_home()));
+    static LAST_WRITE: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, u64>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    let Ok(mut book) = BOOK.lock() else {
+    let Ok(mut last_write) = LAST_WRITE.lock() else {
         return;
     };
-    if !book.record(skill_name, now_ms) {
+    if last_write
+        .get(skill_name)
+        .is_some_and(|last| now_ms.saturating_sub(*last) < SKILL_USAGE_DEBOUNCE_MS)
+    {
         return;
     }
     let Some(path) = skill_usage_file() else {
         return;
     };
-    let mut document = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    document["skillUsage"] = book.to_value();
-    if let Ok(text) = serde_json::to_string_pretty(&document) {
-        let _ = std::fs::write(path, format!("{text}\n"));
+
+    // Read, increment and commit under the same cross-process document lock.
+    // Persisting a process-local full-book snapshot here could erase skill
+    // counts another process added after this process first loaded its book.
+    if record_skill_usage_in_file(&path, skill_name, now_ms).is_ok() {
+        last_write.insert(skill_name.to_owned(), now_ms);
+    }
+}
+
+fn record_skill_usage_in_file(path: &Path, skill_name: &str, now_ms: u64) -> Result<()> {
+    crate::config::update_global_config(
+        path,
+        &crate::config::default_global_config(),
+        None,
+        |document| {
+            let mut book = SkillUsageBook::from_value(
+                document
+                    .get("skillUsage")
+                    .unwrap_or(&serde_json::Value::Null),
+            );
+            // The caller owns debounce state; this book is reconstructed from
+            // the latest locked document so concurrent processes never lose
+            // each other's increments.
+            let _ = book.record(skill_name, now_ms);
+            document["skillUsage"] = book.to_value();
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod skill_usage_record_tests {
+    use super::record_skill_usage_in_file;
+    use std::{fs, path::PathBuf, sync::Arc, thread};
+
+    #[test]
+    fn record_skill_usage_increments_the_latest_locked_document() {
+        let root = tempfile::tempdir().expect("temporary config directory");
+        let path = root.path().join(".claude.json");
+        fs::write(
+            &path,
+            r#"{"keepMe":{"value":true},"skillUsage":{"demo":{"usageCount":2,"lastUsedAt":50}}}"#,
+        )
+        .expect("write initial config");
+
+        record_skill_usage_in_file(&path, "demo", 123).expect("record skill usage");
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read updated config"))
+                .expect("parse updated config");
+        assert_eq!(saved["keepMe"]["value"], true);
+        assert_eq!(saved["skillUsage"]["demo"]["usageCount"], 3);
+        assert_eq!(saved["skillUsage"]["demo"]["lastUsedAt"], 123);
+    }
+
+    #[test]
+    fn concurrent_skill_usage_records_do_not_overwrite_each_other() {
+        let root = tempfile::tempdir().expect("temporary config directory");
+        let path = root.path().join(".claude.json");
+        fs::write(
+            &path,
+            r#"{"skillUsage":{"demo":{"usageCount":0,"lastUsedAt":0}}}"#,
+        )
+        .expect("write initial config");
+        let path = Arc::new(path);
+        let workers = 8;
+        let threads = (0..workers)
+            .map(|index| {
+                let path = Arc::clone(&path);
+                thread::spawn(move || {
+                    record_skill_usage_in_file(&path, "demo", 100 + index)
+                        .expect("record concurrent skill usage");
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in threads {
+            worker.join().expect("join skill usage writer");
+        }
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.as_ref()).expect("read updated config"))
+                .expect("parse updated config");
+        assert_eq!(saved["skillUsage"]["demo"]["usageCount"], workers);
+        let last_used = saved["skillUsage"]["demo"]["lastUsedAt"]
+            .as_u64()
+            .expect("lastUsedAt remains an unsigned integer");
+        assert!((100..100 + workers).contains(&last_used));
+    }
+
+    #[test]
+    fn oversized_skill_usage_document_is_not_replaced() {
+        let root = tempfile::tempdir().expect("temporary config directory");
+        let path = PathBuf::from(root.path().join(".claude.json"));
+        let file = fs::File::create(&path).expect("create sparse config");
+        file.set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("make config exceed reader cap");
+
+        assert!(record_skill_usage_in_file(&path, "demo", 123).is_err());
+        assert_eq!(
+            fs::metadata(&path).expect("read original metadata").len(),
+            crate::config::MAX_PUBLIC_CONFIG_BYTES + 1
+        );
     }
 }
 
@@ -2886,15 +3115,8 @@ fn read_markdown(
     if !is_regular_file(path) {
         bail!("not a regular Markdown file");
     }
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_COMMAND_BYTES {
-        bail!("Markdown command exceeds 64 KiB");
-    }
-    let bytes = std::fs::read(path)?;
-    if bytes.len() as u64 > MAX_COMMAND_BYTES {
-        bail!("Markdown command exceeds 64 KiB");
-    }
-    let text = String::from_utf8(bytes)?;
+    let text =
+        read_bounded_markdown_text(path, MAX_COMMAND_BYTES, "Markdown command exceeds 64 KiB")?;
     let text = text.trim_start_matches('\u{feff}');
     let body = match crate::markdown_config::split_frontmatter(text) {
         Some((frontmatter, body)) => {
@@ -2968,6 +3190,175 @@ fn read_markdown(
         shell,
         body.trim().to_owned(),
     ))
+}
+
+/// Inspect and read the same opened file, limiting allocation even if it grows
+/// after the metadata check. Callers retain their own symlink policy: command
+/// discovery rejects leaf symlinks, while the changelog cache follows them.
+fn read_bounded_markdown_text(path: &Path, max_bytes: u64, size_error: &str) -> Result<String> {
+    // Preserve the pre-open rejection of devices and pipes, which may block
+    // while opening. The size check below uses the handle rather than this
+    // preliminary path metadata.
+    if !std::fs::metadata(path)?.is_file() {
+        bail!("not a regular Markdown file");
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("not a regular Markdown file");
+    }
+    read_bounded_markdown_text_from_reader(file, metadata.len(), max_bytes, size_error)
+}
+
+fn read_bounded_markdown_text_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+    size_error: &str,
+) -> Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        bail!("{size_error}");
+    }
+    let mut bytes = Vec::with_capacity(initial_len as usize);
+    reader
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("{size_error}");
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+#[cfg(test)]
+mod markdown_read_bounds_tests {
+    use super::{
+        CHANGELOG_URL, MAX_CHANGELOG_BYTES, MAX_COMMAND_BYTES, read_bounded_markdown_text,
+        read_bounded_markdown_text_from_reader, read_markdown, release_notes_from_candidates,
+    };
+    use std::fs::{self, File};
+    use std::io::Seek;
+
+    #[test]
+    fn command_markdown_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("temporary command directory");
+        let path = directory.path().join("command.md");
+        fs::write(&path, vec![b'x'; MAX_COMMAND_BYTES as usize]).expect("write command");
+
+        let (_, _, _, _, body) = read_markdown(&path).expect("exact command limit is valid");
+        assert_eq!(body.len() as u64, MAX_COMMAND_BYTES);
+
+        fs::write(&path, vec![b'x'; MAX_COMMAND_BYTES as usize + 1]).expect("extend command");
+        let error = read_markdown(&path).expect_err("oversized command is rejected");
+        assert!(error.to_string().contains("exceeds 64 KiB"));
+    }
+
+    #[test]
+    fn changelog_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("temporary changelog directory");
+        let path = directory.path().join("CHANGELOG.md");
+        fs::write(&path, vec![b'x'; MAX_CHANGELOG_BYTES as usize]).expect("write changelog");
+
+        let text =
+            read_bounded_markdown_text(&path, MAX_CHANGELOG_BYTES, "changelog exceeds 2 MiB")
+                .expect("exact changelog limit is valid");
+        assert_eq!(text.len() as u64, MAX_CHANGELOG_BYTES);
+
+        fs::write(&path, vec![b'x'; MAX_CHANGELOG_BYTES as usize + 1]).expect("extend changelog");
+        let error =
+            read_bounded_markdown_text(&path, MAX_CHANGELOG_BYTES, "changelog exceeds 2 MiB")
+                .expect_err("oversized changelog is rejected");
+        assert!(error.to_string().contains("exceeds 2 MiB"));
+    }
+
+    #[test]
+    fn file_growth_after_metadata_is_stopped_at_cap_plus_one() {
+        let directory = tempfile::tempdir().expect("temporary Markdown directory");
+        for max_bytes in [MAX_COMMAND_BYTES, MAX_CHANGELOG_BYTES] {
+            let path = directory.path().join(format!("{max_bytes}.md"));
+            let writer = File::create(&path).expect("create growing document");
+            writer.set_len(32).expect("set initial document length");
+            let mut reader = File::open(&path).expect("open document for reading");
+            let initial_len = reader.metadata().expect("inspect opened document").len();
+            writer
+                .set_len(max_bytes + 4096)
+                .expect("grow document after metadata inspection");
+
+            let error = read_bounded_markdown_text_from_reader(
+                &mut reader,
+                initial_len,
+                max_bytes,
+                "Markdown exceeds limit",
+            )
+            .expect_err("document growth must be rejected");
+            assert!(error.to_string().contains("exceeds limit"));
+            assert_eq!(
+                reader.stream_position().expect("inspect consumed bytes"),
+                max_bytes + 1,
+                "the reader must stop before consuming the whole grown file"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_non_file_and_invalid_utf8_documents_still_fail() {
+        let directory = tempfile::tempdir().expect("temporary Markdown directory");
+        let path = directory.path().join("missing.md");
+        assert!(read_markdown(&path).is_err());
+        assert!(read_bounded_markdown_text(&path, MAX_CHANGELOG_BYTES, "too large").is_err());
+        assert!(read_markdown(directory.path()).is_err());
+        assert!(
+            read_bounded_markdown_text(directory.path(), MAX_CHANGELOG_BYTES, "too large").is_err()
+        );
+
+        fs::write(&path, [0xff_u8]).expect("write invalid UTF-8 document");
+        assert!(read_markdown(&path).is_err());
+        assert!(read_bounded_markdown_text(&path, MAX_CHANGELOG_BYTES, "too large").is_err());
+    }
+
+    #[test]
+    fn release_notes_skip_unreadable_candidates_and_retain_link_fallback() {
+        let directory = tempfile::tempdir().expect("temporary changelog directory");
+        let invalid = directory.path().join("invalid.md");
+        let oversized = directory.path().join("oversized.md");
+        let valid = directory.path().join("valid.md");
+        fs::write(&invalid, [0xff_u8]).expect("write invalid changelog");
+        File::create(&oversized)
+            .expect("create oversized changelog")
+            .set_len(MAX_CHANGELOG_BYTES + 1)
+            .expect("extend oversized changelog");
+        fs::write(&valid, "## 1.2.3\n- A readable release note\n").expect("write valid changelog");
+        let rejected = [
+            directory.path().join("missing.md"),
+            directory.path().to_path_buf(),
+            invalid,
+            oversized,
+        ];
+
+        let notes = release_notes_from_candidates(rejected.clone().into_iter().chain([valid]));
+        assert_eq!(notes, "Version 1.2.3:\n· A readable release note");
+        assert_eq!(
+            release_notes_from_candidates(rejected),
+            format!("See the full changelog at: {CHANGELOG_URL}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_symlinks_remain_rejected_while_changelog_symlinks_are_followed() {
+        let directory = tempfile::tempdir().expect("temporary Markdown directory");
+        let target = directory.path().join("target.md");
+        let link = directory.path().join("link.md");
+        fs::write(&target, "## 1.0.0\n- Example note\n").expect("write target document");
+        std::os::unix::fs::symlink(&target, &link).expect("create Markdown symlink");
+
+        assert!(read_markdown(&link).is_err());
+        let text = read_bounded_markdown_text(&link, MAX_CHANGELOG_BYTES, "too large")
+            .expect("changelog symlinks remain readable");
+        assert!(text.contains("Example note"));
+    }
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -3368,2169 +3759,3 @@ pub fn is_invocable_in(name: &str, context: &CommandContext) -> bool {
 pub fn is_invocable(name: &str) -> bool {
     is_invocable_in(name, &CommandContext::current())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

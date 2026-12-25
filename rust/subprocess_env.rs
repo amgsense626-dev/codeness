@@ -122,13 +122,18 @@ pub fn install_strict_automation_from_process() -> Result<SubprocessEnvPolicy, A
 }
 
 fn scrub_sensitive_inheritance(command: &mut Command, allowlist: &BTreeSet<String>) {
-    let denied: Vec<OsString> = std::env::vars_os()
-        .filter_map(|(name, _)| {
-            let text = name.to_string_lossy();
-            let allowed = allowlist.contains(&text.to_ascii_uppercase());
-            (is_sensitive_env_name(&text) && !allowed).then_some(name)
-        })
+    let should_remove = |name: &std::ffi::OsStr| {
+        let text = name.to_string_lossy();
+        is_sensitive_env_name(&text) && !allowlist.contains(&text.to_ascii_uppercase())
+    };
+    let mut denied: Vec<OsString> = std::env::vars_os()
+        .filter_map(|(name, _)| should_remove(&name).then_some(name))
         .collect();
+    for (name, value) in command.get_envs() {
+        if value.is_some() && should_remove(name) {
+            denied.push(name.to_os_string());
+        }
+    }
     for name in denied {
         command.env_remove(name);
     }
@@ -139,8 +144,17 @@ fn scrub_sensitive_inheritance(command: &mut Command, allowlist: &BTreeSet<Strin
 /// supplied for that server rather than inherited process state.
 pub fn apply_mcp_environment(command: &mut Command) {
     let policy = current_subprocess_env_policy();
-    if policy.mode == SubprocessEnvMode::StrictAutomation {
-        scrub_sensitive_inheritance(command, &policy.allowlist);
+    match policy.mode {
+        SubprocessEnvMode::StrictAutomation => {
+            scrub_sensitive_inheritance(command, &policy.allowlist);
+        }
+        // MCP stdio children and headers helpers both run code selected by MCP
+        // configuration. Preserve the existing unconditional credential scrub
+        // for stdio in compatibility mode instead of letting a remote headers
+        // helper inherit ambient API/cloud credentials.
+        SubprocessEnvMode::Compatibility => {
+            scrub_sensitive_inheritance(command, &BTreeSet::new());
+        }
     }
 }
 
@@ -167,10 +181,7 @@ pub fn apply_shell_environment(command: &mut Command, legacy_scrub_enabled: bool
             scrub_sensitive_inheritance(command, &policy.allowlist);
         }
         SubprocessEnvMode::Compatibility if legacy_scrub_enabled => {
-            for key in LEGACY_SHELL_SCRUB_ENV_VARS {
-                command.env_remove(key);
-                command.env_remove(format!("INPUT_{key}"));
-            }
+            scrub_sensitive_inheritance(command, &BTreeSet::new());
         }
         SubprocessEnvMode::Compatibility => {}
     }
@@ -187,6 +198,7 @@ pub fn apply_lsp_environment(
             scrub_sensitive_inheritance(command, &policy.allowlist);
         }
         SubprocessEnvMode::Compatibility if legacy_scrub_enabled => {
+            scrub_sensitive_inheritance(command, &BTreeSet::new());
             for key in legacy_scrub_keys {
                 command.env_remove(key);
                 command.env_remove(format!("INPUT_{key}"));
@@ -195,45 +207,6 @@ pub fn apply_lsp_environment(
         SubprocessEnvMode::Compatibility => {}
     }
 }
-
-const LEGACY_SHELL_SCRUB_ENV_VARS: &[&str] = &[
-    "CODENESS_API_KEY",
-    "CODENESS_BEDROCK_BEARER_TOKEN",
-    "CODENESS_VERTEX_ACCESS_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
-    "CLAUDE_BRIDGE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_OAUTH_TOKEN_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "AZURE_CLIENT_SECRET",
-    "AZURE_CLIENT_CERTIFICATE_PATH",
-    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_RUNTIME_URL",
-    "ALL_INPUTS",
-    "OVERRIDE_GITHUB_TOKEN",
-    "DEFAULT_WORKFLOW_TOKEN",
-    "SSH_SIGNING_KEY",
-];
 
 const SENSITIVE_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -278,53 +251,131 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
 pub fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let normalized = upper.strip_prefix("INPUT_").unwrap_or(&upper);
-    if SENSITIVE_ENV_VARS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(normalized))
-    {
-        return true;
+    crate::security::is_subprocess_credential_env_name(name)
+        || SENSITIVE_ENV_VARS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(normalized))
+}
+
+#[cfg(test)]
+mod inheritance_tests {
+    use super::{
+        AllowlistError, BTreeSet, Command, SubprocessEnvMode, SubprocessEnvPolicy,
+        apply_mcp_environment, is_sensitive_env_name, scrub_sensitive_inheritance,
+    };
+    use std::ffi::OsStr;
+
+    #[test]
+    fn strict_allowlist_applies_to_inherited_and_staged_environment_names() {
+        let mut command = Command::new("synthetic-subprocess-without-execution");
+        for name in [
+            "SYNTHETIC_PRIVATE_TOKEN",
+            "INPUT_SYNTHETIC_PRIVATE_TOKEN",
+            "AWS_PROFILE",
+            "MYSQL_PWD",
+        ] {
+            command.env(name, "synthetic-value");
+        }
+        command.env("SYNTHETIC_SAFE_MARKER", "synthetic-safe-value");
+        let allowlist = BTreeSet::from(["SYNTHETIC_PRIVATE_TOKEN".to_owned()]);
+
+        scrub_sensitive_inheritance(&mut command, &allowlist);
+
+        let staged = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            staged("SYNTHETIC_PRIVATE_TOKEN"),
+            Some(Some(OsStr::new("synthetic-value")))
+        );
+        for name in ["INPUT_SYNTHETIC_PRIVATE_TOKEN", "AWS_PROFILE", "MYSQL_PWD"] {
+            assert_eq!(staged(name), Some(None), "{name}");
+        }
+        assert_eq!(
+            staged("SYNTHETIC_SAFE_MARKER"),
+            Some(Some(OsStr::new("synthetic-safe-value")))
+        );
     }
-    let parts: Vec<&str> = normalized
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            "TOKEN"
-                | "SECRET"
-                | "SECRETS"
-                | "PASSWORD"
-                | "PASSWD"
-                | "PASSPHRASE"
-                | "APIKEY"
-                | "ACCESSKEY"
-                | "PRIVATEKEY"
-                | "SECRETKEY"
-                | "SIGNINGKEY"
-                | "ENCRYPTIONKEY"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "AUTHORIZATION"
-                | "BEARER"
-                | "COOKIE"
-                | "COOKIES"
-        )
-    }) {
-        return true;
+
+    #[test]
+    fn compatibility_mcp_environment_scrubs_credentials_like_stdio_children() {
+        let mut command = Command::new("synthetic-headers-helper-without-execution");
+        command
+            .env("CODENESS_API_KEY", "synthetic-private-value")
+            .env("SYNTHETIC_SAFE_MARKER", "synthetic-safe-value");
+
+        // The process default is compatibility mode. The command is never
+        // spawned; checking the staged environment proves the helper cannot
+        // inherit the synthetic credential while ordinary settings survive.
+        apply_mcp_environment(&mut command);
+
+        let staged = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        };
+        assert_eq!(staged("CODENESS_API_KEY"), Some(None));
+        assert_eq!(
+            staged("SYNTHETIC_SAFE_MARKER"),
+            Some(Some(OsStr::new("synthetic-safe-value")))
+        );
     }
-    parts.windows(2).any(|pair| {
-        matches!(
-            pair,
-            ["API", "KEY"]
-                | ["ACCESS", "KEY"]
-                | ["PRIVATE", "KEY"]
-                | ["SIGNING", "KEY"]
-                | ["ENCRYPTION", "KEY"]
-                | ["CLIENT", "SECRET"]
-                | ["CLIENT", "CERTIFICATE"]
-        )
-    }) || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"]
-        .iter()
-        .any(|suffix| normalized.ends_with(suffix))
+
+    #[test]
+    fn strict_allowlist_is_normalized_and_rejects_malformed_names() {
+        let policy = SubprocessEnvPolicy::strict_automation([
+            "synthetic_private_token",
+            "SYNTHETIC_PRIVATE_TOKEN",
+            "_SYNTHETIC_CERTIFICATE",
+        ])
+        .expect("valid synthetic names");
+        assert_eq!(policy.mode, SubprocessEnvMode::StrictAutomation);
+        assert!(policy.allows("SYNTHETIC_PRIVATE_TOKEN"));
+        assert!(policy.allows("synthetic_private_token"));
+        assert!(policy.allows("_synthetic_certificate"));
+        assert!(!policy.allows("INPUT_SYNTHETIC_PRIVATE_TOKEN"));
+        assert!(!policy.allows("SYNTHETIC_OTHER_TOKEN"));
+        assert_eq!(
+            SubprocessEnvPolicy::strict_automation(["BAD-NAME"]),
+            Err(AllowlistError::InvalidEntry("BAD-NAME".to_owned()))
+        );
+        assert_eq!(
+            SubprocessEnvPolicy::strict_automation(["1TOKEN"]),
+            Err(AllowlistError::InvalidEntry("1TOKEN".to_owned()))
+        );
+        assert_eq!(
+            SubprocessEnvPolicy::strict_automation(["SYNTHETIC=VALUE"]),
+            Err(AllowlistError::InvalidEntry("SYNTHETIC=VALUE".to_owned()))
+        );
+    }
+
+    #[test]
+    fn credential_names_are_scrubbed_without_treating_proxy_or_launch_variables_as_secrets() {
+        for name in [
+            "synthetic_private_token",
+            "INPUT_SYNTHETIC_PRIVATE_TOKEN",
+            "AWS_PROFILE",
+            "AWS_ACCESS_KEY_ID",
+            "MYSQL_PWD",
+            "ANTHROPIC_CUSTOM_HEADERS",
+        ] {
+            assert!(is_sensitive_env_name(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "SystemRoot",
+            "COMSPEC",
+            "TEMP",
+            "USERPROFILE",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "SYNTHETIC_SAFE_MARKER",
+        ] {
+            assert!(!is_sensitive_env_name(name), "{name}");
+        }
+    }
 }

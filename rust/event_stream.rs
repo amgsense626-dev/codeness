@@ -1,4 +1,4 @@
-﻿//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
+//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
 //! actually puts on the wire for a streaming `Converse`/`InvokeModelWithResponse
 //! Stream` call.
 //!
@@ -192,46 +192,54 @@ impl EventStreamDecoder {
     }
 
     /// Feed bytes; get back every frame they complete.
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<EventStreamFrame>> {
+    pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<EventStreamFrame>> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.next_frame(&mut bytes)? {
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    /// Consume at most one frame so the caller can interpret its payload before
+    /// validating the next frame. The decoder buffers incomplete frames.
+    pub(super) fn next_frame(&mut self, bytes: &mut &[u8]) -> Result<Option<EventStreamFrame>> {
         if let Some(reason) = &self.failed {
             bail!("event-stream decode failed: {reason}");
         }
-        self.push_frames(bytes).map_err(|error| {
+        self.read_frame(bytes).map_err(|error| {
             let reason = format!("{error:#}");
             self.failed = Some(reason.clone());
             anyhow::anyhow!("event-stream decode failed: {reason}")
         })
     }
 
-    fn push_frames(&mut self, mut bytes: &[u8]) -> Result<Vec<EventStreamFrame>> {
-        let mut frames = Vec::new();
-        while !bytes.is_empty() {
-            let needed = PREAMBLE_BYTES.saturating_sub(self.pending.len());
-            let (prefix, rest) = bytes.split_at(needed.min(bytes.len()));
-            self.pending.extend_from_slice(prefix);
-            if self.pending.len() < PREAMBLE_BYTES {
-                break;
-            }
-            let total = frame_length(&self.pending, self.max_frame_bytes)?;
-            let needed = total - self.pending.len();
-            let (body, rest) = rest.split_at(needed.min(rest.len()));
-            self.pending.extend_from_slice(body);
-            if self.pending.len() < total {
-                break;
-            }
-            let body_end = total - MIN_TRAILER_BYTES;
-            let message_crc = read_u32(&self.pending, body_end)?;
-            let computed = crc32(&self.pending[..body_end]);
-            if message_crc != computed {
-                bail!(
-                    "message CRC mismatch (frame claims {message_crc:#010x}, computed {computed:#010x})"
-                );
-            }
-            frames.push(decode_frame(&self.pending).context("cannot parse event-stream frame")?);
-            self.pending.clear();
-            bytes = rest;
+    fn read_frame(&mut self, bytes: &mut &[u8]) -> Result<Option<EventStreamFrame>> {
+        let needed = PREAMBLE_BYTES.saturating_sub(self.pending.len());
+        let (prefix, rest) = bytes.split_at(needed.min(bytes.len()));
+        self.pending.extend_from_slice(prefix);
+        *bytes = rest;
+        if self.pending.len() < PREAMBLE_BYTES {
+            return Ok(None);
         }
-        Ok(frames)
+        let total = frame_length(&self.pending, self.max_frame_bytes)?;
+        let needed = total - self.pending.len();
+        let (body, rest) = bytes.split_at(needed.min(bytes.len()));
+        self.pending.extend_from_slice(body);
+        *bytes = rest;
+        if self.pending.len() < total {
+            return Ok(None);
+        }
+        let body_end = total - MIN_TRAILER_BYTES;
+        let message_crc = read_u32(&self.pending, body_end)?;
+        let computed = crc32(&self.pending[..body_end]);
+        if message_crc != computed {
+            bail!(
+                "message CRC mismatch (frame claims {message_crc:#010x}, computed {computed:#010x})"
+            );
+        }
+        let frame = decode_frame(&self.pending).context("cannot parse event-stream frame")?;
+        self.pending.clear();
+        Ok(Some(frame))
     }
 }
 
@@ -297,10 +305,7 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
             Some((_, EventHeader::String(value))) => Some(value.clone()),
             _ => None,
         },
-        Some((_, other)) => bail!(
-            "event-stream :event-type header is {:?}, not a string",
-            other
-        ),
+        Some((_, other)) => bail!("event-stream :event-type header is {other:?}, not a string"),
     };
     let content_type = match headers.iter().find(|(name, _)| name == ":content-type") {
         Some((_, EventHeader::String(value))) => Some(value.clone()),
@@ -314,10 +319,9 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
     // header, and so an unmodeled `error` frame is not reported as model output.
     let message_type = match headers.iter().find(|(name, _)| name == ":message-type") {
         Some((_, EventHeader::String(value))) => Some(value.clone()),
-        Some((_, other)) => bail!(
-            "event-stream :message-type header is {:?}, not a string",
-            other
-        ),
+        Some((_, other)) => {
+            bail!("event-stream :message-type header is {other:?}, not a string");
+        }
         None => None,
     };
     // An exception frame is identified the way the SDK identifies it: by
@@ -326,10 +330,7 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
     // older `exception: true` boolean is also honoured because that is what the
     // header-less hand-encoded fixtures in this module use.
     let exception = matches!(message_type.as_deref(), Some("exception" | "error"))
-        || matches!(
-            headers.iter().find(|(name, _)| name == ":exception-type"),
-            Some(_)
-        )
+        || headers.iter().any(|(name, _)| name == ":exception-type")
         || matches!(
             headers.iter().find(|(name, _)| name == "exception"),
             Some((_, EventHeader::Bool(true)))
@@ -582,7 +583,7 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
             .unwrap_or_else(|| String::from("unknown_error"));
         bail!(
             "provider SSE error: {}",
-            json!({"error": {"type": code, "message": detail}}).to_string()
+            json!({"error": {"type": code, "message": detail}})
         );
     }
     if frame.exception {
@@ -631,44 +632,29 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
 /// than this helper inventing a second wording for the same defect.
 fn unwrap_response_payload(frame: &EventStreamFrame) -> Result<String> {
     let text = frame.payload_text()?.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if let Some(encoded) = value.get("bytes").and_then(Value::as_str) {
-            let decoded = base64_decode(encoded)
-                .context("Bedrock response frame `bytes` is not valid base64")?;
-            return String::from_utf8(decoded)
-                .context("Bedrock response frame `bytes` does not decode to UTF-8 JSON");
-        }
+    if let Ok(mut value) = serde_json::from_str::<Value>(text)
+        && let Some(Value::String(encoded)) = value.get_mut("bytes")
+    {
+        use base64::{
+            Engine as _,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        };
+
+        // Accept folded input and wholly omitted padding. Both engines
+        // check unused bits, and STANDARD requires the exact padding suffix.
+        encoded.retain(|ch| !ch.is_ascii_whitespace());
+        let decoder = if encoded.ends_with('=') {
+            &STANDARD
+        } else {
+            &STANDARD_NO_PAD
+        };
+        let decoded = decoder
+            .decode(encoded.as_bytes())
+            .context("Bedrock response frame `bytes` is not valid base64")?;
+        return String::from_utf8(decoded)
+            .context("Bedrock response frame `bytes` does not decode to UTF-8 JSON");
     }
     Ok(text.to_owned())
-}
-
-/// Minimal base64 decoder (standard alphabet, padding optional) for the
-/// `bytes` blob. The `base64` crate is already a dependency of the crate, but
-/// this module stays self-contained so the framing decoder has no dependency on
-/// how a caller encodes other parts of a request.
-fn base64_decode(text: &str) -> Result<Vec<u8>> {
-    let mut bits = 0u32;
-    let mut collected = 0u32;
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    for character in text.chars() {
-        let value = match character {
-            'A'..='Z' => character as u32 - 'A' as u32,
-            'a'..='z' => character as u32 - 'a' as u32 + 26,
-            '0'..='9' => character as u32 - '0' as u32 + 52,
-            '+' => 62,
-            '/' => 63,
-            '=' => continue,
-            whitespace if whitespace.is_ascii_whitespace() => continue,
-            other => bail!("invalid base64 character {other:?}"),
-        };
-        bits = (bits << 6) | value;
-        collected += 6;
-        if collected >= 8 {
-            collected -= 8;
-            bytes.push((bits >> collected) as u8);
-        }
-    }
-    Ok(bytes)
 }
 
 /// Minimal base64 encoder for the `bytes` blob, so a fixture can produce the
@@ -679,8 +665,8 @@ fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
-        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(ALPHABET[(triple >> 18) as usize & 0x3F] as char);
         out.push(ALPHABET[(triple >> 12) as usize & 0x3F] as char);
@@ -698,439 +684,29 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[test]
+fn bedrock_accepts_omitted_padding_but_rejects_malformed_base64() {
+    fn decode(encoded: &str) -> Result<String> {
+        let payload = json!({ "bytes": encoded }).to_string();
+        let wire = encode_frame("chunk", payload.as_bytes());
+        let frames = EventStreamDecoder::new().push(&wire)?;
+        assert_eq!(frames.len(), 1);
+        frame_to_json_event(&frames[0])
+    }
+
+    for (encoded, json) in [
+        ("e30g", "{} "),
+        ("e30=", "{}"),
+        ("e30", "{}"),
+        ("e30gIA==", "{}  "),
+        ("e30gIA", "{}  "),
+        (" e3\r\n0=\t", "{}"),
+    ] {
+        assert_eq!(decode(encoded).unwrap(), json, "{encoded:?}");
+    }
+    // The old decoder skipped '=' anywhere and silently dropped residual bits.
+    for encoded in ["e3=0=", "e30==", "e30gIA=", "e30gA", "e31=", "e31"] {
+        let error = decode(encoded).unwrap_err().to_string();
+        assert!(error.contains("not valid base64"), "{encoded:?}: {error}");
+    }
+}

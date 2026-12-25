@@ -27,6 +27,7 @@ pub enum PolicyOutcome {
 }
 
 impl PolicyOutcome {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Approved => "approved",
@@ -36,6 +37,7 @@ impl PolicyOutcome {
         }
     }
 
+    #[must_use]
     pub const fn is_approved(self) -> bool {
         matches!(self, Self::Approved)
     }
@@ -100,6 +102,7 @@ pub fn automation_mode_for_session(
     }
 }
 
+#[must_use]
 pub fn stream_json_input_is_non_interactive(
     stream_json_input: bool,
     stdin_is_terminal: bool,
@@ -117,6 +120,7 @@ pub enum StartupCapability {
 }
 
 impl StartupCapability {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProjectSettings => "project_settings",
@@ -139,6 +143,7 @@ pub struct StartupPlan {
 }
 
 impl StartupPlan {
+    #[must_use]
     pub const fn compatible() -> Self {
         Self {
             trusted_settings_only: false,
@@ -150,6 +155,7 @@ impl StartupPlan {
         }
     }
 
+    #[must_use]
     pub const fn decisions(&self) -> [(StartupCapability, PolicyOutcome); 5] {
         [
             (StartupCapability::ProjectSettings, self.project_settings),
@@ -178,6 +184,7 @@ pub enum SkillShellSource {
     Operator,
 }
 
+#[must_use]
 pub fn skill_shell_allowed(source: SkillShellSource, executable_extensions_approved: bool) -> bool {
     source == SkillShellSource::Operator || executable_extensions_approved
 }
@@ -215,6 +222,7 @@ pub enum McpSource {
 }
 
 impl McpSource {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CommandLine => "command_line",
@@ -259,6 +267,7 @@ pub struct McpServerDecision {
 }
 
 impl McpServerDecision {
+    #[must_use]
     pub fn load<T>(self, load: impl FnOnce() -> T) -> Option<T> {
         if self.outcome.is_approved() {
             Some(load())
@@ -268,6 +277,7 @@ impl McpServerDecision {
     }
 }
 
+#[must_use]
 pub fn evaluate_mcp_server(input: McpServerInput) -> McpServerDecision {
     let outcome = if input.configuration == McpConfiguration::Invalid {
         PolicyOutcome::ConfigurationError
@@ -281,5 +291,120 @@ pub fn evaluate_mcp_server(input: McpServerInput) -> McpServerDecision {
     McpServerDecision {
         source: input.source,
         outcome,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_automation_requires_a_non_interactive_session_and_explicit_trust() {
+        for flag in [false, true] {
+            assert_eq!(
+                evaluate_startup(
+                    if flag {
+                        AutomationMode::Strict
+                    } else {
+                        AutomationMode::Compatible
+                    },
+                    false,
+                    TrustState::Untrusted,
+                ),
+                Ok(StartupPlan::compatible())
+            );
+        }
+        assert_eq!(
+            evaluate_startup(AutomationMode::Strict, true, TrustState::Trusted),
+            Ok(StartupPlan::compatible())
+        );
+        let restricted = evaluate_startup(AutomationMode::Strict, true, TrustState::Untrusted)
+            .expect("an explicit untrusted verdict is a usable policy");
+        assert!(restricted.trusted_settings_only);
+        for (_, outcome) in restricted.decisions() {
+            assert_eq!(outcome, PolicyOutcome::ApprovalRequired);
+            assert!(!outcome.is_approved());
+        }
+        assert!(restricted.load_project_hooks(|| ()).is_none());
+        let unknown = evaluate_startup(AutomationMode::Strict, true, TrustState::Unknown)
+            .expect_err("unknown trust must fail closed");
+        assert_eq!(unknown.outcome, PolicyOutcome::ConfigurationError);
+        assert!(
+            unknown
+                .to_string()
+                .contains("workspace trust could not be resolved")
+        );
+    }
+
+    #[test]
+    fn mcp_policy_does_not_let_approval_override_configuration_or_operator_denial() {
+        let decision = |configuration, policy, approval| {
+            evaluate_mcp_server(McpServerInput {
+                source: McpSource::Project,
+                approval,
+                configuration,
+                policy,
+            })
+            .outcome
+        };
+        assert_eq!(
+            decision(
+                McpConfiguration::Invalid,
+                McpPolicy::Allowed,
+                McpApproval::Approved,
+            ),
+            PolicyOutcome::ConfigurationError
+        );
+        assert_eq!(
+            decision(
+                McpConfiguration::Valid,
+                McpPolicy::Denied,
+                McpApproval::Approved,
+            ),
+            PolicyOutcome::PolicyDenied
+        );
+        assert_eq!(
+            decision(
+                McpConfiguration::Valid,
+                McpPolicy::Allowed,
+                McpApproval::Pending,
+            ),
+            PolicyOutcome::ApprovalRequired
+        );
+        assert_eq!(
+            decision(
+                McpConfiguration::Valid,
+                McpPolicy::Allowed,
+                McpApproval::Approved,
+            ),
+            PolicyOutcome::Approved
+        );
+    }
+
+    #[test]
+    fn strict_environment_values_are_explicit_and_checked() {
+        for value in ["1", "true", "yes", "on", " TRUE ", "On"] {
+            assert_eq!(
+                automation_mode_for_session(false, Some(OsStr::new(value)), true),
+                Ok(AutomationMode::Strict),
+                "{value}"
+            );
+        }
+        for value in ["", "0", "false", "no", "off", " FALSE "] {
+            assert_eq!(
+                automation_mode_for_session(false, Some(OsStr::new(value)), true),
+                Ok(AutomationMode::Compatible),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            automation_mode_for_session(false, Some(OsStr::new("invalid")), true)
+                .map_err(|error| error.outcome),
+            Err(PolicyOutcome::ConfigurationError)
+        );
+        assert_eq!(
+            automation_mode_for_session(false, Some(OsStr::new("invalid")), false),
+            Ok(AutomationMode::Compatible)
+        );
     }
 }

@@ -5,6 +5,9 @@ use ratatui::{
 
 use std::borrow::Cow;
 
+#[cfg(test)]
+#[path = "../../../tests/tui-layout/messages.rs"]
+mod layout_tests;
 pub(in crate::tty) mod tool_activity;
 
 use super::design::{self, MessageRole};
@@ -43,12 +46,16 @@ enum Prefix {
     Quote,
     /// Line numbers are never part of the text being selected.
     Gutter,
+    /// Repeat the code rail while excluding it from copied source.
+    Code,
 }
 
 struct MessageRows<'a> {
     marker: &'a str,
     marker_style: Style,
     indent: String,
+    room: usize,
+    fill_background: Option<ratatui::style::Color>,
     body_room: usize,
     /// Session storage retains logical rows; the viewport wraps them later.
     logical: bool,
@@ -88,6 +95,8 @@ impl<'a> MessageRows<'a> {
             marker,
             marker_style,
             indent: " ".repeat(marker_width),
+            room,
+            fill_background: None,
             body_room: room - marker_width,
             logical: false,
             continued,
@@ -111,7 +120,7 @@ impl<'a> MessageRows<'a> {
             Some((_, span)) if span.width() + 2 <= self.body_room => span.width(),
             _ => {
                 if let Some((kind, span)) = prefix.take()
-                    && kind != Prefix::Gutter
+                    && !matches!(kind, Prefix::Gutter | Prefix::Code)
                 {
                     spans.insert(0, span);
                 }
@@ -126,32 +135,42 @@ impl<'a> MessageRows<'a> {
             let mut row = Vec::with_capacity(1 + usize::from(hanging > 0) + part.spans.len());
             row.push(Span::styled(
                 lead.to_owned(),
-                if first_row {
+                if first_row || !self.indent.trim().is_empty() {
                     self.marker_style
                 } else {
                     Style::default()
                 },
             ));
-            let mut skip = self.indent.len(); // One ASCII space per marker column.
+            let mut skip = Span::raw(self.indent.as_str()).width();
             if let Some((kind, span)) = &prefix {
                 let first = before == RowBreak::Hard;
-                if !first || *kind == Prefix::Gutter {
+                if !first || matches!(kind, Prefix::Gutter | Prefix::Code) {
                     skip += hanging;
                 }
-                row.push(if first || *kind == Prefix::Quote {
+                row.push(if first || matches!(kind, Prefix::Quote | Prefix::Code) {
                     span.clone()
                 } else {
                     Span::raw(" ".repeat(hanging))
                 });
             }
             row.extend(part.spans);
-            self.lines.push(MessageRow {
-                line: Line::from(row),
-                copy: CopyLayout {
-                    prefix: skip,
-                    before,
-                },
-            });
+            let mut line = Line::from(row);
+            let mut copy = CopyLayout {
+                prefix: skip,
+                suffix: 0,
+                before,
+            };
+            if !logical && let Some(background) = self.fill_background {
+                let padding = self.room.saturating_sub(line.width());
+                if padding > 0 {
+                    line.spans.push(Span::styled(
+                        " ".repeat(padding),
+                        Style::default().bg(background),
+                    ));
+                    copy.suffix = padding;
+                }
+            }
+            self.lines.push(MessageRow { line, copy });
         };
         let mut line = Line::from(spans);
         if logical {
@@ -344,15 +363,43 @@ fn plain_copy_rows_with_layout(
     }
     let mut marker = entry.marker_style(theme);
     let mut body = entry.body_style(theme);
+    let user_background = if user {
+        theme.color("userMessageBackground")
+    } else {
+        None
+    };
     // The role marker provides identity without painting a full-width slab
     // behind each prompt. Preserve that stable copy/layout anchor while the
     // body stays on the same terminal surface as the reply below it.
     if user {
         marker = design::message_marker(theme, MessageRole::User);
         body = theme.style("text").unwrap_or_default();
+        if let Some(background) = user_background {
+            marker = marker.bg(background);
+            body = body.bg(background);
+        }
     }
-    let mut rows = MessageRows::new(room, entry.kind.marker(), marker);
+    let room = design::conversation_width(room);
+    let mut rows = MessageRows::new(
+        room,
+        if user {
+            design::USER_MARKER
+        } else {
+            entry.kind.marker()
+        },
+        marker,
+    );
     rows.logical = logical;
+    if user {
+        // A quiet rail distinguishes submitted input from the answer without
+        // full-width bubbles. Continuations share its two-cell copy gutter.
+        rows.indent = rows.marker.to_owned();
+        rows.fill_background = user_background;
+        rows.marker_style = user_background.map_or_else(
+            || design::interactive_text(theme),
+            |background| design::interactive_text(theme).bg(background),
+        );
+    }
     for line in text.split('\n') {
         rows.push(
             vec![Span::styled(line.to_owned(), body)],
@@ -373,31 +420,14 @@ pub(in crate::tty) fn session_canonical_assistant(text: &str, theme: &Theme) -> 
     // rules have their own 32-column cap. An unconstrained room selects the
     // table's ideal widths; it does not pad rows to this room. Actual wrapping
     // is disabled separately, so soft breaks never become journal hard lines.
-    let mut rows = into_lines(assistant_tail_rows_with_layout(
+    into_lines(assistant_tail_rows_with_layout(
         &display_text(text),
         usize::MAX,
         theme,
         Lead::default(),
         true,
-    ));
-    // The user's accent identifies each turn. Assistant paragraphs need only
-    // a quiet start mark; repeating the large orange bullet over-emphasized
-    // every tool-separated segment in an otherwise open conversation.
-    for row in &mut rows {
-        if let Some(marker) = row.spans.first_mut()
-            && marker.content == TranscriptKind::Assistant.marker()
-        {
-            marker.content = "· ".into();
-            marker.style = theme.style("inactive").unwrap_or_default();
-        }
-    }
-    rows
+    ))
 }
-
-
-
-
- 
 
 pub(in crate::tty) fn assistant_themed_rows(
     text: &str,
@@ -423,8 +453,9 @@ fn assistant_tail_rows_with_layout(
     lead: Lead,
     logical: bool,
 ) -> Vec<MessageRow> {
+    let room = design::conversation_width(room);
     let (marker, marker_style) = (
-        TranscriptKind::Assistant.marker(),
+        design::ASSISTANT_MARKER,
         design::message_marker(theme, MessageRole::Assistant),
     );
     // Only a labelled opener has already painted a row. An unlabelled or
@@ -545,13 +576,29 @@ fn decorate_markdown_rows(
         let is_code = matches!(row.block, markdown::Block::Code);
         let wrap = if is_code { Wrap::Literal } else { Wrap::Prose };
         let block_style = match row.block {
-            markdown::Block::Heading(_) => base.patch(theme.style("claude").unwrap_or_default()),
+            markdown::Block::Heading(depth) => {
+                let mut style = base.patch(
+                    design::primary_text(theme).add_modifier(ratatui::style::Modifier::BOLD),
+                );
+                style.fg = theme.color(match depth {
+                    1 => "success",
+                    2 => "suggestion",
+                    3 => "permission",
+                    _ => "text",
+                });
+                style
+            }
             markdown::Block::Code => theme
                 .color("bashMessageBackgroundColor")
                 .map_or(base, |bg| base.bg(bg)),
             _ => base,
         };
+        let heading = matches!(row.block, markdown::Block::Heading(_));
         let prefix = match row.block {
+            markdown::Block::Code => Some((
+                Prefix::Code,
+                Span::styled("│ ", design::secondary_text(theme)),
+            )),
             markdown::Block::Item(Some(prefix)) => Some((
                 Prefix::Item,
                 Span::styled(
@@ -572,6 +619,14 @@ fn decorate_markdown_rows(
             .spans
             .into_iter()
             .map(|mut span| {
+                if heading {
+                    // Hierarchy comes from weight and breathing room, not an
+                    // orange/italic/underlined heading on every section.
+                    span.style = span.style.remove_modifier(
+                        ratatui::style::Modifier::ITALIC | ratatui::style::Modifier::UNDERLINED,
+                    );
+                    span.style.fg = block_style.fg;
+                }
                 if wrap != Wrap::Literal && span.style.fg == markdown::codespan_style().fg {
                     span.style.fg = theme.color("permission");
                 }
@@ -581,10 +636,8 @@ fn decorate_markdown_rows(
             .collect();
         let first_row = rows.lines.len();
         rows.push(body, prefix, wrap);
-        // The span background above only covers the glyphs, which leaves a ragged edge on
-        // short code lines. `Line::style` is what the transcript painter fills across the
-        // whole row (`ui::render_transcript`), so the code surface becomes a real band
-        // without padding the text and without touching the copy buffer.
+        // Record the code surface without adding trailing text cells. Both
+        // terminal painters use it, while copying still sees only source.
         if let Some(background) = block_style.bg {
             for row in &mut rows.lines[first_row..] {
                 row.line.style = row.line.style.bg(background);
@@ -593,940 +646,3 @@ fn decorate_markdown_rows(
     }
     rows.lines
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

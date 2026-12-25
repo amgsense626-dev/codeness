@@ -87,11 +87,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -99,6 +99,13 @@ use std::{
 use super::ToolDefinition;
 use super::json_ordered::Json;
 use super::ordered_json::{Object, array, from_value};
+
+#[cfg(test)]
+#[path = "lsp_tool/discovery_tests.rs"]
+mod discovery_tests;
+#[cfg(test)]
+#[path = "lsp_tool/tests.rs"]
+mod tests;
 
 // ============================================================================
 // Tool identity — src/tools/LSPTool/prompt.ts
@@ -131,6 +138,33 @@ pub fn is_valid_lsp_operation(operation: &str) -> bool {
 
 /// `MAX_LSP_FILE_SIZE_BYTES` (`LSPTool.ts:53`).
 pub const MAX_LSP_FILE_SIZE_BYTES: u64 = 10_000_000;
+
+#[derive(Debug)]
+enum LspDocumentRead {
+    Content(String),
+    TooLarge(u64),
+}
+
+/// Reads from the already-open document handle, allowing a growth race after
+/// metadata inspection to consume at most one byte beyond the LSP limit.
+fn read_lsp_document<R: Read>(reader: R, metadata_len: u64, path: &str) -> Result<LspDocumentRead> {
+    if metadata_len > MAX_LSP_FILE_SIZE_BYTES {
+        return Ok(LspDocumentRead::TooLarge(metadata_len));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata_len as usize);
+    let read_len = reader
+        .take(MAX_LSP_FILE_SIZE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("'{path}' is not valid UTF-8"))?;
+    if read_len as u64 > MAX_LSP_FILE_SIZE_BYTES {
+        return Ok(LspDocumentRead::TooLarge(read_len as u64));
+    }
+
+    let content =
+        String::from_utf8(bytes).with_context(|| format!("'{path}' is not valid UTF-8"))?;
+    Ok(LspDocumentRead::Content(content))
+}
 
 /// `maxResultSizeChars: 100_000` (`LSPTool.ts:130`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -268,6 +302,13 @@ fn encode_path_segment(segment: &str) -> String {
 /// (`c:\a\b.ts` → `file:///c:/a/b.ts`), and a UNC target keeps its authority
 /// (`\\server\share\x.ts` → `file://server/share/x.ts`).
 pub fn path_to_file_url(path: &str, is_windows: bool) -> String {
+    // Workspace::root() is canonical on Windows. Its verbatim prefix is
+    // neither a URI authority nor part of the document's identity.
+    let path = if is_windows {
+        crate::windows_unverbatim(path)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
     let separators: &[char] = if is_windows { &['\\', '/'] } else { &['/'] };
     let mut segments: Vec<&str> = Vec::new();
     for part in path.split(separators) {
@@ -472,6 +513,7 @@ pub fn encode_frame(body: &str) -> Vec<u8> {
 
 /// One inbound frame.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // Ordered framing API retained for the source-bound frame probe.
 pub enum Frame {
     Message(Json),
     /// The peer closed its stdout.
@@ -497,7 +539,12 @@ impl FrameReader {
     /// Take the next complete frame, or `Ok(None)` for a partial one. The two
     /// error texts are `messageReader.js:140` and `:145` verbatim, so a
     /// mis-framing server produces the legacy diagnostic.
+    #[allow(dead_code)] // Keep the ordered decoder available to framing callers.
     pub fn next_frame(&mut self) -> Result<Option<Frame>> {
+        self.next_message(|body| Json::parse(body).map(Frame::Message))
+    }
+
+    fn next_message<T>(&mut self, parse: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
         let Some(header_end) = find_subsequence(&self.buffer, b"\r\n\r\n") else {
             return Ok(None);
         };
@@ -529,11 +576,9 @@ impl FrameReader {
         if self.buffer.len() < body_end {
             return Ok(None);
         }
-        let body = self.buffer[body_start..body_end].to_vec();
+        let parsed = parse(&String::from_utf8_lossy(&self.buffer[body_start..body_end]));
         self.buffer.drain(..body_end);
-        let parsed = Json::parse(&String::from_utf8_lossy(&body))
-            .context("LSP message is not valid JSON")?;
-        Ok(Some(Frame::Message(parsed)))
+        parsed.context("LSP message is not valid JSON").map(Some)
     }
 }
 
@@ -548,6 +593,12 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn to_value(json: &Json) -> Value {
     serde_json::from_str(&json.to_string_indent(0)).unwrap_or(Value::Null)
+}
+
+// Decode on the stdout reader so the waiting caller can still observe cancellation.
+// Fall back to the ordered parser for nonstandard input it used to accept.
+fn parse_rpc_message(body: &str) -> Result<Value> {
+    serde_json::from_str(body).or_else(|_| Json::parse(body).map(|json| to_value(&json)))
 }
 
 // ============================================================================
@@ -707,6 +758,72 @@ pub const DEFAULT_MAX_RESTARTS: u32 = 3;
 /// (`manager.ts:250-256`) and process exit must not hang on a wedged server.
 pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
+const LSP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+// A single tool call, including queueing, startup and ContentModified retries.
+const LSP_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Each exchange shares one clock across writes, reads and reverse requests.
+#[derive(Clone, Copy)]
+struct RpcWait<'a> {
+    deadline: Option<Instant>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> RpcWait<'a> {
+    fn new(timeout: Option<Duration>, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            deadline: timeout.and_then(|duration| Instant::now().checked_add(duration)),
+            cancelled,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |end| {
+            end.saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn limited(self, timeout: Option<Duration>) -> Self {
+        match timeout {
+            Some(timeout) if timeout < self.remaining() => Self::new(Some(timeout), self.cancelled),
+            _ => self,
+        }
+    }
+
+    fn lock<'b, T>(self, lock: &'b Mutex<T>, name: &str) -> Result<std::sync::MutexGuard<'b, T>> {
+        loop {
+            let interval = self.check(name)?;
+            match lock.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => thread::sleep(interval),
+            }
+        }
+    }
+
+    fn check(self, name: &str) -> Result<Duration> {
+        if (self.cancelled)() {
+            bail!("tool execution cancelled");
+        }
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            bail!("LSP server {name} did not reply in time");
+        }
+        Ok(remaining.min(LSP_POLL_INTERVAL))
+    }
+
+    fn recv<T>(self, receiver: &mpsc::Receiver<T>, child: &mut Child, name: &str) -> Result<T> {
+        loop {
+            match receiver.recv_timeout(self.check(name)?) {
+                Ok(value) => return Ok(value),
+                // A helper may keep the pipes open after the server has exited.
+                Err(mpsc::RecvTimeoutError::Timeout) if child.try_wait()?.is_none() => {}
+                Err(_) => bail!("LSP server {name} connection closed"),
+            }
+        }
+    }
+}
+
 /// Where pushed diagnostics land: the `registerPendingLSPDiagnostic` registry.
 pub type DiagnosticSink = Arc<Mutex<LspDiagnosticRegistry>>;
 
@@ -738,6 +855,20 @@ impl std::fmt::Display for LspRpcError {
     }
 }
 
+impl From<anyhow::Error> for LspRpcError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            code: None,
+            message: error.to_string(),
+        }
+    }
+}
+
+struct PendingWrite {
+    bytes: Vec<u8>,
+    done: mpsc::Sender<std::io::Result<()>>,
+}
+
 /// A live language server over stdio.
 ///
 /// A reader thread owns the child's stdout and forwards complete frames. The
@@ -748,10 +879,14 @@ impl std::fmt::Display for LspRpcError {
 pub struct LspClient {
     name: String,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    frames: std::sync::mpsc::Receiver<Result<Frame>>,
+    #[cfg(windows)]
+    process_job: Option<crate::lifecycle::windows_process::JobHandle>,
+    stdin: Option<mpsc::Sender<PendingWrite>>,
+    frames: mpsc::Receiver<Result<Option<Value>>>,
     next_id: i64,
     initialized: bool,
+    /// Only this connection has received these `didOpen` notifications.
+    opened_files: HashSet<String>,
     capabilities: Option<Value>,
     read_timeout: Option<Duration>,
     diagnostics: Option<DiagnosticSink>,
@@ -767,10 +902,6 @@ pub struct LspClient {
     /// `onCrash` handed `LSPServerInstance.ts:121-125`, once a non-zero exit has
     /// been observed. `None` means the process is still believed to be alive.
     crash: Option<String>,
-    /// Whether the last unblocked frame wait ran out the clock. Only the
-    /// `startupTimeout` handshake reads it (`start()` translates the failure into
-    /// legacy's message); request timeouts are test-only and report separately.
-    timed_out: bool,
     /// The peer closed its stdout. That is proof the process either exited or is
     /// about to, so [`LspClient::observe_exit`] may wait briefly for `try_wait`
     /// to catch it instead of reading a still-`running` status and reporting no
@@ -780,74 +911,58 @@ pub struct LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        // `stop()` kills the child in its `finally`; a client dropped without
-        // stopping must not orphan a server process.
+        self.terminate();
+    }
+}
+
+impl LspClient {
+    fn terminate(&mut self) {
+        self.initialized = false;
+        self.stdin.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // A language server can delegate work to helper processes which keep
+        // inherited stdio handles open. The Windows job is kill-on-close, so
+        // dropping it after the root child reaps those descendants as well.
+        #[cfg(windows)]
+        self.process_job.take();
     }
 }
 
-/// `GHA_SUBPROCESS_SCRUB` (`src/utils/subprocessEnv.ts:17-50`): the inherited
-/// secrets `subprocessEnv()` strips from every child process — LSP servers are
-/// one of the listed children (`:97` spawns with `subprocessEnv()`), while an
-/// explicit `config.env` entry is spread AFTER the scrub and therefore wins.
-///
-/// The compatibility list remains local to preserve the legacy opt-in behavior.
-/// Strict automation uses the process-wide classifier and exact allowlist while
-/// retaining the same ordering before explicit `config.env`.
-const SUBPROCESS_ENV_SCRUB_KEYS: [&str; 23] = [
-    "CODENESS_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "AZURE_CLIENT_SECRET",
-    "AZURE_CLIENT_CERTIFICATE_PATH",
-    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_RUNTIME_URL",
-    "ALL_INPUTS",
-    "OVERRIDE_GITHUB_TOKEN",
-    "DEFAULT_WORKFLOW_TOKEN",
-    "SSH_SIGNING_KEY",
-];
-
-/// `isEnvTruthy(process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB)`.
-fn subprocess_env_scrub_enabled() -> bool {
-    crate::config::env_truthy("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
+#[cfg(test)]
+fn is_lsp_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name(name)
 }
 
-/// Apply `subprocessEnv()`'s scrub to one child command.
+#[cfg(test)]
+fn lsp_secret_env_names(
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    names
+        .into_iter()
+        .filter(|name| is_lsp_secret_env_name(&name.to_string_lossy()))
+        .collect()
+}
+
+/// Apply the LSP child-process environment policy.
 ///
-/// `enabled` is a parameter so the list and the `INPUT_` duplicate rule are
-/// testable without mutating the process environment. `start_with_timeout`
-/// passes [`subprocess_env_scrub_enabled`], and the call happens before
-/// `config.env` is applied — legacy's spread order.
-fn scrub_subprocess_environment(command: &mut Command, enabled: bool) {
-    // `subprocessEnv()` (`src/utils/subprocessEnv.ts:84-88`) spreads the
-    // upstreamproxy map into every child. Site 1's helper in
-    // `tools/shell_tools.rs` is private, so this asks the process-global map
-    // directly — same source, same order (spread first, then scrub), and no
-    // proxy key is in `SUBPROCESS_ENV_SCRUB_KEYS`.
+/// LSP servers are plugin-controlled processes, so this scrub is always on;
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` no longer controls their credential
+/// boundary. Ordinary inherited variables remain available, as do the
+/// `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` metadata entries injected by
+/// discovery. `config.env` is applied after this inherited scrub so explicit
+/// non-secret settings and deliberate plugin metadata keep their existing
+/// precedence. An explicit plugin env entry may intentionally re-add a secret;
+/// that is an explicit per-server grant rather than inherited ambient access.
+fn scrub_lsp_environment(command: &mut Command) {
+    // `subprocessEnv()` spreads the upstream-proxy map into every child. Keep
+    // that existing launch behavior before removing inherited credential names.
     for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
         command.env(key, value);
     }
-    crate::lifecycle::windows_process::subprocess_env::apply_lsp_environment(
-        command,
-        enabled,
-        &SUBPROCESS_ENV_SCRUB_KEYS,
-    );
+    crate::lifecycle::windows_process::subprocess_env::apply_lsp_environment(command, true, &[]);
 }
 
 /// `config.workspaceFolder || getCwd()` (`LSPServerInstance.ts:164`), with the
@@ -927,10 +1042,8 @@ impl LspClient {
     /// Legacy races `client.initialize(initParams)` against
     /// `withTimeout(…, config.startupTimeout, "LSP server '<name>' timed out
     /// after <ms>ms during initialization")` (`LSPServerInstance.ts:239-248`).
-    /// The race rejects on the clock but leaves the initialize request running,
-    /// which is why `start()`'s catch still calls `client.stop()`; here the
-    /// deadline is the frame wait itself, and the child is torn down by the same
-    /// catch on the way out.
+    /// The deadline covers the entire handshake. Dropping the client tears down
+    /// the server on failure, even when the peer is blocking a pipe write.
     pub fn start_with_timeout(
         name: &str,
         config: &LspServerConfig,
@@ -938,10 +1051,29 @@ impl LspClient {
         diagnostics: Option<DiagnosticSink>,
         startup_timeout: Option<Duration>,
     ) -> Result<Self> {
+        Self::start_with_wait(
+            name,
+            config,
+            workspace_root,
+            diagnostics,
+            startup_timeout,
+            RpcWait::new(None, &|| false),
+        )
+    }
+
+    fn start_with_wait(
+        name: &str,
+        config: &LspServerConfig,
+        workspace_root: &Path,
+        diagnostics: Option<DiagnosticSink>,
+        startup_timeout: Option<Duration>,
+        wait: RpcWait<'_>,
+    ) -> Result<Self> {
+        wait.check(name)?;
         let folder = resolve_workspace_folder(config, workspace_root);
         let mut command = Command::new(&config.command);
-        // Before `config.env`: `{ ...subprocessEnv(), ...options.env }`.
-        scrub_subprocess_environment(&mut command, subprocess_env_scrub_enabled());
+        // Scrub inherited credentials before the explicit per-server env overlay.
+        scrub_lsp_environment(&mut command);
         command
             .args(config.args.clone().unwrap_or_default())
             .stdin(Stdio::piped())
@@ -959,23 +1091,53 @@ impl LspClient {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
+        #[cfg(windows)]
+        let (mut child, process_job) = {
+            use crate::lifecycle::windows_process::JobHandle;
+            let job = JobHandle::kill_on_close()
+                .with_context(|| format!("LSP server {name} failed to create a process job"))?;
+            let child = job
+                .spawn_helper(
+                    &mut command,
+                    crate::lifecycle::windows_process::PROCESS_CREATE_NO_WINDOW,
+                )
+                .with_context(|| format!("LSP server {name} failed to start"))?;
+            (child, Some(job))
+        };
+        #[cfg(not(windows))]
         let mut child = command
             .spawn()
             .with_context(|| format!("LSP server {name} failed to start"))?;
-        let stdin = child.stdin.take();
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("LSP server process stdin not available")?;
         let stdout = child
             .stdout
             .take()
             .context("LSP server process stdio not available")?;
         if let Some(mut stderr) = child.stderr.take() {
             // Legacy pipes stderr into the debug log; draining it here keeps a
-            // chatty server from blocking on a full pipe.
+            // chatty server from blocking on a full pipe. The bytes are not
+            // currently retained or surfaced, so discard them with a fixed
+            // buffer instead of `read_to_end` growing a Vec for the lifetime
+            // of a noisy server.
             thread::spawn(move || {
-                let mut sink = Vec::new();
-                let _ = stderr.read_to_end(&mut sink);
+                let _ = drain_stderr(&mut stderr);
             });
         }
-        let (sender, receiver) = std::sync::mpsc::channel();
+        // Only one write can be outstanding. Keep the blocking system call off
+        // the thread responsible for enforcing the deadline and killing the peer.
+        let (writer, writes) = mpsc::channel::<PendingWrite>();
+        thread::spawn(move || {
+            for write in writes {
+                let result = stdin.write_all(&write.bytes).and_then(|_| stdin.flush());
+                if write.done.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = FrameReader::new();
             let mut chunk = [0u8; 8192];
@@ -983,15 +1145,15 @@ impl LspClient {
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => {
-                        let _ = sender.send(Ok(Frame::Eof));
+                        let _ = sender.send(Ok(None));
                         return;
                     }
                     Ok(read) => {
                         reader.push(&chunk[..read]);
                         loop {
-                            match reader.next_frame() {
+                            match reader.next_message(parse_rpc_message) {
                                 Ok(Some(frame)) => {
-                                    if sender.send(Ok(frame)).is_err() {
+                                    if sender.send(Ok(Some(frame))).is_err() {
                                         return;
                                     }
                                 }
@@ -1014,31 +1176,24 @@ impl LspClient {
         let mut client = LspClient {
             name: name.to_string(),
             child: Some(child),
-            stdin,
+            #[cfg(windows)]
+            process_job,
+            stdin: Some(writer),
             frames: receiver,
             next_id: 0,
             initialized: false,
+            opened_files: HashSet::new(),
             capabilities: None,
-            read_timeout: startup_timeout,
+            read_timeout: None,
             diagnostics,
             diagnostics_handler: PassiveDiagnosticsHandler::new(name),
             crash: None,
-            timed_out: false,
             saw_eof: false,
         };
-        let initializing = client.initialize(config, &folder);
-        // The deadline covers the handshake only. Legacy's `withTimeout` wraps
-        // `initPromise` and nothing else, so requests sent afterwards wait
-        // forever under the real client.
-        client.read_timeout = None;
-        if let Err(error) = initializing {
-            // `LSPServerInstance.start`'s catch: tear the child down before the
-            // failure propagates, so a failed init leaks nothing.
-            if let Some(mut child) = client.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if client.timed_out
+        let handshake = wait.limited(startup_timeout);
+        if let Err(error) = client.initialize(config, &folder, handshake) {
+            if handshake.remaining().is_zero()
+                && handshake.deadline != wait.deadline
                 && let Some(ms) = startup_timeout
             {
                 bail!(
@@ -1051,9 +1206,7 @@ impl LspClient {
         Ok(client)
     }
 
-    /// Bound how long one frame may take. Legacy waits forever (vscode-jsonrpc
-    /// has no request timeout); a test needs a ceiling so a hung fake fails
-    /// instead of stalling the suite.
+    /// Bound an entire exchange, including any intervening notifications.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -1089,7 +1242,12 @@ impl LspClient {
     /// exactly the block `LSPServerInstance.start()` builds (`:167-237`) —
     /// including the deprecated `rootPath`/`rootUri` pair some servers still
     /// need and the deliberate `configuration: false`.
-    fn initialize(&mut self, config: &LspServerConfig, folder: &Path) -> Result<()> {
+    fn initialize(
+        &mut self,
+        config: &LspServerConfig,
+        folder: &Path,
+        wait: RpcWait<'_>,
+    ) -> Result<()> {
         let folder_text = folder.to_string_lossy().into_owned();
         let workspace_uri = path_to_file_url(&folder_text, cfg!(windows));
         // `rootPath: workspaceFolder` (`LSPServerInstance.ts:185`) is the value
@@ -1122,14 +1280,14 @@ impl LspClient {
             .set("rootUri", workspace_uri.as_str())
             .set("capabilities", from_value(&client_capabilities()))
             .finish();
-        let result = self.raw_request("initialize", &params)?;
+        let result = self.raw_request("initialize", params, wait)?;
         self.capabilities = Some(
             result
                 .get("capabilities")
                 .cloned()
                 .unwrap_or_else(|| json!({})),
         );
-        self.send_notification("initialized", &json!({}))?;
+        self.notify("initialized", &json!({}), wait)?;
         self.initialized = true;
         Ok(())
     }
@@ -1138,12 +1296,28 @@ impl LspClient {
     /// fire-and-forget); the manager's `openFile`/`changeFile` wrappers re-throw,
     /// so the error is returned and the caller decides.
     pub fn send_notification(&mut self, method: &str, params: &Value) -> Result<()> {
+        self.notify(method, params, RpcWait::new(self.read_timeout, &|| false))
+    }
+
+    fn notify(&mut self, method: &str, params: &Value, wait: RpcWait<'_>) -> Result<()> {
         let message = Object::new()
             .set("jsonrpc", "2.0")
             .set("method", method)
             .set("params", from_value(params))
             .finish();
-        self.write_frame(message)
+        self.write_frame(message, wait)?;
+        if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
+            match method {
+                "textDocument/didOpen" => {
+                    self.opened_files.insert(uri.to_owned());
+                }
+                "textDocument/didClose" => {
+                    self.opened_files.remove(uri);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `sendRequest` (`:289-314`). A `null` result stays `Value::Null`, which is
@@ -1153,135 +1327,100 @@ impl LspClient {
         method: &str,
         params: &Value,
     ) -> std::result::Result<Value, LspRpcError> {
+        self.send_request_with_wait(method, params, RpcWait::new(self.read_timeout, &|| false))
+    }
+
+    fn send_request_with_wait(
+        &mut self,
+        method: &str,
+        params: &Value,
+        wait: RpcWait<'_>,
+    ) -> std::result::Result<Value, LspRpcError> {
         if !self.initialized {
             return Err(LspRpcError {
                 code: None,
                 message: "LSP server not initialized".to_string(),
             });
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        let message = Object::new()
-            .set("jsonrpc", "2.0")
-            .set("id", Json::Number(id.to_string()))
-            .set("method", method)
-            .set("params", from_value(params))
-            .finish();
-        if let Err(error) = self.write_frame(message) {
-            return Err(LspRpcError {
-                code: None,
-                message: error.to_string(),
-            });
-        }
-        self.await_reply(id, method)
+        self.request(method, from_value(params), wait)
     }
 
-    fn await_reply(
+    fn request(
         &mut self,
-        expected: i64,
         method: &str,
+        params: Json,
+        wait: RpcWait<'_>,
     ) -> std::result::Result<Value, LspRpcError> {
-        let rpc_error = |message: String| LspRpcError {
-            code: None,
-            message,
-        };
-        loop {
-            let frame = match self.recv_frame() {
-                Ok(frame) => frame,
-                Err(error) => return Err(rpc_error(error.to_string())),
-            };
-            match frame {
-                Frame::Eof => {
-                    return Err(rpc_error(format!(
-                        "LSP server {} connection closed",
-                        self.name
-                    )));
-                }
-                Frame::Message(json) => {
-                    let value = to_value(&json);
-                    if value.get("id").and_then(id_as_i64) != Some(expected) {
-                        if let Err(error) = self.handle_pushed(&value) {
-                            return Err(rpc_error(error.to_string()));
-                        }
-                        continue;
-                    }
-                    if let Some(error) = value.get("error") {
-                        return Err(LspRpcError {
-                            code: error.get("code").and_then(Value::as_i64),
-                            message: error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown error")
-                                .to_string(),
-                        });
-                    }
-                    let _ = method;
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-                }
-            }
-        }
-    }
-
-    /// A request whose failure is a plain `anyhow` (the handshake and the
-    /// shutdown sequence, where legacy has no retry ladder either).
-    fn raw_request(&mut self, method: &str, params: &Json) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let message = Object::new()
             .set("jsonrpc", "2.0")
             .set("id", Json::Number(id.to_string()))
             .set("method", method)
-            .set("params", params.clone())
+            .set("params", params)
             .finish();
-        self.write_frame(message)?;
+        self.write_frame(message, wait)?;
         loop {
-            match self.recv_frame()? {
-                Frame::Eof => bail!("LSP server {} connection closed", self.name),
-                Frame::Message(json) => {
-                    let value = to_value(&json);
-                    if value.get("id").and_then(id_as_i64) != Some(id) {
-                        self.handle_pushed(&value)?;
-                        continue;
-                    }
-                    if let Some(error) = value.get("error") {
-                        bail!(
-                            "LSP server {} request {method} failed: {}",
-                            self.name,
-                            error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown error")
-                        );
-                    }
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-                }
+            let Some(mut value) = self.recv_frame(wait)? else {
+                return Err(anyhow!("LSP server {} connection closed", self.name).into());
+            };
+            // The two directions have separate ID spaces. Even a matching ID
+            // belongs to the peer when it accompanies a method.
+            if value.get("method").is_some() {
+                self.handle_pushed(&value, wait)?;
+                continue;
+            }
+            if value.get("id").and_then(Value::as_i64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = value.get("error") {
+                return Err(LspRpcError {
+                    code: error.get("code").and_then(Value::as_i64),
+                    message: error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string(),
+                });
+            }
+            if let Some(result) = value.get_mut("result") {
+                return Ok(result.take());
             }
         }
+    }
+
+    /// Handshake errors bypass the request retry ladder.
+    fn raw_request(&mut self, method: &str, params: Json, wait: RpcWait<'_>) -> Result<Value> {
+        self.request(method, params, wait).map_err(|error| {
+            if error.code.is_some() {
+                anyhow!("LSP server {} request {method} failed: {error}", self.name)
+            } else {
+                anyhow!(error.message)
+            }
+        })
     }
 
     /// Anything that is not the reply being waited for: a server notification,
     /// or a server→client request.
-    fn handle_pushed(&mut self, value: &Value) -> Result<()> {
+    fn handle_pushed(&mut self, value: &Value, wait: RpcWait<'_>) -> Result<()> {
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "textDocument/publishDiagnostics" {
-            self.accept_diagnostics(value.get("params"));
+            self.accept_diagnostics(value.get("params"), wait)?;
         }
-        if method == "workspace/configuration" && value.get("id").is_some() {
+        if method == "workspace/configuration"
+            && let Some(id) = value.get("id")
+        {
             // `LSPServerManager.ts:127-134`: `params.items.map(() => null)`.
             let items = value
                 .pointer("/params/items")
                 .and_then(Value::as_array)
-                .map(|items| items.len())
-                .unwrap_or(0);
+                .map_or(0, Vec::len);
             let reply = Object::new()
                 .set("jsonrpc", "2.0")
-                .set(
-                    "id",
-                    Json::Number(value.get("id").and_then(id_as_i64).unwrap_or(0).to_string()),
-                )
+                .set("id", from_value(id))
                 .set("result", Json::Array(vec![Json::Null; items]))
                 .finish();
-            self.write_frame(reply)?;
+            self.write_frame(reply, wait)?;
         }
         Ok(())
     }
@@ -1293,52 +1432,50 @@ impl LspClient {
     /// instance's shared slot and emits legacy's log lines for whichever outcome
     /// it landed on. There is no second counter here: the handler's slot IS the
     /// instance's, so a restart does not clear it.
-    fn accept_diagnostics(&mut self, params: Option<&Value>) {
+    fn accept_diagnostics(&mut self, params: Option<&Value>, wait: RpcWait<'_>) -> Result<()> {
         let Some(sink) = self.diagnostics.clone() else {
-            return;
+            return Ok(());
         };
-        let mut registry = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut registry = wait.lock(&sink, &self.name)?;
         route_publish_diagnostics(&mut self.diagnostics_handler, &mut registry, params);
+        Ok(())
     }
 
-    fn write_frame(&mut self, message: Json) -> Result<()> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            bail!("LSP client not started");
-        };
-        let body = message.to_string_indent(0);
-        stdin
-            .write_all(&encode_frame(&body))
-            .with_context(|| format!("LSP server {} stdin write failed", self.name))?;
-        stdin.flush().context("LSP server stdin flush failed")
-    }
-
-    fn recv_frame(&mut self) -> Result<Frame> {
-        let received = match self.read_timeout {
-            Some(timeout) => self.frames.recv_timeout(timeout),
-            // The blocking `recv` has no timeout to distinguish; a disconnect is
-            // the only failure it reports, and it is the blocking form of the
-            // same event.
-            None => self
-                .frames
-                .recv()
-                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-        };
-        let frame = match received {
-            Ok(frame) => frame,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                self.timed_out = true;
-                bail!("LSP server {} did not reply in time", self.name)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                self.saw_eof = true;
-                bail!("LSP server {} connection closed", self.name)
-            }
-        }?;
-        if matches!(frame, Frame::Eof) {
-            self.saw_eof = true;
+    fn write_frame(&mut self, message: Json, wait: RpcWait<'_>) -> Result<()> {
+        let stdin = self.stdin.as_ref().context("LSP client not started")?;
+        let child = self.child.as_mut().context("LSP client not started")?;
+        let bytes = encode_frame(&message.to_string_indent(0));
+        wait.check(&self.name)?;
+        let (done, written) = mpsc::channel();
+        let result = stdin
+            .send(PendingWrite { bytes, done })
+            .map_err(|_| anyhow!("LSP server {} stdin write failed", self.name))
+            .and_then(|()| wait.recv(&written, child, &self.name))
+            .and_then(|io| {
+                io.with_context(|| format!("LSP server {} stdin write failed", self.name))
+            });
+        if result.is_err() {
+            // A cancelled or failed write may have put a partial frame on the
+            // wire. That stream cannot safely carry a later request.
+            self.terminate();
         }
-        Ok(frame)
+        result
     }
+
+    fn recv_frame(&mut self, wait: RpcWait<'_>) -> Result<Option<Value>> {
+        let child = self.child.as_mut().context("LSP client not started")?;
+        let frame = wait
+            .recv(&self.frames, child, &self.name)
+            .and_then(|result| result);
+        match &frame {
+            Err(_) if (wait.cancelled)() => self.terminate(),
+            Err(_) if wait.remaining().is_zero() => {}
+            Err(_) | Ok(None) => self.saw_eof = true,
+            Ok(Some(_)) => {}
+        }
+        frame
+    }
+
     /// The server process's exit, as far as the last observation can tell.
     ///
     /// `process.on('exit')` (`LSPClient.ts:156-166`) is asynchronous in Node: the
@@ -1414,62 +1551,83 @@ impl LspClient {
     /// pin process exit on a wedged server, so those two callers pass a deadline.
     /// The child is killed either way once the deadline expires.
     pub fn stop_with_deadline(mut self, deadline: Option<Duration>) -> Result<()> {
-        self.read_timeout = match (self.read_timeout, deadline) {
+        let timeout = match (self.read_timeout, deadline) {
             (Some(existing), Some(deadline)) => Some(existing.min(deadline)),
             (existing, deadline) => deadline.or(existing),
         };
-        let mut shutdown_error: Option<anyhow::Error> = None;
+        let wait = RpcWait::new(timeout, &|| false);
         if self.stdin.is_some() {
-            let params = Object::new().finish();
-            let shutdown = self.raw_request("shutdown", &params).map(|_| ());
-            match shutdown {
-                Ok(()) => {
-                    if let Err(error) = self.send_notification("exit", &json!({})) {
-                        shutdown_error = Some(error);
-                    }
-                }
-                Err(error) => shutdown_error = Some(error),
-            }
+            self.raw_request("shutdown", Object::new().finish(), wait)?;
+            self.notify("exit", &json!({}), wait)?;
+            self.stdin.take();
         }
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.flush();
-        }
-        // Dropping stdin sends EOF, which is how a well-behaved server learns the
-        // conversation is over. Then give it a bounded grace period to exit on its
-        // own before killing: killing immediately can race the child's read of the
-        // queued `exit` frame. Legacy just calls `process.kill()`; that is fine for
-        // a real server and this is a superset of it.
-        let deadline = Instant::now() + Duration::from_millis(250);
+        // Allow the peer to consume `exit` within the original budget. Drop
+        // kills and reaps it on every path, including a failed handshake.
+        let grace = Instant::now() + wait.remaining().min(Duration::from_millis(250));
         if let Some(child) = self.child.as_mut() {
-            loop {
-                match child.try_wait() {
-                    // Any outcome other than "still running" ends the wait.
-                    Ok(None) => {}
-                    Ok(Some(_)) | Err(_) => break,
-                }
-                if Instant::now() >= deadline {
+            while let Ok(None) = child.try_wait() {
+                let remaining = grace.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(remaining.min(Duration::from_millis(5)));
             }
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.initialized = false;
-        self.capabilities = None;
-        match shutdown_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        Ok(())
+    }
+}
+
+/// Drain an LSP stderr pipe without retaining its output. Some language
+/// servers can emit an unbounded amount of diagnostics; keeping a Vec here
+/// would turn a deliberately ignored debug stream into unbounded memory use.
+fn drain_stderr(reader: &mut impl Read) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }
 
-fn id_as_i64(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+#[cfg(test)]
+mod stderr_drain_tests {
+    use super::drain_stderr;
+    use std::io::{self, Read};
+
+    struct RepeatingReader {
+        remaining: usize,
+        bytes_read: usize,
+        largest_buffer: usize,
+    }
+
+    impl Read for RepeatingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.largest_buffer = self.largest_buffer.max(buffer.len());
+            let count = self.remaining.min(buffer.len());
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn stderr_drain_consumes_large_stream_with_fixed_buffer() {
+        let bytes = 128 * 1024 * 1024;
+        let mut reader = RepeatingReader {
+            remaining: bytes,
+            bytes_read: 0,
+            largest_buffer: 0,
+        };
+
+        drain_stderr(&mut reader).expect("synthetic stderr stream drains");
+
+        assert_eq!(reader.bytes_read, bytes);
+        assert_eq!(reader.remaining, 0);
+        assert_eq!(reader.largest_buffer, 8192);
+    }
 }
 
 /// The `clientCapabilities` block of `LSPServerInstance.ts:189-236`, verbatim —
@@ -1757,6 +1915,14 @@ impl LspServerInstance {
     /// `start()`: `stopped|error → starting → running`, with the crash-recovery
     /// cap checked first (`:135-161`).
     pub fn start(&mut self, diagnostics: Option<DiagnosticSink>) -> Result<()> {
+        self.start_with_wait(diagnostics, RpcWait::new(None, &|| false))
+    }
+
+    fn start_with_wait(
+        &mut self,
+        diagnostics: Option<DiagnosticSink>,
+        wait: RpcWait<'_>,
+    ) -> Result<()> {
         if self.state == ServerState::Running || self.state == ServerState::Starting {
             return Ok(());
         }
@@ -1771,12 +1937,13 @@ impl LspServerInstance {
         }
         self.state = ServerState::Starting;
         let startup_timeout = self.config.startup_timeout.map(Duration::from_millis);
-        match LspClient::start_with_timeout(
+        match LspClient::start_with_wait(
             &self.name,
             &self.config,
             &self.workspace_root,
             diagnostics,
             startup_timeout,
+            wait,
         ) {
             Ok(client) => {
                 let client = client.with_diagnostic_failures(Arc::clone(&self.diagnostic_failures));
@@ -1810,23 +1977,27 @@ impl LspServerInstance {
     /// the next `ensureServerStarted` restart it, and what the cap in `start()`
     /// then bounds.
     ///
-    /// Returns `Ok(true)` when a crash was observed on this call. The caller is
+    /// Returns `true` when a crash was observed on this call. The caller is
     /// the request and notification paths, so a crash is noticed on first use
     /// afterwards rather than only when the pipe finally errors.
     pub fn observe_crash(&mut self) -> bool {
         let Some(client) = self.client.as_mut() else {
             return false;
         };
-        if client.has_crashed() {
-            return false;
+        if let Err(error) = client.observe_exit() {
+            self.state = ServerState::Error;
+            self.last_error = Some(error.to_string());
+            self.crash_recovery_count += 1;
+            self.client.take();
+            return true;
         }
-        let Err(error) = client.observe_exit() else {
-            return false;
-        };
-        self.state = ServerState::Error;
-        self.last_error = Some(error.to_string());
-        self.crash_recovery_count += 1;
-        true
+        // A clean exit, closed pipe or locally cancelled exchange also ends the
+        // session, but only non-zero exits consume the crash recovery budget.
+        if !client.is_initialized() || client.saw_eof {
+            self.state = ServerState::Stopped;
+            self.client.take();
+        }
+        false
     }
 
     /// `stop()` (`:274-290`). The state split is legacy's: a clean handshake
@@ -1893,6 +2064,15 @@ impl LspServerInstance {
     /// `sendRequest` with the ContentModified ladder (`:355-410`). Both message
     /// texts are legacy's verbatim.
     pub fn send_request(&mut self, method: &str, params: &Value) -> Result<Value> {
+        self.send_request_with_wait(method, params, RpcWait::new(self.read_timeout, &|| false))
+    }
+
+    fn send_request_with_wait(
+        &mut self,
+        method: &str,
+        params: &Value,
+        wait: RpcWait<'_>,
+    ) -> Result<Value> {
         // The crash callback has already run by now under legacy — it is an
         // event handler, not a poll — so the health check below would have seen
         // `state === 'error'`. Polling first reproduces that ordering.
@@ -1909,23 +2089,27 @@ impl LspServerInstance {
             );
         }
         let mut last: Option<LspRpcError> = None;
+        let wait = wait.limited(self.read_timeout);
         for attempt in 0..=MAX_RETRIES_FOR_TRANSIENT_ERRORS {
-            let outcome = self
-                .client
-                .as_mut()
-                .context("LSP client not started")?
-                .send_request(method, params);
-            match outcome {
+            wait.check(&self.name)?;
+            let client = self.client.as_mut().context("LSP client not started")?;
+            match client.send_request_with_wait(method, params, wait) {
                 Ok(value) => return Ok(value),
                 Err(error) => {
+                    // The peer may still be waiting on an interrupted exchange.
+                    // Leave a completed ContentModified reply reusable during backoff.
+                    if error.code.is_none() && ((wait.cancelled)() || wait.remaining().is_zero()) {
+                        client.terminate();
+                    }
                     let transient = error.code == Some(LSP_ERROR_CONTENT_MODIFIED);
                     last = Some(error);
                     if transient && attempt < MAX_RETRIES_FOR_TRANSIENT_ERRORS {
                         let delay = self.retry_delay.unwrap_or_else(|| {
                             Duration::from_millis(RETRY_BASE_DELAY_MS << attempt)
                         });
-                        if !delay.is_zero() {
-                            thread::sleep(delay);
+                        let until = Instant::now() + delay;
+                        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                            thread::sleep(remaining.min(wait.check(&self.name)?));
                         }
                         continue;
                     }
@@ -1944,6 +2128,15 @@ impl LspServerInstance {
     /// `sendNotification` (`:416-437`).
     pub fn send_notification(&mut self, method: &str, params: &Value) -> Result<()> {
         // Same ordering argument as `send_request`.
+        self.send_notification_with_wait(method, params, RpcWait::new(self.read_timeout, &|| false))
+    }
+
+    fn send_notification_with_wait(
+        &mut self,
+        method: &str,
+        params: &Value,
+        wait: RpcWait<'_>,
+    ) -> Result<()> {
         self.observe_crash();
         if !self.is_healthy() {
             bail!(
@@ -1952,10 +2145,9 @@ impl LspServerInstance {
                 self.state.as_str()
             );
         }
-        self.client
-            .as_mut()
-            .context("LSP client not started")?
-            .send_notification(method, params)
+        let client = self.client.as_mut().context("LSP client not started")?;
+        client
+            .notify(method, params, wait.limited(client.read_timeout))
             .with_context(|| {
                 format!(
                     "LSP notification '{method}' failed for server '{}': ",
@@ -1978,8 +2170,6 @@ pub struct LspServerPool {
     servers: Vec<LspServerInstance>,
     /// `extensionMap`: lowercased extension → server names in registration order.
     extension_map: HashMap<String, Vec<String>>,
-    /// `openedFiles`: file URI → server name.
-    opened_files: HashMap<String, String>,
     workspace_root: PathBuf,
     diagnostics: Option<DiagnosticSink>,
 }
@@ -1989,7 +2179,6 @@ impl Default for LspServerPool {
         LspServerPool {
             servers: Vec::new(),
             extension_map: HashMap::new(),
-            opened_files: HashMap::new(),
             workspace_root: PathBuf::new(),
             diagnostics: None,
         }
@@ -2009,7 +2198,6 @@ impl LspServerPool {
         let mut pool = LspServerPool {
             servers: Vec::new(),
             extension_map: HashMap::new(),
-            opened_files: HashMap::new(),
             workspace_root: workspace_root.to_path_buf(),
             diagnostics,
         };
@@ -2145,29 +2333,28 @@ impl LspServerPool {
     /// type, which legacy reports as `undefined` and the tool turns into
     /// "No LSP server available for file type: …".
     pub fn ensure_server_started(&mut self, file_path: &str) -> Result<Option<String>> {
-        let Some(name) = self.server_name_for_file(file_path).map(str::to_owned) else {
+        Ok(self
+            .ensure_started(file_path, RpcWait::new(None, &|| false))?
+            .map(|index| self.servers[index].name.clone()))
+    }
+
+    fn server_index(&self, file_path: &str) -> Option<usize> {
+        let name = self.server_name_for_file(file_path)?;
+        self.servers.iter().position(|server| server.name == name)
+    }
+
+    fn ensure_started(&mut self, file_path: &str, wait: RpcWait<'_>) -> Result<Option<usize>> {
+        let Some(index) = self.server_index(file_path) else {
             return Ok(None);
         };
-        let index = self
-            .servers
-            .iter()
-            .position(|instance| instance.name == name)
-            .context("LSP server vanished")?;
-        // Under legacy the crash callback fires the moment the child exits, so
-        // by the time the next operation reaches `ensureServerStarted` the
-        // instance is already in `error` and is restarted below. Polling here
-        // reproduces that ordering: without it the state would still read
-        // `running` and the first operation after a crash would fail instead of
-        // recovering.
-        self.servers[index].observe_crash();
-        let state = self.servers[index].state();
-        if state == ServerState::Stopped || state == ServerState::Error {
-            let diagnostics = self.diagnostics.clone();
-            self.servers[index]
-                .start(diagnostics)
+        let server = &mut self.servers[index];
+        server.observe_crash();
+        if matches!(server.state(), ServerState::Stopped | ServerState::Error) {
+            server
+                .start_with_wait(self.diagnostics.clone(), wait)
                 .with_context(|| format!("Failed to start LSP server for file {file_path}"))?;
         }
-        Ok(Some(name))
+        Ok(Some(index))
     }
 
     /// `sendRequest(filePath, method, params)`.
@@ -2177,34 +2364,32 @@ impl LspServerPool {
         method: &str,
         params: &Value,
     ) -> Result<Option<Value>> {
-        let Some(name) = self.ensure_server_started(file_path)? else {
+        let Some(index) = self.ensure_started(file_path, RpcWait::new(None, &|| false))? else {
             return Ok(None);
         };
-        let index = self
-            .servers
-            .iter()
-            .position(|instance| instance.name == name)
-            .context("LSP server vanished")?;
         Ok(Some(self.servers[index].send_request(method, params)?))
     }
 
     /// `openFile(filePath, content)`: start the routing server if needed, skip a
     /// file already open on it, else send `didOpen` and track the URI.
     pub fn open_file(&mut self, file_path: &str, content: &str) -> Result<()> {
-        let Some(name) = self.ensure_server_started(file_path)? else {
+        self.open_file_with_wait(file_path, content, RpcWait::new(None, &|| false))
+    }
+
+    fn open_file_with_wait(
+        &mut self,
+        file_path: &str,
+        content: &str,
+        wait: RpcWait<'_>,
+    ) -> Result<()> {
+        let Some(index) = self.ensure_started(file_path, wait)? else {
             return Ok(());
         };
-        let file_uri = self.file_uri(file_path);
-        if self.opened_files.get(&file_uri).map(String::as_str) == Some(name.as_str()) {
-            // "LSP: File already open, skipping didOpen for …"
+        if self.is_file_open(file_path) {
             return Ok(());
         }
+        let file_uri = self.file_uri(file_path);
         let extension = file_extension(file_path).unwrap_or_default().to_lowercase();
-        let index = self
-            .servers
-            .iter()
-            .position(|instance| instance.name == name)
-            .context("LSP server vanished")?;
         let language_id = self.servers[index]
             .config
             .extension_to_language
@@ -2220,43 +2405,35 @@ impl LspServerPool {
             }
         });
         self.servers[index]
-            .send_notification("textDocument/didOpen", &params)
-            .with_context(|| format!("Failed to sync file open {file_path}"))?;
-        self.opened_files.insert(file_uri, name);
-        Ok(())
+            .send_notification_with_wait("textDocument/didOpen", &params, wait)
+            .with_context(|| format!("Failed to sync file open {file_path}"))
     }
 
     /// `isFileOpen(filePath)`.
     pub fn is_file_open(&self, file_path: &str) -> bool {
-        self.opened_files.contains_key(&self.file_uri(file_path))
+        self.server_index(file_path)
+            .and_then(|index| self.servers[index].client.as_ref())
+            .is_some_and(|client| {
+                client.initialized && client.opened_files.contains(&self.file_uri(file_path))
+            })
     }
 
     /// `changeFile(filePath, content)`: falls back to `openFile` when the server
     /// is not running or the file was never opened (`didChange` requires
     /// `didOpen` first).
     pub fn change_file(&mut self, file_path: &str, content: &str) -> Result<()> {
-        let routed = self.server_name_for_file(file_path).map(str::to_owned);
-        let running = routed
-            .as_ref()
-            .and_then(|name| self.servers.iter().find(|instance| &instance.name == name))
-            .is_some_and(|instance| instance.state() == ServerState::Running);
-        if !running {
+        let Some(index) = self.server_index(file_path) else {
+            return Ok(());
+        };
+        self.servers[index].observe_crash();
+        if !self.is_file_open(file_path) {
             return self.open_file(file_path, content);
         }
-        let name = routed.unwrap_or_default();
         let file_uri = self.file_uri(file_path);
-        if self.opened_files.get(&file_uri).map(String::as_str) != Some(name.as_str()) {
-            return self.open_file(file_path, content);
-        }
         let params = json!({
             "textDocument": { "uri": file_uri, "version": 1 },
             "contentChanges": [{ "text": content }],
         });
-        let index = self
-            .servers
-            .iter()
-            .position(|instance| instance.name == name)
-            .context("LSP server vanished")?;
         self.servers[index]
             .send_notification("textDocument/didChange", &params)
             .with_context(|| format!("Failed to sync file change {file_path}"))
@@ -2283,9 +2460,7 @@ impl LspServerPool {
         let params = json!({ "textDocument": { "uri": file_uri } });
         self.servers[index]
             .send_notification("textDocument/didClose", &params)
-            .with_context(|| format!("Failed to sync file close {file_path}"))?;
-        self.opened_files.remove(&file_uri);
-        Ok(())
+            .with_context(|| format!("Failed to sync file close {file_path}"))
     }
 
     /// `pathToFileURL(path.resolve(filePath)).href` — the `openedFiles` key.
@@ -2324,6 +2499,7 @@ impl LspServerPool {
     /// pass [`DEFAULT_SHUTDOWN_DEADLINE`]; the child is killed when it expires and
     /// the aggregate failure is reported without deciding an exit code.
     pub fn shutdown_with_deadline(&mut self, deadline: Option<Duration>) -> Result<()> {
+        let wait = RpcWait::new(deadline, &|| false);
         let mut errors: Vec<String> = Vec::new();
         let targets: Vec<usize> = self
             .servers
@@ -2335,13 +2511,14 @@ impl LspServerPool {
             .map(|(index, _)| index)
             .collect();
         for index in targets {
-            if let Err(error) = self.servers[index].stop_with_deadline(deadline) {
+            if let Err(error) =
+                self.servers[index].stop_with_deadline(deadline.map(|_| wait.remaining()))
+            {
                 errors.push(format!("{}: {error}", self.servers[index].name));
             }
         }
         self.servers.clear();
         self.extension_map.clear();
-        self.opened_files.clear();
         if !errors.is_empty() {
             bail!(
                 "Failed to stop {} LSP server(s): {}",
@@ -2827,6 +3004,20 @@ pub fn call(
     input: &Value,
     context: &CallContext<'_>,
 ) -> Result<LspOutput> {
+    call_with_wait(
+        pool,
+        input,
+        context,
+        RpcWait::new(Some(LSP_CALL_TIMEOUT), &|| false),
+    )
+}
+
+fn call_with_wait(
+    pool: Option<&mut LspServerPool>,
+    input: &Value,
+    context: &CallContext<'_>,
+    wait: RpcWait<'_>,
+) -> Result<LspOutput> {
     let operation = input["operation"].as_str().unwrap_or_default().to_string();
     let file_path = input["filePath"].as_str().unwrap_or_default().to_string();
     let line = input["line"].as_f64().unwrap_or(1.0) as i64;
@@ -2853,11 +3044,17 @@ pub fn call(
         character,
         context.is_windows,
     );
+    // Poll before consulting the live connection's opened documents. Once
+    // opened, keep both legs of a call on that same connection.
+    let routed = pool.server_index(&absolute_text);
+    if let Some(index) = routed {
+        pool.servers[index].observe_crash();
+    }
     let outcome = (|| -> Result<LspOutput> {
         // Ensure the file is open before any request: servers require `didOpen`,
         // and the read is skipped when the pool already tracks the file.
         if !pool.is_file_open(&absolute_text) {
-            let metadata = std::fs::metadata(&absolute).map_err(|error| {
+            let file = std::fs::File::open(&absolute).map_err(|error| {
                 // Node's `open(absolutePath, 'r')` rejects with an ENOENT whose
                 // `message` names the path; `Error performing …: {err.message}`
                 // interpolates exactly that, so build it rather than wrapping.
@@ -2867,40 +3064,47 @@ pub fn call(
                     anyhow!("{error}: {absolute_text}")
                 }
             })?;
-            if metadata.len() > MAX_LSP_FILE_SIZE_BYTES {
-                return Ok(LspOutput {
-                    operation: operation.clone(),
-                    result: format!(
-                        "File too large for LSP analysis ({}MB exceeds 10MB limit)",
-                        (metadata.len() as f64 / 1_000_000.0).ceil() as u64
-                    ),
-                    file_path: file_path.clone(),
-                    result_count: None,
-                    file_count: None,
-                });
-            }
-            let content = std::fs::read_to_string(&absolute)
-                .with_context(|| format!("'{absolute_text}' is not valid UTF-8"))?;
-            pool.open_file(&absolute_text, &content)?;
+            let metadata = file.metadata().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    anyhow!("ENOENT: no such file or directory, open '{absolute_text}'")
+                } else {
+                    anyhow!("{error}: {absolute_text}")
+                }
+            })?;
+            let content = match read_lsp_document(file, metadata.len(), &absolute_text)? {
+                LspDocumentRead::Content(content) => content,
+                LspDocumentRead::TooLarge(size) => {
+                    return Ok(LspOutput {
+                        operation: operation.clone(),
+                        result: format!(
+                            "File too large for LSP analysis ({}MB exceeds 10MB limit)",
+                            (size as f64 / 1_000_000.0).ceil() as u64
+                        ),
+                        file_path: file_path.clone(),
+                        result_count: None,
+                        file_count: None,
+                    });
+                }
+            };
+            pool.open_file_with_wait(&absolute_text, &content, wait)?;
         }
 
-        let mut result = match pool.send_request(&absolute_text, &method, &params)? {
-            Some(value) => value,
-            None => {
-                return Ok(LspOutput {
-                    operation: operation.clone(),
-                    result: format!(
-                        "No LSP server available for file type: {}",
-                        // `path.extname(absolutePath)` — NOT lowercased, unlike
-                        // the routing key in the manager.
-                        file_extension(&absolute_text).unwrap_or_default()
-                    ),
-                    file_path: file_path.clone(),
-                    result_count: None,
-                    file_count: None,
-                });
-            }
+        let Some(index) = routed else {
+            return Ok(LspOutput {
+                operation: operation.clone(),
+                result: format!(
+                    "No LSP server available for file type: {}",
+                    // `path.extname(absolutePath)` — NOT lowercased, unlike
+                    // the routing key in the manager.
+                    file_extension(&absolute_text).unwrap_or_default()
+                ),
+                file_path: file_path.clone(),
+                result_count: None,
+                file_count: None,
+            });
         };
+        let server = &mut pool.servers[index];
+        let mut result = server.send_request_with_wait(&method, &params, wait)?;
 
         // incomingCalls/outgoingCalls are two-legged: the first request returned
         // CallHierarchyItem(s); feed the first one into the real call request.
@@ -2920,14 +3124,7 @@ pub fn call(
             } else {
                 "callHierarchy/outgoingCalls"
             };
-            match pool.send_request(&absolute_text, second, &json!({ "item": items[0] }))? {
-                Some(value) => result = value,
-                None => {
-                    // Legacy continues with `undefined`, which the formatter
-                    // renders as the empty case.
-                    result = Value::Null;
-                }
-            }
+            result = server.send_request_with_wait(second, &json!({ "item": items[0] }), wait)?;
         }
 
         // Drop gitignored locations from the four location-bearing operations.
@@ -2936,7 +3133,8 @@ pub fn call(
             "findReferences" | "goToDefinition" | "goToImplementation" | "workspaceSymbol"
         ) {
             if let Some(items) = result.as_array() {
-                let filtered = filter_git_ignored(items, &operation, context)?;
+                let filtered = filter_git_ignored_with_wait(items, &operation, context, wait)?;
+                wait.check("git check-ignore")?;
                 result = Value::Array(filtered);
             }
         }
@@ -2951,6 +3149,14 @@ pub fn call(
         })
     })();
 
+    if outcome.is_err()
+        && let Some(index) = routed
+    {
+        pool.servers[index].observe_crash();
+    }
+    if (wait.cancelled)() {
+        bail!("tool execution cancelled");
+    }
     match outcome {
         Ok(output) => Ok(output),
         Err(error) => {
@@ -2998,54 +3204,58 @@ pub fn filter_git_ignored(
     operation: &str,
     context: &CallContext<'_>,
 ) -> Result<Vec<Value>> {
-    if items.is_empty() {
-        return Ok(items.to_vec());
+    filter_git_ignored_with_wait(items, operation, context, RpcWait::new(None, &|| false))
+}
+
+fn filter_git_ignored_with_wait(
+    items: &[Value],
+    operation: &str,
+    context: &CallContext<'_>,
+    wait: RpcWait<'_>,
+) -> Result<Vec<Value>> {
+    // Keep the first occurrence of each decoded path in wire order. Set
+    // membership avoids a quadratic scan while the shared pool is locked.
+    let mut resolved = Vec::with_capacity(items.len());
+    for chunk in items.chunks(256) {
+        wait.check("git check-ignore")?;
+        resolved.extend(
+            chunk
+                .iter()
+                .map(|item| item_location_uri(item, operation).map(uri_to_file_path_loose)),
+        );
     }
-    // `uriToPath` + `uniq`: the first occurrence of a path wins, and each item
-    // keeps a pointer to the path its own URI resolved to.
-    let mut unique_paths: Vec<String> = Vec::new();
-    let mut resolved: Vec<Option<String>> = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(uri) = item_location_uri(item, operation) else {
-            resolved.push(None);
-            continue;
-        };
-        let path = uri_to_file_path_loose(uri);
-        if !unique_paths.contains(&path) {
-            unique_paths.push(path.clone());
+    let mut seen = HashSet::new();
+    let mut unique_paths = Vec::new();
+    for paths in resolved.chunks(256) {
+        wait.check("git check-ignore")?;
+        for path in paths.iter().flatten() {
+            if seen.insert(path) {
+                unique_paths.push(path.clone());
+            }
         }
-        resolved.push(Some(path));
     }
-    if unique_paths.is_empty() {
-        return Ok(items.to_vec());
-    }
-    let mut ignored: Vec<String> = Vec::new();
+    let mut ignored = HashSet::new();
     for batch in unique_paths.chunks(50) {
-        // `git check-ignore` exits 0 when at least one path is ignored and
-        // prints those paths; exit 1 means none, 128 means not a repo.
+        wait.check("git check-ignore")?;
         if let Some(paths) = (context.check_ignore)(batch, context.cwd) {
             for path in paths {
                 let trimmed = path.trim();
-                if !trimmed.is_empty() && !ignored.iter().any(|seen| seen == trimmed) {
-                    ignored.push(trimmed.to_string());
+                if !trimmed.is_empty() {
+                    ignored.insert(trimmed.to_string());
                 }
             }
         }
     }
-    if ignored.is_empty() {
-        return Ok(items.to_vec());
+    let mut filtered = Vec::with_capacity(items.len());
+    for (chunk, paths) in items.chunks(256).zip(resolved.chunks(256)) {
+        wait.check("git check-ignore")?;
+        for (item, path) in chunk.iter().zip(paths) {
+            if path.as_ref().is_none_or(|path| !ignored.contains(path)) {
+                filtered.push(item.clone());
+            }
+        }
     }
-    Ok(items
-        .iter()
-        .zip(resolved.iter())
-        .filter(|(_, path)| {
-            let Some(path) = path else {
-                return true;
-            };
-            !ignored.iter().any(|seen| seen == path)
-        })
-        .map(|(item, _)| item.clone())
-        .collect())
+    Ok(filtered)
 }
 
 /// The dispatch entry: validate then run, producing the tool-result text legacy
@@ -3056,11 +3266,26 @@ pub fn execute(
     input: &Value,
     context: &CallContext<'_>,
 ) -> Result<String> {
+    execute_with_wait(
+        pool,
+        input,
+        context,
+        RpcWait::new(Some(LSP_CALL_TIMEOUT), &|| false),
+    )
+}
+
+fn execute_with_wait(
+    pool: Option<&mut LspServerPool>,
+    input: &Value,
+    context: &CallContext<'_>,
+    wait: RpcWait<'_>,
+) -> Result<String> {
+    wait.check("pool")?;
     let validation = validate_input(input, |path| (context.expand)(path), |path| file_kind(path));
     if let Validation::Reject { message, .. } = validation {
         bail!("{message}");
     }
-    let output = call(pool, input, context)?;
+    let output = call_with_wait(pool, input, context, wait)?;
     Ok(output.tool_result_content())
 }
 
@@ -3118,10 +3343,22 @@ impl LspToolRuntime {
 /// else (1 = none ignored, 128 = not a repo, git missing) yields `None`, and the
 /// timeout is 5 s.
 pub fn git_check_ignore(paths: &[String], cwd: &Path) -> Option<Vec<String>> {
+    git_check_ignore_with_wait(paths, cwd, RpcWait::new(None, &|| false))
+}
+
+fn git_check_ignore_with_wait(
+    paths: &[String],
+    cwd: &Path,
+    wait: RpcWait<'_>,
+) -> Option<Vec<String>> {
+    wait.check("git check-ignore").ok()?;
     let mut command = std::process::Command::new("git");
     command.arg("check-ignore").args(paths).current_dir(cwd);
-    let output =
-        super::shell_tools::run_bounded(command, &|| false, Duration::from_secs(5)).ok()?;
+    let timeout = wait.remaining().min(Duration::from_secs(5));
+    // run_bounded starts its timer after spawn. Keep the original deadline
+    // active across process creation and stdout/stderr collection too.
+    let interrupted = || (wait.cancelled)() || wait.remaining().is_zero();
+    let output = super::shell_tools::run_bounded(command, &interrupted, timeout).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -3146,517 +3383,255 @@ pub fn execute_from_process(
     input: &Value,
     workspace_root: &Path,
 ) -> Result<String> {
-    let home = crate::config::home_dir().unwrap_or_default();
-    let runtime = LspToolRuntime::new(workspace_root, &home);
-    execute(pool, input, &runtime.context())
+    execute_process_with_wait(
+        pool,
+        input,
+        workspace_root,
+        RpcWait::new(Some(LSP_CALL_TIMEOUT), &|| false),
+    )
 }
 
-
-
-          
-
-
-
-                    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+fn execute_process_with_wait(
+    pool: Option<&mut LspServerPool>,
+    input: &Value,
+    workspace_root: &Path,
+    wait: RpcWait<'_>,
+) -> Result<String> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let runtime = LspToolRuntime::new(workspace_root, &home);
+    let context = CallContext {
+        check_ignore: &|paths, cwd| git_check_ignore_with_wait(paths, cwd, wait),
+        ..runtime.context()
+    };
+    execute_with_wait(pool, input, &context, wait)
+}
+
+pub(crate) fn execute_shared(
+    shared: Option<&Mutex<LspServerPool>>,
+    input: &Value,
+    workspace_root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let wait = RpcWait::new(Some(LSP_CALL_TIMEOUT), cancelled);
+    let mut pool = shared.map(|pool| wait.lock(pool, "pool")).transpose()?;
+    execute_process_with_wait(pool.as_deref_mut(), input, workspace_root, wait)
+}
+
+pub(crate) fn shutdown_shared(shared: &Mutex<LspServerPool>, deadline: Duration) -> Result<()> {
+    let wait = RpcWait::new(Some(deadline), &|| false);
+    let mut pool = wait.lock(shared, "pool")?;
+    pool.shutdown_with_deadline(Some(wait.remaining()))
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_and_shutdown_bound_pool_lock_waits() {
+        let pool = Mutex::new(LspServerPool::default());
+        let _busy = pool.lock().unwrap();
+        let checked = std::cell::Cell::new(false);
+        let error = execute_shared(Some(&pool), &json!({}), Path::new("."), &|| {
+            checked.replace(true)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "tool execution cancelled");
+        assert!(shutdown_shared(&pool, Duration::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn canonical_paths_share_the_plain_document_uri() {
+        for (canonical, plain) in [
+            (r"\\?\E:\a b\c.ts", r"E:\a b\c.ts"),
+            (r"\\?\UNC\server\share\a.ts", r"\\server\share\a.ts"),
+        ] {
+            assert_eq!(
+                path_to_file_url(canonical, true),
+                path_to_file_url(plain, true)
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_filter_stops_before_the_next_git_batch() {
+        let items: Vec<_> = (0..101)
+            .map(|i| json!({"uri": format!("file:///C:/repo/{i}.ts")}))
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let context = CallContext {
+            cwd: Path::new("."),
+            is_windows: true,
+            expand: &|path| PathBuf::from(path),
+            check_ignore: &|batch, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(batch.len(), 50);
+                assert_eq!(batch[0], "C:/repo/0.ts");
+                None
+            },
+        };
+        let cancelled = || calls.get() > 0;
+        let wait = RpcWait::new(None, &cancelled);
+        let error =
+            filter_git_ignored_with_wait(&items, "findReferences", &context, wait).unwrap_err();
+        assert_eq!(error.to_string(), "tool execution cancelled");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn rpc_reader_preserves_ordered_reader_results_and_errors() {
+        let mut reader = FrameReader::new();
+        let bodies = [
+            r#"{"id":1,"result":[{"uri":"file:///x","line":0,"line":3}]}"#,
+            r#"{"id":2,"result":null}"#,
+            r#"{"id":5,"method":"workspace/configuration","params":{"items":["é","\uD83D\uDE00"]}}"#,
+            "{\"id\":3,\"result\":\"a\nb\"}",
+            r#"{"id":4,"result":1e999}"#,
+        ];
+        for body in bodies {
+            reader.push(&encode_frame(body));
+        }
+        reader.push(&encode_frame("{"));
+        for body in bodies {
+            assert_eq!(
+                reader.next_message(parse_rpc_message).unwrap(),
+                Some(to_value(&Json::parse(body).unwrap()))
+            );
+        }
+        assert_eq!(
+            reader
+                .next_message(parse_rpc_message)
+                .unwrap_err()
+                .to_string(),
+            "LSP message is not valid JSON"
+        );
+    }
+
+    fn scripted_pool(root: &Path, script: &str) -> LspServerPool {
+        let prelude = r#"
+import json, os, sys, time
+def read():
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    size = int(line.split(b':')[1])
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(size))
+def send(**frame):
+    data = json.dumps(dict(jsonrpc='2.0', **frame)).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(data) + data)
+    sys.stdout.buffer.flush()
+opened = 0
+"#;
+        let config = LspServerConfig {
+            command: "python".into(),
+            args: Some(vec!["-c".into(), [prelude, script].concat()]),
+            extension_to_language: HashMap::from([(".ts".into(), "typescript".into())]),
+            startup_timeout: Some(5000),
+            ..Default::default()
+        };
+        let (pool, failures) = LspServerPool::new(&[("test".into(), config)], root, None);
+        assert!(failures.is_empty());
+        pool
+    }
+
+    #[test]
+    fn timed_out_exchange_reopens_but_expired_backoff_reuses_the_connection() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file.ts"), "example").unwrap();
+        let script = r#"
+requests = 0
+while True:
+    frame = read()
+    method = frame['method']
+    if method == 'initialize':
+        send(id=frame['id'], result={'capabilities': {}})
+    elif method == 'textDocument/didOpen':
+        opened += 1
+    elif method == 'textDocument/hover':
+        requests += 1
+        if not os.path.exists('blocked'):
+            open('blocked', 'x').close()
+            sys.stdout.buffer.write(b'Content-Length: 40\r\n\r\n{')
+            sys.stdout.buffer.flush()
+            sys.stdin.buffer.read()
+            break
+        elif requests == 2:
+            send(id=frame['id'], error={'code': -32801, 'message': 'content modified'})
+        else:
+            send(id=frame['id'], result={'contents': 'opened %d request %d' % (opened, requests)})
+    elif method == 'shutdown':
+        send(id=frame['id'], result=None)
+    elif method == 'exit':
+        break
+"#;
+        let mut pool = scripted_pool(root.path(), script);
+        // Start the interpreter outside the short RPC budgets.
+        pool.open_file("file.ts", "example").unwrap();
+        pool.servers[0].retry_delay = Some(Duration::from_secs(5));
+        let input = json!({"operation":"hover", "filePath":"file.ts", "line":1, "character":1});
+        let runtime = LspToolRuntime::new(root.path(), root.path());
+        let invoke = |pool: &mut LspServerPool, timeout| {
+            let wait = RpcWait::new(Some(timeout), &|| false);
+            execute_with_wait(Some(pool), &input, &runtime.context(), wait).unwrap()
+        };
+        let short = Duration::from_millis(350);
+        let normal = Duration::from_secs(5);
+        assert!(invoke(&mut pool, short).contains("did not reply in time"));
+        assert_eq!(pool.state_of("test"), Some(ServerState::Stopped));
+        assert!(!pool.is_file_open("file.ts"));
+        assert_eq!(invoke(&mut pool, normal), "opened 1 request 1");
+        assert!(invoke(&mut pool, short).contains("did not reply in time"));
+        assert!(pool.is_file_open("file.ts"));
+        assert_eq!(invoke(&mut pool, normal), "opened 1 request 3");
+        pool.shutdown_with_deadline(Some(normal)).unwrap();
+    }
+
+    #[test]
+    fn restart_reopens_document_and_reverse_ids_are_directional() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file.ts"), "example").unwrap();
+        let script = r#"
+while True:
+    frame = read()
+    method = frame['method']
+    if method == 'textDocument/didOpen':
+        opened += 1
+    elif method in ('initialize', 'textDocument/hover'):
+        key = frame['id']
+        reverse = key if method == 'initialize' else str(key)
+        send(id=reverse, method='workspace/configuration', params={'items': [{}]})
+        answer = read()
+        assert answer['id'] == reverse and answer['result'] == [None]
+        if method == 'initialize':
+            send(id=key, result={'capabilities': {}})
+        elif not os.path.exists('first'):
+            open('first', 'x').close()
+            sys.stdout.buffer.write(b'Content-Length: 40\r\n\r\n{')
+            sys.exit(0)
+        else:
+            send(id=str(key), result={'contents': 'wrong id type'})
+            send(id=key, result={'contents': 'opened %d' % opened})
+    elif method == 'shutdown':
+        for _ in range(50):
+            send(method='window/logMessage', params={})
+            time.sleep(.02)
+        send(id=frame['id'], result=None)
+    elif method == 'exit':
+        sys.exit(0)
+"#;
+        let mut pool = scripted_pool(root.path(), script);
+        let input = json!({"operation":"hover", "filePath":"file.ts", "line":1, "character":1});
+        let runtime = LspToolRuntime::new(root.path(), root.path());
+        let invoke =
+            |pool: &mut LspServerPool| execute(Some(pool), &input, &runtime.context()).unwrap();
+        assert!(invoke(&mut pool).contains("connection closed"));
+        assert!(!pool.is_file_open("file.ts"));
+        assert_eq!(invoke(&mut pool), "opened 1");
+        assert_eq!(invoke(&mut pool), "opened 1");
+        let error = pool
+            .shutdown_with_deadline(Some(Duration::from_millis(200)))
+            .unwrap_err();
+        assert!(error.to_string().contains("did not reply in time"));
+    }
+}

@@ -1,4 +1,4 @@
-﻿//! SQLite database layer for command history storage.
+//! SQLite database layer for command history storage.
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -62,8 +62,21 @@ impl Database {
         Ok(db)
     }
 
+    fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i32>> {
+        conn.query_one("SELECT version FROM schema_info", [], |row| row.get(0))
+            .optional()
+    }
+
     fn initialize(&mut self) -> Result<()> {
-        // Independent CLI processes must check the version *after* obtaining the writer lock.
+        // An existing writer can coexist with readers. Requiring its lock on
+        // startup can time out and disable history for the whole session.
+        if self.conn.table_exists(None, "schema_info")?
+            && Self::schema_version(&self.conn)? == Some(SCHEMA_VERSION)
+        {
+            return Ok(());
+        }
+
+        // Another CLI may have migrated the database while we waited for the lock.
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -71,9 +84,7 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS schema_info (version INTEGER PRIMARY KEY)",
             [],
         )?;
-        let version: Option<i32> = tx
-            .query_one("SELECT version FROM schema_info", [], |row| row.get(0))
-            .optional()?;
+        let version = Self::schema_version(&tx)?;
         match version {
             Some(SCHEMA_VERSION) => (),
             Some(1) | None => {
@@ -262,7 +273,7 @@ impl Database {
 
     /// Search commands by partial match.
     pub fn search_commands(&self, query: &str, limit: usize) -> Result<Vec<CommandEntry>> {
-        let pattern = format!("%{}%", query);
+        let pattern = format!("%{query}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id
              FROM commands
@@ -404,70 +415,3 @@ fn command_hash(pattern: &str) -> String {
     hasher.update(pattern.as_bytes());
     format!("{:x}", hasher.finalize())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

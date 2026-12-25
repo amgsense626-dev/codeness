@@ -1,4 +1,4 @@
-﻿//! Structured SDK stdio I/O - port of `src/cli/structuredIO.ts` (859 lines).
+//! Structured SDK stdio I/O - port of `src/cli/structuredIO.ts` (859 lines).
 //!
 //! # What is ported here
 //!
@@ -41,7 +41,7 @@
 //!   (`:758-773`) as blocking request helpers. Their failures keep legacy's
 //!   fallback values: `{}` for hooks, `{action:'cancel'}` for elicitation and
 //!   `false` for sandbox access.
-//! * The control_request dispatch table. Legacy splits this between
+//! * The `control_request` dispatch table. Legacy splits this between
 //!   `structuredIO.ts` (which only yields the frame) and `print.ts:2830-4029`
 //!   (which owns the subtype chain). [`dispatch_control_request`] ports the
 //!   three subtypes whose effects are transport-local (`interrupt`,
@@ -79,7 +79,7 @@
 //! Everything is synchronous and single-threaded. The legacy code is async
 //! because it holds promises in `pendingRequests`; here a pending request is a
 //! record plus a resolution slot, and [`StructuredIo::pump_until_resolved`] is
-//! the explicit "await" step. A future async RemoteIO adapter can drive the
+//! the explicit "await" step. A future async `RemoteIO` adapter can drive the
 //! same seam with a blocking channel.
 //!
 //! # Deliberate, documented divergences
@@ -110,7 +110,7 @@
 //!   are the base-class defaults (`:189-197`, `:139-142`); [`RemoteIo`] below
 //!   supplies the CCR-backed overrides.
 //!
-//! # RemoteIO (`src/cli/remoteIO.ts`)
+//! # `RemoteIO` (`src/cli/remoteIO.ts`)
 //!
 //! [`RemoteIo`] composes [`StructuredIo`] with an outbound transport and an
 //! optional CCR v2 client, mirroring the legacy `RemoteIO extends StructuredIO`
@@ -153,13 +153,13 @@
 //!
 //! ## Control subtypes
 //!
-//! RemoteIO overrides only `flushInternalEvents`, `internalEventsPending`,
+//! `RemoteIO` overrides only `flushInternalEvents`, `internalEventsPending`,
 //! `write` and `close`; it does **not** answer any `control_request` subtype
 //! of its own. The three transport-local subtypes (`interrupt`, `end_session`,
 //! `initialize`) keep [`StructuredIo::dispatch_control_request`]'s behaviour,
 //! and all of [`CONSUMER_CONTROL_SUBTYPES`] stay forwarded to `print.ts`.
 //! (The brief for this lane asserted otherwise; the source disproves it -
-//! see the LANE-NOTE.) RemoteIO's wire additions are the `keep_alive` frames
+//! see the LANE-NOTE.) `RemoteIO`'s wire additions are the `keep_alive` frames
 //! it *writes*, the bridge echo of `control_request`, and the CCR event path.
 //!
 //! ## Adapter guarantees (seams)
@@ -189,9 +189,10 @@
 //!   `TransportSelection::refresh_source` (`remoteIO.ts:71-85`), a closure that
 //!   re-reads the environment rather than replaying the construction snapshot.
 //! * `connect` starts the read loop; it must not write application frames on
-//!   its own. RemoteIO calls it only after `set_on_data`, `set_on_close` and
-//!   the CCR client exist (`remoteIO.ts:111-126`), and treats a connect
-//!   failure as fire-and-forget (`void this.transport.connect()`, `:172`).
+//!   its own. `RemoteIO` calls it only after `set_on_data`, `set_on_close` and
+//!   the CCR client exist (`remoteIO.ts:111-126`). A synchronous startup
+//!   failure means there is no read loop. Background connection attempts
+//!   remain fire-and-forget (`void this.transport.connect()`, `:172`).
 //!
 //! `CcrClient` (CCR v2 only; `remoteIO.ts:111-168`):
 //! * `initialize` performs worker registration + idle-state report and starts
@@ -789,7 +790,7 @@ pub struct StructuredIo<T: IoTransport> {
     /// A final EOF frame was yielded; close on the next read (`:248-260`).
     eof_pending_close: bool,
     /// Frames parked while [`StructuredIo::pump_until_resolved`] waits.
-    deferred: Vec<Value>,
+    deferred: VecDeque<Value>,
 
     /// Legacy mutates `process.env` (`:348-360`); the port records the same
     /// updates for the caller to apply at its seam.
@@ -833,7 +834,7 @@ impl<T: IoTransport> StructuredIo<T> {
             resolved_tool_use_ids: ResolvedToolUseIds::new(MAX_RESOLVED_TOOL_USE_IDS),
             input_closed: false,
             eof_pending_close: false,
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
             environment_updates: Vec::new(),
             interrupted: false,
             end_session_requested: false,
@@ -888,7 +889,7 @@ impl<T: IoTransport> StructuredIo<T> {
 
     /// Frames parked by [`StructuredIo::pump_until_resolved`].
     pub fn take_deferred(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.deferred)
+        std::mem::take(&mut self.deferred).into()
     }
 
     pub fn deferred_len(&self) -> usize {
@@ -1029,6 +1030,18 @@ impl<T: IoTransport> StructuredIo<T> {
     /// `control_response`.
     pub fn next_message(&mut self) -> Result<Option<Value>, StructuredIoError> {
         loop {
+            let message = self.read_frame()?;
+            if message.is_some() || self.input_closed {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Stop after one frame, even when it was consumed internally. A waiter
+    /// must check its resolution before the next potentially blocking read.
+    /// Only `input_closed` distinguishes EOF from a consumed frame.
+    fn read_frame(&mut self) -> Result<Option<Value>, StructuredIoError> {
+        loop {
             // Once the generator has returned, legacy never re-checks
             // `prependedLines` again (`structuredIO.ts:254-260`), so a prepend
             // queued after close is dropped rather than yielded.
@@ -1041,10 +1054,7 @@ impl<T: IoTransport> StructuredIo<T> {
             }
 
             if let Some(line) = self.take_complete_line() {
-                if let Some(message) = self.process_line(&line)? {
-                    return Ok(Some(message));
-                }
-                continue;
+                return self.process_line(&line);
             }
 
             match self.transport.read_line() {
@@ -1138,7 +1148,7 @@ impl<T: IoTransport> StructuredIo<T> {
                 }
                 Ok(Some(message)) // `:442-447`
             }
-            Some("assistant") | Some("system") => Ok(Some(message)), // `:448-450`
+            Some("assistant" | "system") => Ok(Some(message)), // `:448-450`
             Some("user") => {
                 // Legacy dereferences `message.message.role`. A missing/null
                 // `message` throws (outer catch -> parse failure); a primitive
@@ -1372,6 +1382,16 @@ impl<T: IoTransport> StructuredIo<T> {
         }))
     }
 
+    /// Reject an inbound request, preserving its original request id. Callers
+    /// use this when a [`ControlRoute::Forwarded`] request has no consumer.
+    pub fn send_control_response_error_for_request(
+        &mut self,
+        message: &Value,
+        error: &str,
+    ) -> io::Result<()> {
+        self.write_control_error(message.get("request_id"), error)
+    }
+
     /// `replBridge.ts:1779-1791` - write a `control_request` and register its
     /// pending slot. Returns the request id (generated when `None`).
     ///
@@ -1479,25 +1499,57 @@ impl<T: IoTransport> StructuredIo<T> {
 
     // -- Awaiting -----------------------------------------------------------
 
-    /// The explicit "await" for a request id. Reads frames until the
-    /// resolution appears; every non-resolution frame is parked in
-    /// [`StructuredIo::take_deferred`] for the caller to process afterwards
-    /// (this keeps yielded `control_request`s from being silently dropped).
+    /// Consume this request's resolution, leaving out-of-order answers for
+    /// their own waiters and yielded frames for [`StructuredIo::take_deferred`].
     pub fn pump_until_resolved(&mut self, request_id: &str) -> RequestResolution {
+        self.pump_with_shutdown(request_id, || {
+            crate::lifecycle::requested_reason().is_some()
+        })
+    }
+
+    fn pump_with_shutdown(
+        &mut self,
+        request_id: &str,
+        mut shutdown_requested: impl FnMut() -> bool,
+    ) -> RequestResolution {
         loop {
-            if let Some(resolution) = self.resolutions.get(request_id) {
-                return resolution.clone();
+            if let Some(resolution) = self.take_resolution(request_id) {
+                return resolution;
             }
-            match self.next_message() {
-                Ok(Some(message)) => self.deferred.push(message),
-                Ok(None) => {
-                    return self.resolutions.get(request_id).cloned().unwrap_or(Err(
-                        RequestFailure::StreamClosed(CLOSED_MESSAGE.to_string()),
-                    ));
+            if self.input_closed {
+                return Err(RequestFailure::StreamClosed(CLOSED_MESSAGE.to_string()));
+            }
+            // The CLI's outer shutdown check cannot run during this wait.
+            if self.end_session_requested || shutdown_requested() {
+                break;
+            }
+            match self.read_frame() {
+                Ok(Some(message)) => {
+                    let stop = message.get("type").and_then(Value::as_str)
+                        == Some("control_request")
+                        && matches!(request_subtype(&message), Some("interrupt" | "end_session"));
+                    self.deferred.push_back(message);
+                    if stop {
+                        // The host may wait for the interrupt acknowledgement
+                        // instead of answering the outstanding request. Leave
+                        // the frame for the caller's normal dispatch path.
+                        break;
+                    }
                 }
-                Err(error) => return Err(RequestFailure::Protocol(error.to_string())),
+                Ok(None) => {}
+                Err(StructuredIoError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => {
+                    self.take_pending(request_id);
+                    return Err(RequestFailure::Protocol(error.to_string()));
+                }
             }
         }
+        // Local cancellation still wins if the host has already disconnected.
+        let _ = self.cancel_request(request_id);
+        self.take_resolution(request_id)
+            .unwrap_or(Err(RequestFailure::Aborted))
     }
 
     // -- Permission plumbing ------------------------------------------------
@@ -2443,15 +2495,25 @@ impl<T: RemoteTransport> RemoteRouteTransport<T> {
 
 impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
     fn read_line(&mut self) -> io::Result<Option<String>> {
-        if self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed
         {
-            return Ok(None);
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            if input.closed || !input.queue.is_empty() {
+                return Ok(input.queue.pop_front());
+            }
         }
-        self.transport.read_line()
+        // WebSocketTransport runs on_data and possibly on_close inside
+        // read_line. Release the queue lock while polling, then deliver the
+        // callback blocks ahead of the same poll's WouldBlock or EOF.
+        let result = self.transport.read_line();
+        if matches!(result, Ok(None))
+            || matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        {
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(block) = input.queue.pop_front() {
+                return Ok(Some(block));
+            }
+        }
+        result
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -2492,7 +2554,7 @@ impl CommandLifecycleState {
     }
 }
 
-/// `REMOTE_FLUSH_INTERVAL_MS` is a sessionStorage detail, not RemoteIO's.
+// `REMOTE_FLUSH_INTERVAL_MS` is a sessionStorage detail, not RemoteIO's.
 
 /// Port of the `RemoteIO extends StructuredIO` class (`remoteIO.ts:35-255`).
 ///
@@ -2641,13 +2703,14 @@ impl<T: RemoteTransport> RemoteIo<T> {
             None
         };
 
-        // `void this.transport.connect()` (`:172`): a failure is swallowed
-        // (legacy leaves the rejected promise unhandled); record it so the
-        // caller can surface it.
+        // A synchronous rejection (e.g. URL policy) leaves the WebSocket in
+        // Idle with no reader, so polling it would yield WouldBlock forever.
         if let Err(error) = transport.connect() {
-            effects
-                .debug_log
-                .push(format!("[remote-io] transport connect failed: {error}"));
+            if let Some((ccr, _)) = &ccr_setup {
+                ccr.lock().unwrap_or_else(|e| e.into_inner()).close();
+            }
+            let _ = transport.close();
+            return Err(RemoteIoError::Transport(error.to_string()));
         }
 
         let (ccr, restored) = match ccr_setup {
@@ -2819,20 +2882,15 @@ impl<T: RemoteTransport> RemoteIo<T> {
         self.structured.write(message)
     }
 
-    /// Feed every queued inbound block into the base class, then read one
-    /// message. `Ok(None)` means the input stream ended; an
-    /// `ErrorKind::WouldBlock` transport error means no block is available
-    /// yet.
+    /// Resume with frames parked during a round-trip, in arrival order.
     pub fn next_message(&mut self) -> Result<Option<Value>, StructuredIoError> {
-        self.drain_inbound();
-        self.structured.next_message()
-    }
-
-    fn drain_inbound(&mut self) {
-        let chunks: Vec<String> = self.inbound.lock().unwrap().queue.drain(..).collect();
-        for chunk in chunks {
-            self.structured.feed_input(&chunk);
+        if self.closed || self.structured.end_session_requested() {
+            return Ok(None);
         }
+        if let Some(message) = self.structured.deferred.pop_front() {
+            return Ok(Some(message));
+        }
+        self.structured.next_message()
     }
 
     /// Answer/forward one control request exactly like the base class. RemoteIO
@@ -2859,13 +2917,12 @@ impl<T: RemoteTransport> RemoteIo<T> {
     /// (`src/cli/print.ts:2831-2862`), which the caller expresses with its own
     /// cancellation token.
     ///
-    /// Parked non-control frames are consumed but not re-fed: prompts that
-    /// arrive mid-permission stay a named gap (the read loop, not this drain,
-    /// owns prompts).
+    /// Keep prompts and replay frames for [`RemoteIo::next_message`].
     pub fn drain_deferred_control_requests(&mut self) -> Result<bool, StructuredIoError> {
         let mut stop = false;
         for frame in self.structured.take_deferred() {
             if frame.get("type").and_then(Value::as_str) != Some("control_request") {
+                self.structured.deferred.push_back(frame);
                 continue;
             }
             if matches!(
@@ -3048,62 +3105,17 @@ impl<T: RemoteTransport> RemoteIo<T> {
 
     // -- Permission round-trip (`structuredIO.ts:533-657`) ------------------
 
-    /// Send one `can_use_tool` control request and wait for its
-    /// `control_response`, draining the `set_on_data` queue between reads.
-    ///
-    /// [`StructuredIo::request_can_use_tool`] cannot be used directly here:
-    /// [`RemoteRouteTransport`] never serves blocks through `read_line` once
-    /// `set_on_data` is installed (the constructor always installs it), so the
-    /// response arrives in [`RemoteIo::inbound`] and only
-    /// [`RemoteIo::next_message`] moves it into the base class. A
-    /// `WouldBlock` read is therefore idleness, not a protocol failure.
-    ///
-    /// Frames that are not this request's resolution are parked in
-    /// `structured.deferred`, exactly like
-    /// [`StructuredIo::pump_until_resolved`], so a forwarded `control_request`
-    /// that arrives mid-permission is not dropped.
+    /// The route transport supplies callback blocks to the same frame reader
+    /// as stdio, so permission and hook requests share one wait loop.
     pub fn request_can_use_tool(
         &mut self,
         request: &CanUseToolRequest,
         request_id: Option<&str>,
     ) -> Result<PermissionPromptResult, RequestFailure> {
-        let request_id = self
-            .structured
-            .send_can_use_tool_request(request, request_id)
-            .map_err(send_failure)?;
-        loop {
-            if let Some(resolution) = self.structured.resolutions.get(&request_id).cloned() {
-                return resolution.and_then(|value| {
-                    parse_permission_prompt_result(&value).map_err(RequestFailure::InvalidResponse)
-                });
-            }
-            match self.next_message() {
-                Ok(Some(message)) => self.structured.deferred.push(message),
-                Ok(None) => {
-                    return match self.structured.resolutions.get(&request_id).cloned() {
-                        Some(resolution) => resolution.and_then(|value| {
-                            parse_permission_prompt_result(&value)
-                                .map_err(RequestFailure::InvalidResponse)
-                        }),
-                        None => Err(RequestFailure::StreamClosed(CLOSED_MESSAGE.to_string())),
-                    };
-                }
-                Err(StructuredIoError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(error) => return Err(RequestFailure::Protocol(error.to_string())),
-            }
-        }
+        self.structured.request_can_use_tool(request, request_id)
     }
-}
 
-impl<T: RemoteTransport> RemoteIo<T> {
-    /// `createHookCallback(callbackId, timeout).callback`
-    /// (`structuredIO.ts:661-689`) over the remote transport: send one
-    /// `hook_callback` control request and wait for its response, parking
-    /// unrelated frames in `structured.deferred` exactly as
-    /// [`Self::request_can_use_tool`] does. Any failure is legacy's `catch`:
-    /// the callback returns `{}`.
+    /// Preserve the base callback's empty-object fallback on failure.
     pub fn call_hook_callback(
         &mut self,
         callback_id: &str,
@@ -3111,41 +3123,8 @@ impl<T: RemoteTransport> RemoteIo<T> {
         tool_use_id: Option<&str>,
         request_id: Option<&str>,
     ) -> Value {
-        let mut payload = Map::new();
-        payload.insert("subtype".to_string(), json!("hook_callback"));
-        payload.insert("callback_id".to_string(), json!(callback_id));
-        payload.insert("input".to_string(), input);
-        if let Some(tool_use_id) = tool_use_id.filter(|id| !id.is_empty()) {
-            payload.insert("tool_use_id".to_string(), json!(tool_use_id));
-        }
-        let Ok(request_id) = self.structured.send_control_request(
-            Value::Object(payload),
-            Expectation::HookOutput,
-            request_id,
-        ) else {
-            return json!({});
-        };
-        loop {
-            if let Some(resolution) = self.structured.resolutions.get(&request_id).cloned() {
-                return resolution.unwrap_or_else(|_| json!({}));
-            }
-            match self.next_message() {
-                Ok(Some(message)) => self.structured.deferred.push(message),
-                Ok(None) => {
-                    return self
-                        .structured
-                        .resolutions
-                        .get(&request_id)
-                        .cloned()
-                        .and_then(Result::ok)
-                        .unwrap_or_else(|| json!({}));
-                }
-                Err(StructuredIoError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(_) => return json!({}),
-            }
-        }
+        self.structured
+            .call_hook_callback(callback_id, input, tool_use_id, request_id)
     }
 }
 
@@ -3530,3064 +3509,299 @@ fn legacy_model_supports_adaptive_thinking(model: &str, kind: crate::api::Provid
 // Tests
 // ---------------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Socket {
+        on_data: Option<Box<dyn FnMut(&str) + Send>>,
+        on_close: Option<Box<dyn FnMut() + Send>>,
+        polls: VecDeque<Poll>,
+        writes: Vec<Value>,
+    }
+
+    enum Poll {
+        Open(String),
+        Close(Vec<String>),
+    }
+
+    impl IoTransport for Socket {
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            match self.polls.pop_front().expect("unexpected extra read") {
+                Poll::Open(block) => {
+                    if !block.is_empty() {
+                        self.on_data.as_mut().unwrap()(&block);
+                    }
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+                Poll::Close(blocks) => {
+                    for block in blocks {
+                        self.on_data.as_mut().unwrap()(&block);
+                    }
+                    self.on_close.as_mut().unwrap()();
+                    Ok(None)
+                }
+            }
+        }
+
+        fn write_line(&mut self, line: &str) -> io::Result<()> {
+            self.writes.push(serde_json::from_str(line).unwrap());
+            Ok(())
+        }
+
+        fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RemoteTransport for Socket {
+        fn set_on_data(&mut self, handler: Box<dyn FnMut(&str) + Send>) {
+            self.on_data = Some(handler);
+        }
+
+        fn set_on_close(&mut self, handler: Box<dyn FnMut() + Send>) {
+            self.on_close = Some(handler);
+        }
+
+        fn connect(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Factory;
+
+    impl RemoteTransportFactory for Factory {
+        type Transport = Socket;
+
+        fn create_transport(&mut self, _: &TransportSelection) -> Result<Socket, RemoteIoError> {
+            Ok(Socket::default())
+        }
+    }
+
+    fn remote() -> RemoteIo<Socket> {
+        RemoteIo::new(
+            &mut Factory,
+            "wss://example.invalid",
+            Arc::new(StaticRemoteIoEnvironment::default()),
+            None,
+            &PollIntervalConfig::default(),
+            None,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn answer(id: &str, body: Value) -> Value {
+        json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": id, "response": body
+        }})
+    }
+
+    #[test]
+    fn consumer_control_requests_require_a_response_from_the_caller() {
+        for &subtype in CONSUMER_CONTROL_SUBTYPES {
+            let mut control = StructuredIo::new(Socket::default(), false);
+            let message = json!({
+                "type": "control_request",
+                "request_id": subtype,
+                "request": {"subtype": subtype},
+            });
+            assert_eq!(
+                control.dispatch_control_request(&message).unwrap(),
+                ControlRoute::Forwarded(subtype)
+            );
+            assert!(control.transport.writes.is_empty());
+
+            control
+                .send_control_response_error_for_request(&message, "consumer unavailable")
+                .unwrap();
+            assert_eq!(
+                control.transport.writes,
+                vec![json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": subtype,
+                        "error": "consumer unavailable",
+                    },
+                })]
+            );
+        }
+    }
+
+    #[test]
+    fn control_request_error_preserves_optional_json_request_id() {
+        for request_id in [
+            None,
+            Some(Value::Null),
+            Some(json!(42)),
+            Some(json!("request")),
+        ] {
+            let mut control = StructuredIo::new(Socket::default(), false);
+            let mut message = json!({
+                "type": "control_request",
+                "request": {"subtype": "set_model"},
+            });
+            if let Some(request_id) = &request_id {
+                message["request_id"] = request_id.clone();
+            }
+            control
+                .send_control_response_error_for_request(&message, "consumer unavailable")
+                .unwrap();
+            assert_eq!(control.transport.writes.len(), 1);
+            let response = &control.transport.writes[0]["response"];
+            assert_eq!(response.get("request_id"), request_id.as_ref());
+            assert_eq!(response["subtype"], "error");
+            assert_eq!(response["error"], "consumer unavailable");
+        }
+    }
+
+    #[test]
+    fn permission_wait_keeps_prompts_on_both_sides_of_the_response() {
+        let mut remote = remote();
+        let first = json!({"type":"user", "message":{"role":"user", "content":"first"}});
+        let second = json!({"type":"user", "message":{"role":"user", "content":"second"}});
+        let reply = answer("p", json!({"behavior":"allow", "updatedInput":{}}));
+        remote.transport_mut().polls.extend([
+            Poll::Open(String::new()),
+            Poll::Open(format!("{first}\n{reply}\n{second}\n")),
+        ]);
+        let request = CanUseToolRequest::new("Read", json!({}), "tool");
+        assert!(matches!(
+            remote.request_can_use_tool(&request, Some("p")),
+            Ok(PermissionPromptResult::Allow { .. })
+        ));
+        assert!(remote.structured_ref().peek_resolution("p").is_none());
+        assert!(!remote.drain_deferred_control_requests().unwrap());
+        assert_eq!(remote.next_message().unwrap(), Some(first));
+        assert_eq!(remote.next_message().unwrap(), Some(second));
+    }
+
+    #[test]
+    fn hook_stops_at_its_reply_and_leaves_the_next_error_for_the_reader() {
+        let mut remote = remote();
+        let body = json!({"continue":true});
+        let reply = answer("h", body.clone());
+        remote.structured().feed_input(&format!("{reply}\nbad\n"));
+        assert_eq!(
+            remote.call_hook_callback("cb", json!({}), None, Some("h")),
+            body
+        );
+        assert!(remote.structured_ref().peek_resolution("h").is_none());
+        assert!(matches!(
+            remote.next_message(),
+            Err(StructuredIoError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn last_callback_blocks_are_read_before_eof_rejects_other_requests() {
+        let mut remote = remote();
+        remote
+            .structured()
+            .send_control_request(json!({}), Expectation::Any, Some("other"))
+            .unwrap();
+        let body = json!({"continue":true});
+        let reply = answer("h", body.clone()).to_string();
+        remote.transport_mut().polls.push_back(Poll::Close(vec![
+            reply[..10].to_owned(),
+            reply[10..].to_owned(),
+        ]));
+        assert_eq!(
+            remote.call_hook_callback("cb", json!({}), None, Some("h")),
+            body
+        );
+        assert_eq!(remote.next_message().unwrap(), None);
+        assert_eq!(
+            remote.structured().take_resolution("other"),
+            Some(Err(RequestFailure::StreamClosed(CLOSED_MESSAGE.to_owned())))
+        );
+        assert_eq!(remote.structured_ref().pending_len(), 0);
+    }
+
+    #[test]
+    fn stop_during_permission_cancels_without_another_read_and_acknowledges_once() {
+        for subtype in ["interrupt", "end_session"] {
+            let mut remote = remote();
+            let stop = json!({"type":"control_request", "request_id":"stop", "request":{"subtype":subtype}});
+            remote
+                .structured()
+                .feed_input(&format!("{stop}\n{{\"type\":\"system\"}}\n"));
+            let request = CanUseToolRequest::new("Read", json!({}), "tool");
+            assert_eq!(
+                remote.request_can_use_tool(&request, Some("p")),
+                Err(RequestFailure::Aborted)
+            );
+            assert!(remote.drain_deferred_control_requests().unwrap());
+            assert!(!remote.drain_deferred_control_requests().unwrap());
+            let writes = &remote.transport().writes;
+            assert_eq!(writes.len(), 3);
+            assert_eq!(
+                writes[1],
+                json!({"type":"control_cancel_request", "request_id":"p"})
+            );
+            assert_eq!(writes[2]["response"]["request_id"], "stop");
+            assert_eq!(
+                remote.next_message().unwrap().is_some(),
+                subtype == "interrupt"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_interrupts_an_idle_permission_wait() {
+        let mut remote = remote();
+        remote
+            .transport_mut()
+            .polls
+            .push_back(Poll::Open(String::new()));
+        let request = CanUseToolRequest::new("Read", json!({}), "tool");
+        let io = remote.structured();
+        io.send_can_use_tool_request(&request, Some("p")).unwrap();
+        let mut signals = [false, true].into_iter();
+        assert_eq!(
+            io.pump_with_shutdown("p", || signals.next().unwrap()),
+            Err(RequestFailure::Aborted)
+        );
+        assert_eq!(io.pending_len(), 0);
+        assert!(io.peek_resolution("p").is_none());
+        assert_eq!(
+            remote.transport().writes[1]["type"],
+            "control_cancel_request"
+        );
+    }
+
+    #[test]
+    fn protocol_error_releases_pending_request_and_hook_keeps_fallback() {
+        let mut remote = remote();
+        remote.structured().feed_input("bad\nbad\n");
+        let request = CanUseToolRequest::new("Read", json!({}), "tool");
+        assert!(matches!(
+            remote.request_can_use_tool(&request, Some("p")),
+            Err(RequestFailure::Protocol(_))
+        ));
+        assert_eq!(
+            remote.call_hook_callback("cb", json!({}), None, Some("h")),
+            json!({})
+        );
+        assert_eq!(remote.structured_ref().pending_len(), 0);
+    }
+
+    #[test]
+    fn sdk_url_surfaces_synchronous_transport_rejection() {
+        let result = crate::print_io::build_remote_io(
+            "ws://example.invalid",
+            Arc::new(StaticRemoteIoEnvironment::default()),
+            None,
+            &PollIntervalConfig::default(),
+            None,
+            false,
+        );
+        assert!(
+            matches!(result, Err(crate::print_io::PrintIoBuildError::Remote(
+            RemoteIoError::Transport(detail)
+        )) if detail.contains("non-loopback"))
+        );
+    }
+}

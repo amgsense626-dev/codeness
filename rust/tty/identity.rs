@@ -1,4 +1,4 @@
-﻿//! Session identity display: model, auth status, effort level.
+//! Session identity display: model, auth status, effort level.
 
 use std::path::Path;
 
@@ -41,6 +41,9 @@ impl CredentialStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub model: String,
+    pub model_id: String,
+    /// Base URL identity for provider-published model limits.
+    pub deployment_origin: Option<String>,
     pub(crate) usage: Option<Value>,
     pub wire: crate::api::ProviderKind,
     pub profile: Option<String>,
@@ -61,6 +64,7 @@ pub struct Identity {
     /// the footer's capacity lookup also needs the real id so it reads the
     /// catalog's window instead of the unknown-model default.
     model_id: Option<String>,
+    deployment_origin: Option<String>,
     footer: Option<super::request_footer::RequestFooter>,
     /// An interactive account login; an environment API key alone is not one.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -82,6 +86,7 @@ impl Default for Identity {
         Self {
             model: "Balance".to_owned(),
             model_id: None,
+            deployment_origin: None,
             footer: None,
             logged_in: false,
             can_authenticate: false,
@@ -108,7 +113,14 @@ struct StartupConfig {
 impl StartupConfig {
     fn load(project: Option<&str>) -> Self {
         crate::config::codeness_home()
-            .and_then(|home| std::fs::read(home.join("config.json")).ok())
+            .map(|home| Self::load_from_path(&home.join("config.json"), project))
+            .unwrap_or_default()
+    }
+
+    fn load_from_path(path: &Path, project: Option<&str>) -> Self {
+        crate::config::read_public_config_bytes(path)
+            .ok()
+            .flatten()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .map(|config| Self::from_value(&config, project))
             .unwrap_or_default()
@@ -244,6 +256,7 @@ impl Identity {
         Self {
             model,
             model_id,
+            deployment_origin: None,
             footer: None,
             logged_in: status.is_some_and(footer_logged_in),
             can_authenticate: status.is_some_and(|status| status.logged_in),
@@ -263,12 +276,21 @@ impl Identity {
 
     pub(super) fn apply_client(&mut self, client: ClientIdentity) {
         let footer = self.footer.get_or_insert_with(|| {
-            super::request_footer::RequestFooter::new(&client.model, client.wire)
+            super::request_footer::RequestFooter::for_deployment(
+                &client.model_id,
+                client.wire,
+                client.deployment_origin.as_deref(),
+            )
         });
-        footer.set_model(&client.model, client.wire);
+        footer.set_deployment(
+            &client.model_id,
+            client.wire,
+            client.deployment_origin.as_deref(),
+        );
         footer.usage.restore(client.usage.as_ref(), client.wire);
         self.model = crate::model_tiers::render_capability_label(&client.model);
-        self.model_id = Some(client.model.clone());
+        self.model_id = Some(client.model_id);
+        self.deployment_origin = client.deployment_origin;
         self.credential_status = client.credential;
         self.can_authenticate = client.credential.available();
         self.wire_provider = Some(client.wire);
@@ -285,10 +307,11 @@ impl Identity {
     ) -> std::borrow::Cow<'_, super::request_footer::RequestFooter> {
         self.footer.as_ref().map_or_else(
             || {
-                std::borrow::Cow::Owned(super::request_footer::RequestFooter::new(
+                std::borrow::Cow::Owned(super::request_footer::RequestFooter::for_deployment(
                     self.concrete_model(),
                     self.wire_provider
                         .unwrap_or(crate::api::ProviderKind::Anthropic),
+                    self.deployment_origin.as_deref(),
                 ))
             },
             std::borrow::Cow::Borrowed,
@@ -314,12 +337,14 @@ impl Identity {
         // context capacities after fallback.
         let model = from.model().to_owned();
         let wire = from.wire();
-        let footer = self
-            .footer
-            .get_or_insert_with(|| super::request_footer::RequestFooter::new(&model, wire));
-        footer.set_model(&model, wire);
+        let origin = from.deployment_origin().map(str::to_owned);
+        let footer = self.footer.get_or_insert_with(|| {
+            super::request_footer::RequestFooter::for_deployment(&model, wire, origin.as_deref())
+        });
+        footer.set_deployment(&model, wire, origin.as_deref());
         self.model = crate::model_tiers::render_capability_label(&model);
         self.model_id = Some(model);
+        self.deployment_origin = origin;
         self.wire_provider = Some(wire);
         footer.usage.commit(&from.usage, now);
     }
@@ -399,6 +424,7 @@ pub(super) fn effort_badge(effort: &EffortReport) -> &'static str {
 
 fn effort_symbol(effort: &EffortReport) -> &'static str {
     match effort {
+        EffortReport::Adjusted { request, .. } => effort_symbol(request),
         EffortReport::Off => "⚠",
         other => match other.requested_level() {
             Some("low") => "○",
@@ -416,6 +442,9 @@ fn effort_symbol(effort: &EffortReport) -> &'static str {
 /// `custom request`, …). Keeping the label's first word means the compact
 /// chip still distinguishes "no effort sent" from "effort refused".
 fn effort_level(effort: &EffortReport) -> String {
+    if matches!(effort, EffortReport::Adjusted { .. }) {
+        return effort.compact_label();
+    }
     effort
         .label()
         .split([' ', '·'])
@@ -429,6 +458,7 @@ fn effort_suffix(effort: &EffortReport) -> String {
         EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
             format!(" ({level} effort requested)")
         }
+        EffortReport::Adjusted { .. } => format!(" ({} effort request)", effort.compact_label()),
         EffortReport::Off => " (thinking off)".to_owned(),
         // A downgrade must be visible where the user looks. Reporting only
         // `Requested`/`Off` left `switch_only` (a gateway refused the level)
@@ -439,6 +469,83 @@ fn effort_suffix(effort: &EffortReport) -> String {
         EffortReport::CustomBody => " (custom effort body)".to_owned(),
         EffortReport::Budget(tokens) => format!(" ({tokens} token budget)"),
         EffortReport::Auto => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod effort_display_tests {
+    use super::*;
+
+    #[test]
+    fn startup_config_reader_uses_public_document_bound() {
+        let directory = tempfile::tempdir().expect("temporary startup config directory");
+        let path = directory.path().join("config.json");
+        let file = std::fs::File::create(&path).expect("create sparse config");
+        file.set_len(crate::config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("extend sparse config");
+
+        let loaded = StartupConfig::load_from_path(&path, None);
+        assert_eq!(loaded.model, None);
+        assert_eq!(loaded.provider_name, None);
+        assert!(!loaded.onboarding_complete);
+    }
+
+    #[test]
+    fn client_identity_uses_gateway_model_id_for_footer_capacity_lookup() {
+        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+        ]);
+        let model_id = format!("provider/connected-model-{}", std::process::id());
+        crate::deployment_limits::register(
+            "gateway-identity-test",
+            &model_id,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        crate::deployment_limits::register(
+            "gateway-identity-other-test",
+            &model_id,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(64_000),
+                max_output: None,
+            },
+        );
+        let mut identity = Identity::default();
+        identity.apply_client(ClientIdentity {
+            model: "Gateway display label".into(),
+            model_id: model_id.clone(),
+            deployment_origin: Some("gateway-identity-test".into()),
+            usage: None,
+            wire: crate::api::ProviderKind::Anthropic,
+            profile: None,
+            credential: CredentialStatus::ApiKey,
+            account_route: false,
+            effort: EffortReport::Auto,
+        });
+
+        let footer = identity.request_footer();
+        assert_eq!(footer.model(), model_id);
+        assert_eq!(identity.concrete_model(), model_id);
+        assert_eq!(footer.capacity.as_deref(), Some("1000000"));
+    }
+
+    #[test]
+    fn compact_and_full_identity_keep_the_selected_to_request_mapping() {
+        let report = EffortReport::Requested("high".into()).with_selection(Some("max"));
+        assert_eq!(effort_level(&report), "max→high");
+        assert!(effort_compact(&report).contains("max→high"));
+        assert!(effort_line(&report).contains("max → high"));
+        assert!(effort_suffix(&report).contains("max→high"));
+        let report = EffortReport::SwitchOnly.with_selection(Some("max"));
+        assert!(effort_compact(&report).contains("max→provider-set"));
+        let report = EffortReport::Budget(8192).with_selection(Some("high"));
+        assert_eq!(effort_badge(&report), "●");
+        let report = EffortReport::Off.with_selection(Some("high"));
+        assert_eq!(effort_badge(&report), "⚠");
     }
 }
 
@@ -497,182 +604,3 @@ fn stored_account_identity_at(dir: &Path) -> Option<String> {
         .or_else(|| field(&["organizationName", "organization_name"]))
         .or_else(|| field(&["displayName", "display_name"]))
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -410,11 +410,20 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
         Line::from(Span::styled(
             truncate(
                 &format!(
-                    "{} · {}/{} tokens ({}%)",
+                    "{} · {}",
                     data.model,
-                    format_tokens(data.total_tokens),
-                    format_tokens(data.raw_max_tokens),
-                    data.percentage
+                    data.raw_max_tokens.map_or_else(
+                        || format!(
+                            "{} estimated tokens · capacity unknown",
+                            format_tokens(data.total_tokens)
+                        ),
+                        |capacity| format!(
+                            "{}/{} tokens ({}%)",
+                            format_tokens(data.total_tokens),
+                            format_tokens(capacity),
+                            data.percentage
+                        ),
+                    )
                 ),
                 width,
             ),
@@ -426,20 +435,22 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
             dim.add_modifier(Modifier::ITALIC),
         )),
     ];
-    let raw_max = data.raw_max_tokens.max(1);
+    let raw_max = data.raw_max_tokens.unwrap_or(1).max(1);
     for category in data.categories.iter().filter(|category| {
-        category.tokens > 0
-            && category.name != FREE_SPACE_CATEGORY_NAME
-            && category.name != RESERVED_CATEGORY_NAME
-            && !category.is_deferred
+        data.raw_max_tokens.is_some() && {
+            category.tokens > 0
+                && category.name != FREE_SPACE_CATEGORY_NAME
+                && category.name != RESERVED_CATEGORY_NAME
+                && !category.is_deferred
+        }
     }) {
         lines.push(legend_line(category, raw_max, width, theme));
     }
-    if let Some(free) = data
-        .categories
-        .iter()
-        .find(|category| category.name == FREE_SPACE_CATEGORY_NAME && category.tokens > 0)
-    {
+    if let Some(free) = data.categories.iter().find(|category| {
+        data.raw_max_tokens.is_some()
+            && category.name == FREE_SPACE_CATEGORY_NAME
+            && category.tokens > 0
+    }) {
         lines.push(Line::from(vec![
             Span::styled("⛶".to_owned(), dim),
             Span::styled(
@@ -455,11 +466,11 @@ fn legend_lines(data: &ContextData, width: usize, theme: &Theme) -> Vec<Line<'st
             ),
         ]));
     }
-    if let Some(reserved) = data
-        .categories
-        .iter()
-        .find(|category| category.name == RESERVED_CATEGORY_NAME && category.tokens > 0)
-    {
+    if let Some(reserved) = data.categories.iter().find(|category| {
+        data.raw_max_tokens.is_some()
+            && category.name == RESERVED_CATEGORY_NAME
+            && category.tokens > 0
+    }) {
         lines.push(Line::from(vec![
             Span::styled("⛝".to_owned(), category_style(theme, &reserved.color)),
             Span::styled(
@@ -544,193 +555,114 @@ fn format_tokens(tokens: i64) -> String {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod responsive_layout_tests {
+    use super::*;
+    use crate::context_breakdown::MessageBreakdown;
+
+    const CATEGORY_NAME: &str = "界面类别说明";
+
+    fn data() -> ContextData {
+        ContextData {
+            categories: vec![ContextCategory {
+                name: CATEGORY_NAME.to_owned(),
+                tokens: 50_000,
+                color: "prompt".to_owned(),
+                is_deferred: false,
+            }],
+            total_tokens: 50_000,
+            max_tokens: Some(100_000),
+            raw_max_tokens: Some(100_000),
+            percentage: 50,
+            grid_rows: vec![vec![
+                GridSquare {
+                    color: "prompt".to_owned(),
+                    is_filled: true,
+                    category_name: CATEGORY_NAME.to_owned(),
+                    tokens: 25_000,
+                    percentage: 25,
+                    square_fullness: 1.0,
+                },
+                GridSquare {
+                    color: "prompt".to_owned(),
+                    is_filled: true,
+                    category_name: CATEGORY_NAME.to_owned(),
+                    tokens: 25_000,
+                    percentage: 25,
+                    square_fullness: 1.0,
+                },
+            ]],
+            model: "context-layout-model".to_owned(),
+            memory_files: Vec::new(),
+            mcp_tools: Vec::new(),
+            deferred_builtin_tools: None,
+            system_tools: None,
+            system_prompt_sections: None,
+            agents: Vec::new(),
+            slash_commands: None,
+            skills: None,
+            auto_compact_threshold: None,
+            is_auto_compact_enabled: false,
+            message_breakdown: MessageBreakdown::default(),
+            api_usage: None,
+            user_type_ant: false,
+        }
+    }
+
+    #[test]
+    fn grid_and_legend_switch_at_the_exact_cell_width_threshold() {
+        let data = data();
+        let theme = Theme::default();
+        let untruncated_legend_width = legend_lines(&data, 512, &theme)
+            .iter()
+            .map(Line::width)
+            .max()
+            .unwrap_or(0);
+        let threshold = u16::try_from(2 * 2 + 2 + untruncated_legend_width)
+            .expect("synthetic legend fits a test terminal");
+        let side_by_side_at = |width: u16| {
+            let lines = panel_lines(&data, width, &theme);
+            let grid_line = lines
+                .iter()
+                .position(|line| line.to_string().contains("⛁"))
+                .expect("synthetic grid row");
+            let model_line = lines
+                .iter()
+                .position(|line| line.to_string().contains("context-layout-model"))
+                .expect("model legend row");
+            grid_line == model_line
+        };
+        assert!(side_by_side_at(threshold));
+        assert!(!side_by_side_at(threshold - 1));
+
+        for (width, expect_side_by_side) in [
+            (threshold - 1, false),
+            (threshold, true),
+            (threshold + 1, true),
+        ] {
+            let lines = panel_lines(&data, width, &theme);
+            assert!(
+                lines.iter().all(|line| line.width() <= usize::from(width)),
+                "panel row exceeded {width} cells: {lines:?}"
+            );
+            let grid_line = lines
+                .iter()
+                .position(|line| line.to_string().contains("⛁"))
+                .expect("synthetic grid row");
+            let category_line = lines
+                .iter()
+                .position(|line| line.to_string().contains(CATEGORY_NAME))
+                .expect("CJK category legend row");
+            assert_eq!(
+                grid_line
+                    == lines
+                        .iter()
+                        .position(|line| line.to_string().contains("context-layout-model"))
+                        .expect("model legend row"),
+                expect_side_by_side,
+                "unexpected responsive layout at width {width}: {lines:?}"
+            );
+            assert!(lines[category_line].width() <= usize::from(width));
+        }
+    }
+}

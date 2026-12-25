@@ -12,10 +12,12 @@
 //! Never hold a stdout lock across the prompt handler: answers and slash
 //! messages write to stdout from inside that handler.
 use std::{
+    fmt::Write as _,
     io::{self, BufRead, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::Ordering,
         mpsc::{self, Receiver},
     },
 };
@@ -70,6 +72,11 @@ pub mod file_suggestions;
 // and kills were already here; this fills in the grapheme/visual-row half.
 mod copy_layout;
 mod cursor;
+mod hyperlinks;
+#[allow(unused_imports)]
+// Preserves crate::tty::ADDITIONAL_HYPERLINK_TERMINALS visibility after extraction.
+pub(crate) use hyperlinks::ADDITIONAL_HYPERLINK_TERMINALS;
+use hyperlinks::supports_hyperlinks;
 // Ink-compatible renderer: the port of `src/ink/{screen,output,log-update,
 // terminal,optimizer}.ts`. The previous painter reprinted the whole viewport
 // with `\x1b[0m` separators; this module diffs a cell screen and emits Ink's
@@ -98,14 +105,21 @@ mod markdown;
 mod request_footer;
 mod turn_chrome;
 pub(crate) use live_controls::LiveControls;
-pub(crate) mod pending_effort;
 pub mod effort_picker;
+pub(crate) mod pending_effort;
 pub(crate) use ui::tool_activity::CreatedFile as CreatedFilePreview;
 mod live_review;
+mod mouse_gate;
+#[allow(unused_imports)] // PARK: awaiting wiring (TS->Rust migration)
+pub use mouse_gate::is_fullscreen_active;
+use mouse_gate::{env_truthy, fullscreen_env_enabled_with, tmux_control_mode_from_env};
+pub use mouse_gate::{is_mouse_clicks_disabled, maybe_get_tmux_mouse_hint, mouse_capture_enabled};
 mod multiline;
 mod preview_display;
 mod preview_text;
 use preview_text::PreviewText;
+mod progress_throttle;
+use progress_throttle::ProgressThrottle;
 mod resume_preview;
 use resume_preview::PreviewBody;
 mod saved_transcript;
@@ -163,19 +177,18 @@ mod word_breaks;
 // because `tty.rs` is already over 24k lines; it drives the real
 // `InteractiveState` and is declared here so `cargo test` picks it up.
 #[cfg(test)]
-#[path = "tty/lane_r80_tests.rs"]
-mod lane_r80_tests;
+mod busy_command_tests;
 #[cfg(test)]
 #[path = "tty/lane_r117_tests.rs"]
 mod lane_r117_tests;
+#[cfg(test)]
+#[path = "tty/lane_r80_tests.rs"]
+mod lane_r80_tests;
 
-                   
 // W2-6: `useMaybeTruncateInput` hook wiring (`InteractiveState::apply` /
-// `seed_prefill` / `apply_editor_result` call sites). Probe-settled against
-// `bun .tmp-vim-probe/paste-oracle.ts` and `paste-oracle-2.ts` (see tests).
+// `seed_prefill` / `apply_editor_result` call sites). Historical probe notes
+// reference Bun scripts under `.tmp-vim-probe`, which are absent here.
 
-
-                    
 use model_picker::{
     ModelPickerCatalog, ModelPickerOrigin, ModelPickerSelection, ModelPickerState, PickerInput,
     PickerOutcome,
@@ -199,7 +212,6 @@ pub use identity::{
     display_model,
 };
 
-                                                                                        
 pub use input_mode::{InputMode, input_mode, input_value, trailing_backslashes};
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -245,9 +257,14 @@ pub fn run_with_plugins(
             | InteractiveRequest::CycleMode
             | InteractiveRequest::RefreshLive
             | InteractiveRequest::SetBypass(_)
-            | InteractiveRequest::ThinkingMode { .. }
-            | InteractiveRequest::RecordLocalCommand { .. } => {
-                handle(request).map(InteractiveReply::Mode)
+            | InteractiveRequest::ThinkingMode { .. } => {
+                crate::async_host::immediate(handle(request).map(InteractiveReply::Mode))
+            }
+            InteractiveRequest::RecordLocalCommand { .. } => {
+                crate::async_host::immediate(handle(request).map(InteractiveReply::Mode))
+            }
+            InteractiveRequest::RecordBusyLocalCommand { .. } => {
+                crate::async_host::immediate(handle(request).map(InteractiveReply::Mode))
             }
             InteractiveRequest::LoadModelPicker(_)
             | InteractiveRequest::LoadModelTier
@@ -283,6 +300,7 @@ pub fn run_with_plugins(
         plugin_dirs,
         &queue,
         None,
+        None,
     )
 }
 
@@ -303,7 +321,7 @@ pub fn run_with_plugins(
 ///     stays empty;
 ///   * whatever survives is trimmed, so a whitespace-only value is empty too.
 ///
-/// `String.prototype.trim` removes ECMAScript WhiteSpace + LineTerminator, which
+/// `String.prototype.trim` removes ECMAScript `WhiteSpace` + `LineTerminator`, which
 /// is Rust's `char::is_whitespace` plus U+FEFF: JavaScript counts a BOM as
 /// whitespace, Rust deliberately does not.
 pub fn prefill_input(prefill: Option<&str>) -> String {
@@ -356,7 +374,7 @@ fn live_slash_suggestions(
 }
 
 pub fn run_with_plugins_and_models(
-    mut handle: impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    mut handle: impl FnMut(InteractiveRequest) -> Result<crate::async_host::HostTicket>,
     permission_mode: permissions::PermissionMode,
     session_id: Option<&str>,
     prefill: Option<&str>,
@@ -365,6 +383,7 @@ pub fn run_with_plugins_and_models(
     plugin_dirs: &[PathBuf],
     queue: &TurnQueue,
     live_controls: Option<LiveControls>,
+    busy_snapshot: Option<&dyn Fn() -> BusyHostSnapshot>,
 ) -> Result<()> {
     let project = std::env::current_dir()?;
     let dispatch = |text: &str, id: Option<&str>| {
@@ -394,10 +413,12 @@ pub fn run_with_plugins_and_models(
             prefill,
             initial_client,
             shutdown,
+            plugin_dirs,
             &dispatch,
             &suggestions,
             queue,
             live_controls,
+            busy_snapshot,
         );
     }
     let model_id = initial_client
@@ -409,13 +430,22 @@ pub fn run_with_plugins_and_models(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
+    let mut synchronous_handle = |request| {
+        let ticket = handle(request)?;
+        loop {
+            if let Some(reply) = ticket.take() {
+                return reply;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     run_with_io_and_handlers(
         stdin.lock(),
         &mut stdout,
         &mut stderr,
         &mut |action| {
             if let InteractiveReply::ActionApplied { client, .. } =
-                handle(InteractiveRequest::Action(action))?
+                synchronous_handle(InteractiveRequest::Action(action))?
             {
                 model.replace(crate::api::render_model_name(&client.model));
             }
@@ -473,7 +503,7 @@ fn run_with_io_and_suggestions(
         handle,
         session_id,
         cancelled,
-        |text, id| slash::dispatch(text, id),
+        slash::dispatch,
         suggestions_for,
     )
 }
@@ -589,6 +619,398 @@ fn run_action(
     }
 }
 
+type TuiHost<'a> = dyn FnMut(InteractiveRequest) -> Result<crate::async_host::HostTicket> + 'a;
+
+fn wait_for_host(
+    handle: &mut TuiHost<'_>,
+    request: InteractiveRequest,
+) -> Result<InteractiveReply> {
+    let ticket = handle(request)?;
+    loop {
+        if let Some(reply) = ticket.take() {
+            return reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+struct PendingSubmission {
+    ticket: crate::async_host::HostTicket,
+    starts_turn: bool,
+    plan_query: Option<String>,
+    deferred_model_selection: Option<ModelPickerSelection>,
+}
+
+fn pending_submission_owns_screen() -> bool {
+    cfg!(windows) && session_viewport::diagnostics().owned
+}
+
+fn finish_submission(
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+    live_controls: Option<&LiveControls>,
+    pending: PendingSubmission,
+    reply: Result<InteractiveReply>,
+) -> Result<()> {
+    let PendingSubmission {
+        ticket: _,
+        starts_turn,
+        plan_query,
+        deferred_model_selection,
+    } = pending;
+    busy_turn::finish_handoff(state);
+    if matches!(reply, Ok(InteractiveReply::ModelCatalog(_))) {
+        let result = reply.and_then(|reply| match reply {
+            InteractiveReply::ModelCatalog(catalog) => {
+                state.open_model_picker(catalog, ModelPickerOrigin::SlashCommand);
+                Ok(())
+            }
+            _ => unreachable!(),
+        });
+        enable_composer_raw_mode()?;
+        return result;
+    }
+    state.busy = false;
+    let mut handled = reply.and_then(|reply| match reply {
+        InteractiveReply::ContextPanel(text) => {
+            record_transcript(TranscriptEntry::system(strip_ansi_sequences(&text)));
+            print_tui_system_message(&text);
+            Ok(())
+        }
+        reply => apply_mode_reply(state, reply),
+    });
+    // The keyboard can still queue edits until finish_handoff joins it. Commit
+    // those edits before the idle composer can exit or submit the next turn.
+    if live_controls.is_some_and(|live| live.effort.has_pending_edits())
+        && let Err(error) = wait_for_host(handle, InteractiveRequest::RefreshLive)
+            .and_then(|reply| apply_mode_reply(state, reply))
+    {
+        let message = format!("Could not apply pending effort changes: {error:#}");
+        record_scrollback_entry(TranscriptEntry {
+            error: true,
+            ..TranscriptEntry::system(message.clone())
+        });
+        print_tui_system_message(&message);
+    }
+    if let Some(argument) = plan_query.as_deref()
+        && handled.is_ok()
+        && let Some(command) = state.queue.take_plan_description(argument)
+    {
+        handled = wait_for_host(
+            handle,
+            InteractiveRequest::Action(Action::Prompt(command.value.extract_text())),
+        )
+        .and_then(|reply| apply_mode_reply(state, reply));
+    }
+    if let Err(error) = &handled {
+        report_turn_event(TurnEvent::TurnFinished);
+        let message = interactive_failure_text(error, starts_turn, false);
+        record_scrollback_entry(TranscriptEntry {
+            error: true,
+            ..TranscriptEntry::system(message.clone())
+        });
+        print_tui_system_message(&message);
+    }
+    if handled.is_ok()
+        && let Some(selection) = deferred_model_selection
+        && let Err(error) = select_model(state, handle, selection)
+    {
+        state.status = Some(format!("Model selection failed: {error:#}"));
+    }
+    enable_composer_raw_mode()?;
+    state.finish_submit();
+    Ok(())
+}
+
+fn drive_pending_submission(
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+    renderer: &mut InlineRenderer<io::Stdout>,
+    mut pending: PendingSubmission,
+    live_controls: Option<LiveControls>,
+    session_id: Option<&str>,
+    plugin_dirs: &[std::path::PathBuf],
+    panel_receiver: std::sync::mpsc::Receiver<busy_turn::LocalPanelRequest>,
+    suggestions_for: &impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
+) -> Result<()> {
+    let mut busy_dialog_pause = None;
+    loop {
+        if let Ok(request) = panel_receiver.try_recv() {
+            if busy_turn::busy_turn_active() && busy_dialog_pause.is_none() {
+                let pause = busy_turn::DialogPause::new().map_err(io::Error::other)?;
+                enable_composer_raw_mode()?;
+                busy_dialog_pause = Some(pause);
+            }
+            drive_busy_local(state, handle, request.as_str(), session_id, plugin_dirs)?;
+        }
+        if let Some(reply) = pending.ticket.take() {
+            drop(busy_dialog_pause.take());
+            finish_submission(state, handle, live_controls.as_ref(), pending, reply)?;
+            // The keyboard pump can submit between try_recv and the ticket
+            // completing. Its final request now belongs to the idle composer.
+            if let Ok(request) = panel_receiver.try_recv() {
+                drive_inline_command(
+                    state,
+                    handle,
+                    renderer,
+                    request.as_str().to_owned(),
+                    session_id,
+                    plugin_dirs,
+                )?;
+            }
+            return Ok(());
+        }
+        let modal = ui::is_dialog_frame(state);
+        if !modal {
+            drop(busy_dialog_pause.take());
+        } else if busy_turn::busy_turn_active() && busy_dialog_pause.is_none() {
+            let pause = busy_turn::DialogPause::new().map_err(io::Error::other)?;
+            enable_composer_raw_mode()?;
+            busy_dialog_pause = Some(pause);
+        }
+        if busy_turn::busy_turn_active() && !modal {
+            // The busy keyboard pump owns terminal input and paints the live
+            // composer. Rendering the stale idle state here would race it and
+            // make the editor appear frozen or flash between stream frames.
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        if !modal {
+            refresh_suggestions(state, suggestions_for, |_| Vec::new())?;
+        }
+        let _modal_paint = (modal && busy_dialog_pause.is_none()).then(SessionModalPaintGuard::new);
+        if !pending_submission_owns_screen() && session_viewport::active() {
+            session_viewport::set_session_header(
+                ui::session_header_rows(state, state.size.0),
+                colour::level(),
+            )?;
+        }
+        let rendered = ui::render(state, state.size.0, Instant::now());
+        renderer.draw_with_links(&rendered, state.frame_links().as_slice(), state.size)?;
+        if !poll_composer_event(Duration::from_millis(25))? {
+            state.apply(InputEvent::Tick, Instant::now());
+            continue;
+        }
+        let event = read_composer_event()?;
+        let outcome = match event {
+            crossterm::event::Event::Key(key)
+                if key.kind != crossterm::event::KeyEventKind::Release =>
+            {
+                let event = state.map_key(&key);
+                follow_session_input(&event)?;
+                state.apply(event, Instant::now())
+            }
+            crossterm::event::Event::Paste(text) => {
+                state.apply(InputEvent::Paste(text), Instant::now())
+            }
+            crossterm::event::Event::Resize(width, height) => {
+                session_viewport::invalidate();
+                state.apply(InputEvent::Resize(width, height), Instant::now())
+            }
+            _ => InteractiveOutcome::Ignore,
+        };
+        match outcome {
+            InteractiveOutcome::CycleMode if live_controls.is_some() => {
+                let mode = live_controls.as_ref().expect("checked above").cycle();
+                state.permission_mode = mode;
+                let _ = handle(InteractiveRequest::RefreshLive);
+                publish_busy_mode(mode);
+            }
+            InteractiveOutcome::Submit(text) | InteractiveOutcome::LocalBypass(text) => {
+                drive_inline_command(state, handle, renderer, text, session_id, plugin_dirs)?;
+            }
+            InteractiveOutcome::BusyLocal(text) => {
+                drive_busy_local(state, handle, &text, session_id, plugin_dirs)?;
+            }
+            InteractiveOutcome::Queued(text) => {
+                // Keep any history write error reported by submit().
+                state
+                    .status
+                    .get_or_insert_with(|| format!("Queued for next turn: {text}"));
+            }
+            InteractiveOutcome::Quit => {
+                busy_turn::cancel_registered_turn();
+            }
+            InteractiveOutcome::RedrawScreen => {
+                renderer.clear()?;
+                session_viewport::invalidate();
+            }
+            InteractiveOutcome::ScrollUp | InteractiveOutcome::ScrollDown => {
+                if session_viewport::active() && state.screen == Screen::Prompt {
+                    let delta = if outcome == InteractiveOutcome::ScrollUp {
+                        3
+                    } else {
+                        -3
+                    };
+                    with_band_output(|out| session_viewport::page(out, delta))?;
+                }
+            }
+            InteractiveOutcome::SelectEffort(selection) => {
+                if let Some(controls) = &live_controls {
+                    let notice = controls.effort.select(&selection.level, selection.persist);
+                    state.effort_picker = None;
+                    state.status = None;
+                    state.identity.effort = crate::api::EffortReport::Requested(selection.level);
+                    print_tui_system_message(&format!("Effort set for next request: {notice}"));
+                    state.finish_submit();
+                } else {
+                    let result = wait_for_host(handle, InteractiveRequest::SelectEffort(selection));
+                    if let Some(notice) = apply_effort_selection_result(state, result) {
+                        print_tui_system_message(&notice);
+                    }
+                }
+            }
+            InteractiveOutcome::SelectModel(selection) => {
+                state.close_model_picker(None);
+                pending.deferred_model_selection = Some(selection);
+                state.status = Some("Model change will apply after the current response".into());
+            }
+            InteractiveOutcome::CancelRequest => {
+                if busy_turn::cancel_registered_turn() {
+                    state.status = Some("Request cancelled by user".into());
+                }
+            }
+            other => handle_interactive_outcome(state, handle, other)?,
+        }
+    }
+}
+
+fn drive_busy_local(
+    state: &mut InteractiveState,
+    _handle: &mut TuiHost<'_>,
+    text: &str,
+    session_id: Option<&str>,
+    plugin_dirs: &[std::path::PathBuf],
+) -> Result<()> {
+    if is_help_dialog_command(text) {
+        mount_help_dialog(state);
+        return Ok(());
+    }
+    if is_model_picker_command(text) {
+        if let Some(catalog) = state.busy_host.models.clone() {
+            state.open_model_picker(catalog, ModelPickerOrigin::SlashCommand);
+        }
+        return Ok(());
+    }
+    let action = slash::dispatch_with_plugins(text, session_id, plugin_dirs)?;
+    match action {
+        Action::Effort(argument) if argument.trim().is_empty() => {
+            let level = state.busy_host.effort_level.clone();
+            state.effort_picker = Some(effort_picker::EffortPickerState::new(
+                level.as_deref(),
+                state.busy_host.effort_report.clone(),
+                state.busy_host.effort_override_note.clone(),
+            ));
+            state.status = None;
+            return Ok(());
+        }
+        Action::Status => {
+            let data = settings_dialog_data(state);
+            state.settings_dialog = Some(
+                SettingsDialogState::new(SettingsTab::Status, data)
+                    .with_live_provider()
+                    .with_terminal_rows(state.size.1),
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let command = crate::command_queue::QueuedCommand {
+        priority: Some(crate::command_queue::QueuePriority::Now),
+        ..crate::command_queue::QueuedCommand::prompt(text)
+    };
+    state.queue.enqueue_command(command);
+    state.status = Some(format!("Command queued: {text}"));
+    Ok(())
+}
+
+fn drive_inline_command(
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+    _renderer: &mut InlineRenderer<io::Stdout>,
+    text: String,
+    session_id: Option<&str>,
+    plugin_dirs: &[std::path::PathBuf],
+) -> Result<()> {
+    let action = if text.trim() == "/bypass" || text.trim().starts_with("/bypass ") {
+        local_bypass_reply(&text, state, handle).map(Action::Message)
+    } else {
+        let parsed = slash::parse(text.as_str());
+        let builtin_unavailable = parsed.as_ref().is_some_and(|parsed| {
+            crate::command_registry::lookup(parsed.name).is_some()
+                && !crate::command_registry::is_invocable(parsed.name)
+        });
+        if builtin_unavailable {
+            Ok(Action::Message(format!(
+                "Unknown skill: {}",
+                parsed.unwrap().name
+            )))
+        } else {
+            match slash::dispatch_with_plugins(text.as_str(), session_id, plugin_dirs) {
+                Ok(Action::NotSlash) => Ok(Action::Prompt(text.clone())),
+                action => action,
+            }
+        }
+    };
+    if matches!(action, Ok(Action::Quit)) {
+        busy_turn::cancel_registered_turn();
+        return Ok(());
+    }
+    if consume_rewind_command(&action, state, handle) {
+        return Ok(());
+    }
+    let starts_turn = submit_starts_turn(&state.project, &text);
+    if starts_turn {
+        state.queue.try_enqueue_user_prompt_with_limit(
+            &text,
+            Vec::new(),
+            crate::command_queue::MAX_PENDING_TURN_COMMANDS,
+        );
+        state.status = Some(format!("Queued for next turn: {text}"));
+        return Ok(());
+    }
+    if is_model_picker_command(&text) {
+        load_model_picker(state, handle, ModelPickerOrigin::SlashCommand)?;
+        return Ok(());
+    }
+    if let Some((command, output)) = recordable_local_command(&action, &text) {
+        wait_for_host(
+            handle,
+            InteractiveRequest::RecordLocalCommand { command, output },
+        )?;
+    }
+    let mounted = mount_interactive_command(state, handle, &text, &action);
+    if mounted {
+        return Ok(());
+    }
+    let request = match action {
+        Ok(Action::ModelPicker) => {
+            InteractiveRequest::LoadModelPicker(ModelPickerOrigin::SlashCommand)
+        }
+        Ok(Action::Context) => InteractiveRequest::LoadContext,
+        Ok(action) => InteractiveRequest::Action(action),
+        Err(error) => InteractiveRequest::Action(Action::Message(format!("{error:#}"))),
+    };
+    let reply = wait_for_host(handle, request)?;
+    match reply {
+        InteractiveReply::ModelCatalog(catalog) => {
+            state.open_model_picker(catalog, ModelPickerOrigin::SlashCommand);
+        }
+        InteractiveReply::ContextPanel(text) => {
+            record_transcript(TranscriptEntry::system(strip_ansi_sequences(&text)));
+            print_tui_system_message(&text);
+        }
+        InteractiveReply::ActionApplied { mode, client } => {
+            state.identity.apply_client(client);
+            if let Some(mode) = mode {
+                state.permission_mode = mode;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn interactive_failure_text(
     error: &anyhow::Error,
     is_turn: bool,
@@ -639,18 +1061,19 @@ fn interactive_failure_text(
         message.push_str(hint);
     }
     if let Some(provider) = provider {
-        message.push_str(&format!("\nHTTP {}", provider.status));
+        use std::fmt::Write as _;
+        let _ = write!(message, "\nHTTP {}", provider.status);
         if let Some(id) = &provider.request_id {
             let id = safe_feedback_text(id);
             if !message.contains(&id) {
-                message.push_str(&format!(" · request ID: {id}"));
+                let _ = write!(message, " · request ID: {id}");
             }
         }
     }
     if error.chain().count() > 1 {
         let detail = safe_feedback_text(&format!("{error:#}"));
         if !message.contains(&detail) {
-            message.push_str(&format!("\nDetails: {detail}"));
+            let _ = write!(message, "\nDetails: {detail}");
         }
     }
     message
@@ -683,7 +1106,6 @@ fn safe_feedback_text(text: &str) -> String {
 // tty, and it is byte-checked in tests through an ordinary `Vec<u8>` writer.
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -692,10 +1114,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use crossterm::{
     cursor::{Hide, MoveToColumn, MoveUp, Show},
-    event::{
-        DisableMouseCapture, EnableMouseCapture,
-        KeyCode, KeyEvent, KeyModifiers,
-    },
+    event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyEvent, KeyModifiers},
     queue,
     style::{Attribute, SetAttribute},
     terminal::{Clear, ClearType},
@@ -704,16 +1123,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions;
 
+mod composer_input;
 #[cfg(windows)]
 #[path = "tty/native_paste.rs"]
 mod native_paste;
 #[cfg(windows)]
 #[path = "tty/native_vt.rs"]
 mod native_vt;
-mod terminal_input_mode;
 mod right_click;
-mod composer_input;
 pub(crate) mod session_viewport;
+mod terminal_input_mode;
 
 static SESSION_MODAL_PAINTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -727,8 +1146,7 @@ pub(crate) struct SessionModalPaintGuard {
 impl SessionModalPaintGuard {
     pub(crate) fn new() -> Self {
         SESSION_MODAL_PAINTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        
-                                                   
+
         Self { active: true }
     }
 
@@ -736,8 +1154,7 @@ impl SessionModalPaintGuard {
         if !std::mem::take(&mut self.active) {
             return false;
         }
-        
-                                                    
+
         SESSION_MODAL_PAINTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
     }
 }
@@ -785,6 +1202,40 @@ fn append_session_rows(
     }
 }
 
+pub(crate) fn commit_busy_local_command(command: &str, result: &str) -> io::Result<()> {
+    let level = colour::level();
+    let theme = theme::current();
+    let command_entry = TranscriptEntry::user(command.to_owned());
+    let command_rows = ui::session_canonical_prompt(&command_entry, &theme);
+    let result_text = clean_multiline_text(result).into_owned();
+    let result_entry = TranscriptEntry::system(result_text.clone());
+    let mut result_rows = vec![Line::default()];
+    result_rows.extend(
+        result_text
+            .lines()
+            .map(|line| Line::raw(format!("  ⎿  {line}"))),
+    );
+    result_rows.push(Line::default());
+    record_scrollback_entry(command_entry);
+    record_scrollback_entry(result_entry);
+    with_band_output(|mut out| {
+        append_session_rows(&mut out, command_rows, level)?;
+        append_session_rows(&mut out, result_rows, level)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn persist_busy_local_commands(handle: &mut TuiHost, commands: Vec<(String, String)>) {
+    for (command, output) in commands {
+        if let Err(error) = wait_for_host(
+            handle,
+            InteractiveRequest::RecordBusyLocalCommand { command, output },
+        ) {
+            eprintln!("codeness: could not persist busy command: {error:#}");
+        }
+    }
+}
+
 fn write_output_spacer(out: &mut dyn Write) -> io::Result<()> {
     if session_viewport::diagnostics().owned {
         append_session_rows(out, vec![Line::default()], colour::level()).map(|_| ())
@@ -815,10 +1266,8 @@ fn session_buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<ratatui::text::L
     (0..buffer.area.height)
         .map(|y| {
             let spans = ui::row_cells(buffer, y)
-                .filter_map(|(_, cell, _)| {
-                    (cell.diff_option != ratatui::buffer::CellDiffOption::Skip)
-                        .then(|| Span::styled(cell.symbol().to_owned(), cell.style()))
-                })
+                .filter(|(_, cell, _)| cell.diff_option != ratatui::buffer::CellDiffOption::Skip)
+                .map(|(_, cell, _)| Span::styled(cell.symbol().to_owned(), cell.style()))
                 .collect::<Vec<_>>();
             Line::from(spans)
         })
@@ -830,42 +1279,53 @@ fn poll_composer_event(timeout: Duration) -> io::Result<bool> {
     if with_composer_inbox(|inbox| inbox.pending(modal)) {
         return Ok(true);
     }
-    
 
-
-     
     #[cfg(windows)]
     {
         // Focus loss blocks new clipboard reads inside the adapter, while an
         // already established decoder must still protect pasted CR/LF.
-        return native_clipboard_paste::poll(timeout);
+        native_clipboard_paste::poll(timeout)
     }
     #[cfg(not(windows))]
     crossterm::event::poll(timeout)
 }
 
 fn read_composer_event() -> io::Result<crossterm::event::Event> {
+    read_composer_event_with(None)
+}
+
+fn read_composer_event_with(
+    keep_waiting: Option<&dyn Fn() -> bool>,
+) -> io::Result<crossterm::event::Event> {
     let modal = composer_modal_active();
     if let Some(event) = with_composer_inbox(|inbox| inbox.take(modal)) {
         return Ok(event);
     }
-    let (event, notice) = read_terminal_composer_event()?;
+    let (event, notice) = read_terminal_composer_event_with(keep_waiting)?;
     with_composer_inbox(|inbox| inbox.delivered(notice));
     right_click::application_focus().observe(&event);
     Ok(event)
 }
 
 fn read_terminal_composer_event() -> io::Result<(crossterm::event::Event, Option<&'static str>)> {
-    
+    read_terminal_composer_event_with(None)
+}
 
-
-     
+fn read_terminal_composer_event_with(
+    keep_waiting: Option<&dyn Fn() -> bool>,
+) -> io::Result<(crossterm::event::Event, Option<&'static str>)> {
     #[cfg(windows)]
     loop {
         if let Some(event) = native_clipboard_paste::take_ready() {
             return Ok((event, native_clipboard_paste::take_notice()));
         }
-        if native_clipboard_paste::poll(Duration::from_secs(60))? {
+        if keep_waiting.is_some_and(|condition| !condition()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "busy keyboard handoff",
+            ));
+        }
+        if native_clipboard_paste::poll(Duration::from_millis(50))? {
             if let Some(event) = native_clipboard_paste::take_ready() {
                 return Ok((event, native_clipboard_paste::take_notice()));
             }
@@ -883,21 +1343,15 @@ fn read_terminal_composer_event() -> io::Result<(crossterm::event::Event, Option
 }
 
 fn composer_modal_active() -> bool {
-    
-
-
-     
     SESSION_MODAL_PAINTS.load(Ordering::SeqCst) != 0
 }
 
 fn with_composer_inbox<T>(action: impl FnOnce(&mut composer_input::Inbox) -> T) -> T {
-    
-
-
-     
     static INBOX: OnceLock<Mutex<composer_input::Inbox>> = OnceLock::new();
-    let mut inbox = INBOX.get_or_init(|| Mutex::new(composer_input::Inbox::default()))
-        .lock().unwrap_or_else(|error| error.into_inner());
+    let mut inbox = INBOX
+        .get_or_init(|| Mutex::new(composer_input::Inbox::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     action(&mut inbox)
 }
 
@@ -906,7 +1360,9 @@ fn with_composer_inbox<T>(action: impl FnOnce(&mut composer_input::Inbox) -> T) 
 fn read_nontext_composer_event() -> io::Result<Option<crossterm::event::Event>> {
     let event = read_composer_event()?;
     let notice = take_composer_notice();
-    Ok(with_composer_inbox(|inbox| inbox.defer_nontext(event, notice)))
+    Ok(with_composer_inbox(|inbox| {
+        inbox.defer_nontext(event, notice)
+    }))
 }
 
 struct NontextComposerGuard {
@@ -921,15 +1377,7 @@ struct NontextComposerGuard {
 impl NontextComposerGuard {
     fn new() -> io::Result<Self> {
         let pause = busy_turn::DialogPause::new().map_err(io::Error::other)?;
-        
 
-
-
-
-
-
-
-         
         #[cfg(windows)]
         let input = terminal_input_mode::InputGuard::new()?;
         let paste = terminal_input_mode::PasteGuard::new(&mut io::stdout())?;
@@ -959,120 +1407,6 @@ fn queued_host_text(command: &crate::command_queue::QueuedCommand) -> String {
 fn take_composer_notice() -> Option<&'static str> {
     with_composer_inbox(composer_input::Inbox::take_notice)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 const CLIPBOARD_RECOVERY_NOTICE: &str = "Input kept in draft. Press Enter to send.";
 
@@ -1252,7 +1586,7 @@ mod native_clipboard_paste {
     pub(super) fn take_ready() -> Option<Event> {
         composer_input()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ready
             .take()
     }
@@ -1260,7 +1594,7 @@ mod native_clipboard_paste {
     pub(super) fn take_notice() -> Option<&'static str> {
         composer_input()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .notice
             .take()
     }
@@ -1268,7 +1602,7 @@ mod native_clipboard_paste {
     pub(super) fn prepare_handoff() {
         let mut input = composer_input()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mark_handoff(&mut input);
     }
 
@@ -1290,7 +1624,7 @@ mod native_clipboard_paste {
     pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
         let mut input = composer_input()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if input.ready.is_some() {
             return Ok(true);
         }
@@ -1316,9 +1650,14 @@ mod native_clipboard_paste {
                 }
             }
             if vt_enabled && !input.vt.pending() && input.paste.is_some() {
-                let ComposerInput { paste, clipboard_retry, .. } = &mut *input;
-                if let NativePasteRead::Ready(event, notice) = queued_legacy_vt_tail(
-                    paste, clipboard_retry, &mut queue)? {
+                let ComposerInput {
+                    paste,
+                    clipboard_retry,
+                    ..
+                } = &mut *input;
+                if let NativePasteRead::Ready(event, notice) =
+                    queued_legacy_vt_tail(paste, clipboard_retry, &mut queue)?
+                {
                     input.ready = Some(event);
                     input.notice = notice;
                     return Ok(true);
@@ -1328,15 +1667,41 @@ mod native_clipboard_paste {
             // that ignores ?2004h. Retain the same clipboard snapshot matcher
             // for ordinary UTF-16 runs, before decoding any CR into Enter.
             // Framed input owns its payload independently of clipboard state.
-            if (input.matcher.has_snapshot() || input.matcher.has_pending_crlf_tail()
-                || (vt_enabled && !right_click::remote_environment())) && !input.vt.pending() {
+            if (input.matcher.has_snapshot()
+                || input.matcher.has_pending_crlf_tail()
+                || (vt_enabled && !right_click::remote_environment()))
+                && !input.vt.pending()
+            {
+                let physical_enter = queue
+                    .peek(1)
+                    .and_then(|records| records.first().copied())
+                    .is_some_and(|record| {
+                        record.kind == 1
+                            && record.key.down != 0
+                            && record.key.virtual_key == 13
+                            && record.key.scan_code != 0
+                            && record.key.modifiers & 0x1f == 0
+                    });
+                if physical_enter && !input.matcher.is_recovering() {
+                    input.matcher = native_paste::Matcher::default();
+                    let _ = queue.consume(1)?;
+                    input.ready = Some(crossterm::event::Event::Key(
+                        crossterm::event::KeyEvent::new(
+                            crossterm::event::KeyCode::Enter,
+                            crossterm::event::KeyModifiers::NONE,
+                        ),
+                    ));
+                    input.notice = None;
+                    return Ok(true);
+                }
                 let mut view = VtClipboardQueue(&mut queue);
                 match queued_clipboard_match(
                     &mut input.matcher,
-                    || focused_clipboard_text(
-                        right_click::application_focus().active(),
-                        || image_paste::Win32Clipboard::new().try_read_text(),
-                    ),
+                    || {
+                        focused_clipboard_text(right_click::application_focus().active(), || {
+                            image_paste::Win32Clipboard::new().try_read_text()
+                        })
+                    },
                     &mut view,
                     Instant::now(),
                 )? {
@@ -1346,111 +1711,120 @@ mod native_clipboard_paste {
                         return Ok(true);
                     }
                     NativePasteRead::RetryAfter(delay) => {
-                        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())).unwrap_or(timeout);
-                        if remaining.is_zero() { return Ok(false); }
+                        let remaining = deadline
+                            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or(timeout);
+                        if remaining.is_zero() {
+                            return Ok(false);
+                        }
                         std::thread::sleep(delay.min(remaining));
-                        if remaining <= delay { return Ok(false); }
+                        if remaining <= delay {
+                            return Ok(false);
+                        }
                         continue;
                     }
                     NativePasteRead::Fallthrough => {}
                 }
             }
-            let vt_stream = match queued_vt_input(&mut input.vt, &mut queue, vt_enabled, Instant::now())? {
-                VtRead::Ready(event) => {
-                    input.ready = Some(event);
-                    input.notice = None;
-                    return Ok(true);
-                }
-                VtRead::Protocol(_report) => {
-                    // DEC mode replies and Win32 key records stay on the
-                    // protocol/control path. No 9001 owner is active in this
-                    // adapter yet, so they must never become user key events.
-                    continue;
-                }
-                VtRead::Pending => true,
-                VtRead::Fallthrough => false,
-            };
+            let vt_stream =
+                match queued_vt_input(&mut input.vt, &mut queue, vt_enabled, Instant::now())? {
+                    VtRead::Ready(event) => {
+                        input.ready = Some(event);
+                        input.notice = None;
+                        return Ok(true);
+                    }
+                    VtRead::Protocol(_report) => {
+                        // DEC mode replies and Win32 key records stay on the
+                        // protocol/control path. No 9001 owner is active in this
+                        // adapter yet, so they must never become user key events.
+                        continue;
+                    }
+                    VtRead::Pending => true,
+                    VtRead::Fallthrough => false,
+                };
             let clipboard_enabled = !vt_enabled && !vt_stream && !right_click::remote_environment();
             if clipboard_enabled {
-            // ConPTY emits BMP characters without a physical key mapping as
-            // VK_MENU releases. Keep that native provenance before crossterm
-            // turns them into ordinary Release events, which are not input.
-            if let Some(event) = queued_alt_code(&mut input.alt_code, &mut queue)? {
-                input.ready = Some(event);
-                return Ok(true);
-            }
-            let ComposerInput {
-                paste,
-                clipboard_retry,
-                ..
-            } = &mut *input;
-            match queued_paste_with_retry(
-                paste,
-                clipboard_retry,
-                || focused_clipboard_text(
-                    right_click::application_focus().active(),
-                    || image_paste::Win32Clipboard::new().try_read_text(),
-                ),
-                &mut queue,
-                Instant::now(),
-            )? {
-                NativePasteRead::Ready(event, notice) => {
+                // ConPTY emits BMP characters without a physical key mapping as
+                // VK_MENU releases. Keep that native provenance before crossterm
+                // turns them into ordinary Release events, which are not input.
+                if let Some(event) = queued_alt_code(&mut input.alt_code, &mut queue)? {
                     input.ready = Some(event);
-                    input.notice = notice;
                     return Ok(true);
                 }
-                NativePasteRead::RetryAfter(delay) => {
-                    // The retained head keeps the console handle signaled.
-                    // Waiting on that handle here would spin, and crossterm
-                    // must not consume the head while classification is pending.
-                    let remaining = deadline
-                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                        .unwrap_or(timeout);
-                    if remaining.is_zero() {
-                        return Ok(false);
+                let ComposerInput {
+                    paste,
+                    clipboard_retry,
+                    ..
+                } = &mut *input;
+                match queued_paste_with_retry(
+                    paste,
+                    clipboard_retry,
+                    || {
+                        focused_clipboard_text(right_click::application_focus().active(), || {
+                            image_paste::Win32Clipboard::new().try_read_text()
+                        })
+                    },
+                    &mut queue,
+                    Instant::now(),
+                )? {
+                    NativePasteRead::Ready(event, notice) => {
+                        input.ready = Some(event);
+                        input.notice = notice;
+                        return Ok(true);
                     }
-                    std::thread::sleep(delay.min(remaining));
-                    if remaining <= delay {
-                        return Ok(false);
+                    NativePasteRead::RetryAfter(delay) => {
+                        // The retained head keeps the console handle signaled.
+                        // Waiting on that handle here would spin, and crossterm
+                        // must not consume the head while classification is pending.
+                        let remaining = deadline
+                            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or(timeout);
+                        if remaining.is_zero() {
+                            return Ok(false);
+                        }
+                        std::thread::sleep(delay.min(remaining));
+                        if remaining <= delay {
+                            return Ok(false);
+                        }
+                        continue;
                     }
-                    continue;
+                    NativePasteRead::Fallthrough => {}
                 }
-                NativePasteRead::Fallthrough => {}
-            }
-            // Modern ConHost often synthesizes ordinary key records (with a
-            // nonzero scan code) for a right-click paste. Match the full
-            // pending clipboard text before crossterm can turn a pasted CR
-            // into an ordinary Enter/Submit event. Only a complete exact
-            // match consumes records; unrelated typing remains in the queue.
-            match queued_clipboard_match(
-                &mut input.matcher,
-                || focused_clipboard_text(
-                    right_click::application_focus().active(),
-                    || image_paste::Win32Clipboard::new().try_read_text(),
-                ),
-                &mut queue,
-                Instant::now(),
-            )? {
-                NativePasteRead::Ready(event, notice) => {
-                    input.ready = Some(event);
-                    input.notice = notice;
-                    return Ok(true);
-                }
-                NativePasteRead::RetryAfter(delay) => {
-                    let remaining = deadline
-                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                        .unwrap_or(timeout);
-                    if remaining.is_zero() {
-                        return Ok(false);
+                // Modern ConHost often synthesizes ordinary key records (with a
+                // nonzero scan code) for a right-click paste. Match the full
+                // pending clipboard text before crossterm can turn a pasted CR
+                // into an ordinary Enter/Submit event. Only a complete exact
+                // match consumes records; unrelated typing remains in the queue.
+                match queued_clipboard_match(
+                    &mut input.matcher,
+                    || {
+                        focused_clipboard_text(right_click::application_focus().active(), || {
+                            image_paste::Win32Clipboard::new().try_read_text()
+                        })
+                    },
+                    &mut queue,
+                    Instant::now(),
+                )? {
+                    NativePasteRead::Ready(event, notice) => {
+                        input.ready = Some(event);
+                        input.notice = notice;
+                        return Ok(true);
                     }
-                    std::thread::sleep(delay.min(remaining));
-                    if remaining <= delay {
-                        return Ok(false);
+                    NativePasteRead::RetryAfter(delay) => {
+                        let remaining = deadline
+                            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or(timeout);
+                        if remaining.is_zero() {
+                            return Ok(false);
+                        }
+                        std::thread::sleep(delay.min(remaining));
+                        if remaining <= delay {
+                            return Ok(false);
+                        }
+                        continue;
                     }
-                    continue;
+                    NativePasteRead::Fallthrough => {}
                 }
-                NativePasteRead::Fallthrough => {}
-            }
             }
             // This pair owns crossterm's prefetched event. Never associate a
             // guessed raw record with it: modifiers, mouse records and UTF-16
@@ -1481,8 +1855,13 @@ mod native_clipboard_paste {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            let wait = input.vt.escape_wait(Instant::now()).map_or(remaining, |escape| remaining.min(escape));
-            if wait.is_zero() { continue; }
+            let wait = input
+                .vt
+                .escape_wait(Instant::now())
+                .map_or(remaining, |escape| remaining.min(escape));
+            if wait.is_zero() {
+                continue;
+            }
             let milliseconds = wait.as_millis().max(1).min(u128::from(u32::MAX - 1));
             match unsafe { WaitForSingleObject(handle, milliseconds as u32) } {
                 0 => {}
@@ -1490,7 +1869,10 @@ mod native_clipboard_paste {
                     // Recheck the queue before expiring a lone ESC: bytes
                     // already available at the boundary belong to its frame.
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                        && input.vt.escape_wait(Instant::now()).is_none() { return Ok(false); }
+                        && input.vt.escape_wait(Instant::now()).is_none()
+                    {
+                        return Ok(false);
+                    }
                 }
                 u32::MAX => return Err(io::Error::last_os_error()),
                 _ => return Err(io::Error::other("unexpected console input wait result")),
@@ -1506,7 +1888,8 @@ mod native_clipboard_paste {
     }
 
     fn vt_record(record: &InputRecord, enabled: bool) -> bool {
-        record.kind == 1 && record.key.scan_code == 0
+        record.kind == 1
+            && record.key.scan_code == 0
             && (record.key.virtual_key == 0
                 // ConHost represents NUL with the keyboard layout's Ctrl key
                 // combination rather than VK0; it is still a VT code unit.
@@ -1515,9 +1898,11 @@ mod native_clipboard_paste {
     }
 
     fn has_native_head(queue: &mut impl NativeInputQueue, enabled: bool, pending: bool) -> bool {
-        queue.peek(1).is_some_and(|records| records.first().is_some_and(|record| {
-            !(enabled || pending) || !vt_record(record, enabled)
-        }))
+        queue.peek(1).is_some_and(|records| {
+            records
+                .first()
+                .is_some_and(|record| !(enabled || pending) || !vt_record(record, enabled))
+        })
     }
 
     /// The existing exact matcher accepts ordinary native keys with scan
@@ -1526,7 +1911,9 @@ mod native_clipboard_paste {
     struct VtClipboardQueue<'a, Q>(&'a mut Q);
 
     impl<Q: NativeInputQueue> NativeInputQueue for VtClipboardQueue<'_, Q> {
-        fn count(&mut self) -> Option<usize> { self.0.count() }
+        fn count(&mut self) -> Option<usize> {
+            self.0.count()
+        }
         fn peek(&mut self, length: usize) -> Option<Vec<InputRecord>> {
             self.0.peek(length).map(|mut records| {
                 for record in &mut records {
@@ -1537,7 +1924,9 @@ mod native_clipboard_paste {
                 records
             })
         }
-        fn consume(&mut self, length: usize) -> io::Result<usize> { self.0.consume(length) }
+        fn consume(&mut self, length: usize) -> io::Result<usize> {
+            self.0.consume(length)
+        }
     }
 
     /// An already established scan-zero native paste keeps its provenance
@@ -1548,9 +1937,16 @@ mod native_clipboard_paste {
         retry: &mut ClipboardRetry,
         queue: &mut impl NativeInputQueue,
     ) -> io::Result<NativePasteRead> {
-        if pending.is_none() { return Ok(NativePasteRead::Fallthrough); }
-        if queue.peek(1).and_then(|records| records.first().copied())
-            .is_some_and(|record| vt_record(&record, true) && record.key.down != 0 && record.key.character == 0x1b) {
+        if pending.is_none() {
+            return Ok(NativePasteRead::Fallthrough);
+        }
+        if queue
+            .peek(1)
+            .and_then(|records| records.first().copied())
+            .is_some_and(|record| {
+                vt_record(&record, true) && record.key.down != 0 && record.key.character == 0x1b
+            })
+        {
             let mut text = String::new();
             pending.take().unwrap().finish(&mut text);
             let notice = retry.recovering.then_some(CLIPBOARD_RECOVERY_NOTICE);
@@ -1559,15 +1955,24 @@ mod native_clipboard_paste {
         }
         struct BeforeEscape<'a, Q>(&'a mut Q);
         impl<Q: NativeInputQueue> NativeInputQueue for BeforeEscape<'_, Q> {
-            fn count(&mut self) -> Option<usize> { self.0.count() }
+            fn count(&mut self) -> Option<usize> {
+                self.0.count()
+            }
             fn peek(&mut self, length: usize) -> Option<Vec<InputRecord>> {
                 self.0.peek(length).map(|mut records| {
-                    if let Some(at) = records.iter().position(|record| vt_record(record, true)
-                        && record.key.down != 0 && record.key.character == 0x1b) { records.truncate(at); }
+                    if let Some(at) = records.iter().position(|record| {
+                        vt_record(record, true)
+                            && record.key.down != 0
+                            && record.key.character == 0x1b
+                    }) {
+                        records.truncate(at);
+                    }
                     records
                 })
             }
-            fn consume(&mut self, length: usize) -> io::Result<usize> { self.0.consume(length) }
+            fn consume(&mut self, length: usize) -> io::Result<usize> {
+                self.0.consume(length)
+            }
         }
         read_pending_paste(pending, retry, &mut BeforeEscape(queue))
     }
@@ -1584,8 +1989,12 @@ mod native_clipboard_paste {
                 native_vt::DecoderOutput::Protocol(report) => VtRead::Protocol(report),
             });
         }
-        let records = queue.peek(if decoder.pending() { 256 } else { 1 }).unwrap_or_default();
-        if records.first().is_some_and(|record| record.kind == 1 && record.key.down != 0 && !vt_record(record, enabled)) {
+        let records = queue
+            .peek(if decoder.pending() { 256 } else { 1 })
+            .unwrap_or_default();
+        if records.first().is_some_and(|record| {
+            record.kind == 1 && record.key.down != 0 && !vt_record(record, enabled)
+        }) {
             decoder.native_key_boundary();
             if let Some(output) = decoder.pop_output() {
                 return Ok(match output {
@@ -1603,17 +2012,23 @@ mod native_clipboard_paste {
                 });
             }
         }
-        let starts_frame = records.first().is_some_and(|record| vt_record(record, enabled)
-            && record.key.down != 0 && record.key.character == 0x1b);
+        let starts_frame = records.first().is_some_and(|record| {
+            vt_record(record, enabled) && record.key.down != 0 && record.key.character == 0x1b
+        });
         if !enabled && !decoder.pending() && !starts_frame {
             return Ok(VtRead::Fallthrough);
         }
         let mut length = 0;
         let mut output = None;
-        for record in records.iter().take_while(|record| vt_record(record, enabled)) {
+        for record in records
+            .iter()
+            .take_while(|record| vt_record(record, enabled))
+        {
             length += 1;
             if record.key.down != 0 {
-                for _ in 0..record.key.repeat.max(1) { decoder.push(record.key.character, now); }
+                for _ in 0..record.key.repeat.max(1) {
+                    decoder.push(record.key.character, now);
+                }
             }
             if let Some(decoded) = decoder.pop_output() {
                 output = Some(match decoded {
@@ -1625,7 +2040,10 @@ mod native_clipboard_paste {
         }
         if length != 0 {
             if queue.consume(length)? != length {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "VT console input changed while reading"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "VT console input changed while reading",
+                ));
             }
         }
         Ok(output.unwrap_or_else(|| {
@@ -1964,7 +2382,12 @@ mod native_clipboard_paste {
         // crossterm as Enter. Any continuation run carrying a newline is
         // paste payload by construction.
         if !(continuation && text.contains('\n')) {
-            if records.iter().filter(|record| burst_text_down(record)).count() < 3 {
+            if records
+                .iter()
+                .filter(|record| burst_text_down(record))
+                .count()
+                < 3
+            {
                 return Ok(None);
             }
             if let Some(clipboard) = clipboard.filter(|clipboard| !clipboard.is_empty()) {
@@ -2084,7 +2507,10 @@ mod native_clipboard_paste {
                         "native clipboard recovery input changed while reading",
                     ));
                 }
-                Ok(NativePasteRead::Ready(Event::Paste(text), Some(CLIPBOARD_RECOVERY_NOTICE)))
+                Ok(NativePasteRead::Ready(
+                    Event::Paste(text),
+                    Some(CLIPBOARD_RECOVERY_NOTICE),
+                ))
             }
             native_paste::Classification::Wait(delay) => Ok(NativePasteRead::RetryAfter(delay)),
             // The snapshot matcher declined (single-line clipboard, wire
@@ -2093,7 +2519,11 @@ mod native_clipboard_paste {
             // records to crossterm as Submit keys.
             native_paste::Classification::NoMatch => match queued_burst_paste(
                 queue,
-                if text.is_empty() { None } else { Some(text.as_str()) },
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.as_str())
+                },
                 continuation,
             )? {
                 Some(event) => Ok(NativePasteRead::Ready(event, None)),
@@ -2124,6 +2554,15 @@ mod native_clipboard_paste {
     ) -> io::Result<NativePasteRead> {
         retry.waiting = None;
         retry.recovering = true;
+        let Some(records) = queue.peek(1) else {
+            return Ok(NativePasteRead::Fallthrough);
+        };
+        if records.first().is_some_and(|record| {
+            record.kind == 1 && record.key.down != 0 && record.key.scan_code != 0
+        }) {
+            *pending = None;
+            return Ok(NativePasteRead::Fallthrough);
+        }
         *pending = Some(PendingPaste::default());
         // This is explicitly failed classification, not proof of a paste.
         // Reuse the text decoder to preserve an editable draft with a visible
@@ -2196,2489 +2635,12 @@ mod native_clipboard_paste {
             }
         }
     }
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-     
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
 }
 
 /// Prompt-history entries retained, matching `MAX_HISTORY_ITEMS` in legacy `history.ts`.
 pub const MAX_HISTORY_ITEMS: usize = 100;
 /// Double-press window for Ctrl-C / Ctrl-D exit, matching `DOUBLE_PRESS_TIMEOUT_MS`.
 pub const DOUBLE_PRESS_TIMEOUT_MS: u64 = 800;
-/// Tool progress forwarded to SDK consumers at most this often, matching
-/// `TOOL_PROGRESS_THROTTLE_MS` in legacy `utils/queryHelpers.ts`.
-pub const TOOL_PROGRESS_THROTTLE_MS: u64 = 30_000;
-/// Upper bound on throttle bookkeeping entries, matching the legacy LRU cap.
-pub const MAX_TOOL_PROGRESS_ENTRIES: usize = 100;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INPUT_LINE_BUDGET: usize = 8;
 
@@ -4699,6 +2661,8 @@ pub const CONTINUATION_PREFIX: &str = "......> ";
 /// `codeness> ` prefix above stays for the non-TTY line REPL and for hermetic
 /// fixtures; a real TUI paints this one, which is what the legacy frames show.
 pub const TUI_PROMPT_PREFIX: &str = "\u{276f}\u{a0}";
+const TUI_PROMPT_PREFIX_COMPACT: &str = " \u{276f}\u{a0}";
+const TUI_PROMPT_PREFIX_NARROW: &str = "\u{276f}\u{a0}";
 
 /// Prompt body columns for a terminal `width` in the line REPL / fixture mode.
 pub fn input_body_columns(width: u16) -> usize {
@@ -4708,8 +2672,12 @@ pub fn input_body_columns(width: u16) -> usize {
 /// Prefix for the first logical input row. Keep room for a wide glyph and
 /// its caret before spending cells on a marker.
 fn input_prefix(width: u16, chrome: bool) -> &'static str {
-    if chrome && width >= 5 {
+    if chrome && width >= 40 {
         TUI_PROMPT_PREFIX
+    } else if chrome && width >= 18 {
+        TUI_PROMPT_PREFIX_COMPACT
+    } else if chrome && width >= 5 {
+        TUI_PROMPT_PREFIX_NARROW
     } else if !chrome && usize::from(width) > PROMPT_PREFIX.len() {
         PROMPT_PREFIX
     } else {
@@ -4723,6 +2691,8 @@ pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
     let prefix = Span::raw(input_prefix(width, chrome)).width();
     let gutter = if !chrome {
         0
+    } else if width >= 40 {
+        prefix + 2
     } else if width >= 8 {
         2
     } else {
@@ -4906,8 +2876,7 @@ impl MultiLineInput {
     pub fn row_string(&self, index: usize) -> String {
         self.rows
             .get(index)
-            .map(|row| row.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|row| row.iter().collect())
     }
 
     pub fn at_first_row(&self) -> bool {
@@ -5559,14 +3528,24 @@ impl HistoryStore {
         }
         let mut persisted = entry.clone();
         persisted.pasted_contents = prompt_editor::persisted_pastes(pasted, config_dir);
-        let encoded =
-            serde_json::to_string(&persisted).context("could not encode history entry")?;
+        let mut encoded =
+            serde_json::to_vec(&persisted).context("could not encode history entry")?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("could not open history file {}", path.display()))?;
-        writeln!(file, "{encoded}")
+        // Keep the separator and the new record in one append. If the file is
+        // append-only, an extra blank line is harmless to the history reader.
+        let needs_separator = match crate::fs_operations::tail_file(&path, 1) {
+            Ok(tail) => tail.bytes_total > 0 && tail.content != "\n",
+            Err(_) => true,
+        };
+        if needs_separator {
+            encoded.insert(0, b'\n');
+        }
+        encoded.push(b'\n');
+        file.write_all(&encoded)
             .with_context(|| format!("could not append to history file {}", path.display()))?;
         Ok(())
     }
@@ -5769,7 +3748,7 @@ impl ToolProgress {
 #[derive(Clone, Debug, Default)]
 pub struct ToolProgressState {
     active: Vec<ToolProgress>,
-    emitted: VecDeque<(String, Instant)>,
+    throttle: ProgressThrottle,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -5847,27 +3826,14 @@ impl ToolProgressState {
         lines
     }
 
-    /// Ports the legacy SDK throttle: at most one frame per tracked key per
-    /// `TOOL_PROGRESS_THROTTLE_MS`, with LRU eviction at the cap.
+    /// Apply the SDK throttle independently of viewport visibility.
     pub fn should_emit(&mut self, key: &str, now: Instant) -> bool {
-        if let Some((_, last)) = self.emitted.iter().find(|(tracked, _)| tracked == key) {
-            if now.saturating_duration_since(*last)
-                < Duration::from_millis(TOOL_PROGRESS_THROTTLE_MS)
-            {
-                return false;
-            }
-        }
-        self.emitted.retain(|(tracked, _)| tracked != key);
-        if self.emitted.len() >= MAX_TOOL_PROGRESS_ENTRIES {
-            self.emitted.pop_front();
-        }
-        self.emitted.push_back((key.to_owned(), now));
-        true
+        self.throttle.should_emit(key, now)
     }
 
     /// Number of tracked throttle keys; used by tests and diagnostics.
     pub fn tracked_keys(&self) -> usize {
-        self.emitted.len()
+        self.throttle.tracked_keys()
     }
 }
 
@@ -6324,6 +4290,10 @@ fn map_overlay_key(key: &KeyEvent, rewind: bool) -> InputEvent {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Esc => InputEvent::Overlay(OverlayKey::Cancel),
+        // Holding Enter while selecting a row must not also confirm a restore.
+        KeyCode::Enter if rewind && key.kind == crossterm::event::KeyEventKind::Repeat => {
+            InputEvent::Unhandled
+        }
         KeyCode::Enter => InputEvent::Overlay(OverlayKey::Submit),
         KeyCode::Tab => InputEvent::Overlay(OverlayKey::Tab),
         KeyCode::BackTab => InputEvent::Overlay(OverlayKey::BackTab),
@@ -6632,6 +4602,144 @@ impl HistorySearch {
     }
 }
 
+#[cfg(test)]
+mod history_recall_tests {
+    use super::*;
+    use InteractiveOutcome::{Redraw, Submit};
+
+    fn state(entries: &[&str], draft: &str) -> InteractiveState {
+        let mut history = HistoryStore::in_memory("fixture", None);
+        for entry in entries {
+            history.push(entry).unwrap();
+        }
+        let mut state = InteractiveState::with_history(history, (80, 24));
+        state.input.set_text(draft);
+        state
+    }
+
+    fn key(state: &mut InteractiveState, code: KeyCode) -> InteractiveOutcome {
+        let event = state.map_key(&KeyEvent::new(code, KeyModifiers::NONE));
+        state.apply(event, Instant::now())
+    }
+
+    fn ctrl(state: &mut InteractiveState, letter: char) {
+        let event = state.map_key(&KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
+        assert_eq!(state.apply(event, Instant::now()), Redraw);
+    }
+
+    #[test]
+    fn append_keeps_both_records_with_or_without_a_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let earlier = HistoryEntry::new("earlier", "fixture", None);
+        let line = serde_json::to_string(&earlier).unwrap();
+        for ending in ["", "\n", "\r\n"] {
+            std::fs::write(&path, format!("{line}{ending}")).unwrap();
+            let mut history = HistoryStore::in_memory("fixture", None);
+            history.path = Some(path.clone());
+            history.push("later").unwrap();
+            assert_eq!(
+                read_history(&path, "fixture", None),
+                [history.entries()[0].clone(), earlier.clone()]
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        }
+    }
+
+    #[test]
+    fn history_write_failure_survives_submit_and_double_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state(&[], "submit");
+        // An existing directory fails as a file even for privileged users.
+        s.history.path = Some(dir.path().to_owned());
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit("submit".into()));
+        let warning = s.status.as_deref().unwrap();
+        assert!(warning.starts_with("history not saved:"));
+        assert_eq!(s.history.entries()[0].display, "submit");
+
+        s.input.set_text("discard");
+        let now = Instant::now();
+        assert_eq!(s.apply(InputEvent::Cancel, now), Redraw);
+        assert_eq!(s.apply(InputEvent::Cancel, now), Redraw);
+        assert!(s.input.is_empty());
+        let warning = s.status.as_deref().unwrap();
+        assert!(warning.starts_with("history not saved:"));
+        assert_eq!(s.history.entries()[0].display, "discard");
+
+        s.history.path = Some(dir.path().join("history.jsonl"));
+        s.input.set_text("saved");
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit("saved".into()));
+        assert!(s.status.is_none());
+    }
+
+    #[test]
+    fn arrows_keep_shell_mode_and_restore_the_draft() {
+        let mut s = state(&["!!echo older", "!echo 新", "ordinary"], "!draft");
+        for (code, expected) in [
+            (KeyCode::Up, "!echo 新"),
+            (KeyCode::Up, "!!echo older"),
+            (KeyCode::Down, "!echo 新"),
+            (KeyCode::Down, "!draft"),
+        ] {
+            assert_eq!(key(&mut s, code), Redraw);
+            assert_eq!(s.input.text(), expected);
+        }
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(key(&mut s, KeyCode::Up), Redraw);
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit("!echo 新".into()));
+    }
+
+    #[test]
+    fn search_escape_accepts_shell_preview_at_last_unicode_match() {
+        let command = "!!echo 猫🐈猫";
+        let mut s = state(&[command], "draft");
+        ctrl(&mut s, 'r');
+        assert_eq!(key(&mut s, KeyCode::Char('猫')), Redraw);
+        assert_eq!(key(&mut s, KeyCode::Esc), Redraw);
+        assert!(s.search.is_none());
+        assert_eq!(s.input.text(), command);
+        assert_eq!(s.input.offset(), "!!echo 猫🐈".chars().count());
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit(command.into()));
+    }
+
+    #[test]
+    fn failed_search_keeps_the_original_draft_for_cancel() {
+        let mut s = state(&[], "!draft");
+        s.input.set_offset(2);
+        let original = s.input_snapshot();
+        ctrl(&mut s, 'r');
+        assert_eq!(key(&mut s, KeyCode::Char('x')), Redraw);
+        assert_eq!(key(&mut s, KeyCode::Enter), Redraw);
+        assert!(s.search.as_ref().unwrap().failed);
+        assert!(s.history.is_empty());
+        ctrl(&mut s, 'c');
+        assert!(s.search.is_none());
+        assert_eq!(s.input_snapshot(), original);
+    }
+
+    #[test]
+    fn failed_search_requires_a_match_before_submitting_the_preview() {
+        let mut s = state(&["!echo hi"], "draft");
+        ctrl(&mut s, 'r');
+        assert_eq!(key(&mut s, KeyCode::Char('!')), Redraw);
+        assert_eq!(s.input.text(), "!echo hi");
+        assert_eq!(key(&mut s, KeyCode::Char('x')), Redraw);
+        assert_eq!(key(&mut s, KeyCode::Enter), Redraw);
+        assert!(s.search.as_ref().unwrap().failed);
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(key(&mut s, KeyCode::Backspace), Redraw);
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit("!echo hi".into()));
+    }
+
+    #[test]
+    fn empty_search_submits_the_original_draft() {
+        let mut s = state(&["!echo older"], "draft");
+        ctrl(&mut s, 'r');
+        assert_eq!(key(&mut s, KeyCode::Enter), Submit("draft".into()));
+    }
+}
+
 /// What the event loop should do after a state transition.
 ///
 /// Each variant corresponds to one `useKeybinding('...')` handler the legacy
@@ -6649,6 +4757,7 @@ pub enum InteractiveOutcome {
     /// The host must NOT treat this as [`Self::Submit`], or the in-flight turn
     /// would be nested.
     Queued(String),
+    BusyLocal(String),
     Quit,
     CancelRequest,
     Ignore,
@@ -6726,6 +4835,8 @@ pub enum InteractiveOutcome {
         name: String,
         source: Option<PathBuf>,
     },
+    /// Double Escape on an empty prompt opens the same selector as `/rewind`.
+    OpenRewindPicker,
     /// `/rewind` confirmation: the host applies the chosen restore arm.
     Rewind(RewindRequest),
     /// `/ide open` confirmed a row: the loop restores cooked mode and launches
@@ -7538,9 +5649,10 @@ impl RewindPickerState {
     /// in legacy's order. The code arms are gated on the selected row's
     /// diff stats; `Summarize from here` is always present.
     fn restore_options(&self) -> Vec<RewindRestoreOption> {
-        let can_restore_code = self
-            .selected()
-            .is_some_and(|target| target.can_restore_code);
+        let can_restore_code = self.file_history_enabled
+            && self
+                .selected()
+                .is_some_and(|target| target.can_restore_code);
         let mut options = if can_restore_code {
             vec![
                 RewindRestoreOption::Both,
@@ -7730,17 +5842,12 @@ impl RewindPickerState {
                 if target.is_current {
                     return InteractiveOutcome::CancelRequest;
                 }
-                if self.file_history_enabled {
-                    self.confirm = true;
-                    self.restore_focus = 0;
-                    self.summarize_feedback = None;
-                    InteractiveOutcome::Redraw
-                } else {
-                    // `isFileHistoryEnabled` false: `handleSelect` calls
-                    // `restoreConversationDirectly` with no confirm stage
-                    // (`MessageSelector.tsx:169-171`).
-                    self.rewind_request(RewindAction::Conversation, None)
-                }
+                // Truncating the conversation also requires an explicit choice
+                // when file history is disabled or this row has no snapshot.
+                self.confirm = true;
+                self.restore_focus = 0;
+                self.summarize_feedback = None;
+                InteractiveOutcome::Redraw
             }
             OverlayKey::Cancel => InteractiveOutcome::CancelRequest,
             _ => InteractiveOutcome::Ignore,
@@ -11140,427 +9247,6 @@ impl SetupDialogState {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// The result of one editor-overlay keystroke. The host loop turns `Save` into
 /// a config write and `Close` into a status message, so the dialogs never
 /// touch the terminal themselves.
@@ -12580,6 +10266,10 @@ pub enum InteractiveRequest {
         command: String,
         output: Option<String>,
     },
+    RecordBusyLocalCommand {
+        command: String,
+        output: String,
+    },
     /// `chat:cycleMode` (shift+tab / meta+m): advance the session's
     /// permission mode.
     CycleMode,
@@ -12640,6 +10330,14 @@ pub enum InteractiveRequest {
         name: String,
         port: u16,
     },
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct BusyHostSnapshot {
+    pub models: Option<model_picker::ModelPickerCatalog>,
+    pub effort_level: Option<String>,
+    pub effort_report: String,
+    pub effort_override_note: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -13377,7 +11075,7 @@ mod approval_dialog {
     /// (`PowerShellPermissionRequest.tsx:60`, `BashPermissionRequest.tsx:274`,
     /// behind the `tengu_destructive_command_warning` gate at `:60`/`:274`) and
     /// renders it above the question (`:218-219`). This port has no
-    /// GrowthBook gate wired in the tty layer, and the tools layer records
+    /// `GrowthBook` gate wired in the TTY layer, and the tools layer records
     /// unconditionally (its own docs keep the gate at the renderer), so the
     /// drained strings render whenever they exist.
     ///
@@ -14021,885 +11719,6 @@ mod approval_dialog {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// What kind of conversation event a transcript row came from. The variants
 /// line up with the message components legacy renders in
 /// `src/components/messages/` — `UserPromptMessage.tsx`,
@@ -15003,6 +11822,8 @@ fn transcript_no_select_prefix(row: &str) -> usize {
         TOOL_LABEL,
         COMPACT_TOOL_LABEL,
         TranscriptKind::Assistant.marker(),
+        ui::design::ASSISTANT_MARKER,
+        ui::design::USER_MARKER,
         TranscriptKind::User.marker(),
         TranscriptKind::Thinking.marker(),
     ]
@@ -15040,7 +11861,8 @@ pub struct TranscriptEntry {
     /// through a set built from the results, not from the call
     /// (`buildMessageLookups`' `erroredToolUseIDs`).
     pub id: Option<String>,
-    /// The raw provider input, kept only so the collapse classifier can read it.
+    /// The raw provider input retained for the collapse classifier and for
+    /// compact tool-row summaries/expanded detail rendering.
     ///
     /// Every other row the renderer draws is fully described by [`Self::tool`]
     /// and [`Self::text`]; the collapse decision is the one thing that is not,
@@ -15329,7 +12151,7 @@ pub fn user_facing_tool_name(name: &str, input: &serde_json::Value) -> String {
             .get("subagent_type")
             .and_then(serde_json::Value::as_str)
         {
-            Some("worker") | None | Some("") => "Agent".to_owned(),
+            Some("worker" | "") | None => "Agent".to_owned(),
             Some(other) => other.to_owned(),
         },
         "TodoWrite" => "TodoWrite".to_owned(),
@@ -15363,8 +12185,7 @@ pub fn tool_use_summary(name: &str, input: &serde_json::Value) -> Option<String>
             // `description`, and falls back to the command itself.
             text("description").or_else(|| text("command"))?
         }
-        "Read" => text("file_path")?,
-        "Edit" | "Write" | "NotebookEdit" => text("file_path")?,
+        "Read" | "Edit" | "Write" | "NotebookEdit" => text("file_path")?,
         // `GrepTool.ts:userFacingName()` also returns `'Search'`, so the pattern
         // is the summary for both search tools.
         "Glob" | "Grep" => text("pattern")?,
@@ -15673,6 +12494,7 @@ pub struct InteractiveState {
     pub log_picker: Option<log_viewer::LogPickerState>,
     pub input: MultiLineInput,
     pub(crate) multiline: multiline::DraftMode,
+    busy_draft: busy_turn::DraftFlags,
     /// Last locally typed `on`/`off` suffix, never seeded by a paste, history or prefill.
     bypass_arg_keys: &'static str,
     /// Live text/image payloads behind history and prompt paste references.
@@ -15857,7 +12679,7 @@ pub struct InteractiveState {
     pub kill_ring: kill_ring::KillRing,
     /// `chat:stash`: the stashed prompt text and caret.
     pub stash: Option<StashedPrompt>,
-    /// The `promptSuggestion` AppState slot and its scheduler. `Some` only
+    /// The `promptSuggestion` `AppState` slot and its scheduler. `Some` only
     /// inside [`run_tui`], which is the one place that has a provider to hand
     /// it; the line frontend and every fixture leave it `None`.
     pub prompt_suggestion: Option<prompt_suggestion::PromptSuggestionController>,
@@ -15877,7 +12699,7 @@ pub struct InteractiveState {
     /// `useGlobalKeybindings.tsx:61-62` uses to decide whether `ctrl+T` has a
     /// third state to cycle into.
     pub has_teammates: bool,
-    /// The TodoV2 task list `expandedView == Tasks` expands. Empty is legacy's
+    /// The `TodoV2` task list `expandedView == Tasks` expands. Empty is legacy's
     /// `tasksV2 === undefined`: no panel row at all.
     pub todos: Vec<TodoRow>,
     /// The running in-process teammates `expandedView == Teammates` expands,
@@ -15905,7 +12727,7 @@ pub struct InteractiveState {
     /// Last `ctrl+c`/`ctrl+d` hint text, so the footer can print it.
     ctrl_c: DoublePress,
     ctrl_d: DoublePress,
-    /// Double-Escape window (`useTextInput`'s "Esc again to clear").
+    /// Double Escape clears a draft or opens rewind on an empty prompt.
     ctrl_esc: DoublePress,
     /// The permission mode in force, mirrored for the footer indicator
     /// (`ModeIndicator`). Set from the host's answer to
@@ -16019,11 +12841,12 @@ pub struct InteractiveState {
     /// started yet" is what makes it a welcome screen again.
     pub show_welcome: bool,
     /// Whether that logo block is the full `LogoV2` welcome box (legacy's
-    /// first-run / onboarding / release-notes mode) rather than CondensedLogo.
+    /// first-run / onboarding / release-notes mode) rather than `CondensedLogo`.
     pub show_full_logo: bool,
     welcome_tips: Vec<String>,
     /// Model/login identity for the chrome footer and logo block.
     pub identity: Identity,
+    pub(crate) busy_host: BusyHostSnapshot,
     /// The session's working directory, for the logo block's cwd row.
     pub project: String,
     /// Current git branch; `None` when not in a repository or in detached HEAD.
@@ -16103,20 +12926,18 @@ impl ExpandedView {
     /// `handleToggleTodos`: teammates only appear when any are running.
     pub fn next(self, has_teammates: bool) -> Self {
         match (self, has_teammates) {
-            (Self::None, true) => Self::Tasks,
+            (Self::None, true) | (Self::None, false) => Self::Tasks,
             (Self::Tasks, true) => Self::Teammates,
             (Self::Teammates, true) => Self::None,
-            (Self::None, false) => Self::Tasks,
-            (Self::Tasks, false) => Self::None,
-            (Self::Teammates, false) => Self::None,
+            (Self::Tasks, false) | (Self::Teammates, false) => Self::None,
         }
     }
 }
 
-/// One row of the TodoV2 task list that `app:toggleTodos` expands.
+/// One row of the `TodoV2` task list that `app:toggleTodos` expands.
 ///
 /// Legacy's `TaskListV2` renders `useTasksV2()`, which is the *file-backed*
-/// task list (`src/hooks/useTasksV2.ts`) and not the in-memory TodoWrite list
+/// task list (`src/hooks/useTasksV2.ts`) and not the in-memory `TodoWrite` list
 /// — the two are different stores in legacy as well, and `ctrl+T` has always
 /// shown the former. The Rust equivalent of that store is
 /// [`crate::tools::TaskStore`]; [`InteractiveState::set_todos`] is where a
@@ -16481,6 +13302,7 @@ impl InteractiveState {
         Self {
             input,
             multiline: multiline::DraftMode::default(),
+            busy_draft: busy_turn::DraftFlags::default(),
             bypass_arg_keys: "",
             pasted_contents: PastedContents::new(),
             clipboard: Box::new(image_paste::Win32Clipboard::new()),
@@ -16598,6 +13420,7 @@ impl InteractiveState {
             show_full_logo: false,
             welcome_tips: Vec::new(),
             identity: Identity::default(),
+            busy_host: BusyHostSnapshot::default(),
             project: String::new(),
             git_branch: None,
             git_modified_count: 0,
@@ -16688,7 +13511,8 @@ impl InteractiveState {
         mut policy: right_click::RightClickPolicy,
     ) -> right_click::OwnedMousePaste {
         policy.text_focused &= self.right_click_text_focused();
-        let outcome = right_click::owned_right_click_paste(event, policy, || self.clipboard.read_text());
+        let outcome =
+            right_click::owned_right_click_paste(event, policy, || self.clipboard.read_text());
         if !matches!(outcome, right_click::OwnedMousePaste::NotClaimed) {
             self.finish_right_click_selection();
         }
@@ -17392,45 +14216,6 @@ impl InteractiveState {
         frame
     }
 
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
     #[cfg(test)]
     fn apply_follow_scroll(&mut self) -> selection::FollowScroll {
         let revision = group_revision();
@@ -17671,7 +14456,9 @@ impl InteractiveState {
     /// so an accidental recall can be undone.
     fn set_input_from_history(&mut self, entry: &HistoryEntry, now: Instant) {
         self.snapshot_buffer(now);
-        self.input.set_text(input_value(&entry.display));
+        // The editor encodes shell mode in the leading '!'. Only the host
+        // strips that sigil when dispatching an explicitly submitted command.
+        self.input.set_text(&entry.display);
         self.pasted_contents = entry.pasted_contents.clone();
         self.advance_paste_id();
         // Legacy places the caret at the start of a recalled entry.
@@ -17693,6 +14480,7 @@ impl InteractiveState {
             input: &text,
             pasted_contents: &self.pasted_contents,
             busy: self.busy,
+            project: std::path::Path::new(&self.project),
         }) {
             submit::SubmitDecision::Empty | submit::SubmitDecision::CommandList => {
                 return InteractiveOutcome::Ignore;
@@ -17709,6 +14497,7 @@ impl InteractiveState {
             }
             submit::SubmitDecision::Dispatch(submission) => submission,
         };
+        self.status = None;
         if let Err(error) = self
             .history
             .push_with_pastes(&submission.pre_expansion, &self.pasted_contents)
@@ -17733,7 +14522,6 @@ impl InteractiveState {
         self.search = None;
         self.selected_suggestion = None;
         self.set_suggestions(Vec::new());
-        self.status = None;
         self.buffer.clear();
         // A fresh prompt always starts in INSERT, matching `initialMode` after
         // a submit in vim mode.
@@ -17747,6 +14535,14 @@ impl InteractiveState {
         // visible to the host; returning `Submit` would start a nested turn
         // inside the one already running.
         let typed_arg = std::mem::take(&mut self.bypass_arg_keys);
+        if self.busy
+            && submission.handler == submit::SubmitHandler::Slash
+            && slash::parse(&submission.text).is_some_and(|parsed| {
+                !local_slash_command_starts_turn(std::path::Path::new(&self.project), &parsed.name)
+            })
+        {
+            return InteractiveOutcome::BusyLocal(submission.text);
+        }
         if submission.handler == submit::SubmitHandler::Queue {
             // Bounded admission: the legacy queue is unbounded, so a runaway
             // producer could grow it without limit. Reject loudly and keep the
@@ -18201,7 +14997,13 @@ impl InteractiveState {
             }
             _ => return InteractiveOutcome::Ignore,
         };
-        match self.model_picker.as_mut().unwrap().apply(input) {
+        let width = self.size.0;
+        match self
+            .model_picker
+            .as_mut()
+            .unwrap()
+            .apply_at_width(input, width)
+        {
             PickerOutcome::Redraw => InteractiveOutcome::Redraw,
             PickerOutcome::Ignore => InteractiveOutcome::Ignore,
             PickerOutcome::Select(selection) => InteractiveOutcome::SelectModel(selection),
@@ -19583,13 +16385,16 @@ impl InteractiveState {
         // The ports share no code, but the names line up 1:1 above.
         match event {
             InputEvent::Submit => {
-                // `handleExecute`: empty query submits the original draft;
-                // otherwise the match is accepted (as its clean value) and
-                // submitted in the same keystroke.
+                // An empty query submits the original draft. A failed search
+                // can still show the draft or a stale preview in the editor.
+                // Keep the search open for correction or Ctrl-C in that case.
                 if search.query.is_empty() {
                     if let Some(original) = search.original.clone() {
                         self.restore_input(original);
                     }
+                } else if search.current().is_none() {
+                    self.search = Some(search);
+                    return InteractiveOutcome::Redraw;
                 }
                 self.search = None;
                 return self.submit(false);
@@ -19691,7 +16496,9 @@ impl InteractiveState {
                 // not at the start of the recalled text.
                 let value = input_value(&entry.display);
                 if let Some(byte_pos) = value.rfind(&search.query) {
-                    let char_pos = value[..byte_pos].chars().count();
+                    // Count the shell sigil in the editor's character offset.
+                    let prefix = entry.display.len() - value.len();
+                    let char_pos = entry.display[..prefix + byte_pos].chars().count();
                     self.input.set_offset(char_pos);
                 }
             }
@@ -19837,6 +16644,12 @@ impl InteractiveState {
     /// Advance the interactive state machine. `now` is injected so double-press
     /// and throttle windows are deterministic in tests.
     pub fn apply(&mut self, event: InputEvent, now: Instant) -> InteractiveOutcome {
+        if !matches!(
+            event,
+            InputEvent::Cancel | InputEvent::Tick | InputEvent::Resize(..)
+        ) {
+            self.ctrl_esc.reset();
+        }
         if !matches!(
             event,
             InputEvent::Char(_) | InputEvent::Submit | InputEvent::Resize(..) | InputEvent::Tick
@@ -20161,6 +16974,7 @@ impl InteractiveState {
         // deliberately leave the menu open, and `ToggleHelp`/`Submit`/`Cancel`
         // own their help state in their own arms.
         if composer_edits_draft(&event) {
+            self.busy_draft = busy_turn::DraftFlags::default();
             self.help_open = false;
             self.status = None;
         }
@@ -20584,6 +17398,9 @@ impl InteractiveState {
                     return Outcome::Redraw;
                 }
                 if self.input.is_empty() {
+                    if self.session_id.is_some() && self.ctrl_esc.press(now) {
+                        return Outcome::OpenRewindPicker;
+                    }
                     return Outcome::Ignore;
                 }
                 // `useTextInput`'s double-press escape: the first press shows
@@ -20593,6 +17410,7 @@ impl InteractiveState {
                     self.status = Some(ESC_AGAIN_TO_CLEAR.into());
                     return Outcome::Redraw;
                 }
+                self.status = None;
                 let text = self.input.text();
                 if !text.trim().is_empty() {
                     if let Err(error) = self
@@ -20603,7 +17421,6 @@ impl InteractiveState {
                     }
                 }
                 self.clear_input();
-                self.status = None;
                 Outcome::Redraw
             }
             InputEvent::Submit => {
@@ -21558,31 +18375,22 @@ fn is_ansi_final(character: char) -> bool {
         )
 }
 
-/// `ModeIndicator` (`PromptInputFooterLeftSide.tsx:348-355`): the footer shows
-/// `{symbol} {title} on ({cycle} to cycle)` while the mode is not `default`,
-/// and nothing otherwise (`isDefaultMode`).
-///
-/// Strings are probe-pinned by `.tmp-vim-probe/cycle-mode-display.ts`, which
-/// runs the legacy `PermissionMode.ts` and `KeyboardShortcutHint` under bun:
-/// `⏵⏵ accept edits on (shift+tab to cycle)`, `⏸ plan mode on (shift+tab to
-/// cycle)`, `⏵⏵ bypass permissions on (shift+tab to cycle)` and `⏵⏵ don't ask
-/// on (shift+tab to cycle)`. With `TRANSCRIPT_CLASSIFIER` off, `auto` has no
-/// config row and falls back to `default`'s (empty symbol, title `Default`);
-/// no interactive path reaches it (the CLI refuses `--permission-mode auto`).
+/// The inline footer shows the active permission mode and the configured
+/// cycle shortcut. Each mode starts directly with its title.
 pub fn permission_mode_indicator_text(
     mode: permissions::PermissionMode,
     cycle_shortcut: &str,
 ) -> Option<String> {
     use permissions::PermissionMode as Mode;
-    let (symbol, title) = match mode {
+    let title = match mode {
         Mode::Default => return None,
-        Mode::Plan => ("\u{23f8}", "plan mode"),
-        Mode::AcceptEdits => ("\u{23f5}\u{23f5}", "accept edits"),
-        Mode::BypassPermissions => ("\u{23f5}\u{23f5}", "bypass permissions"),
-        Mode::DontAsk => ("\u{23f5}\u{23f5}", "don't ask"),
-        Mode::Auto => ("", "default"),
+        Mode::Plan => "plan mode",
+        Mode::AcceptEdits => "accept edits",
+        Mode::BypassPermissions => "bypass permissions",
+        Mode::DontAsk => "don't ask",
+        Mode::Auto => " default",
     };
-    Some(format!("{symbol} {title} on ({cycle_shortcut} to cycle)"))
+    Some(format!("{title} on ({cycle_shortcut} to cycle)"))
 }
 
 /// `TranscriptModeFooter` from `REPL.tsx`: `Showing detailed transcript ·
@@ -21726,15 +18534,27 @@ impl<W: Write> InlineRenderer<W> {
             let rows = session_buffer_rows(&rendered.buffer);
             let caret = rendered.caret.map(|(x, y)| (x, usize::from(y)));
             with_band_output(|out| {
-                session_viewport::paint_with_links(
-                    out,
-                    rows,
-                    caret,
-                    viewport_width.max(1) as u16,
-                    viewport_height.max(1) as u16,
-                    level,
-                    links,
-                )
+                if rendered.panel {
+                    session_viewport::paint_panel(
+                        out,
+                        rows,
+                        caret,
+                        viewport_width.max(1) as u16,
+                        viewport_height.max(1) as u16,
+                        level,
+                    )
+                } else {
+                    session_viewport::paint_prompt_with_links(
+                        out,
+                        rows,
+                        caret,
+                        viewport_width.max(1) as u16,
+                        viewport_height.max(1) as u16,
+                        level,
+                        links,
+                        rendered.status_rows,
+                    )
+                }
             })?;
             self.cursor_row = rendered.caret.map_or(0, |(_, y)| y);
             self.drawn_lines = rendered.buffer.area.height;
@@ -21820,7 +18640,9 @@ impl<W: Write> InlineRenderer<W> {
         links: &[ui::Hyperlink],
     ) -> ink::Frame {
         let width = i32::from(rendered.buffer.area.width).min(viewport_width);
-        let height = i32::from(rendered.buffer.area.height).min((viewport_height - 1).max(1));
+        let reserved_cursor_row = i32::from(!(rendered.panel && session_viewport::active()));
+        let height = i32::from(rendered.buffer.area.height)
+            .min((viewport_height - reserved_cursor_row).max(1));
         let mut screen = ink::Screen::new(width, height);
         let mut last_style = None;
         let mut last_style_id = self.ink_styles.none();
@@ -22017,12 +18839,14 @@ impl MouseCaptureGuard {
 
     fn enable(&mut self, out: &mut impl Write) -> io::Result<()> {
         let command = self.command;
-        self.state.enable_with(|| right_click::capture_effect(out, |out| command(out, true)))
+        self.state
+            .enable_with(|| right_click::capture_effect(out, |out| command(out, true)))
     }
 
     fn release_to(&mut self, out: &mut impl Write) -> io::Result<()> {
         let command = self.command;
-        self.state.release_with(|| right_click::capture_effect(out, |out| command(out, false)))
+        self.state
+            .release_with(|| right_click::capture_effect(out, |out| command(out, false)))
     }
 
     /// The normal exit path: clear active state and discharge the restore obligation.
@@ -22243,297 +19067,6 @@ pub fn plain_repl_requested() -> bool {
         .unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------
-// Mouse capture gate — port of `src/utils/fullscreen.ts`
-// ---------------------------------------------------------------------------
-//
-// SGR mouse tracking (DEC 1000/1002/1003/1006) takes the mouse away from the
-// terminal emulator: while it is on, a click-drag is reported to us instead of
-// being used for the terminal's own copy-on-select. Legacy therefore only turns
-// it on where the app has a real use for it, and gives the user an escape hatch
-// (`CLAUDE_CODE_DISABLE_MOUSE=1`) to keep alt-screen and keyboard scrolling while
-// handing the mouse back. Rust used to enable it unconditionally for every
-// interactive user, which broke native selection for all of them while the loop
-// only ever consumed wheel events (`run_tui`'s `Event::Mouse` arm maps
-// `scroll:lineUp` / `scroll:lineDown` and nothing else).
-//
-// The gate is one predicate over plain `Option<&str>` env values plus the
-// interactive bit, so it is testable without a terminal and without mutating
-// `std::env` (which would race the other env-reading tests in this binary).
-
-/// `isEnvTruthy` (`src/utils/envUtils.ts:32-37`): `1`/`true`/`yes`/`on` after
-/// JS `toLowerCase().trim()`. Unset and empty are both false -- JS `!envVar`
-/// short-circuits on `""` before the value list is consulted.
-///
-/// Local rather than `crate::config::is_env_truthy`: that one takes `&str`, so it
-/// cannot express "unset", which is a distinct input here. Deliberately stricter
-/// than the neighbouring `plain_repl_requested()`'s `!= "0"` shape, because
-/// legacy's value set is the specification (see the asymmetry test).
-fn env_truthy(value: Option<&str>) -> bool {
-    match value {
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        None => false,
-    }
-}
-
-/// `isEnvDefinedFalsy` (`src/utils/envUtils.ts:39-47`): `0`/`false`/`no`/`off`.
-/// Unset and empty are NOT falsy -- `if (envVar === undefined) return false`
-/// then `if (!envVar) return false` -- so an empty var falls through to the
-/// default rather than acting as an explicit opt-out.
-fn env_defined_falsy(value: Option<&str>) -> bool {
-    match value {
-        Some(value) if !value.is_empty() => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        _ => false,
-    }
-}
-
-/// The env-only half of `isTmuxControlModeEnvHeuristic`
-/// (`src/utils/fullscreen.ts:29-36`): tmux is running, the terminal emulator is
-/// iTerm2, and `TERM` is not a screen-/tmux-family value. That combination means
-/// `tmux -CC`, where iTerm2 renders the panes natively, alt-screen plus mouse
-/// tracking corrupts terminal state on double-click and the wheel is dead.
-///
-/// DIVERGENCE, recorded: legacy backs this heuristic with a synchronous
-/// `tmux display-message -p '#{client_control_mode}'` probe
-/// (`fullscreen.ts:56-86`) for the SSH case where `TERM_PROGRAM` does not
-/// propagate, because the probe lost an async race against React render. The Rust
-/// TUI has no equivalent render race -- the gate is read once, before the loop
-/// starts -- and spawning a subprocess from a pure predicate is not something
-/// these tests can cover offline, so only the heuristic ports. A coder-tmux user
-/// gets mouse capture where legacy would not, which is the pre-existing
-/// behaviour of every other path in this module, not a new regression.
-fn tmux_control_mode_from_env(
-    tmux: Option<&str>,
-    term_program: Option<&str>,
-    term: Option<&str>,
-) -> bool {
-    if tmux.unwrap_or("").is_empty() {
-        return false;
-    }
-    if term_program != Some("iTerm.app") {
-        return false;
-    }
-    let term = term.unwrap_or("");
-    !term.starts_with("screen") && !term.starts_with("tmux")
-}
-
-/// `isFullscreenEnvEnabled` (`src/utils/fullscreen.ts:112-129`), argument-shaped.
-///
-/// Order is load-bearing and mirrors legacy exactly: an explicit falsy
-/// `CLAUDE_CODE_NO_FLICKER` wins over an explicit truthy one, the tmux -CC
-/// auto-disable comes next, and `USER_TYPE === 'ant'` is the fallthrough default.
-/// The last comparison is exact-string: `'Ant'`, `'ant '` and `''` are all false,
-/// because `process.env.USER_TYPE === 'ant'` is strict equality.
-///
-/// Read at runtime, not baked in at build time. `isFullscreenEnvEnabled` consults
-/// `process.env` on every call in legacy (`fullscreen.ts:128`), and this port
-/// already reads `USER_TYPE` live everywhere else it matters —
-/// `InteractiveState::next_permission_mode` above, `api.rs:1707`, `api.rs:3256`.
-/// Legacy's shipped
-/// bundle additionally injects the var as a build define (see the DCE note at
-/// `envUtils.ts:137`); the Rust binary has no such flavor, so the practical
-/// consequence is that NOTHING sets it automatically here and the default for
-/// anyone running it is the external one — no mouse capture. `USER_TYPE=ant`
-/// reproduces legacy's ant default; `CLAUDE_CODE_NO_FLICKER=1` opts in without
-/// touching identity, which is the branch that matters for external users.
-fn fullscreen_env_enabled_with(
-    no_flicker: Option<&str>,
-    user_type: Option<&str>,
-    tmux_control_mode: bool,
-) -> bool {
-    if env_defined_falsy(no_flicker) {
-        return false;
-    }
-    if env_truthy(no_flicker) {
-        return true;
-    }
-    if tmux_control_mode {
-        return false;
-    }
-    user_type == Some("ant")
-}
-
-/// `isFullscreenActive()` (`src/utils/fullscreen.ts:162-164`):
-/// `getIsInteractive() && isFullscreenEnvEnabled()`. Argument-shaped so the
-/// interactive bit is the caller's (`interactive_terminal_available()` at the
-/// loop, `false` for `--print`/SDK/teammates) rather than process state.
-fn is_fullscreen_active_with(
-    interactive: bool,
-    no_flicker: Option<&str>,
-    user_type: Option<&str>,
-    tmux_control_mode: bool,
-) -> bool {
-    interactive && fullscreen_env_enabled_with(no_flicker, user_type, tmux_control_mode)
-}
-
-/// Live read of [`is_fullscreen_active_with`], mirroring legacy's per-call
-/// `process.env` reads.
-///
-/// NOTE: this legacy gate no longer decides alt-screen ownership — the
-/// session viewport enters unconditionally at loop start (opt out with
-/// `CODENESS_SESSION_VIEWPORT=0`). The gate now drives only the inline
-/// fallback renderer's mouse-capture decision and the tmux hint; see the
-/// `mouse_capture` computation in `run_tui`.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub fn is_fullscreen_active(interactive: bool) -> bool {
-    let no_flicker = std::env::var("CLAUDE_CODE_NO_FLICKER").ok();
-    let user_type = std::env::var("USER_TYPE").ok();
-    let tmux = std::env::var("TMUX").ok();
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    let term = std::env::var("TERM").ok();
-    is_fullscreen_active_with(
-        interactive,
-        no_flicker.as_deref(),
-        user_type.as_deref(),
-        tmux_control_mode_from_env(tmux.as_deref(), term_program.as_deref(), term.as_deref()),
-    )
-}
-
-/// `isMouseClicksDisabled()` (`src/utils/fullscreen.ts:152-154`): the explicit
-/// truthy opt-out that leaves wheel scrolling alone but ignores clicks/drags.
-fn is_mouse_clicks_disabled_with(disable_clicks: Option<&str>) -> bool {
-    env_truthy(disable_clicks)
-}
-
-/// Live read of [`is_mouse_clicks_disabled_with`]; legacy re-reads
-/// `process.env.CLAUDE_CODE_DISABLE_MOUSE_CLICKS` on every call.
-pub fn is_mouse_clicks_disabled() -> bool {
-    let disable_clicks = std::env::var("CLAUDE_CODE_DISABLE_MOUSE_CLICKS").ok();
-    is_mouse_clicks_disabled_with(disable_clicks.as_deref())
-}
-
-/// The one-time tmux hint text (`fullscreen.ts:196-198`).
-const TMUX_MOUSE_HINT: &str = "tmux detected \u{b7} scroll with PgUp/PgDn \u{b7} or add \
-     'set -g mouse on' to ~/.tmux.conf for wheel scroll";
-
-/// Module-level once-per-session flag, legacy's `checkedTmuxMouseHint`.
-static TMUX_MOUSE_HINT_CHECKED: AtomicBool = AtomicBool::new(false);
-
-/// `maybeGetTmuxMouseHint()` (`src/utils/fullscreen.ts:171-200`), argument-shaped.
-///
-/// Gate order is legacy's: `TMUX` first (a probe without it would ask some other
-/// tmux server), then fullscreen-active and not `-CC`, then the once flag, and
-/// only then the `tmux show -Av mouse` read. `show_mouse` returns `Some(true)`
-/// for `mouse on`, `Some(false)` for an off/empty value, and `None` when the
-/// probe failed or tmux is unavailable; only `Some(false)` yields the hint.
-fn maybe_tmux_mouse_hint_with(
-    tmux: Option<&str>,
-    fullscreen_active: bool,
-    tmux_control_mode: bool,
-    checked: &AtomicBool,
-    show_mouse: impl FnOnce() -> Option<bool>,
-) -> Option<&'static str> {
-    if tmux.unwrap_or("").is_empty() {
-        return None;
-    }
-    if !fullscreen_active || tmux_control_mode {
-        return None;
-    }
-    if checked.swap(true, Ordering::Relaxed) {
-        return None;
-    }
-    match show_mouse() {
-        Some(false) => Some(TMUX_MOUSE_HINT),
-        _ => None,
-    }
-}
-
-/// `tmux show -Av mouse` (`fullscreen.ts:189-193`): `-A` folds in inherited
-/// global values, which is the effective session value legacy wants.
-fn tmux_mouse_option_is_on() -> Option<bool> {
-    let output = std::process::Command::new("tmux")
-        .args(["show", "-Av", "mouse"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(stdout.trim() == "on")
-}
-
-/// Live read of [`maybe_tmux_mouse_hint_with`]. Fire-and-forget from TUI
-/// startup; returns the hint at most once per process.
-pub fn maybe_get_tmux_mouse_hint() -> Option<&'static str> {
-    let tmux = std::env::var("TMUX").ok();
-    let no_flicker = std::env::var("CLAUDE_CODE_NO_FLICKER").ok();
-    let user_type = std::env::var("USER_TYPE").ok();
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    let term = std::env::var("TERM").ok();
-    let tmux_control_mode =
-        tmux_control_mode_from_env(tmux.as_deref(), term_program.as_deref(), term.as_deref());
-    let fullscreen_active = is_fullscreen_active_with(
-        interactive_terminal_available(),
-        no_flicker.as_deref(),
-        user_type.as_deref(),
-        tmux_control_mode,
-    );
-    maybe_tmux_mouse_hint_with(
-        tmux.as_deref(),
-        fullscreen_active,
-        tmux_control_mode,
-        &TMUX_MOUSE_HINT_CHECKED,
-        tmux_mouse_option_is_on,
-    )
-}
-
-/// Whether the interactive loop should take the mouse. Port of the two predicates
-/// legacy composes at its alt-screen call sites: `<AlternateScreen
-/// mouseTracking={isMouseTrackingEnabled()}>` (`src/screens/REPL.tsx:4538`,
-/// `:5057`), which is only ever reached under `isFullscreenEnvEnabled()`
-/// (`REPL.tsx:5055`), where `isFullscreenActive()` =
-/// `getIsInteractive() && isFullscreenEnvEnabled()` (`fullscreen.ts:162-164`).
-///
-/// `interactive` is the caller's `interactive_terminal_available()` (`--print`,
-/// SDK and in-process teammates never enter the TUI, so they never capture the
-/// mouse); the env values are passed in by [`mouse_capture_enabled`] and read
-/// live, exactly as legacy's `process.env` reads are live on every call.
-fn mouse_capture_enabled_with(
-    interactive: bool,
-    no_flicker: Option<&str>,
-    user_type: Option<&str>,
-    disable_mouse: Option<&str>,
-    tmux_control_mode: bool,
-) -> bool {
-    if !is_fullscreen_active_with(interactive, no_flicker, user_type, tmux_control_mode) {
-        return false;
-    }
-    // `isMouseTrackingEnabled` (`fullscreen.ts:140-142`). This is the
-    // selection-preserving escape hatch: alt-screen and keyboard scrolling stay,
-    // only the mouse goes back to the terminal.
-    !env_truthy(disable_mouse)
-}
-
-/// Live read of the gate, mirroring legacy's per-call `process.env` reads. Kept
-/// separate from [`mouse_capture_enabled_with`] so the decision is testable
-/// offline instead of by mutating process env.
-pub fn mouse_capture_enabled(interactive: bool) -> bool {
-    // Bound as owned values, then handed out as `Option<&str>`: the predicate
-    // takes borrowed input so the offline tests can pass literals, and a
-    // `.ok()` temporary inside the call expression does not live long enough.
-    // An unset var is `None` and an empty one is `Some("")`, which is the
-    // distinction legacy's `process.env` makes and the asymmetry tests pin.
-    let no_flicker = std::env::var("CLAUDE_CODE_NO_FLICKER").ok();
-    let user_type = std::env::var("USER_TYPE").ok();
-    let disable_mouse = std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok();
-    let tmux = std::env::var("TMUX").ok();
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    let term = std::env::var("TERM").ok();
-    mouse_capture_enabled_with(
-        interactive,
-        no_flicker.as_deref(),
-        user_type.as_deref(),
-        disable_mouse.as_deref(),
-        tmux_control_mode_from_env(tmux.as_deref(), term_program.as_deref(), term.as_deref()),
-    )
-}
-
 /// `FullscreenLayout.tsx:481-489`: a `file:` hyperlink opens through the OS
 /// default handler (`openPath(fileURLToPath(url))`), everything else through the
 /// browser (`openBrowser`). Legacy wraps each in `try {} catch {}` /
@@ -22652,13 +19185,6 @@ fn xtversion_name() -> Option<String> {
     XTVERSION_NAME.lock().ok().and_then(|slot| slot.clone())
 }
 
-
-
-
-
-
- 
-
 /// `isXtermJs()` (`terminal.ts:143-146`): `TERM_PROGRAM === 'vscode'` is the
 /// synchronous fast path, the XTVERSION name the probe half. Split from the
 /// environment reads so tests can assert both clauses without mutating
@@ -22696,306 +19222,6 @@ fn is_xterm_js() -> bool {
 /// terminals set `TERM_PROGRAM=vscode`.
 fn hyperlink_owned_by_terminal() -> bool {
     is_xterm_js()
-}
-
-/// `ADDITIONAL_HYPERLINK_TERMINALS` (`src/ink/supports-hyperlinks.ts:5-12`):
-/// terminals that support OSC 8 but that the `supports-hyperlinks` package does
-/// not detect. Matched against `TERM_PROGRAM` and `LC_TERMINAL` (the latter is
-/// preserved inside tmux, where `TERM_PROGRAM` is overwritten to `tmux`).
-///
-/// The literal order and spelling are legacy's, including the mixed case of
-/// `Hyper` and the two iTerm spellings.
-pub(crate) const ADDITIONAL_HYPERLINK_TERMINALS: [&str; 6] = [
-    "ghostty",
-    "Hyper",
-    "kitty",
-    "alacritty",
-    "iTerm.app",
-    "iTerm2",
-];
-
-/// The env keys [`supports_hyperlinks_lib`] and [`supports_hyperlinks_with`]
-/// read, sampled into `colour::Env`'s shape (a present-but-empty variable is
-/// `Some("")`, an absent one has no key — the two are different decisions here:
-/// `WT_SESSION` is tested for presence, the rest for truthiness).
-const HYPERLINK_ENV_KEYS: &[&str] = &[
-    "CI",
-    "CURSOR_TRACE_ID",
-    "FORCE_HYPERLINK",
-    "LC_TERMINAL",
-    "NETLIFY",
-    "TEAMCITY_VERSION",
-    "TERM",
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
-    "VTE_VERSION",
-    "WT_SESSION",
-];
-
-/// `process.env` restricted to [`HYPERLINK_ENV_KEYS`].
-fn hyperlink_env() -> colour::Env {
-    let mut env = colour::Env::new();
-    for key in HYPERLINK_ENV_KEYS {
-        if let Ok(value) = std::env::var(key) {
-            env.insert((*key).to_owned(), value);
-        }
-    }
-    env
-}
-
-/// `supportsHyperlinks()` (`src/ink/supports-hyperlinks.ts:26-57`) over this
-/// process's own stdout — the gate on every OSC 8 byte the renderer emits.
-///
-/// Split into two pure halves so the truth table is assertable without mutating
-/// the process env (`colour.rs`'s module header explains why that is not safe
-/// in this binary): [`supports_hyperlinks_lib`] is the package's answer for
-/// stdout, and [`supports_hyperlinks_with`] is legacy's wrapper. Those two are
-/// exactly legacy's `options.stdoutSupported` and `options.env` seams.
-///
-/// Legacy computes the library half once at module load
-/// (`supportsHyperlinksLib.stdout`); this recomputes it per frame from a handful
-/// of `env::var` reads plus the already-cached [`colour::level`].
-fn supports_hyperlinks() -> bool {
-    let env = hyperlink_env();
-    let stdout_supported = supports_hyperlinks_lib(
-        &env,
-        &std::env::args().skip(1).collect::<Vec<_>>(),
-        std::io::stdout().is_terminal(),
-        colour::level() > colour::LEVEL_NONE,
-        "win32",
-    );
-    supports_hyperlinks_with(&env, stdout_supported)
-}
-
-/// The wrapper body of `supportsHyperlinks` (`supports-hyperlinks.ts:29-56`):
-/// the library answer short-circuits, then the terminals the library misses.
-/// `stdout_supported` is legacy's `options.stdoutSupported` (i.e.
-/// `supportsHyperlinksLib.stdout`) and `env` is `options.env ?? process.env`.
-fn supports_hyperlinks_with(env: &colour::Env, stdout_supported: bool) -> bool {
-    // `const stdoutSupported = options?.stdoutSupported ?? supportsHyperlinksLib.stdout`
-    if stdout_supported {
-        return true;
-    }
-    // `if (termProgram && ADDITIONAL_HYPERLINK_TERMINALS.includes(termProgram))`
-    if env
-        .get("TERM_PROGRAM")
-        .is_some_and(|program| ADDITIONAL_HYPERLINK_TERMINALS.contains(&program.as_str()))
-    {
-        return true;
-    }
-    // `LC_TERMINAL` survives tmux, which rewrites `TERM_PROGRAM` to `tmux`.
-    if env
-        .get("LC_TERMINAL")
-        .is_some_and(|terminal| ADDITIONAL_HYPERLINK_TERMINALS.contains(&terminal.as_str()))
-    {
-        return true;
-    }
-    // Kitty sets `TERM=xterm-kitty`.
-    if env.get("TERM").is_some_and(|term| term.contains("kitty")) {
-        return true;
-    }
-    false
-}
-
-/// `createSupportsHyperlinks(process.stdout)` from the `supports-hyperlinks`
-/// package (`node_modules/supports-hyperlinks/index.js:38-170`), which legacy
-/// reads once as `supportsHyperlinksLib.stdout`.
-///
-/// Pure over `env`/`argv`/`is_tty`/`colour_supported`/`platform`, the shape
-/// [`colour::level_for`] already uses. The clauses are in the package's order,
-/// and the order is load-bearing: `FORCE_HYPERLINK` beats the argv flags, the
-/// argv flags beat `NETLIFY`, and all three beat the colour and TTY checks.
-///
-/// Two clauses are mapped rather than ported:
-///
-/// * `createSupportsColor(stream)` is [`colour::level`] `> 0`. That is the same
-///   vendored chalk detector the cells are styled with, and `colorize.ts`'s
-///   boost/clamp only move a level between 2 and 3, so the `> 0` truthiness is
-///   unchanged (see `colour.rs`).
-/// * `process.platform` is the literal passed in; production passes `"win32"`,
-///   which is what this build always is, so every branch after that check is
-///   reachable only from tests.
-fn supports_hyperlinks_lib(
-    env: &colour::Env,
-    argv: &[String],
-    is_tty: bool,
-    colour_supported: bool,
-    platform: &str,
-) -> bool {
-    // `if (FORCE_HYPERLINK)`: a present non-empty value, then
-    // `!(len > 0 && parseInt(v, 10) === 0)`. Only a leading integer 0 forbids
-    // links; an unparseable value is NaN, and `NaN === 0` is false, so it
-    // passes.
-    if let Some(raw) = env.get("FORCE_HYPERLINK").filter(|raw| !raw.is_empty()) {
-        return parse_int_10(raw) != 0.0;
-    }
-    for flag in [
-        "no-hyperlink",
-        "no-hyperlinks",
-        "hyperlink=false",
-        "hyperlink=never",
-    ] {
-        if has_flag(flag, argv) {
-            return false;
-        }
-    }
-    for flag in ["hyperlink=true", "hyperlink=always"] {
-        if has_flag(flag, argv) {
-            return true;
-        }
-    }
-    // Netlify runs no TTY, so it needs no `supportsColor` check.
-    if env.get("NETLIFY").is_some_and(|value| !value.is_empty()) {
-        return true;
-    }
-    // If they specify no colours, they probably do not want hyperlinks.
-    if !colour_supported {
-        return false;
-    }
-    // `stream && !stream.isTTY`.
-    if !is_tty {
-        return false;
-    }
-    // `'WT_SESSION' in process.env`: PRESENCE, not truthiness.
-    if env.contains_key("WT_SESSION") {
-        return true;
-    }
-    if platform == "win32" {
-        return false;
-    }
-    if env.get("CI").is_some_and(|value| !value.is_empty()) {
-        return false;
-    }
-    if env
-        .get("TEAMCITY_VERSION")
-        .is_some_and(|value| !value.is_empty())
-    {
-        return false;
-    }
-    if let Some(program) = env.get("TERM_PROGRAM").filter(|value| !value.is_empty()) {
-        let raw_version = env.get("TERM_PROGRAM_VERSION").map(String::as_str);
-        let (major, minor, _) = parse_version(raw_version);
-        match program.as_str() {
-            "iTerm.app" => {
-                return if major == 3.0 {
-                    minor >= 1.0
-                } else {
-                    major > 3.0
-                };
-            }
-            "WezTerm" => {
-                // Nix packages WezTerm with its own `0-unstable-YYYY-MM-DD`
-                // scheme, compared as a date string.
-                if let Some(date) = raw_version.and_then(nix_unstable_date) {
-                    return date >= "2020-06-20";
-                }
-                return major >= 20_200_620.0;
-            }
-            "vscode" => {
-                // Cursor forked VS Code and supports hyperlinks in 0.x.x.
-                if env
-                    .get("CURSOR_TRACE_ID")
-                    .is_some_and(|value| !value.is_empty())
-                {
-                    return true;
-                }
-                return major > 1.0 || (major == 1.0 && minor >= 72.0);
-            }
-            "ghostty" | "zed" => return true,
-            _ => {}
-        }
-    }
-    if let Some(raw) = env.get("VTE_VERSION").filter(|value| !value.is_empty()) {
-        // 0.50.0 was supposed to support hyperlinks but throws a segfault.
-        if raw.as_str() == "0.50.0" {
-            return false;
-        }
-        let (major, minor, _) = parse_version(Some(raw.as_str()));
-        return major > 0.0 || minor >= 50.0;
-    }
-    match env.get("TERM").map(String::as_str) {
-        Some("alacritty" | "xterm-kitty") => true,
-        _ => false,
-    }
-}
-
-/// `hasFlag` from the `has-flag` package: an exact argv element, where the first
-/// `--` terminates the search. Mirrors `colour.rs`'s private copy; duplicated
-/// rather than re-exported because `colour`'s is not `pub(crate)` and this file
-/// owns no other file.
-fn has_flag(flag: &str, argv: &[String]) -> bool {
-    let needle = if flag.starts_with('-') {
-        flag.to_owned()
-    } else if flag.chars().count() == 1 {
-        format!("-{flag}")
-    } else {
-        format!("--{flag}")
-    };
-    let Some(position) = argv.iter().position(|argument| *argument == needle) else {
-        return false;
-    };
-    match argv.iter().position(|argument| argument == "--") {
-        Some(terminator) => position < terminator,
-        None => true,
-    }
-}
-
-/// `parseVersion` (`node_modules/supports-hyperlinks/index.js:5-22`). A bare
-/// three- or four-digit value packs minor and patch with no dots — `4601` is
-/// 46.1.0 — via the regex `(\d{1,2})(\d{2})`, whose greedy first group backs
-/// off once so a three-digit value splits `4|60`. Everything else is
-/// `split('.')` with `parseInt` per part; `None` is JS `undefined`, which the
-/// default parameter turns into `''` and therefore `NaN, NaN, NaN`.
-fn parse_version(raw: Option<&str>) -> (f64, f64, f64) {
-    let raw = raw.unwrap_or("");
-    let bytes = raw.as_bytes();
-    if (3..=4).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit) {
-        let split = bytes.len() - 2;
-        return (
-            0.0,
-            parse_int_10(&raw[..split]),
-            parse_int_10(&raw[split..]),
-        );
-    }
-    let mut parts = raw.split('.').map(parse_int_10);
-    (
-        parts.next().unwrap_or(f64::NAN),
-        parts.next().unwrap_or(f64::NAN),
-        parts.next().unwrap_or(f64::NAN),
-    )
-}
-
-/// `0-unstable-YYYY-MM-DD` → the date, when the value has that exact shape.
-fn nix_unstable_date(version: &str) -> Option<&str> {
-    let date = version.strip_prefix("0-unstable-")?;
-    let bytes = date.as_bytes();
-    if bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-    {
-        Some(date)
-    } else {
-        None
-    }
-}
-
-/// JS `Number.parseInt(raw, 10)`: leading whitespace, an optional sign, then the
-/// longest digit run; no digits is `NaN`.
-fn parse_int_10(raw: &str) -> f64 {
-    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\r']);
-    let (digits, sign) = match trimmed.strip_prefix('-') {
-        Some(rest) => (rest, -1.0),
-        None => (trimmed.strip_prefix('+').unwrap_or(trimmed), 1.0),
-    };
-    let run: String = digits.chars().take_while(char::is_ascii_digit).collect();
-    match run.parse::<f64>() {
-        Ok(value) => value * sign,
-        Err(_) => f64::NAN,
-    }
 }
 
 /// Report one conversation entry to the running TUI's transcript screen.
@@ -23475,6 +19701,11 @@ pub(crate) fn record_scrollback_entry(mut entry: TranscriptEntry) {
 }
 
 pub fn record_transcript(mut entry: TranscriptEntry) {
+    if entry.timestamp.is_none()
+        && matches!(entry.kind, TranscriptKind::User | TranscriptKind::Assistant)
+    {
+        entry.timestamp = i64::try_from(now_millis()).ok();
+    }
     // Keep the per-agent record in step with the rows themselves: the call row
     // carries the input `AgentProgressLine` renders, and the result row is what
     // makes `isResolved` true. Doing it here means a host that reports rows
@@ -23630,8 +19861,11 @@ pub(crate) enum TurnEvent {
     /// apart would print the model's private deliberations in the same voice as
     /// its answer.
     ReasoningText(String),
+    /// A provider-authored, explicitly designated reasoning summary. Unlike
+    /// `ReasoningText`, this may be shown as a compact live progress line.
+    ReasoningSummary(String),
     Usage(serde_json::Value),
-    ProviderModel(String),
+    ProviderModel(String, Option<String>),
     /// 新的 Provider 请求开始，只清除上一请求的临时正文。
     ProviderRequestStarted,
     /// The turn ended (committed, failed or cancelled): put the terminal back.
@@ -23692,8 +19926,8 @@ impl BandKind {
     /// At levels 1-3 this is exactly [`Self::attributes`], so the band's bytes are
     /// unchanged wherever the terminal takes colour. At level 0 — and at any level
     /// the ladder refuses, since it gates on `<= 0` — it is empty, which is what
-    /// legacy emits there: `tests/golden/colour_bytes_oracle.txt` shows a level-0
-    /// `dim` row as a plain `X`, where crossterm's `SetAttribute(Dim)` writes
+    /// legacy was reported to emit there: a level-0 `dim` row was recorded as
+    /// a plain `X`, where crossterm's `SetAttribute(Dim)` writes
     /// `\u{1b}[2m` around it. Before this existed the band queued `SetAttribute`
     /// straight into stdout and never asked the ladder, so a monochrome terminal
     /// still got SGR — the gap `.loop/r56-lanes/ROSTER.md` item 1 recorded.
@@ -23712,7 +19946,7 @@ impl BandKind {
     ///
     /// Empty attributes also make both painters skip the closing `Reset` (each guards
     /// it on `!attributes.is_empty()`), so a monochrome band leaves no bare
-    /// `\u{1b}[0m` behind either — matching the oracle's level-0 `dim` row, which
+    /// `\u{1b}[0m` behind either — matching the historical level-0 `dim` row, which
     /// carries no code on either side of the text.
     fn attributes_at(self, level: i8) -> &'static [Attribute] {
         let dim = ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM);
@@ -23756,10 +19990,83 @@ struct LiveTextRows {
     total: usize,
 }
 
+type SharedDocument = Arc<Vec<Line<'static>>>;
+
+/// The Markdown cache, last painted frame and viewport share one immutable
+/// generation of the answer. Only the small changing suffix is copied. Inline
+/// frames and panels keep their entire (bounded) layout in the suffix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BandRows {
+    document: Option<SharedDocument>,
+    tail: Vec<Line<'static>>,
+}
+
+impl From<Vec<Line<'static>>> for BandRows {
+    fn from(tail: Vec<Line<'static>>) -> Self {
+        Self {
+            document: None,
+            tail,
+        }
+    }
+}
+
+impl BandRows {
+    fn document_lines(&self) -> &[Line<'static>] {
+        self.document.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    fn len(&self) -> usize {
+        self.document_lines().len() + self.tail.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.document_lines().is_empty() && self.tail.is_empty()
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &Line<'static>> {
+        self.document_lines().iter().chain(&self.tail)
+    }
+
+    fn get(&self, index: usize) -> Option<&Line<'static>> {
+        self.iter().nth(index)
+    }
+
+    #[cfg(test)]
+    fn last(&self) -> Option<&Line<'static>> {
+        self.iter().next_back()
+    }
+
+    fn shared_prefix(&self, next: &Self) -> usize {
+        // A dock-only repaint can skip even comparing the document. After a
+        // delta, Markdown may have restyled earlier lines, so compare from zero.
+        let shared = match (&self.document, &next.document) {
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => old.len(),
+            _ => 0,
+        };
+        shared
+            + self
+                .iter()
+                .skip(shared)
+                .zip(next.iter().skip(shared))
+                .take_while(|(old, new)| old == new)
+                .count()
+    }
+}
+
+impl std::ops::Index<usize> for BandRows {
+    type Output = Line<'static>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("band row index out of bounds")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BandFrame {
     answer_rows: usize,
-    rows: Vec<Line<'static>>,
+    document_body_rows: usize,
+    status_rows: usize,
+    rows: BandRows,
     caret: Option<(u16, usize)>,
 }
 
@@ -23778,7 +20085,8 @@ struct BandFrame {
 fn first_changed_row(previous: &BandFrame, next: &BandFrame) -> usize {
     let common = previous.rows.len().min(next.rows.len());
     for index in 0..common {
-        let crossed_boundary = (index < previous.answer_rows) != (index < next.answer_rows);
+        let crossed_boundary = (index < previous.answer_rows) != (index < next.answer_rows)
+            || (index < previous.document_body_rows) != (index < next.document_body_rows);
         if crossed_boundary || previous.rows[index] != next.rows[index] {
             return index;
         }
@@ -23814,7 +20122,8 @@ pub(crate) struct LiveBand {
     /// eviction is visual only. The segment is assistant prose or reasoning,
     /// depending on [`Self::kind`].
     session_text: String,
-    document_rows: std::cell::OnceCell<Vec<Line<'static>>>,
+    reasoning_summary: String,
+    document_rows: std::cell::OnceCell<SharedDocument>,
     theme: theme::Theme,
     wrapped_rows: std::cell::OnceCell<LiveTextRows>,
     review: Option<live_review::Review>,
@@ -23916,8 +20225,6 @@ pub(crate) struct LiveBand {
     /// the probe to [`TERMINAL_SIZE_PROBE_INTERVAL`]; fixture bands disable
     /// the guard entirely so their byte output stays terminal-independent.
     last_size_probe: Option<Instant>,
-    
-                                                        
 }
 
 /// One tool call the band has seen start and not yet finish.
@@ -23932,6 +20239,8 @@ pub(crate) struct RunningTool {
     pub id: String,
     /// The user-facing tool name, as the committed row shows it.
     pub name: String,
+    /// The compact operation detail shown beside the tool name while it runs.
+    pub summary: String,
     /// When the band saw the call, for the elapsed column.
     pub started_at: Instant,
     /// The latest legacy progress payload for this call (D7). The footer row is
@@ -23946,8 +20255,13 @@ impl RunningTool {
     /// (`ShellProgressMessage.tsx:84-118`).
     fn row(&self, now: Instant, room: usize) -> String {
         let mut body = format!(
-            "{} · {:.0}s",
+            "{}{} · {:.0}s",
             self.name,
+            if self.summary.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", self.summary)
+            },
             now.saturating_duration_since(self.started_at).as_secs_f64()
         );
         if let Some(payload) = &self.progress {
@@ -23966,7 +20280,16 @@ impl RunningTool {
                 body.push_str(&format!(" · {task_id}"));
             }
         }
-        TranscriptKind::ToolUse.compact_row(&body, room)
+        let marker = match room {
+            4.. => "◌ ",
+            2..=3 => "◌",
+            _ => "",
+        };
+        let marker_width = band_width(marker);
+        format!(
+            "{marker}{}",
+            truncate_to_width(&body, room.saturating_sub(marker_width))
+        )
     }
 }
 
@@ -24095,6 +20418,7 @@ impl LiveBand {
             kind: BandKind::Assistant,
             text: PreviewText::default(),
             session_text: String::new(),
+            reasoning_summary: String::new(),
             document_rows: std::cell::OnceCell::new(),
             theme: theme::current(),
             wrapped_rows: std::cell::OnceCell::new(),
@@ -24121,8 +20445,6 @@ impl LiveBand {
             last_size_probe: None,
             pending_text: None,
             last_text_paint: None,
-            
-                              
         }
     }
 
@@ -24158,11 +20480,7 @@ impl LiveBand {
     /// everything else flushes first and paints immediately. Only the
     /// production `report_turn_event` entry coalesces — direct `apply`
     /// callers (tests, handoff commits) keep byte-identical behaviour.
-    fn apply_stream_event<W: Write>(
-        &mut self,
-        out: &mut W,
-        event: TurnEvent,
-    ) -> io::Result<()> {
+    fn apply_stream_event<W: Write>(&mut self, out: &mut W, event: TurnEvent) -> io::Result<()> {
         let text = match &event {
             TurnEvent::AssistantText(delta) if !delta.is_empty() => {
                 Some((BandKind::Assistant, delta.clone()))
@@ -24202,6 +20520,9 @@ impl LiveBand {
     /// [`Self::rows`] and [`Self::block_rows`] stay parameterless and pure while
     /// the footer's elapsed column still reads a clock the caller injects.
     pub(crate) fn refresh_footer(&mut self, now: Instant) {
+        if let (Some(mode), Some(chrome)) = (busy_turn::current_mode(), self.turn_chrome.as_mut()) {
+            chrome.mode = ui::mode_segment(mode, &chrome.cycle_shortcut, &self.theme);
+        }
         let computed = self.compute_footer_rows(now);
         self.footer = computed;
     }
@@ -24253,8 +20574,13 @@ impl LiveBand {
             rows.push(truncate_to_width(tip, width));
         }
         // Keep one row each for streamed prose and the editable draft before budgeting status.
-        let floors =
-            usize::from(!self.text.raw().trim().is_empty()) + usize::from(!self.draft.is_empty());
+        let visible_prose = match self.kind {
+            BandKind::Assistant => !self.text.raw().trim().is_empty(),
+            BandKind::Reasoning => {
+                !self.reasoning_summary.trim().is_empty() || !self.text.visible().trim().is_empty()
+            }
+        };
+        let floors = usize::from(visible_prose) + usize::from(!self.draft.is_empty());
         rows.truncate(self.budget.saturating_sub(floors));
         rows
     }
@@ -24295,7 +20621,7 @@ impl LiveBand {
     ///
     /// A call with no `tool_use_id` is not tracked: nothing could ever close it,
     /// and a row claiming "running" for the rest of the turn is worse than no row.
-    pub(crate) fn begin_tool(&mut self, id: &str, name: &str, now: Instant) {
+    pub(crate) fn begin_tool(&mut self, id: &str, name: &str, summary: &str, now: Instant) {
         if id.is_empty() {
             return;
         }
@@ -24303,6 +20629,7 @@ impl LiveBand {
         self.running.push(RunningTool {
             id: id.to_owned(),
             name: name.to_owned(),
+            summary: summary.to_owned(),
             started_at: now,
             progress: None,
         });
@@ -24341,27 +20668,6 @@ impl LiveBand {
         self.refresh_footer(now);
         self.repaint(out)
     }
-
-    
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-     
 
     fn set_editor<W: Write>(
         &mut self,
@@ -24458,9 +20764,11 @@ impl LiveBand {
                 if let Some(chrome) = self.turn_chrome.as_mut() {
                     chrome.next_request(now);
                 }
+                self.reasoning_summary.clear();
                 self.review = None;
                 self.text.clear();
                 self.session_text.clear();
+                self.document_rows.take();
                 self.wrapped_rows.take();
                 self.kind = BandKind::Assistant;
                 self.refresh_footer(now);
@@ -24512,20 +20820,26 @@ impl LiveBand {
                 // the loop paints the real frame right after this, so leaving the
                 // tail up would print the box twice.
                 self.tail.clear();
+                self.reasoning_summary.clear();
                 self.kind = BandKind::Assistant;
                 self.repaint(out)
             }
             TurnEvent::AssistantText(delta) => {
                 if !delta.is_empty() {
                     self.finish_thinking(out)?;
+                    if let Some(chrome) = self.turn_chrome.as_mut() {
+                        chrome.streamed_text(delta);
+                    }
                 }
                 self.push(BandKind::Assistant, delta)?;
                 self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
-            TurnEvent::ProviderModel(model) => {
+            TurnEvent::ProviderModel(model, origin) => {
                 if let Some(chrome) = self.turn_chrome.as_mut() {
-                    chrome.footer.set_model(model, chrome.footer.wire());
+                    chrome
+                        .footer
+                        .set_deployment(model, chrome.footer.wire(), origin.as_deref());
                 }
                 self.repaint(out)
             }
@@ -24536,12 +20850,38 @@ impl LiveBand {
                 self.repaint(out)
             }
             TurnEvent::ReasoningText(delta) => {
-                if !delta.is_empty()
-                    && let Some(chrome) = self.turn_chrome.as_mut()
-                {
-                    chrome.thinking.get_or_insert_with(Instant::now);
+                if !delta.is_empty() {
+                    if let Some(chrome) = self.turn_chrome.as_mut() {
+                        chrome.thinking.get_or_insert_with(Instant::now);
+                        chrome.streamed_text(delta);
+                    }
                 }
                 self.push(BandKind::Reasoning, delta)?;
+                self.refresh_footer(Instant::now());
+                self.repaint(out)
+            }
+            TurnEvent::ReasoningSummary(delta) => {
+                if !delta.is_empty() {
+                    if let Some(chrome) = self.turn_chrome.as_mut() {
+                        chrome.thinking.get_or_insert_with(Instant::now);
+                        chrome.streamed_text(delta);
+                    }
+                    if self.kind != BandKind::Reasoning {
+                        self.review = None;
+                        self.text.clear();
+                        self.session_text.clear();
+                        self.wrapped_rows.take();
+                        self.document_rows.take();
+                        self.kind = BandKind::Reasoning;
+                    }
+                    self.reasoning_summary
+                        .push_str(&display_multiline_text(delta));
+                    if self.reasoning_summary.len() > 2048 {
+                        let keep_from = self.reasoning_summary.len().saturating_sub(1024);
+                        let boundary = self.reasoning_summary.ceil_char_boundary(keep_from);
+                        self.reasoning_summary.drain(..boundary);
+                    }
+                }
                 self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
@@ -24578,7 +20918,11 @@ impl LiveBand {
             self.session_text.clear();
         }
         self.wrapped_rows.take();
-        self.document_rows.take();
+        if self.document_rows.take().is_some() {
+            // The viewport keeps the previous generation to find the first
+            // changed row. Avoid comparing the same prefix in the band too.
+            self.printed = None;
+        }
         self.text.push(delta);
         if session_viewport::diagnostics().owned {
             self.session_text.push_str(delta);
@@ -24664,7 +21008,8 @@ impl LiveBand {
         // console call; a delta is far more expensive to repaint than to
         // measure.
         self.sync_terminal_size_force(out)?;
-        if session_viewport::diagnostics().owned
+        let viewport = session_viewport::diagnostics();
+        if viewport.owned
             && self.frame.is_none()
             && self.session_text.is_empty()
             && self.draft.is_empty()
@@ -24677,19 +21022,32 @@ impl LiveBand {
             self.printed = None;
             return Ok(());
         }
+        // Postpone parsing deltas that arrive while a modal owns the screen.
+        if viewport.owned && SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
         let painted = self.block_parts();
-        if session_viewport::diagnostics().owned {
-            // A modal owns the screen even if provider deltas continue arriving.
-            if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        if viewport.owned {
+            let height = self.terminal_height.unwrap_or(viewport.height);
+            // Identical logical rows still need painting after native focus
+            // invalidation or a resize that changed only physical wrapping.
+            if viewport.document_painted
+                && viewport.width == self.width
+                && viewport.height == height
+                && self.printed.as_ref().is_some_and(|last| {
+                    last.0 == self.kind
+                        && last.1 == level
+                        && last.2 == painted
+                        && self.visible == painted.rows.len()
+                })
+            {
                 return Ok(());
             }
-            let height = self
-                .terminal_height
-                .unwrap_or_else(|| crossterm::terminal::size().map_or(24, |size| size.1));
             session_viewport::paint_document(
                 out,
                 painted.rows.clone(),
-                painted.answer_rows,
+                painted.document_body_rows,
+                painted.status_rows,
                 painted.caret,
                 self.width,
                 height,
@@ -24839,10 +21197,7 @@ impl LiveBand {
                 return Ok(());
             }
             self.last_size_probe = Some(now);
-            
 
-
-                                                                       
             #[cfg(test)]
             let size: io::Result<(u16, u16)> = Ok((80, 24));
             #[cfg(not(test))]
@@ -24859,7 +21214,7 @@ impl LiveBand {
             return Ok(());
         }
         let budget = if session_viewport::diagnostics().owned {
-            usize::from(height.saturating_sub(1))
+            usize::from(height)
         } else {
             self.row_capacity.min(usize::from(height - 1))
         };
@@ -24910,6 +21265,17 @@ impl LiveBand {
         }
         self.budget = budget;
         if changed {
+            // A size probe can see the new geometry without a keyboard resize
+            // event. Rebuild the cached draft and its caret from the live text.
+            if self.frame.is_some()
+                && !self.draft.is_empty()
+                && session_viewport::diagnostics().owned
+                && busy_turn::busy_turn_active()
+            {
+                (self.draft, self.draft_multiline, self.draft_caret) =
+                    busy_turn::next_turn_draft(width, budget);
+                self.printed = None;
+            }
             self.refresh_footer(Instant::now());
         }
         Ok(())
@@ -24985,7 +21351,17 @@ impl LiveBand {
         self.sync_terminal_size(out)?;
         let extra: Vec<_> = extra
             .into_iter()
-            .map(|(kind, body)| Line::from(kind.compact_row(body, usize::from(self.width))))
+            .map(|(kind, body)| {
+                let text = kind.compact_row(body, usize::from(self.width));
+                if session_viewport::diagnostics().owned {
+                    Line::from(format!(
+                        "{}{text}",
+                        " ".repeat(ui::design::content_inset(self.width))
+                    ))
+                } else {
+                    Line::from(text)
+                }
+            })
             .collect();
         self.commit_activity_lines(out, &extra, level)
     }
@@ -24998,22 +21374,23 @@ impl LiveBand {
     ) -> io::Result<()> {
         self.finish_thinking(out)?;
         self.review = None;
-        let owned = session_viewport::diagnostics().owned;
-        let rows = if owned {
-            ui::session_canonical_assistant(&self.session_text, &self.theme)
-        } else {
-            self.styled_rows()
-        };
-        let attributes = self.kind.attributes_at(level);
-        if owned {
+        if session_viewport::diagnostics().owned {
             // No intermediate paint may expose an anchor whose permanent
             // source has not been appended yet. Publish this whole seam once.
             session_viewport::prepare_document_commit();
             session_viewport::clear_overlay_deferred()?;
-            let mut committed = rows;
+            // The viewport and last frame can now release their references.
+            // The journal takes ownership of the already parsed lines.
+            self.printed = None;
+            let mut committed = self.document_rows.take().map_or_else(
+                || ui::session_canonical_assistant(&self.session_text, &self.theme),
+                Arc::unwrap_or_clone,
+            );
             committed.extend_from_slice(extra);
             session_viewport::append_deferred(committed, level)?;
         } else {
+            let rows = self.styled_rows();
+            let attributes = self.kind.attributes_at(level);
             self.erase(out)?;
             for row in &rows {
                 write_band_line(row, level, attributes, out)?;
@@ -25047,7 +21424,16 @@ fn note_tool_progress(band: &mut LiveBand, entry: &TranscriptEntry, now: Instant
     match entry.kind {
         TranscriptKind::ToolUse => {
             if let Some(id) = entry.id.as_deref() {
-                band.begin_tool(id, entry.tool.as_deref().unwrap_or("tool"), now);
+                band.begin_tool(
+                    id,
+                    entry
+                        .tool
+                        .as_deref()
+                        .or(entry.tool_name.as_deref())
+                        .unwrap_or("tool"),
+                    ui::tool_activity::Call::new(entry).running_summary(),
+                    now,
+                );
             }
         }
         TranscriptKind::ToolResult => {
@@ -25084,11 +21470,7 @@ fn commit_tool_activity<W: Write>(
                 band.pending_tools.insert(id.clone(), call);
                 Vec::new()
             } else {
-                if session_viewport::diagnostics().owned {
-                    call.session_rows(&band.theme, level, None)
-                } else {
-                    call.rows(band.width, &band.theme, level, None)
-                }
+                call.rows(band.width, &band.theme, level, None)
             }
         }
         TranscriptKind::ToolResult => {
@@ -25097,14 +21479,10 @@ fn commit_tool_activity<W: Write>(
                 .as_ref()
                 .and_then(|id| band.pending_tools.remove(id))
                 .map_or_else(Vec::new, |call| {
-                    if session_viewport::diagnostics().owned {
-                        call.session_rows(&band.theme, level, Some(entry.error))
-                    } else {
-                        call.rows(band.width, &band.theme, level, Some(entry.error))
-                    }
+                    call.rows(band.width, &band.theme, level, Some(entry.error))
                 });
             rows.extend(if session_viewport::diagnostics().owned {
-                ui::tool_activity::session_result_rows(entry, &band.theme)
+                ui::tool_activity::session_result_rows(entry, band.width, &band.theme)
             } else {
                 ui::tool_activity::result_rows(entry, band.width, &band.theme, false)
             });
@@ -25178,6 +21556,7 @@ fn commit_tool_entry_to_terminal(entry: &TranscriptEntry) -> io::Result<bool> {
     with_band_output(|mut out| commit_tool_entry_with(&mut out, entry, band))
 }
 
+#[cfg(test)]
 fn commit_tool_entry_to_band<W: Write>(out: &mut W, entry: &TranscriptEntry) -> io::Result<bool> {
     let Ok(mut slot) = band_slot().lock() else {
         return Ok(false);
@@ -25202,22 +21581,69 @@ fn commit_tool_entry_with<W: Write>(
     }
     note_tool_progress(band, entry, now);
     band.refresh_footer(now);
-    match band.note_collapse_entry(entry) {
+    let failed_collapsed_call = if entry.kind == TranscriptKind::ToolResult && entry.error {
+        entry.id.as_deref().and_then(|id| {
+            let index = band.collapsed_held.iter().position(|held| {
+                held.kind == TranscriptKind::ToolUse && held.id.as_deref() == Some(id)
+            })?;
+            band.collapsed_run.remove(index);
+            let mut call = band.collapsed_held.remove(index);
+            call.error = true;
+            Some(call)
+        })
+    } else {
+        None
+    };
+    if let Some(call) = failed_collapsed_call {
+        band.commit_collapse_rows(out)?;
+        let level = colour::level();
+        let call_rows = band
+            .pending_tools
+            .remove(call.id.as_deref().unwrap_or_default())
+            .map(|pending| pending.rows(band.width, &band.theme, level, Some(true)))
+            .unwrap_or_else(|| {
+                ui::tool_activity::Call::new(&call).rows(band.width, &band.theme, level, Some(true))
+            });
+        let mut rows = call_rows;
+        rows.extend(if session_viewport::diagnostics().owned {
+            ui::tool_activity::session_result_rows(entry, band.width, &band.theme)
+        } else {
+            ui::tool_activity::result_rows(entry, band.width, &band.theme, false)
+        });
+        if band.frame.is_some() {
+            rows.push(Line::default());
+        }
+        band.commit_activity_lines(out, &rows, level)?;
+        mark_transcript_in_scrollback(&call);
+        return Ok(true);
+    }
+    let step = band.note_collapse_entry(entry);
+    let wrote = match step {
         // The entry joined an open collapsed run: nothing is written, so the
         // erase accounting stays exactly where the last repaint left it.
-        CollapseStep::Hold => Ok(false),
+        CollapseStep::Hold => false,
         // The run closed. Its badge row — and any row the port passed through,
         // including this entry's when it was the breaker — is committed by the
         // flush; a breaker that is itself a tool row is already in the run.
-        CollapseStep::Flush => band.commit_collapse_rows(out),
+        CollapseStep::Flush => band.commit_collapse_rows(out)?,
         // The breaker is not part of the run, so the flush cannot print it: its
         // own row follows the badge, or it would never reach scrollback at all.
         CollapseStep::FlushAndPass => {
             band.commit_collapse_rows(out)?;
-            commit_tool_activity(out, band, entry)
+            commit_tool_activity(out, band, entry)?
         }
-        CollapseStep::Pass => commit_tool_activity(out, band, entry),
+        CollapseStep::Pass => commit_tool_activity(out, band, entry)?,
+    };
+    if !wrote
+        && band.frame.is_some()
+        && matches!(
+            entry.kind,
+            TranscriptKind::ToolUse | TranscriptKind::ToolResult
+        )
+    {
+        band.repaint(out)?;
     }
+    Ok(wrote)
 }
 
 /// Live `isFullscreenEnvEnabled()` for the collapse decision
@@ -25533,14 +21959,6 @@ fn band_width(text: &str) -> usize {
     ratatui::text::Span::raw(text).width()
 }
 
-
-
-
-
-
-
- 
-
 /// Break `text` into rows of at most `max(width, 1)` display columns.
 ///
 /// Every row is guaranteed to fit: a row the terminal soft-wraps takes a second
@@ -25683,6 +22101,9 @@ fn apply_pending_turn_usage(state: &mut InteractiveState) {
 /// that writes zero bytes, so stdout stays byte-identical for every non-TUI
 /// path. A paint failure never fails a turn.
 pub(crate) fn report_turn_event(event: TurnEvent) {
+    if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return;
+    }
     let Ok(mut slot) = band_slot().lock() else {
         return;
     };
@@ -25739,7 +22160,8 @@ fn write_interactive_answer_at(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     if session_viewport::diagnostics().owned {
-        let rows = ui::session_canonical_assistant(text, &theme::current());
+        let theme = theme::current();
+        let rows = ui::session_canonical_assistant(text, &theme);
         session_viewport::prepare_finished_document(text);
         return append_session_rows(out, rows, level).map(|_| ());
     }
@@ -25884,8 +22306,7 @@ fn page_stream_preview(direction: live_review::Direction) {
     };
     with_band_output(|mut out| {
         if session_viewport::active() {
-            let page = crossterm::terminal::size()
-                .map_or(10, |(_, h)| h.saturating_sub(2).max(1) as isize);
+            let page = session_viewport::page_step().max(1) as isize;
             let delta = if direction == live_review::Direction::Older {
                 page
             } else {
@@ -26101,6 +22522,7 @@ fn release_stream_band() {
 /// shares one process env, so a test that set `CLAUDE_CODE_NO_FLICKER` would
 /// race the other band tests. Split rather than duplicated so the two can never
 /// disagree.
+#[cfg(test)]
 fn release_stream_band_to_with<W: Write>(
     out: &mut W,
     env: &dyn collapse_read_search::CollapseEnv,
@@ -26110,6 +22532,142 @@ fn release_stream_band_to_with<W: Write>(
         return;
     };
     release_stream_band_locked(out, env, fullscreen, &mut slot);
+}
+
+#[cfg(test)]
+mod stream_band_seam_tests {
+    use super::*;
+
+    #[test]
+    fn failed_read_is_not_included_in_a_successful_collapse_badge() {
+        let _serial = session_viewport::render_test_lock();
+        let now = Instant::now();
+        let mut band = LiveBand::with_rows(100, 12);
+        let state = InteractiveState::with_history(
+            HistoryStore::in_memory("failed-read-collapse", Some("failed-read".into())),
+            (100, 24),
+        );
+        let mut chrome = turn_chrome::TurnChrome::new(&state, now);
+        chrome.mode = None;
+        band.turn_chrome = Some(chrome);
+        band.set_frame(TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Thinking".to_owned(),
+            started_at: now,
+            ticked_at: now,
+        });
+
+        let mut output = Vec::new();
+        let call =
+            TranscriptEntry::tool_call("Read", &serde_json::json!({"file_path": "missing.txt"}))
+                .with_id("failed-read-1");
+        assert!(!commit_tool_entry_with(&mut output, &call, &mut band).unwrap());
+        assert!(band.collapse_pending());
+
+        let result = TranscriptEntry::tool_result_for(
+            "The system cannot find the file specified. (os error 2)",
+            true,
+        )
+        .with_id("failed-read-1");
+        assert!(commit_tool_entry_with(&mut output, &result, &mut band).unwrap());
+        let output = String::from_utf8_lossy(&output);
+        assert!(!band.collapse_pending(), "{output:?}");
+        assert!(output.contains("Read"), "{output:?}");
+        assert!(output.contains("cannot find the file"), "{output:?}");
+        assert!(output.contains("missing.txt"), "{output:?}");
+    }
+
+    #[test]
+    fn commit_tool_entry_to_band_and_release_stream_band_to_with_roundtrip() {
+        let _serial = session_viewport::render_test_lock();
+        let env = collapse_read_search::FrameCollapseEnv::default();
+        let mut sink = Vec::new();
+        let mut band = LiveBand::with_rows(80, 10);
+        let entry =
+            TranscriptEntry::tool_call("Read", &serde_json::json!({"file_path": "README.md"}))
+                .with_id("roundtrip-read");
+        assert!(!commit_tool_entry_with(&mut sink, &entry, &mut band).unwrap());
+        assert!(band.collapse_pending());
+        let result = TranscriptEntry::tool_result_for("README", false).with_id("roundtrip-read");
+        assert!(!commit_tool_entry_with(&mut sink, &result, &mut band).unwrap());
+        band.refresh_footer(Instant::now());
+        let mut band = Some(band);
+        release_stream_band_locked(&mut sink, &env, env.fullscreen, &mut band);
+        assert!(band.is_none());
+    }
+
+    #[test]
+    fn running_tool_repaints_before_a_collapsed_result_is_ready() {
+        let _serial = session_viewport::render_test_lock();
+        let env = collapse_read_search::FrameCollapseEnv::default();
+        let mut sink = Vec::new();
+        release_stream_band_to_with(&mut sink, &env, env.fullscreen);
+        arm_stream_band(80, 5, &[]);
+        {
+            let mut slot = band_slot().lock().unwrap();
+            let band = slot.as_mut().unwrap();
+            let now = Instant::now();
+            let state = InteractiveState::with_history(
+                HistoryStore::in_memory("running-tool-reasoning", Some("running-tool".into())),
+                (80, 24),
+            );
+            let mut chrome = turn_chrome::TurnChrome::new(&state, now);
+            chrome.mode = None;
+            band.turn_chrome = Some(chrome);
+            band.kind = BandKind::Reasoning;
+            band.push(BandKind::Reasoning, "private reasoning remains hidden")
+                .unwrap();
+            band.set_frame(TurnFrame {
+                show_status: true,
+                tip: None,
+                spinner: 0,
+                verb: "Thinking".to_owned(),
+                started_at: now,
+                ticked_at: now,
+            });
+            band.refresh_footer(now);
+        }
+
+        let entry =
+            TranscriptEntry::tool_call("Read", &serde_json::json!({"file_path": "src/lib.rs"}))
+                .with_id("read-1");
+        assert!(!commit_tool_entry_to_band(&mut sink, &entry).unwrap());
+        let slot = band_slot().lock().unwrap();
+        let band = slot.as_ref().unwrap();
+        assert!(band.footer_rows().iter().any(|row| row.contains("Read")));
+        let rendered = band.block_rows().join("\n");
+        assert!(rendered.contains("Analyzing request"), "{rendered:?}");
+        assert!(rendered.contains("◌ Read"), "{rendered:?}");
+        assert!(rendered.contains("Read"), "{rendered:?}");
+        assert!(rendered.contains("src/lib.rs"), "{rendered:?}");
+        assert!(!rendered.contains("Tool: Read"), "{rendered:?}");
+        assert!(rendered.contains("private reasoning remains hidden"));
+        assert!(!sink.is_empty());
+        drop(slot);
+        release_stream_band_to_with(&mut sink, &env, env.fullscreen);
+    }
+
+    #[test]
+    fn running_tool_row_uses_status_marker_and_fits_narrow_widths() {
+        let now = Instant::now();
+        let tool = RunningTool {
+            id: "narrow-tool".into(),
+            name: "Bash".into(),
+            summary: "List files in current directory".into(),
+            started_at: now,
+            progress: None,
+        };
+        for width in 1..=80 {
+            let row = tool.row(now + Duration::from_secs(2), width);
+            assert!(band_width(&row) <= width, "width={width} row={row:?}");
+            assert!(!row.starts_with("Tool:"), "width={width} row={row:?}");
+            if width >= 8 {
+                assert!(row.starts_with("◌ Bash"), "width={width} row={row:?}");
+            }
+        }
+    }
 }
 
 fn release_stream_band_locked<W: Write>(
@@ -26175,6 +22733,8 @@ fn publish_busy_mode(mode: crate::permissions::PermissionMode) {
         return;
     };
     chrome.mode = ui::mode_segment(mode, &chrome.cycle_shortcut, &band.theme);
+    band.refresh_footer(Instant::now());
+    band.printed = None;
     with_band_output(|mut out| {
         let _ = band.repaint(&mut out);
     });
@@ -26260,12 +22820,6 @@ impl Drop for BusyKeyboardGuard {
 }
 
 impl StreamBandGuard {
-    
-
-
-
-     
-
     fn arm_for(width: u16, rows: usize, bindings: &[keybindings::Binding]) -> Self {
         arm_stream_band(width, rows, bindings);
         Self
@@ -26516,7 +23070,7 @@ pub fn interactive_terminal_available_with(
 fn action_runs_prompt_turn(action: &Result<Action>) -> bool {
     matches!(
         action,
-        Ok(Action::NotSlash) | Ok(Action::Prompt(_)) | Ok(Action::Skill(_))
+        Ok(Action::NotSlash | Action::Prompt(_) | Action::Skill(_))
     )
 }
 
@@ -26531,7 +23085,7 @@ pub(crate) fn bypass_remote_environment() -> bool {
 fn local_bypass_reply(
     text: &str,
     state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    handle: &mut TuiHost,
 ) -> Result<String> {
     const USAGE: &str =
         "Usage: /bypass on | /bypass off (this session only; not saved to settings).";
@@ -26545,7 +23099,10 @@ fn local_bypass_reply(
         _ => anyhow::bail!("{USAGE}"),
     };
     if let Some(enabled) = enabled {
-        apply_mode_reply(state, handle(InteractiveRequest::SetBypass(enabled))?)?;
+        apply_mode_reply(
+            state,
+            wait_for_host(handle, InteractiveRequest::SetBypass(enabled))?,
+        )?;
     }
     let mode = state.permission_mode;
     let status = if mode == permissions::PermissionMode::BypassPermissions {
@@ -26577,6 +23134,16 @@ fn submit_starts_turn(project: &str, text: &str) -> bool {
     }
     // Discovered skills and custom Markdown commands expand to a prompt.
     crate::command_registry::lookup_in(std::path::Path::new(project), parsed.name).is_some()
+}
+
+fn local_slash_command_starts_turn(project: &std::path::Path, name: &str) -> bool {
+    if matches!(name, "model" | "effort" | "status") {
+        return false;
+    }
+    if let Some((spec, _)) = crate::command_registry::lookup(name) {
+        return matches!(spec.kind, crate::commands::CommandType::Prompt);
+    }
+    crate::command_registry::lookup_in(project, name).is_some()
 }
 
 /// The local-command record the host persists after a non-turn submission.
@@ -26648,11 +23215,6 @@ struct CollapsedFrame {
     rows: Vec<ui::TranscriptRow>,
 }
 
-
-
-
- 
-
 #[derive(Default)]
 struct TranscriptRowsCache {
     expanded: ui::ExpandedLayout,
@@ -26684,8 +23246,6 @@ impl TranscriptRowsCache {
                 && cached.theme.shares_palette(&state.theme)
         });
         if !hit {
-            
-                                                                               
             let rows = ui::transcript_rows_tagged(state, width, false);
             if !collapsed_frame_fits(&rows) {
                 self.collapsed = None;
@@ -26835,9 +23395,8 @@ fn run_onboarding(config_home: &std::path::Path, provider_only: bool) -> Result<
         &defaults,
         Some(&config_home.join("backups")),
         |current| {
-            let writes = console_oauth_flow::onboarding_writes(
-                &outcome, current, env!("CARGO_PKG_VERSION"),
-            );
+            let writes =
+                console_oauth_flow::onboarding_writes(&outcome, current, env!("CARGO_PKG_VERSION"));
             crate::config::merge_settings(current, &writes.config_patch);
             Ok(writes.credentials_document)
         },
@@ -26886,22 +23445,24 @@ fn merge_credentials_document(
 }
 
 fn run_tui(
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    handle: &mut TuiHost,
     permission_mode: permissions::PermissionMode,
     session_id: Option<&str>,
     prefill: Option<&str>,
     initial_client: Option<ClientIdentity>,
     shutdown: &ShutdownController,
+    plugin_dirs: &[std::path::PathBuf],
     dispatch_for: &impl Fn(&str, Option<&str>) -> Result<Action>,
     suggestions_for: &impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
     queue: &TurnQueue,
     live_controls: Option<LiveControls>,
+    busy_snapshot: Option<&dyn Fn() -> BusyHostSnapshot>,
 ) -> Result<()> {
-    use crossterm::event::{Event, KeyEventKind};
-    use crossterm::terminal::size;
     use self::{
         disable_composer_raw_mode as disable_raw_mode, enable_composer_raw_mode as enable_raw_mode,
     };
+    use crossterm::event::{Event, KeyEventKind};
+    use crossterm::terminal::size;
 
     let project = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
@@ -27027,8 +23588,8 @@ fn run_tui(
     // so the host can deliver bracketed Ctrl+V payloads without Enter events.
     // The raw helpers temporarily release this bit for cooked handlers/editors.
     #[cfg(windows)]
-    let input_mode = terminal_input_mode::InputGuard::new()
-        .context("could not enable terminal VT input")?;
+    let input_mode =
+        terminal_input_mode::InputGuard::new().context("could not enable terminal VT input")?;
     // Own the interactive viewport for the complete session; keep an explicit compatibility escape hatch.
     let mut session_viewport_guard =
         if !std::env::var_os("CODENESS_SESSION_VIEWPORT").is_some_and(|v| v == "0") {
@@ -27038,22 +23599,16 @@ fn run_tui(
         } else {
             None
         };
+    let mut persistent_session_header = ui::session_header_rows(&state, width);
+    if session_viewport::active() {
+        session_viewport::set_session_header(persistent_session_header.clone(), colour::level())?;
+    }
     let mut stdout = io::stdout();
     let mut paste_mode = terminal_input_mode::PasteGuard::new(&mut stdout)?;
-    // Mouse capture policy: the session viewport (default on,
-    // `CODENESS_SESSION_VIEWPORT=0` opts out) owns the alternate screen and
-    // takes the mouse for every interactive user — that is the fullscreen
-    // streaming surface this loop paints into. The legacy fullscreen gate
-    // (`mouse_capture_enabled`: `USER_TYPE === 'ant'` / `CLAUDE_CODE_NO_FLICKER`,
-    // `src/utils/fullscreen.ts:128,140-164`) now governs only the inline
-    // fallback renderer, which preserves the terminal's native
-    // copy-on-select for external users exactly as legacy did. Either way
-    // `CLAUDE_CODE_DISABLE_MOUSE` opts out of capture entirely.
-    let mouse_capture = if session_viewport::active() {
-        !env_truthy(std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref())
-    } else {
-        mouse_capture_enabled(interactive_terminal_available())
-    };
+    // Keep native terminal drag-selection available by default. Explicit
+    // fullscreen mouse capture remains available through the existing gate,
+    // and `CLAUDE_CODE_DISABLE_MOUSE` opts out when that gate is enabled.
+    let mouse_capture = mouse_capture_enabled(interactive_terminal_available());
     // `maybeGetTmuxMouseHint` fires once from REPL startup (`REPL.tsx:5056-5059`).
     // Stderr keeps it out of the frame the loop is about to paint.
     if let Some(hint) = maybe_get_tmux_mouse_hint() {
@@ -27325,6 +23880,13 @@ fn run_tui(
             {
                 state.apply(InputEvent::Resize(current.0, current.1), Instant::now());
             }
+            if session_viewport::active() {
+                let next_header = ui::session_header_rows(&state, state.size.0);
+                if next_header != persistent_session_header {
+                    session_viewport::set_session_header(next_header.clone(), colour::level())?;
+                    persistent_session_header = next_header;
+                }
+            }
             // Drag-to-scroll (`useDragToScroll`,
             // `ScrollKeybindingHandler.tsx:632-792`). The loop IS the timer: a
             // due tick moves the viewport and shifts the selection before the
@@ -27362,7 +23924,10 @@ fn run_tui(
             // Gated on the transcript screen for the same reason legacy gates it
             // on the alt-screen (`ink.tsx:536`): a selection belongs to the
             // scrollback, and the prompt screen has no scrollbox to select in.
-            if let Some(frame) = state.frame_copy.borrow().as_ref() {
+            if !rendered.panel
+                && state.screen == Screen::Transcript
+                && let Some(frame) = state.frame_copy.borrow().as_ref()
+            {
                 let gutter: Vec<usize> = frame.layouts.iter().map(|layout| layout.prefix).collect();
                 selection::apply_selection_overlay(
                     &mut rendered.buffer,
@@ -27421,22 +23986,29 @@ fn run_tui(
                         native_windows: cfg!(windows),
                         remote: right_click::remote_environment(),
                         capture_active: _mouse_capture_guard.active(),
-                        mouse_disabled: env_truthy(std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref()),
+                        mouse_disabled: env_truthy(
+                            std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref(),
+                        ),
                         clicks_disabled: is_mouse_clicks_disabled(),
                         text_focused: true,
                         application_focused: right_click::application_focus().active(),
                         owner_active: !busy_turn::pump_is_running(),
-                        modal_active: SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0,
+                        modal_active: SESSION_MODAL_PAINTS
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != 0,
                     };
                     match state.owned_right_click_paste(&event, policy) {
-                        right_click::OwnedMousePaste::NotClaimed => ComposerDispatch::Terminal(event),
+                        right_click::OwnedMousePaste::NotClaimed => {
+                            ComposerDispatch::Terminal(event)
+                        }
                         right_click::OwnedMousePaste::NoText => continue,
-                        right_click::OwnedMousePaste::Paste(event) => ComposerDispatch::Terminal(event),
+                        right_click::OwnedMousePaste::Paste(event) => {
+                            ComposerDispatch::Terminal(event)
+                        }
                     }
                 }
                 queued => queued,
             };
-            let queued_host = matches!(&dispatch, ComposerDispatch::Queued(_));
             let queued_command = match &dispatch {
                 ComposerDispatch::Queued(command) => Some(command.clone()),
                 ComposerDispatch::Terminal(_) => None,
@@ -27468,7 +24040,8 @@ fn run_tui(
                     let outcome = match dispatch {
                         ComposerDispatch::Queued(command) => {
                             follow_session_input(&InputEvent::Submit)?;
-                            InteractiveOutcome::Submit(queued_host_text(&command))
+                            let text = queued_host_text(&command);
+                            InteractiveOutcome::Submit(text)
                         }
                         ComposerDispatch::Terminal(Event::Key(key)) => {
                             let event = state
@@ -27487,8 +24060,8 @@ fn run_tui(
                             {
                                 let direction = if event == InputEvent::PageUp { -1 } else { 1 };
                                 if !ui::scroll_dialog(&mut state, direction, true) {
-                                    let delta = (state.size.1.saturating_sub(2).max(1) as isize)
-                                        * -direction;
+                                    let delta =
+                                        session_viewport::page_step().max(1) as isize * -direction;
                                     with_band_output(|out| session_viewport::page(out, delta))?;
                                 }
                                 continue;
@@ -27530,6 +24103,9 @@ fn run_tui(
                             }
                             let starts_turn = queued_model || submit_starts_turn(&state.project, text.as_str());
                             if starts_turn {
+                                if let Some(snapshot) = busy_snapshot {
+                                    state.busy_host = snapshot();
+                                }
                                 reset_turn_tool_activity();
                                 // Mark the busy period so the busy row and footer can render.
                                 state.busy = true;
@@ -27564,7 +24140,7 @@ fn run_tui(
                                     Ok::<(), io::Error>(())
                                 })?;
                             }
-                            let action = if queued_model {
+                                let action = if queued_model {
                                 Ok(Action::Prompt(text.clone()))
                             } else if !local_bypass {
                                 dispatch_for(text.as_str(), session_id)
@@ -27573,11 +24149,6 @@ fn run_tui(
                             } else {
                                 local_bypass_reply(&text, &mut state, handle).map(Action::Message)
                             };
-                            let busy_keyboard = cfg!(windows) && starts_turn && action_runs_prompt_turn(&action);
-                            // Keep type-ahead in key-event mode across the handoff to the reader.
-                            if !busy_keyboard {
-                                disable_raw_mode()?;
-                            }
                             // Keep a row for handoff below the editable band, regardless of the old footer's height.
                             let _band = starts_turn.then(|| {
                                 // The alternate-screen session viewport owns the
@@ -27585,11 +24156,11 @@ fn run_tui(
                                 // the handoff cursor, then let the live overlay
                                 // occupy every remaining row instead of clipping
                                 // it to a fixed twelve-line tail.
-                                let available = usize::from(state.size.1.saturating_sub(1));
                                 let band_rows = if session_viewport::diagnostics().owned {
-                                    available
+                                    usize::from(state.size.1)
                                 } else {
-                                    available.min(STREAM_BAND_ROWS)
+                                    usize::from(state.size.1.saturating_sub(1))
+                                        .min(STREAM_BAND_ROWS)
                                 };
                                 StreamBandGuard::arm_for(state.size.0, band_rows, &state.user_bindings)
                             });
@@ -27609,6 +24180,8 @@ fn run_tui(
                             // same two `ui::render` consults -- so a host status
                             // message or an open suggestion list steals the row here
                             // exactly as it does in the frame.
+                            let keyboard = starts_turn
+                                .then(|| busy_turn::BusyKeyboard::take_draft(&mut state));
                             if starts_turn {
                                 let (turn_frame, turn_tip) = turn_frame_for(&state, now);
                                 publish_turn_frame(turn_frame, turn_tip.as_deref());
@@ -27624,8 +24197,18 @@ fn run_tui(
                                     let mut rows = ui::plain_rows(&rendered.buffer);
                                     if let Some((_, y)) = rendered.caret {
                                         let end = usize::from(y) + 1;
-                                        let border = rows.get(end).is_some_and(|row| row.starts_with('─'));
-                                        rows.truncate(end + usize::from(border));
+                                        let bottom = rows
+                                            .iter()
+                                            .enumerate()
+                                            .skip(end)
+                                            .find(|(_, row)| row.trim_start().starts_with('╰'))
+                                            .map(|(index, _)| index + 1)
+                                            .unwrap_or_else(|| {
+                                                end + usize::from(
+                                                    rows.get(end).is_some_and(|row| row.starts_with('─')),
+                                                )
+                                            });
+                                        rows.truncate(bottom);
                                     }
                                     rows
                                 };
@@ -27673,79 +24256,13 @@ fn run_tui(
                             // is excluded because its handler owns its own
                             // event-reading UX, and crossterm serves exactly
                             // one reader.
-                            let _busy_keyboard_guard = busy_keyboard.then(|| BusyKeyboardGuard);
-                            if busy_keyboard {
-                                let seed = queued_host.then(|| (state.input.clone(), state.multiline.clone(), state.status.clone(), state.pasted_contents.clone()));
-                                busy_turn::start(state.queue.clone(), &state.user_bindings, live_controls.clone(), seed, _mouse_capture_guard.active())?;
-                                if queued_host {
-                                    state.input.clear();
-                                    state.multiline = multiline::DraftMode::default();
-                                    state.status = None;
-                                    state.pasted_contents.clear();
-                                }
+                            // Consume even a numeric rewind before constructing a
+                            // textual host request. Only confirmation can restore.
+                            if consume_rewind_command(&action, &mut state, handle) {
+                                continue;
                             }
-                            // `/resume` with no argument and bare `/rewind`
-                            // mount their pickers here, at the same seam
-                            // `/model` uses: the slash dispatch has already
-                            // resolved the action, the viewport owns the
-                            // keyboard, and the host is only contacted when a
-                            // row is confirmed. A loader returning false (no
-                            // session store, no session) falls through to the
-                            // existing textual handler rather than swallowing
-                            // the command.
                             let mounted_picker = !queued_model && !unavailable_builtin
-                                && ((text.trim() == "/add-dir" && mount_add_dir(&mut state))
-                                || (matches!(&action, Ok(Action::Memory))
-                                    && mount_memory_dialog(&mut state))
-                                || (text.trim() == "/skills"
-                                    && mount_skills_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Doctor))
-                                    && mount_doctor_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Logs))
-                                    && mount_logs_picker(&mut state))
-                                || (matches!(&action, Ok(Action::Export(argument)) if argument.trim().is_empty())
-                                    && mount_export_dialog(&mut state, handle))
-                                || (matches!(text.trim(), "/plugin" | "/plugins" | "/plugin manage" | "/plugins manage")
-                                    && mount_plugin_manager(&mut state, text.trim().ends_with(" manage")))
-                                || (text.strip_prefix("/feedback").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-                                    && mount_feedback_dialog(&mut state, text.strip_prefix("/feedback").unwrap().trim_start()))
-                                || (matches!(&action, Ok(Action::Diff)) && mount_diff_dialog(&mut state))
-                                || (text.trim() == "/stats" && mount_stats_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Effort(argument)) if argument.trim().is_empty())
-                                    && mount_effort_picker(&mut state, handle))
-                                || (text.trim() == "/model-selection" && mount_model_tier(&mut state, handle))
-                                || (matches!(&action, Ok(Action::Provider(argument)) if argument.trim().is_empty())
-                                && mount_provider_manager(&mut state, handle))
-                                || (is_help_dialog_command(&text)
-                                && mount_help_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Status))
-                                    && mount_status_dialog(&mut state, handle))
-                                || (is_usage_dialog_command(&text)
-                                    && mount_usage_dialog(&mut state))
-                                || (is_resume_picker_action(&action)
-                                && load_session_picker(&mut state))
-                                || (is_rewind_picker_action(&action)
-                                    && load_rewind_picker(&mut state, handle))
-                                || (is_config_editor_action(&action)
-                                    && mount_config_editor(&mut state))
-                                || (is_theme_editor_command(&text)
-                                    && mount_theme_editor(&mut state))
-                                || (matches!(&action, Ok(Action::Permissions))
-                                    && mount_permissions_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Hooks))
-                                    && mount_hooks_dialog(&mut state))
-                                || (matches!(&action, Ok(Action::Agents))
-                                    && mount_agents_menu(&mut state))
-                                || (matches!(&action, Ok(Action::McpMenu))
-                                    && load_mcp_dialog(&mut state, handle))
-                                || (is_tasks_command(&text)
-                                    && load_tasks_picker(&mut state, handle))
-                                || (is_desktop_command(&text)
-                                    && mount_desktop_handoff(&mut state))
-                                || (matches!(&action, Ok(Action::IdeOpen))
-                                    && load_ide_picker(&mut state))
-                                || (matches!(&action, Ok(Action::Ide))
-                                    && load_ide_connect_picker(&mut state)));
+                                && mount_interactive_command(&mut state, handle, &text, &action);
                             // The textual `/resume` arm is the host fallback, not
                             // the interactive surface. If the store has no
                             // resumable rows, legacy reports the empty result
@@ -27778,73 +24295,65 @@ fn run_tui(
                             {
                                 write_tui_error(&mut errors, &crate::render_run_error(&error))?;
                             }
-                            let mut handled = if matches!(&action, Ok(Action::Context)) {
-                                let reply = handle(InteractiveRequest::LoadContext)?;
-                                if let InteractiveReply::ContextPanel(text) = reply {
-                                    if let Err(error) = handle(
-                                        InteractiveRequest::RecordLocalCommand {
-                                            command: submitted_text.clone(),
-                                            output: Some(text.clone()),
-                                        },
-                                    ) {
-                                        write_tui_error(&mut errors, &crate::render_run_error(&error))?;
-                                    }
-                                    record_transcript(TranscriptEntry::system(
-                                        strip_ansi_sequences(&text),
-                                    ));
-                                    renderer.clear()?;
-                                    disable_raw_mode()?;
-                                    print_tui_system_message(&text);
-                                    enable_raw_mode()?;
-                                }
-                                Ok(())
-                            } else if unavailable_builtin {
-                                let mut request_action = |action: Action| {
-                                    apply_mode_reply(
-                                        &mut state,
-                                        handle(InteractiveRequest::Action(action))?,
-                                    )
-                                };
-                                run_action(action, text.as_str(), &mut request_action)
-                            } else if resume_empty {
-                                Ok(())
-                            } else if !queued_model && is_model_picker_command(&text) {
-                                if let Err(error) = load_model_picker(
-                                    &mut state,
-                                    handle,
-                                    ModelPickerOrigin::SlashCommand,
-                                ) {
-                                    write_tui_error(&mut errors, &crate::render_run_error(&error))?;
-                                }
-                                Ok(())
-                            } else if mounted_picker
-                                // `/rewind` with no selector mounted is legacy's
-                                // no-op, not the textual count handler: the open is
-                                // guarded (`src/commands/rewind/rewind.ts:8`:
-                                // `if (context.openMessageSelector)`) and the handler
-                                // then returns `{ type: 'skip' }` (`:12`), so nothing
-                                // is printed and no rewind runs. `main.rs:5013-5057`
-                                // is the `/rewind <count>` grammar legacy never had
-                                // (`Usage: /rewind <MESSAGE_COUNT>` plus a rejection
-                                // of non-numeric input), so a `/rewind` that reached
-                                // this seam never falls through to it.
-                                || is_rewind_picker_action(&action)
-                            {
-                                Ok(())
+                            let request = if matches!(&action, Ok(Action::ModelPicker)) {
+                                InteractiveRequest::LoadModelPicker(ModelPickerOrigin::SlashCommand)
+                            } else if matches!(&action, Ok(Action::Context)) {
+                                InteractiveRequest::LoadContext
+                            } else if queued_model {
+                                InteractiveRequest::QueuedPrompt(queued_command.clone().unwrap())
                             } else {
-                                let mut request_action = |action: Action| {
-                                    let request = if queued_model && matches!(&action, Action::Prompt(_)) {
-                                        InteractiveRequest::QueuedPrompt(queued_command.clone().unwrap())
-                                    } else {
-                                        InteractiveRequest::Action(action)
-                                    };
-                                    apply_mode_reply(
-                                        &mut state,
-                                        handle(request)?,
-                                    )
-                                };
-                                run_action(action, text.as_str(), &mut request_action)
+                                match action {
+                                    Ok(Action::NotSlash) => InteractiveRequest::Action(Action::Prompt(text.clone())),
+                                    Ok(action) => InteractiveRequest::Action(action),
+                                    Err(error) => InteractiveRequest::Action(Action::Message(format!("{error:#}"))),
+                                }
                             };
+                            let ticket = match handle(request) {
+                                Ok(ticket) => ticket,
+                                Err(error) => {
+                                    if let Some(keyboard) = keyboard {
+                                        busy_turn::apply_fold(&mut state, keyboard.into_fold());
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            let (panel_sender, panel_receiver) =
+                                std::sync::mpsc::channel::<busy_turn::LocalPanelRequest>();
+                            busy_turn::install_local_panel(panel_sender);
+                            if let Some(keyboard) = keyboard {
+                                let catalog = suggestions_for("/").unwrap_or_default();
+                                if let Err(error) = busy_turn::start(
+                                    keyboard,
+                                    &mut state,
+                                    live_controls.clone(),
+                                    catalog,
+                                    _mouse_capture_guard.active(),
+                                ) {
+                                    busy_turn::clear_local_panel();
+                                    return Err(anyhow::anyhow!(error.to_string()));
+                                }
+                            }
+                            let pending_result = drive_pending_submission(
+                                &mut state,
+                                handle,
+                                &mut renderer,
+                                PendingSubmission {
+                                    ticket,
+                                    starts_turn,
+                                    plan_query: plan_query.clone(),
+                                    deferred_model_selection: None,
+                                },
+                                live_controls.clone(),
+                                session_id,
+                                plugin_dirs,
+                                panel_receiver,
+                                suggestions_for,
+                            );
+                            busy_turn::clear_local_panel();
+                            if let Err(error) = pending_result {
+                                busy_turn::finish_handoff(&mut state);
+                                return Err(error);
+                            }
                             // `/vim` persists `editorMode` in the handler; the
                             // running TUI must adopt it now instead of waiting
                             // for the next process. Legacy flips the footer to
@@ -27858,107 +24367,7 @@ fn run_tui(
                                     state.vim.set_mode(vim::VimMode::Insert);
                                 }
                             }
-                            if let Some(argument) = plan_query.as_deref() {
-                                if handled.is_ok()
-                                    && let Some(command) =
-                                        state.queue.take_plan_description(argument)
-                                {
-                                    let action = Action::Prompt(command.value.extract_text());
-                                    handled = handle(InteractiveRequest::Action(action))
-                                        .and_then(|reply| apply_mode_reply(&mut state, reply));
-                                }
-                                // The `/plan` enable arm queued this description
-                                // for the prompt it was about to start. If the
-                                // handler failed, the description is stale;
-                                // cancel it by origin filter so it cannot run
-                                // later against the un-changed plan state.
-                                if handled.is_err() {
-                                    let cancelled = state.queue.cancel_matching(&|command| {
-                                        command
-                                            .origin
-                                            .as_ref()
-                                            .and_then(|origin| origin["kind"].as_str())
-                                            == Some("plan-description")
-                                            && matches!(
-                                                &command.value,
-                                                crate::command_queue::PromptValue::Text(text)
-                                                    if text == argument
-                                            )
-                                    });
-                                    if !cancelled.is_empty() {
-                                        state.status =
-                                            Some("plan description discarded".into());
-                                    }
-                                }
-                            }
-                            // The handler is back: stop the pump and fold the
-                            // draft/commits into the viewport before it
-                            // repaints. A keyboard-origin cancel replaces the
-                            // provider's error noise with the legacy notice;
-                            // the queue and the draft survive
-                            // (`useCancelRequest.ts:95-102`).
-                            let cancelled = busy_turn::take_keyboard_cancel();
-                            if cancelled {
-                                if let Some(folded) = busy_turn::fold() {
-                                    busy_turn::apply_fold(&mut state, folded);
-                                }
-                                state.status = Some("Request cancelled by user".into());
-                            } else if let Some(folded) = busy_turn::fold() {
-                                busy_turn::apply_fold(&mut state, folded);
-                            }
-                            busy_turn::check_handoff()?;
-                            if busy_keyboard && live_controls.is_some() {
-                                // Join the key reader before taking the final snapshot; a key may
-                                // have arrived between the host's last tool decision and this fold.
-                                match handle(InteractiveRequest::RefreshLive).and_then(|reply| apply_mode_reply(&mut state, reply)) {
-                                    Ok(()) => {}
-                                    Err(error) => state.status = Some(format!("Could not apply session controls: {error:#}")),
-                                }
-                            }
-                            if let Err(error) = handled && !cancelled {
-                                report_turn_event(TurnEvent::TurnFinished);
-                                let had_tool_activity = starts_turn && transcript_sink().lock()
-                                    .is_ok_and(|sink| sink.turn_had_tool_activity);
-                                let message = interactive_failure_text(&error, starts_turn, had_tool_activity);
-                                record_scrollback_entry(TranscriptEntry {
-                                    error: true,
-                                    ..TranscriptEntry::system(message.clone())
-                                });
-                                print_tui_system_message(&message);
-                            }
-                            // Preserve the turn-boundary hook. In the current
-                            // suppressed state this performs no read or write.
-                            state.spinner_tip.pick_for_next_turn(0);
-                            // Clear the busy flag: the turn is finished.
                             state.busy = false;
-                            enable_raw_mode()?;
-                            // A standalone JSX command restores the stash only
-                            // after its overlay closes, not when it opens.
-                            if !queued_host && state.model_tier.is_none()
-                                && state.diff_dialog.is_none()
-                                && state.feedback_dialog.is_none()
-                                && state.plugin_manager.is_none()
-                                && state.add_dir.is_none()
-                                && state.provider_manager.is_none()
-                                && state.model_picker.is_none()
-                                && state.effort_picker.is_none()
-                                && state.session_picker.is_none()
-                                && state.rewind_picker.is_none()
-                                && state.help_dialog.is_none()
-                                && state.settings_dialog.is_none()
-                                && state.config_editor.is_none()
-                                && state.theme_editor.is_none()
-                                && state.permissions_editor.is_none()
-                                && state.hooks_menu.is_none()
-                                && state.agents_menu.is_none()
-                                && state.mcp_menu.is_none()
-                                && state.teleport_picker.is_none()
-                                && state.tasks_picker.is_none()
-                                && state.setup_dialog.is_none()
-                                && state.ide_picker.is_none()
-                            {
-                                state.finish_submit();
-                            }
                             if let Ok((width, height)) = size() {
                                 state.apply(InputEvent::Resize(width, height), Instant::now());
                             }
@@ -27981,19 +24390,30 @@ fn run_tui(
                         // prompt viewport follows the caret on its own.
                         InteractiveOutcome::ScrollUp | InteractiveOutcome::ScrollDown => {
                             if session_viewport::active() && state.screen == Screen::Prompt {
-                                let delta = if outcome == InteractiveOutcome::ScrollUp { 3 } else { -3 };
+                                let step = session_viewport::page_step().clamp(1, 3) as isize;
+                                let delta = if outcome == InteractiveOutcome::ScrollUp {
+                                    step
+                                } else {
+                                    -step
+                                };
                                 with_band_output(|out| session_viewport::page(out, delta))?;
                             }
                         }
                         event @ (InteractiveOutcome::ThinkingToggle | InteractiveOutcome::ReloadThinking) => {
                             let toggle = event == InteractiveOutcome::ThinkingToggle;
-                            match handle(InteractiveRequest::ThinkingMode { toggle }).and_then(|reply| apply_mode_reply(&mut state, reply)) {
+                            match wait_for_host(handle, InteractiveRequest::ThinkingMode { toggle }).and_then(|reply| apply_mode_reply(&mut state, reply)) {
                                 Ok(()) => state.status = Some(state.identity.effort.description()),
                                 Err(e) => state.status = Some(format!("Cannot update thinking: {e}")),
                             }
                         }
+                        InteractiveOutcome::CycleMode if live_controls.is_some() => {
+                            let mode = live_controls.as_ref().expect("checked above").cycle();
+                            state.permission_mode = mode;
+                            let _ = handle(InteractiveRequest::RefreshLive);
+                            publish_busy_mode(mode);
+                        }
                         InteractiveOutcome::CycleMode => {
-                            apply_mode_reply(&mut state, handle(InteractiveRequest::CycleMode)?)?;
+                            apply_mode_reply(&mut state, wait_for_host(handle, InteractiveRequest::CycleMode)?)?;
                         }
                         InteractiveOutcome::ModelPicker => {
                             if let Err(error) =
@@ -28014,7 +24434,7 @@ fn run_tui(
                             }
                         }
                         InteractiveOutcome::SelectEffort(selection) => {
-                            let result = handle(InteractiveRequest::SelectEffort(selection));
+                            let result = wait_for_host(handle, InteractiveRequest::SelectEffort(selection));
                             if let Some(notice) = apply_effort_selection_result(&mut state, result) {
                                 renderer.clear()?;
                                 disable_raw_mode()?;
@@ -28033,7 +24453,8 @@ fn run_tui(
                             }
                         }
                         InteractiveOutcome::AddDir { path, remember } => {
-                            if let InteractiveReply::AddDir { message } = handle(
+                            if let InteractiveReply::AddDir { message } = wait_for_host(
+                                handle,
                                 InteractiveRequest::AddDir { path, remember },
                             )? {
                                 state.add_dir = None;
@@ -28047,7 +24468,7 @@ fn run_tui(
                             // editor with the error, not unwind the whole TUI.
                             apply_provider_manager_result(
                                 &mut state,
-                                handle(InteractiveRequest::ProviderManager(action)),
+                                wait_for_host(handle, InteractiveRequest::ProviderManager(action)),
                             );
                         }
                         // `/resume` picked a session. The picker itself never
@@ -28058,7 +24479,7 @@ fn run_tui(
                         InteractiveOutcome::ResumeSession(id) => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let resumed = handle(InteractiveRequest::Action(Action::Resume(
+                            let resumed = wait_for_host(handle, InteractiveRequest::Action(Action::Resume(
                                 Some(id.clone()),
                             )))
                             .and_then(|reply| apply_mode_reply(&mut state, reply));
@@ -28112,7 +24533,7 @@ fn run_tui(
                                 None => Ok(()),
                             };
                             let renamed = match prepared {
-                                Ok(()) => handle(InteractiveRequest::RenameSession {
+                                Ok(()) => wait_for_host(handle, InteractiveRequest::RenameSession {
                                     session_id: session_id.clone(),
                                     name,
                                 }),
@@ -28131,11 +24552,6 @@ fn run_tui(
                                 }
                             }
                         }
-                        // `/rewind` confirmed a row. The host applies the
-                        // chosen arm: conversation (`Session::rewind_to`),
-                        // code-only (`FileHistory::rewind`), both, or the
-                        // partial summary, all through the session store
-                        // the `/rewind` handler already uses.
                         InteractiveOutcome::OpenIde { port, .. } => {
                             renderer.clear()?;
                             disable_raw_mode()?;
@@ -28150,7 +24566,8 @@ fn run_tui(
                         InteractiveOutcome::ConnectIde { name, port } => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let status = match handle(
+                            let status = match wait_for_host(
+                                handle,
                                 InteractiveRequest::ConnectIde { name, port },
                             ) {
                                 Ok(InteractiveReply::IdeConnected { status }) => status,
@@ -28163,29 +24580,22 @@ fn run_tui(
                             state.close_ide_picker();
                             state.status = Some(status);
                         }
-                        InteractiveOutcome::Rewind(request) => {
+                        InteractiveOutcome::OpenRewindPicker => {
+                            show_rewind_picker(&mut state, handle);
+                        }
+                        confirmed @ InteractiveOutcome::Rewind(_) => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let rewound =
-                                handle(InteractiveRequest::Rewind(request));
+                            let result = handle_interactive_outcome(&mut state, handle, confirmed);
                             enable_raw_mode()?;
-                            state.close_rewind_picker();
-                            match rewound {
-                                Ok(InteractiveReply::RewindDone { status }) => {
-                                    state.status = Some(status);
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    state.status = Some(format!("Failed to rewind: {error:#}"));
-                                }
-                            }
+                            result?;
                         }
                         // `/tasks`'s `x`: the host owns the child handle, so
                         // `chat:killAgents`'s second press. Legacy stops every
                         // running `local_agent`, not bash/monitor tasks
                         // (`useCancelRequest.ts:172-175`).
                         InteractiveOutcome::KillAgents => {
-                            let stopped = handle(InteractiveRequest::StopAllTasks);
+                            let stopped = wait_for_host(handle, InteractiveRequest::StopAllTasks);
                             match stopped {
                                 Ok(InteractiveReply::TasksStoppedAll { stopped }) => {
                                     if let Some(picker) = state.tasks_picker.as_mut() {
@@ -28221,7 +24631,7 @@ fn run_tui(
                         InteractiveOutcome::StopTask(task_id) => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let stopped = handle(InteractiveRequest::StopTask { task_id });
+                            let stopped = wait_for_host(handle, InteractiveRequest::StopTask { task_id });
                             enable_raw_mode()?;
                             match stopped {
                                 Ok(InteractiveReply::TaskStopped { task_id, message }) => {
@@ -28249,7 +24659,7 @@ fn run_tui(
                         InteractiveOutcome::LoadTaskDetail(task_id) => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let detail = handle(InteractiveRequest::LoadTaskDetail { task_id });
+                            let detail = wait_for_host(handle, InteractiveRequest::LoadTaskDetail { task_id });
                             enable_raw_mode()?;
                             match detail {
                                 Ok(InteractiveReply::TaskDetail { task_id, output }) => {
@@ -28277,7 +24687,7 @@ fn run_tui(
                         InteractiveOutcome::ExportFile(filename) => {
                             renderer.clear()?;
                             disable_raw_mode()?;
-                            let result = handle(InteractiveRequest::Action(Action::Export(
+                            let result = wait_for_host(handle, InteractiveRequest::Action(Action::Export(
                                 filename,
                             )))
                             .map(|_| ());
@@ -28421,6 +24831,7 @@ fn run_tui(
                         | InteractiveOutcome::Redraw
                         // Already enqueued by `submit()`; the turn loop drains it.
                         | InteractiveOutcome::Queued(_)
+                        | InteractiveOutcome::BusyLocal(_)
                         | InteractiveOutcome::Ignore => {}
                     }
                 }
@@ -28495,11 +24906,8 @@ fn run_tui(
                                             ),
                                         )
                                     });
-                                    let steps = wheel::compute_wheel_step(
-                                        accel,
-                                        direction as i32,
-                                        now_ms,
-                                    );
+                                    let steps =
+                                        wheel::compute_wheel_step(accel, direction as i32, now_ms);
                                     with_band_output(|out| {
                                         session_viewport::page(
                                             out,
@@ -28586,6 +24994,237 @@ fn is_model_picker_command(text: &str) -> bool {
         .is_some_and(|parsed| parsed.name == "model" && parsed.arguments.trim().is_empty())
 }
 
+fn mount_interactive_command(
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+    text: &str,
+    action: &Result<Action>,
+) -> bool {
+    (is_model_picker_command(text)
+        && load_model_picker(state, handle, ModelPickerOrigin::SlashCommand).is_ok())
+        || (text.trim() == "/add-dir" && mount_add_dir(state))
+        || (matches!(action, Ok(Action::Memory)) && mount_memory_dialog(state))
+        || (text.trim() == "/skills" && mount_skills_dialog(state))
+        || (matches!(action, Ok(Action::Doctor)) && mount_doctor_dialog(state))
+        || (matches!(action, Ok(Action::Logs)) && mount_logs_picker(state))
+        || (matches!(action, Ok(Action::Export(argument)) if argument.trim().is_empty())
+            && mount_export_dialog(state, handle))
+        || (matches!(
+            text.trim(),
+            "/plugin" | "/plugins" | "/plugin manage" | "/plugins manage"
+        ) && mount_plugin_manager(state, text.trim().ends_with(" manage")))
+        || (text
+            .strip_prefix("/feedback")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            && mount_feedback_dialog(state, text.strip_prefix("/feedback").unwrap().trim_start()))
+        || (matches!(action, Ok(Action::Diff)) && mount_diff_dialog(state))
+        || (text.trim() == "/stats" && mount_stats_dialog(state))
+        || (matches!(action, Ok(Action::Effort(argument)) if argument.trim().is_empty())
+            && mount_effort_picker(state, handle))
+        || (text.trim() == "/model-selection" && mount_model_tier(state, handle))
+        || (matches!(action, Ok(Action::Provider(argument)) if argument.trim().is_empty())
+            && mount_provider_manager(state, handle))
+        || (is_help_dialog_command(text) && mount_help_dialog(state))
+        || (matches!(action, Ok(Action::Status)) && mount_status_dialog(state, handle))
+        || (is_usage_dialog_command(text) && mount_usage_dialog(state))
+        || (is_resume_picker_action(action) && load_session_picker(state))
+        || (is_config_editor_action(action) && mount_config_editor(state))
+        || (is_theme_editor_command(text) && mount_theme_editor(state))
+        || (matches!(action, Ok(Action::Permissions)) && mount_permissions_dialog(state))
+        || (matches!(action, Ok(Action::Hooks)) && mount_hooks_dialog(state))
+        || (matches!(action, Ok(Action::Agents)) && mount_agents_menu(state))
+        || (matches!(action, Ok(Action::McpMenu)) && load_mcp_dialog(state, handle))
+        || (is_tasks_command(text) && load_tasks_picker(state, handle))
+        || (is_desktop_command(text) && mount_desktop_handoff(state))
+        || (matches!(action, Ok(Action::IdeOpen)) && load_ide_picker(state))
+        || (matches!(action, Ok(Action::Ide)) && load_ide_connect_picker(state))
+}
+
+fn handle_interactive_outcome(
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+    outcome: InteractiveOutcome,
+) -> Result<()> {
+    match outcome {
+        InteractiveOutcome::CycleMode => {
+            apply_mode_reply(state, wait_for_host(handle, InteractiveRequest::CycleMode)?)?;
+        }
+        InteractiveOutcome::ModelPicker => {
+            load_model_picker(state, handle, ModelPickerOrigin::Hotkey)?;
+        }
+        InteractiveOutcome::SelectModel(selection) => {
+            select_model(state, handle, selection)?;
+        }
+        InteractiveOutcome::SelectEffort(selection) => {
+            let result = wait_for_host(handle, InteractiveRequest::SelectEffort(selection));
+            if let Some(notice) = apply_effort_selection_result(state, result) {
+                print_tui_system_message(&notice);
+                record_scrollback_entry(TranscriptEntry::system(format!("  ⎿  {notice}")));
+            }
+        }
+        InteractiveOutcome::ModelTier(tier) => {
+            load_model_picker(state, handle, model_picker::ModelPickerOrigin::Tier(tier))?;
+        }
+        InteractiveOutcome::AddDir { path, remember } => {
+            if let InteractiveReply::AddDir { message } =
+                wait_for_host(handle, InteractiveRequest::AddDir { path, remember })?
+            {
+                state.add_dir = None;
+                state.status = Some(message);
+                state.finish_submit();
+            }
+        }
+        InteractiveOutcome::ProviderManager(action) => {
+            apply_provider_manager_result(
+                state,
+                wait_for_host(handle, InteractiveRequest::ProviderManager(action)),
+            );
+        }
+        InteractiveOutcome::ResumeSession(id) => {
+            let resumed = wait_for_host(
+                handle,
+                InteractiveRequest::Action(Action::Resume(Some(id.clone()))),
+            )
+            .and_then(|reply| apply_mode_reply(state, reply));
+            state.close_session_picker();
+            match resumed {
+                Ok(()) => {
+                    state.session_id = Some(id.clone());
+                    state.status = Some(format!("Resumed session {}", &id[..id.len().min(8)]));
+                }
+                Err(error) => state.status = Some(format!("Failed to resume session: {error:#}")),
+            }
+        }
+        InteractiveOutcome::RenameSession {
+            session_id,
+            name,
+            source,
+        } => {
+            let prepared = match source {
+                Some(path) => match state
+                    .session_picker
+                    .as_ref()
+                    .map(|picker| picker.data_dir.clone())
+                {
+                    Some(data_dir) => prepare_legacy_rename(&data_dir, &session_id, &path),
+                    None => Err(anyhow::anyhow!("session persistence is disabled")),
+                },
+                None => Ok(()),
+            };
+            let renamed = match prepared {
+                Ok(()) => wait_for_host(
+                    handle,
+                    InteractiveRequest::RenameSession {
+                        session_id: session_id.clone(),
+                        name,
+                    },
+                ),
+                Err(error) => Err(error),
+            };
+            match renamed {
+                Ok(InteractiveReply::Renamed { name }) => {
+                    if let Some(picker) = state.session_picker.as_mut() {
+                        picker.apply_renamed(&session_id, &name);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => state.status = Some(format!("Failed to rename session: {error:#}")),
+            }
+        }
+        InteractiveOutcome::OpenIde { port, .. } => {
+            let target = crate::commands::ide_target_path();
+            state.close_ide_picker();
+            state.status = Some(crate::commands::ide_open_selected_port(port, &target));
+        }
+        InteractiveOutcome::ConnectIde { name, port } => {
+            state.status = Some(
+                match wait_for_host(handle, InteractiveRequest::ConnectIde { name, port }) {
+                    Ok(InteractiveReply::IdeConnected { status }) => status,
+                    Ok(_) => format!("Failed to connect to IDE on port {port}"),
+                    Err(error) => format!("Failed to connect to IDE on port {port}: {error:#}"),
+                },
+            );
+            state.close_ide_picker();
+        }
+        InteractiveOutcome::OpenRewindPicker => show_rewind_picker(state, handle),
+        InteractiveOutcome::Rewind(request) => {
+            let rewound = wait_for_host(handle, InteractiveRequest::Rewind(request));
+            state.close_rewind_picker();
+            match rewound {
+                Ok(InteractiveReply::RewindDone { status }) => state.status = Some(status),
+                Ok(_) => {}
+                Err(error) => state.status = Some(format!("Failed to rewind: {error:#}")),
+            }
+        }
+        InteractiveOutcome::KillAgents => {
+            match wait_for_host(handle, InteractiveRequest::StopAllTasks) {
+                Ok(InteractiveReply::TasksStoppedAll { stopped }) => {
+                    if let Some(picker) = state.tasks_picker.as_mut() {
+                        for (id, _) in &stopped {
+                            picker.apply_stopped(id);
+                        }
+                    }
+                    state.status = Some(match stopped.as_slice() {
+                        [] => KILL_AGENTS_NONE.to_owned(),
+                        [(_, description)] => {
+                            format!("Background agent \"{description}\" was stopped by the user.")
+                        }
+                        many => format!(
+                            "{} background agents were stopped by the user: {}.",
+                            many.len(),
+                            many.iter()
+                                .map(|(_, description)| format!("\"{description}\""))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    state.status = Some(format!("Failed to stop background agents: {error:#}"))
+                }
+            }
+        }
+        InteractiveOutcome::StopTask(task_id) => {
+            match wait_for_host(handle, InteractiveRequest::StopTask { task_id }) {
+                Ok(InteractiveReply::TaskStopped { task_id, message }) => {
+                    if let Some(picker) = state.tasks_picker.as_mut() {
+                        picker.apply_stopped(&task_id);
+                    }
+                    state.status = Some(message);
+                }
+                Ok(_) => {}
+                Err(error) => state.status = Some(format!("Failed to stop task: {error:#}")),
+            }
+        }
+        InteractiveOutcome::LoadTaskDetail(task_id) => {
+            match wait_for_host(handle, InteractiveRequest::LoadTaskDetail { task_id }) {
+                Ok(InteractiveReply::TaskDetail { task_id, output }) => {
+                    if let Some(picker) = state.tasks_picker.as_mut() {
+                        picker.apply_detail(&task_id, output);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => state.status = Some(format!("Failed to read task output: {error:#}")),
+            }
+        }
+        InteractiveOutcome::DesktopDownload => {
+            state.status = Some(crate::commands::desktop_download_text());
+        }
+        InteractiveOutcome::ExportFile(filename) => {
+            wait_for_host(handle, InteractiveRequest::Action(Action::Export(filename)))?;
+        }
+        InteractiveOutcome::SystemMessage(message) => print_tui_system_message(&message),
+        InteractiveOutcome::CancelRequest => {
+            if busy_turn::cancel_registered_turn() {
+                state.status = Some("Request cancelled by user".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn unavailable_builtin_command(text: &str) -> bool {
     slash::parse(text).is_some_and(|parsed| {
         crate::command_registry::lookup(parsed.name).is_some()
@@ -28605,8 +25244,138 @@ fn is_resume_picker_action(action: &Result<Action>) -> bool {
 /// (`src/commands/rewind/rewind.ts:4-7`) and the command declares
 /// `argumentHint: ''` (`src/commands/rewind/index.ts:7`). `/rewind`,
 /// `/rewind 2` and `/rewind nonsense` are therefore one request.
-fn is_rewind_picker_action(action: &Result<Action>) -> bool {
-    matches!(action, Ok(Action::Rewind(_)))
+fn consume_rewind_command(
+    action: &Result<Action>,
+    state: &mut InteractiveState,
+    handle: &mut TuiHost<'_>,
+) -> bool {
+    if !matches!(action, Ok(Action::Rewind(_))) {
+        return false;
+    }
+    show_rewind_picker(state, handle);
+    true
+}
+
+#[cfg(test)]
+mod rewind_dispatch_tests {
+    use super::*;
+    use InteractiveOutcome::{Ignore, OpenRewindPicker, Redraw};
+
+    fn state() -> InteractiveState {
+        InteractiveState::with_history(HistoryStore::in_memory("rewind", None), (136, 44))
+    }
+
+    fn open(state: &mut InteractiveState, enabled: bool) {
+        let messages = [
+            crate::api::Message::user("first"),
+            crate::api::Message::assistant("reply".into()),
+            crate::api::Message::user("second"),
+        ];
+        state.open_rewind_picker("fixture".into(), &messages, &[2], enabled, &[]);
+    }
+
+    fn press(state: &mut InteractiveState, key: KeyCode) -> InteractiveOutcome {
+        let event = state.map_key(&KeyEvent::new(key, KeyModifiers::NONE));
+        state.apply(event, Instant::now())
+    }
+
+    #[test]
+    fn failed_picker_load_consumes_numeric_rewind_without_textual_fallback() {
+        let mut state = state();
+        let mut host = |_| panic!("missing session must not reach a host handler");
+        for argument in ["", "2", "9", "nonsense"] {
+            let action = Ok(Action::Rewind(argument.into()));
+            assert!(consume_rewind_command(&action, &mut state, &mut host));
+            assert!(state.rewind_picker.is_none());
+            assert!(
+                state
+                    .status
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("Could not open rewind")
+            );
+        }
+        assert!(!consume_rewind_command(
+            &Ok(Action::Quit),
+            &mut state,
+            &mut host
+        ));
+    }
+
+    #[test]
+    fn double_escape_opens_only_on_empty_prompt_and_never_confirms() {
+        let mut state = state();
+        state.session_id = Some("fixture".into());
+        let start = Instant::now();
+        let later = start + Duration::from_millis(DOUBLE_PRESS_TIMEOUT_MS + 1);
+        assert_eq!(state.apply(InputEvent::Cancel, start), Ignore);
+        assert_eq!(state.apply(InputEvent::Cancel, later), Ignore);
+        assert_eq!(state.apply(InputEvent::Cancel, later), OpenRewindPicker);
+        for enabled in [true, false] {
+            open(&mut state, enabled);
+            assert_eq!(press(&mut state, KeyCode::Up), Redraw);
+            assert_eq!(press(&mut state, KeyCode::Enter), Redraw);
+            assert!(state.rewind_picker.as_ref().unwrap().confirm);
+            let repeat = KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            );
+            assert_eq!(state.apply(state.map_key(&repeat), Instant::now()), Ignore);
+            assert_eq!(press(&mut state, KeyCode::Esc), Redraw);
+            assert!(!state.rewind_picker.as_ref().unwrap().confirm);
+            assert_eq!(press(&mut state, KeyCode::Esc), Redraw);
+            assert!(state.rewind_picker.is_none());
+        }
+        assert_eq!(press(&mut state, KeyCode::Esc), Ignore);
+        assert_eq!(press(&mut state, KeyCode::Char('a')), Redraw);
+        assert_eq!(press(&mut state, KeyCode::Esc), Redraw);
+        assert_eq!(state.input.text(), "a");
+        assert_eq!(press(&mut state, KeyCode::Esc), Redraw);
+        assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn only_the_confirmed_scope_reaches_the_host_once() {
+        for (enabled, down, expected) in [
+            (true, 0, RewindAction::Both),
+            (true, 1, RewindAction::Conversation),
+            (true, 2, RewindAction::Code),
+            (false, 0, RewindAction::Conversation),
+        ] {
+            let mut state = state();
+            open(&mut state, enabled);
+            let mut requests = Vec::new();
+            let mut host = |request| {
+                let InteractiveRequest::Rewind(request) = request else {
+                    panic!("unexpected host dispatch");
+                };
+                requests.push(request);
+                crate::async_host::immediate(Ok(InteractiveReply::RewindDone {
+                    status: "done".into(),
+                }))
+            };
+            for key in [KeyCode::Up, KeyCode::Enter]
+                .into_iter()
+                .chain(std::iter::repeat_n(KeyCode::Down, down))
+                .chain([KeyCode::Enter])
+            {
+                let outcome = press(&mut state, key);
+                handle_interactive_outcome(&mut state, &mut host, outcome).unwrap();
+            }
+            assert!(state.rewind_picker.is_none());
+            assert_eq!(state.status.as_deref(), Some("done"));
+            assert_eq!(
+                requests,
+                [RewindRequest {
+                    session_id: "fixture".into(),
+                    index: 2,
+                    action: expected,
+                    feedback: None,
+                }]
+            );
+        }
+    }
 }
 
 /// Bare `/config` mounts the interactive settings editor; an argument keeps the
@@ -28744,13 +25513,13 @@ fn is_usage_dialog_command(text: &str) -> bool {
 /// `defaultTab="Status"` (`src/commands/status/status.tsx`).
 fn host_settings_dialog_data(
     state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    handle: &mut TuiHost,
 ) -> SettingsDialogData {
     let Ok(InteractiveReply::Status {
         client,
         session,
         connected_mcp,
-    }) = handle(InteractiveRequest::LoadStatus)
+    }) = wait_for_host(handle, InteractiveRequest::LoadStatus)
     else {
         return settings_dialog_data(state);
     };
@@ -28761,10 +25530,7 @@ fn host_settings_dialog_data(
     data
 }
 
-fn mount_status_dialog(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
+fn mount_status_dialog(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
     let data = host_settings_dialog_data(state, handle);
     state.settings_dialog = Some(
         SettingsDialogState::new(SettingsTab::Status, data)
@@ -28890,11 +25656,8 @@ fn mount_doctor_dialog(state: &mut InteractiveState) -> bool {
     true
 }
 
-fn mount_export_dialog(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadExport) {
+fn mount_export_dialog(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadExport) {
         Ok(InteractiveReply::Export { content, filename }) => {
             state.export_dialog = Some(export_dialog::ExportDialogState::new(content, filename));
             true
@@ -28919,11 +25682,8 @@ fn mount_hooks_dialog(state: &mut InteractiveState) -> bool {
     true
 }
 
-fn load_mcp_dialog(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadMcpMenu) {
+fn load_mcp_dialog(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadMcpMenu) {
         Ok(InteractiveReply::McpRows { rows }) => {
             let mut rows = rows
                 .into_iter()
@@ -28960,11 +25720,8 @@ fn load_mcp_dialog(
     }
 }
 
-fn mount_provider_manager(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadProviderManager) {
+fn mount_provider_manager(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadProviderManager) {
         Ok(InteractiveReply::ProviderManagerCatalog(catalog)) => {
             state.provider_manager = Some(provider_manager::ProviderManagerState::new(catalog));
             true
@@ -29041,6 +25798,25 @@ fn write_tui_error(errors: &mut dyn Write, message: &str) -> io::Result<()> {
 }
 
 fn print_tui_system_message(message: &str) {
+    if session_viewport::diagnostics().owned {
+        let rows = message
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                Line::raw(if index == 0 {
+                    format!("  ⎿  {line}")
+                } else {
+                    format!("     {line}")
+                })
+            })
+            .chain(std::iter::once(Line::default()))
+            .collect();
+        let result = with_band_output(|out| append_session_rows(out, rows, colour::level()));
+        if let Err(error) = result {
+            eprintln!("codeness: could not print command result: {error}");
+        }
+        return;
+    }
     let mut lines = message.lines();
     match lines.next() {
         Some(first) if !first.is_empty() => println!("  \u{23bf}  {first}"),
@@ -29053,11 +25829,8 @@ fn print_tui_system_message(message: &str) {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn load_mcp_menu(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadMcpMenu) {
+fn load_mcp_menu(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadMcpMenu) {
         Ok(InteractiveReply::McpRows { rows }) => {
             state.mcp_menu = Some(McpMenuState::new(rows));
             true
@@ -29235,13 +26008,6 @@ fn prepare_legacy_rename(
     Ok(())
 }
 
-/// Build the `/rewind` picker from the session the host is running.
-///
-/// Returns false when the session id or the store is unavailable, so
-/// the existing textual handler still reports its own error. The
-/// picker mounts even with zero selectable prompts, because legacy's
-/// "Nothing to rewind to yet." is a visible state rather than a
-/// silent no-op (`MessageSelector.tsx:325-327`).
 /// `/tasks` with no argument mounts the read-only list. A loader returning
 /// false (host refused) falls through to the textual handler.
 fn is_tasks_command(text: &str) -> bool {
@@ -29249,11 +26015,8 @@ fn is_tasks_command(text: &str) -> bool {
         .is_some_and(|parsed| parsed.name == "tasks" && parsed.arguments.trim().is_empty())
 }
 
-fn load_tasks_picker(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadTasks) {
+fn load_tasks_picker(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadTasks) {
         Ok(InteractiveReply::TaskRows { rows }) => {
             state.open_tasks_picker(rows);
             true
@@ -29262,23 +26025,22 @@ fn load_tasks_picker(
     }
 }
 
-fn load_rewind_picker(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    let Some(session_id) = crate::commands::slash_session_id().or_else(|| state.session_id.clone())
-    else {
-        return false;
-    };
-    let Some(data_dir) = session_data_dir() else {
-        return false;
-    };
-    let Ok(locator) = crate::session::SessionLocator::new(&data_dir) else {
-        return false;
-    };
-    let Ok(session) = locator.load(&session_id) else {
-        return false;
-    };
+/// A failed preview must also consume the command. The textual handler
+/// interprets numeric arguments as an immediate restore.
+fn show_rewind_picker(state: &mut InteractiveState, handle: &mut TuiHost<'_>) {
+    if let Err(error) = load_rewind_picker(state, handle) {
+        state.status = Some(format!("Could not open rewind: {error}"));
+        state.finish_submit();
+    }
+}
+
+fn load_rewind_picker(state: &mut InteractiveState, handle: &mut TuiHost<'_>) -> Result<()> {
+    let session_id = crate::commands::slash_session_id()
+        .or_else(|| state.session_id.clone())
+        .context("session persistence is disabled")?;
+    let data_dir = session_data_dir().context("session directory unavailable")?;
+    let locator = crate::session::SessionLocator::new(&data_dir)?;
+    let session = locator.load(&session_id)?;
     // `canRestoreCode` is per selected row and comes from the host's file
     // history (`MessageSelector.tsx:173-175`, `:313`). Ask once for every
     // selectable row so the confirm list is gated exactly as legacy's
@@ -29288,20 +26050,20 @@ fn load_rewind_picker(
             .iter()
             .map(|target| target.index)
             .collect();
-    let (file_history_enabled, code_restore, diff_stats) =
-        match handle(InteractiveRequest::RewindStats {
+    let InteractiveReply::RewindStats {
+        file_history_enabled,
+        code_restore,
+        diff_stats,
+    } = wait_for_host(
+        handle,
+        InteractiveRequest::RewindStats {
             session_id: session.id.clone(),
             indices,
-        }) {
-            Ok(InteractiveReply::RewindStats {
-                file_history_enabled,
-                code_restore,
-                diff_stats,
-            }) => (file_history_enabled, code_restore, diff_stats),
-            // A host that cannot answer leaves the code arms off and the
-            // dialog in its conversation-only shape; no restore is invented.
-            _ => (false, Vec::new(), Vec::new()),
-        };
+        },
+    )?
+    else {
+        anyhow::bail!("rewind preview unavailable");
+    };
     state.open_rewind_picker(
         session.id.clone(),
         &session.messages,
@@ -29330,7 +26092,7 @@ fn load_rewind_picker(
             next += 1;
         }
     }
-    true
+    Ok(())
 }
 
 fn apply_mode_reply(state: &mut InteractiveState, reply: InteractiveReply) -> Result<()> {
@@ -29366,7 +26128,8 @@ fn apply_provider_manager_result(state: &mut InteractiveState, reply: Result<Int
             if let Some(manager) = &mut state.provider_manager {
                 manager.reload(catalog);
                 if let Some(id) = selected_provider_id {
-                    manager.show_detail(&id);
+                    manager.show_detail_for_edit(&id);
+                    manager.show_notice("Provider added. Set its endpoint and model to use it.");
                 }
             }
         }
@@ -29374,9 +26137,12 @@ fn apply_provider_manager_result(state: &mut InteractiveState, reply: Result<Int
             state.status = Some("Provider manager returned an unexpected reply".to_owned());
         }
         Err(error) => {
-            state.provider_manager = None;
-            state.status = Some(format!("Provider update failed: {error:#}"));
-            state.finish_submit();
+            if let Some(manager) = &mut state.provider_manager {
+                manager.show_notice(format!("Provider action failed: {error:#}"));
+            } else {
+                state.status = Some(format!("Provider update failed: {error:#}"));
+                state.finish_submit();
+            }
         }
     }
 }
@@ -29415,11 +26181,8 @@ fn mount_stats_dialog(state: &mut InteractiveState) -> bool {
     true
 }
 
-fn mount_effort_picker(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    match handle(InteractiveRequest::LoadEffortPicker) {
+fn mount_effort_picker(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    match wait_for_host(handle, InteractiveRequest::LoadEffortPicker) {
         Ok(InteractiveReply::EffortPicker {
             level,
             report,
@@ -29498,11 +26261,8 @@ fn mount_logs_picker(state: &mut InteractiveState) -> bool {
     true
 }
 
-fn mount_model_tier(
-    state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
-) -> bool {
-    let result = handle(InteractiveRequest::LoadModelTier);
+fn mount_model_tier(state: &mut InteractiveState, handle: &mut TuiHost) -> bool {
+    let result = wait_for_host(handle, InteractiveRequest::LoadModelTier);
     match result {
         Ok(InteractiveReply::ModelTierSummary(summary)) => {
             state.model_tier = Some(model_tier::ModelTierState::new(summary));
@@ -29514,10 +26274,10 @@ fn mount_model_tier(
 
 fn load_model_picker(
     state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    handle: &mut TuiHost,
     origin: ModelPickerOrigin,
 ) -> Result<()> {
-    match handle(InteractiveRequest::LoadModelPicker(origin))? {
+    match wait_for_host(handle, InteractiveRequest::LoadModelPicker(origin))? {
         InteractiveReply::ModelCatalog(catalog) => {
             state.open_model_picker(catalog, origin);
             Ok(())
@@ -29528,13 +26288,16 @@ fn load_model_picker(
 
 fn select_model(
     state: &mut InteractiveState,
-    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+    handle: &mut TuiHost,
     selection: ModelPickerSelection,
 ) -> Result<()> {
     let tier_selection = matches!(selection.origin, model_picker::ModelPickerOrigin::Tier(_));
-    match handle(InteractiveRequest::SelectModel(selection))? {
+    match wait_for_host(handle, InteractiveRequest::SelectModel(selection))? {
         InteractiveReply::ModelSelected { client, notice } => {
             state.identity.apply_client(client);
+            if let Some(message) = notice.as_deref() {
+                print_tui_system_message(message);
+            }
             state.close_model_picker(notice.clone());
             if tier_selection {
                 if mount_model_tier(state, handle) {
@@ -29546,469 +26309,6 @@ fn select_model(
         _ => anyhow::bail!("interactive host did not acknowledge the model selection"),
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 // ---------------------------------------------------------------------------
 // Vim mode: port of `src/vim/` driven by `src/hooks/useVimInput.ts`
@@ -30022,19495 +26322,9 @@ fn select_model(
 // buffer (legacy counts grapheme clusters through `MeasuredText`, which is the
 // same sequence for the BMP text this editor sees).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-                                                  
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 // ---------------------------------------------------------------------------
 // P4-F: legacy frames for `/help`, `/config` and `/status`
 // ---------------------------------------------------------------------------
 //
 // These lock the bytes of `probes/tui/{help,config,status}.legacy.txt`:
 // `HelpV2.tsx:141,149`, `Config.tsx:1788,1855` and `Settings.tsx:46`.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

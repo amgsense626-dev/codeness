@@ -1,4 +1,4 @@
-﻿//! Runtime wiring for `src/services/PromptSuggestion/` on the TUI prompt path.
+//! Runtime wiring for `src/services/PromptSuggestion/` on the TUI prompt path.
 //!
 //! `crate::prompt_suggestion` is the ported decision core. This module is the
 //! half that makes it a capability: the gate the prompt input consults, the
@@ -424,7 +424,7 @@ pub struct PromptSuggestionController {
     provider: Arc<dyn SuggestionProvider>,
     config_dir: Option<PathBuf>,
     cwd: PathBuf,
-    /// See [`Self::use_transcript`]. `None` in production.
+    #[cfg(test)]
     transcript_override: Option<Vec<Value>>,
 }
 
@@ -449,6 +449,7 @@ impl PromptSuggestionController {
             provider,
             config_dir,
             cwd,
+            #[cfg(test)]
             transcript_override: None,
         }
     }
@@ -575,6 +576,7 @@ impl PromptSuggestionController {
 
     /// Read the transcript this controller is allowed to see.
     fn transcript(&self) -> Vec<Value> {
+        #[cfg(test)]
         if let Some(transcript) = &self.transcript_override {
             return transcript.clone();
         }
@@ -589,9 +591,8 @@ impl PromptSuggestionController {
     /// The production source is a persisted session file (`session_transcript`);
     /// standing one up is a session-format concern this module does not own, so
     /// this is the seam that lets the guard chain and the provider call be
-    /// asserted end to end. Nothing in `run_tui` calls it, hence the lint
-    /// allowance: it is a test seam, not dead production code.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// asserted end to end.
+    #[cfg(test)]
     pub fn use_transcript(&mut self, transcript: Vec<Value>) {
         self.transcript_override = Some(transcript);
     }
@@ -833,696 +834,74 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_transcript_preserves_read_interval_and_attempted_length() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(READ_MIN_INTERVAL_MS);
+        let mut controller =
+            PromptSuggestionController::new(true, Arc::new(NoSuggestionProvider), None, now);
+        // This gate is deterministic even when the environment overrides enablement.
+        let gate = GateSnapshot {
+            is_non_interactive_session: true,
+            ..gate_snapshot(true, false)
+        };
+        let user = json!({"type": "user", "message": {"content": "first"}});
+        controller.use_transcript(vec![user.clone()]);
+        let disabled = Some(Settled::Suppressed("disabled"));
+        assert_eq!(controller.ask(&gate, now), disabled);
+        assert!(controller.already_asked(1));
+
+        let reply = json!({"type": "assistant", "message": {"content": "second"}});
+        controller.use_transcript(vec![reply.clone()]);
+        assert_eq!(controller.transcript(), vec![reply.clone()]);
+        assert_eq!(controller.ask(&gate, now + interval), None);
+
+        controller.use_transcript(vec![user, reply]);
+        let due = now + interval * 2;
+        assert_eq!(controller.ask(&gate, due - Duration::from_millis(1)), None);
+        assert!(controller.already_asked(1));
+        assert_eq!(controller.ask(&gate, due), disabled);
+        assert!(controller.already_asked(2));
+        assert_eq!(controller.suppressions, ["disabled", "disabled"]);
+    }
+
+    #[test]
+    fn drive_tracks_input_and_submission_resets_only_a_shown_suggestion() {
+        let now = Instant::now();
+        let mut state = tty::InteractiveState::with_history(
+            tty::HistoryStore::in_memory("suggestion-test", None),
+            (80, 24),
+        );
+        let mut controller =
+            PromptSuggestionController::new(true, Arc::new(NoSuggestionProvider), None, now);
+        controller.slot.text = Some("run tests".into());
+        controller.slot.prompt_id = Some("prompt".into());
+        controller.slot.generation_request_id = Some("request".into());
+        state.prompt_suggestion = Some(controller);
+
+        state.input.set_text("draft");
+        assert_eq!(drive(&mut state, now), None);
+        let controller = state.prompt_suggestion.as_ref().unwrap();
+        assert_eq!(controller.displayable(false), None);
+        assert_eq!(record_submission(&mut state, "draft", 10), None);
+
+        state.input.clear();
+        assert_eq!(drive(&mut state, now), None);
+        let controller = state.prompt_suggestion.as_mut().unwrap();
+        assert_eq!(controller.displayable(false), Some("run tests"));
+        controller.note_shown(20);
+        controller.mark_accepted(30);
+        let outcome = record_submission(&mut state, "run tests again", 40).unwrap();
+        assert_eq!(outcome.accept_method, Some("tab"));
+        assert_eq!(outcome.prompt_id.as_deref(), Some("prompt"));
+        assert_eq!(outcome.generation_request_id.as_deref(), Some("request"));
+        let controller = state.prompt_suggestion.as_ref().unwrap();
+        assert_eq!(controller.slot, SuggestionSlot::default());
+        assert_eq!(controller.last_outcome.as_ref(), Some(&outcome));
+        assert_eq!(record_submission(&mut state, "run tests again", 50), None);
+    }
+}

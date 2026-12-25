@@ -26,9 +26,9 @@ CodeNess 把模型对话和本地开发工具放在同一个工作流中。你�
 
 上表是功能入口概览，不表示这些能力都已达到稳定成熟度。本次只将实际构建与 CLI smoke 覆盖的窄范围行为标为 `stable`；模型、TUI、工具、MCP 等端到端能力仍需按目标环境验证。详见[产品能力与成熟度](docs/product-capabilities.md)。
 
-陌生仓库的自动化运行可显式使用 `-p --strict-automation`，或设置 `CODENESS_STRICT_AUTOMATION=1`。严格 headless 对未受信任工作区限制项目 hooks、项目/local headers helper 和未批准 MCP，并过滤 MCP、hooks、shell 与 LSP 子进程继承的敏感环境变量。`CODENESS_SUBPROCESS_ENV_ALLOWLIST` 可用逗号、分号或空白分隔需要精确放行的变量名；默认兼容模式保留既有加载和继承行为。这些策略不等同于操作系统沙箱。
+陌生仓库的自动化运行可显式使用 `-p --strict-automation`，或设置 `CODENESS_STRICT_AUTOMATION=1`。严格 headless 对未受信任工作区限制项目 hooks、项目/local headers helper 和未批准 MCP，并按 `CODENESS_SUBPROCESS_ENV_ALLOWLIST` 过滤 MCP、hooks、shell 与 LSP 子进程继承的敏感环境变量；allowlist 可用逗号、分号或空白分隔变量名。兼容模式下，MCP、hooks 和 LSP 子进程会清理继承凭据，prompt/plugin shell expansion 默认清理；交互式 Bash/PowerShell 只有设置 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 才清理。按工具显式配置给子进程的环境变量仍可能重新加入。权限和子进程策略不等同于操作系统沙箱。
 
-文件检索需要 [ripgrep](https://github.com/BurntSushi/ripgrep)，可加入 `PATH` 或用 `CODENESS_RIPGREP_PATH` 指定 `rg.exe`；Bash 命令需要可用的 Bash 环境。工具能否使用还取决于会话设置、权限和模型端的工具调用能力。
+结构化文件工具会解析工作区路径并检查符号链接，但这是应用层的路径约束：检查和文件操作不是原子步骤，同一用户下的并发文件系统改动仍可能形成竞态，也不构成操作系统隔离。文件检索需要 [ripgrep](https://github.com/BurntSushi/ripgrep)，可加入 `PATH` 或用 `CODENESS_RIPGREP_PATH` 指定 `rg.exe`；Bash 命令需要可用的 Bash 环境。工具能否使用还取决于会话设置、权限和模型端的工具调用能力。
 
 ## 快速开始
 
@@ -44,6 +44,9 @@ CodeNess 把模型对话和本地开发工具放在同一个工作流中。你�
 ```powershell
 git clone https://github.com/amgsense626-dev/codeness.git
 cd codeness
+
+# 将 Cargo 缓存、target 和临时文件统一路由到指定存储目录。
+. .\scripts\disk.ps1 -StorageRoot E:\codeness\test -Initialize -CheckOnly
 git rev-parse HEAD
 cargo build --locked --release --bin codeness
 
@@ -142,6 +145,7 @@ codeness mcp --help
 ```
 
 MCP 服务可能运行本地进程或访问远端系统，只接入可信服务，并检查其配置、凭据和权限。
+`codeness mcp list <config.json>` 会启动文件中配置的 stdio 服务以执行健康检查；对只读查看，请用 `codeness mcp get <config.json> <服务名>`。
 
 项目级自定义 agent 可放在 `.codeness/agents/`，技能文件采用 `.codeness/skills/<技能名>/SKILL.md` 结构。MCP 也可以从文件显式加载，配置顶层使用 `mcpServers`：
 
@@ -150,6 +154,7 @@ codeness --strict-mcp-config --mcp-config .\mcp.json
 ```
 
 `--strict-mcp-config` 排除其他自动发现的 MCP 配置，不绕过企业策略或工具权限。
+Provider 请求取消后，调用方可先返回，但 Windows 上的底层阻塞网络操作可能继续占用最多 32 个有界 transport worker，直到 socket I/O 结束或请求 timeout；worker 满载时新请求会失败并提示 capacity exceeded。
 
 ## 模型接入
 
@@ -209,7 +214,15 @@ codeness --provider openai-responses --api-format openai-responses --base-url 'h
 
 ## 开发与构建
 
-日常修改可先做类型检查，不必每次都执行 release 优化：
+开发者入口：[架构概览](docs/developer-architecture.md)和[贡献指南](CONTRIBUTING.md)。完整开发 checkout 中的 `tests/README.md` 记录统一回归入口、测试范围和日志契约。
+
+日常修改可先做类型检查，不必每次都执行 release 优化。先初始化本机存储路由，让之后的 Cargo 缓存、target 和临时文件都使用 E:\codeness\test：
+
+```powershell
+. .\scripts\disk.ps1 -StorageRoot E:\codeness\test -Initialize -CheckOnly
+```
+
+然后运行开发构建：
 
 ```powershell
 cargo check --locked --all-features --lib --bins
@@ -223,7 +236,7 @@ cargo build --locked --bin codeness
 <details>
 <summary>构建缓存、临时文件和空间保护</summary>
 
-`scripts/disk.ps1` 提供本机存储管理，默认将 Cargo home、target、编译缓存目录和临时目录统一到 `E:\claudex\test`，并启用 Cargo 增量编译。在本机脚本执行策略允许时使用：
+`scripts/disk.ps1` 提供本机存储管理，默认将 Cargo home、target、编译缓存目录和临时目录统一到 `E:\codeness\test`，并启用 Cargo 增量编译。在本机脚本执行策略允许时使用：
 
 ```powershell
 .\scripts\disk.ps1 -Initialize -PersistEnvironment -CheckOnly
@@ -237,8 +250,8 @@ cargo build --locked --bin codeness
 
 ### 版本与帮助
 
-- 当前 `Cargo.toml` 的包版本和 `package.json` 的 `version` 均为 `0.2.0`。单独执行 `codeness --version` 输出 `0.2.0 (CodeNess Legacy)`；与其他参数混合的兼容路径可输出 `0.2.0 (Claude Code)`，产品版本号保持一致。协议字段、指纹和 User-Agent 继续使用 `package.json` 中独立的 `legacyVersion`（当前为 `0.1.0-legacy`），它不是产品包版本。
-- 脚本应单独调用 `--version` 获取稳定的产品标签。要定位实际构建，运行 `codeness --build-info`，同时记录包版本、完整源码提交、构建时工作树状态、Rust target 和协议兼容版本；相同版本号不能区分不同提交。支持报告还应附上二进制的 SHA-256。
+- 当前 `Cargo.toml` 的包版本和 `package.json` 的 `version` 均为 `0.2.0`。单独执行 `codeness --version` 输出 `0.2.0 (CodeNess Legacy)`；协议字段、指纹和 User-Agent 继续使用 `package.json` 中独立的 `legacyVersion`（当前为 `0.1.0-legacy`）。
+- 与其他参数混合的兼容路径可输出 `0.2.0 (Claude Code)`，产品版本号保持一致。脚本应单独调用 `--version` 获取稳定的产品标签。要定位实际构建，运行 `codeness --build-info`，同时记录包版本、完整源码提交、构建时工作树状态、Rust target 和协议兼容版本；相同版本号不能区分不同提交。支持报告还应附上二进制的 SHA-256。
 - 构建元数据在**编译时**固定。Git checkout 自动读取 `HEAD` 和工作树状态；`Working tree at build: false` 只表示构建时 Git 状态检查无输出（忽略规则之外的未跟踪文件也计入）。CI 可用 `CODENESS_SOURCE_REVISION` 指定审查提交，未提供时依次尝试 `GITHUB_SHA` 和 Git。target 来自 Cargo 的构建 target，不是运行时猜测。
 - 从不含 `.git` 的 source archive 构建时，发布者应从审查记录显式设置 `CODENESS_SOURCE_REVISION`，并按实际输入设置 `CODENESS_SOURCE_DIRTY=true|false`；只有确认输入与审查记录的 source payload 完全一致时才使用 `false`。缺少这些信息的构建显示 `unknown`，不能把 `unknown` 当成干净树或提交证明。例如：
 
@@ -278,9 +291,9 @@ cargo build --locked --bin codeness
 
 ### 源码发布与测试范围
 
-本仓库是精简的 CLI 源码发布树，不包含开发测试夹具、基准材料、构建缓存或二进制制品。`SOURCE-MANIFEST.json` 记录发布成员和 SHA-256；导出脚本保留当前 README，不使用另一份内置模板覆盖它。
+导出的 CLI 源码 payload 不包含开发测试夹具、基准材料、构建缓存或二进制制品；当前 Git checkout 仍包含开发测试。`SOURCE-MANIFEST.json` 记录发布 payload 成员和 SHA-256；导出脚本保留当前 README，不使用另一份内置模板覆盖它。
 
-GitHub CI 验证文件清单和哈希，在隔离目录中检查、编译源码，并运行 CLI 冒烟检查。完整行为测试在独立开发树执行；此发布树关闭了库、二进制和自动测试目标，**不能把这里的零测试成功当成回归测试通过**。
+当前被 Git 跟踪的 GitHub Actions workflow 验证文件清单和哈希，在隔离目录中检查、编译源码，并运行 CLI 冒烟检查。完整行为测试由开发回归 runner 执行；此源码导出配置关闭了库、二进制和自动测试目标，**不能把这里的零测试成功当成回归测试通过**。
 
 ### 当前需要注意
 
@@ -290,4 +303,4 @@ GitHub CI 验证文件清单和哈希，在隔离目录中检查、编译源码�
 
 遇到问题可在 [Issues](https://github.com/amgsense626-dev/codeness/issues) 提供脱敏后的复现步骤、模型协议、系统环境和错误信息；不要提交 API Key 或未经处理的私有会话记录。
 
-许可条款见 [LICENSE](LICENSE)。标准许可证尚未由项目所有者选定；候选方案、影响、当前元数据一致性和待决事项见[许可证选项](docs/licensing-options.md)。在这些事项决定前，不把现有单句文本声明为 WTFPL、MIT、Apache-2.0 或其他标准许可证。
+许可条款见 [LICENSE](LICENSE)。标准许可证尚未由项目所有者选定；候选方案、影响和待决事项见[许可证选项](docs/licensing-options.md)。在这些事项决定前，不把现有单句文本声明为 WTFPL、MIT、Apache-2.0 或其他标准许可证。

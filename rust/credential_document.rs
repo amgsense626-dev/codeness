@@ -4,7 +4,279 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{Ordering, compiler_fence};
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_ZEROIZED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_thread_zeroized_bytes() {
+    THREAD_ZEROIZED_BYTES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn thread_zeroized_bytes() -> usize {
+    THREAD_ZEROIZED_BYTES.with(std::cell::Cell::get)
+}
+
+/// Overwrite `len` bytes starting at `ptr` using volatile writes followed by a
+/// compiler memory fence so optimizing passes cannot elide the wipe as a dead
+/// store before deallocation.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `len` contiguous bytes and must not be
+/// aliased while this function runs.
+unsafe fn zeroize_raw(ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for offset in 0..len {
+        // SAFETY: caller guarantees `ptr..ptr.add(len)` is valid for unique writes.
+        unsafe {
+            std::ptr::write_volatile(ptr.add(offset), 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    #[cfg(test)]
+    THREAD_ZEROIZED_BYTES.with(|count| count.set(count.get().saturating_add(len)));
+}
+
+/// Overwrite every byte in `bytes` using volatile writes and a compiler fence.
+#[cfg(any(windows, test))]
+pub(crate) fn zeroize_slice(bytes: &mut [u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // SAFETY: `bytes` is a uniquely borrowed live slice of `bytes.len()` bytes.
+    unsafe {
+        zeroize_raw(bytes.as_mut_ptr(), bytes.len());
+    }
+}
+
+/// Overwrite both initialized and spare capacity bytes of a `Vec<u8>` before
+/// clearing its length to zero.
+fn zeroize_vec(bytes: &mut Vec<u8>) {
+    let cap = bytes.capacity();
+    if cap > 0 {
+        // SAFETY: `bytes.as_mut_ptr()` points to a live allocation of `cap`
+        // writable bytes uniquely owned by `bytes`.
+        unsafe {
+            zeroize_raw(bytes.as_mut_ptr(), cap);
+        }
+    }
+    bytes.clear();
+}
+
+/// Recursively wipe all string leaves inside a `serde_json::Value` before it is
+/// dropped.
+pub(crate) fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            // SAFETY: `zeroize_vec` clears length to 0, which is valid UTF-8.
+            unsafe {
+                zeroize_vec(text.as_mut_vec());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, entry) in map.iter_mut() {
+                zeroize_json_value(entry);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Heap-allocated byte buffer that deterministically zeroes its backing memory
+/// (including spare capacity) on `Drop` and redacts its contents in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Release the inner `Vec<u8>` at boundaries where an existing external
+    /// signature requires an owned `Vec<u8>`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn into_vec_unprotected(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq<[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for ZeroizingBytes {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl fmt::Debug for ZeroizingBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingBytes")
+            .field("len", &self.0.len())
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.0);
+    }
+}
+
+/// Heap-allocated UTF-8 string that deterministically zeroes its backing memory
+/// (including spare capacity) on `Drop` and redacts its contents in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ZeroizingString(String);
+
+impl ZeroizingString {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn from_zeroizing_bytes(mut bytes: ZeroizingBytes) -> Result<Self> {
+        let raw = std::mem::take(&mut bytes.0);
+        match String::from_utf8(raw) {
+            Ok(string) => Ok(Self(string)),
+            Err(error) => {
+                let utf8_err = error.utf8_error();
+                let mut invalid = error.into_bytes();
+                zeroize_vec(&mut invalid);
+                Err(anyhow::Error::new(utf8_err))
+            }
+        }
+    }
+
+    /// Release the inner `String` at boundaries where an existing external
+    /// struct requires an owned `String`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn into_string_unprotected(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Deref for ZeroizingString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ZeroizingString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for ZeroizingString {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for ZeroizingString {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for ZeroizingString {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
+
+impl fmt::Debug for ZeroizingString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingString")
+            .field("len", &self.0.len())
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        // SAFETY: `zeroize_vec` clears length to 0, leaving valid UTF-8.
+        unsafe {
+            zeroize_vec(self.0.as_mut_vec());
+        }
+    }
+}
+
+/// RAII wrapper that recursively wipes all string leaves of a temporary
+/// `serde_json::Value` on `Drop` and redacts its `Debug` output.
+pub(crate) struct ZeroizingJsonValue(serde_json::Value);
+
+impl ZeroizingJsonValue {
+    pub(crate) fn new(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+}
+
+impl Deref for ZeroizingJsonValue {
+    type Target = serde_json::Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingJsonValue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingJsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingJsonValue([REDACTED])")
+    }
+}
+
+impl Drop for ZeroizingJsonValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
 
 /// New credential files wrap the JSON payload in a DPAPI envelope. The marker
 /// and scheme are deliberately distinct from the legacy plaintext record so a
@@ -38,7 +310,7 @@ struct StoredCredentialEnvelope {
 
 #[cfg(windows)]
 pub mod dpapi {
-    use super::DPAPI_CREDENTIAL_ENTROPY;
+    use super::{DPAPI_CREDENTIAL_ENTROPY, ZeroizingBytes, zeroize_slice};
     use anyhow::{Context, Result, bail};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -100,13 +372,21 @@ pub mod dpapi {
             unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec()
         };
         if !output.pb_data.is_null() {
-            // SAFETY: DPAPI allocated this buffer with LocalAlloc.
+            // SAFETY: DPAPI allocated this buffer with LocalAlloc of `cb_data` bytes.
             unsafe {
-                std::ptr::write_bytes(output.pb_data, 0, output.cb_data as usize);
+                if output.cb_data > 0 {
+                    let slice =
+                        std::slice::from_raw_parts_mut(output.pb_data, output.cb_data as usize);
+                    zeroize_slice(slice);
+                }
                 LocalFree(output.pb_data.cast());
             }
         }
         bytes
+    }
+
+    fn copy_output_zeroizing(output: DataBlob) -> ZeroizingBytes {
+        ZeroizingBytes::new(copy_output(output))
     }
 
     pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -142,11 +422,11 @@ pub mod dpapi {
         Ok(copy_output(output))
     }
 
-    pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(ciphertext: &[u8]) -> Result<ZeroizingBytes> {
         unprotect_with(ciphertext, DPAPI_CREDENTIAL_ENTROPY)
     }
 
-    fn unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
+    fn unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<ZeroizingBytes> {
         let input = blob(ciphertext)?;
         let entropy = blob(entropy_bytes)?;
         let mut output = DataBlob {
@@ -172,7 +452,7 @@ pub mod dpapi {
                 std::io::Error::last_os_error()
             );
         }
-        Ok(copy_output(output))
+        Ok(copy_output_zeroizing(output))
     }
 }
 
@@ -182,7 +462,7 @@ fn protect_credential_payload(plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unprotect_credential_payload(ciphertext: &[u8]) -> Result<Vec<u8>> {
+fn unprotect_credential_payload(ciphertext: &[u8]) -> Result<ZeroizingBytes> {
     dpapi::unprotect(ciphertext)
 }
 
@@ -192,7 +472,7 @@ fn protect_credential_payload(_plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
+fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<ZeroizingBytes> {
     bail!("Windows DPAPI credential protection is unavailable on this target")
 }
 
@@ -248,7 +528,7 @@ pub(super) fn decode_credential_document(
     max_bytes: u64,
     what: &str,
     recovery: &str,
-) -> Result<Vec<u8>> {
+) -> Result<ZeroizingBytes> {
     if bytes.len() as u64 > max_bytes {
         bail!(
             "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
@@ -256,22 +536,25 @@ pub(super) fn decode_credential_document(
         );
     }
     let document = strip_utf8_bom(bytes);
-    let value: serde_json::Value = serde_json::from_slice(document)
-        .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?;
+    let value = ZeroizingJsonValue::new(
+        serde_json::from_slice(document)
+            .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?,
+    );
     let envelope_value = value.get(CREDENTIAL_ENVELOPE_FIELD);
     let Some(envelope_value) = envelope_value else {
         // Other protected-envelope markers are unsupported, not plaintext
         // stores. Reject them before a caller can edit and overwrite a store
         // whose encrypted contents it has never decoded.
-        if value.as_object().is_some_and(|object| {
-            object.keys().any(|field| field.ends_with("Credential"))
-        }) {
+        if value
+            .as_object()
+            .is_some_and(|object| object.keys().any(|field| field.ends_with("Credential")))
+        {
             bail!(
                 "unsupported protected-credential envelope in {what} {}; {recovery}",
                 path.display()
             );
         }
-        return Ok(document.to_vec());
+        return Ok(ZeroizingBytes::new(document.to_vec()));
     };
     let envelope: StoredCredentialEnvelope = serde_json::from_value(envelope_value.clone())
         .with_context(|| {
@@ -327,12 +610,14 @@ pub(super) fn encode_managed_key(key: &str) -> Result<serde_json::Value> {
 
 /// Legacy strings remain readable for migration; malformed protected values
 /// fail closed rather than silently behaving like an absent credential.
-pub(super) fn decode_managed_key(value: Option<&serde_json::Value>) -> Result<Option<String>> {
+pub(super) fn decode_managed_key(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<ZeroizingString>> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
     if let Some(key) = value.as_str() {
-        return Ok((!key.is_empty()).then(|| key.to_owned()));
+        return Ok((!key.is_empty()).then(|| ZeroizingString::new(key.to_owned())));
     }
     if !value.is_object() || value.get(CREDENTIAL_ENVELOPE_FIELD).is_none() {
         bail!("invalid protected managed API key; run 'codeness auth login' again");
@@ -345,7 +630,8 @@ pub(super) fn decode_managed_key(value: Option<&serde_json::Value>) -> Result<Op
         "managed API key",
         "run 'codeness auth login' again",
     )?;
-    let key = String::from_utf8(bytes).context("protected managed API key is not UTF-8")?;
+    let key = ZeroizingString::from_zeroizing_bytes(bytes)
+        .context("protected managed API key is not UTF-8")?;
     Ok((!key.is_empty()).then_some(key))
 }
 
@@ -358,12 +644,22 @@ pub(super) fn protect_global_config(config: &serde_json::Value) -> Result<serde_
         .and_then(serde_json::Value::as_str)
     {
         if key.is_empty() {
-            protected
+            if let Some(mut removed) = protected
                 .as_object_mut()
                 .context("global config is not an object")?
-                .remove("primaryApiKey");
+                .remove("primaryApiKey")
+            {
+                zeroize_json_value(&mut removed);
+            }
         } else {
-            protected["primaryApiKey"] = encode_managed_key(key)?;
+            let encoded = encode_managed_key(key)?;
+            if let Some(mut previous) = protected
+                .as_object_mut()
+                .context("global config is not an object")?
+                .insert("primaryApiKey".to_owned(), encoded)
+            {
+                zeroize_json_value(&mut previous);
+            }
             remove_raw_key_approvals(&mut protected, key);
         }
     }
@@ -391,32 +687,74 @@ pub(super) fn remove_managed_key(config: &mut serde_json::Value) -> Result<bool>
     if let Ok(Some(key)) = decode_managed_key(config.get("primaryApiKey")) {
         remove_raw_key_approvals(config, &key);
     }
-    Ok(config
+    let removed = config
         .as_object_mut()
         .context("global config is not an object")?
-        .remove("primaryApiKey")
-        .is_some())
+        .remove("primaryApiKey");
+    if let Some(mut removed_value) = removed {
+        zeroize_json_value(&mut removed_value);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Preserve backup bytes exactly unless they contain a legacy plaintext key.
 /// Removing the key is safer than copying it to another general-purpose file.
 pub(super) fn redact_config_backup(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(strip_utf8_bom(bytes))
-        .context("refusing to copy an invalid config into an unprotected backup")?;
+    let document = strip_utf8_bom(bytes);
+    let value: serde_json::Value = match serde_json::from_slice(document) {
+        Ok(value) => value,
+        Err(error) => match crate::jsonc::parse_config_jsonc(
+            std::str::from_utf8(document).context("config backup is not valid UTF-8")?,
+        ) {
+            Some(value) => value,
+            None => {
+                // A truncated write can leave a complete object followed by invalid
+                // bytes. Recover only that complete object, and only when it has a
+                // plaintext key that must be removed. Never use this to copy an
+                // arbitrary valid-looking prefix of a malformed document.
+                let mut stream =
+                    serde_json::Deserializer::from_slice(document).into_iter::<serde_json::Value>();
+                let value = match stream.next() {
+                    Some(Ok(value)) => value,
+                    _ => {
+                        return Err(anyhow::Error::new(error)).context(
+                            "refusing to copy an invalid config into an unprotected backup",
+                        );
+                    }
+                };
+                if !value
+                    .get("primaryApiKey")
+                    .is_some_and(serde_json::Value::is_string)
+                {
+                    return Err(anyhow::Error::new(error))
+                        .context("refusing to copy an invalid config into an unprotected backup");
+                }
+                value
+            }
+        },
+    };
+    let mut value = ZeroizingJsonValue::new(value);
     if value
         .get("primaryApiKey")
         .is_some_and(serde_json::Value::is_string)
     {
-        let key = value["primaryApiKey"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        value
+        let key = ZeroizingString::new(
+            value["primaryApiKey"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if let Some(mut removed) = value
             .as_object_mut()
             .context("global config is not an object")?
-            .remove("primaryApiKey");
+            .remove("primaryApiKey")
+        {
+            zeroize_json_value(&mut removed);
+        }
         remove_raw_key_approvals(&mut value, &key);
-        return serde_json::to_vec_pretty(&value).context("could not redact config backup");
+        return serde_json::to_vec_pretty(&*value).context("could not redact config backup");
     }
     Ok(bytes.to_vec())
 }

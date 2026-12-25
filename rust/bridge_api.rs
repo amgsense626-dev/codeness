@@ -671,6 +671,8 @@ fn source_io_kind(error: &reqwest::Error) -> Option<std::io::ErrorKind> {
     None
 }
 
+const MAX_BRIDGE_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 fn execute_inner(
     method: reqwest::Method,
     url: String,
@@ -678,7 +680,11 @@ fn execute_inner(
     body: Option<String>,
     timeout: Duration,
 ) -> Result<HttpOutcome, BridgeApiError> {
+    use std::io::Read as _;
+
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
         .timeout(timeout)
         .build()
         .map_err(|error| {
@@ -695,10 +701,24 @@ fn execute_inner(
         .send()
         .map_err(|error| map_transport_error(error, timeout))?;
     let status = response.status().as_u16();
-    let bytes = response.bytes().map_err(|error| {
-        // A body read failure is a transport failure to axios as well.
-        map_transport_error(error, timeout)
-    })?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_BRIDGE_API_RESPONSE_BYTES as u64)
+    {
+        return Err(BridgeApiError::plain(format!(
+            "bridge API response body exceeds {MAX_BRIDGE_API_RESPONSE_BYTES} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_BRIDGE_API_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| BridgeApiError::plain(format!("bridge API body read failed: {error}")))?;
+    if bytes.len() > MAX_BRIDGE_API_RESPONSE_BYTES {
+        return Err(BridgeApiError::plain(format!(
+            "bridge API response body exceeds {MAX_BRIDGE_API_RESPONSE_BYTES} bytes"
+        )));
+    }
     if status >= 500 {
         return Err(server_error(status));
     }
@@ -1766,11 +1786,3 @@ fn is_decimal_literal(value: &str) -> bool {
     }
     index == bytes.len()
 }
-
-
-
-
-
-
-
- 

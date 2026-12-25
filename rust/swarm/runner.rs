@@ -4,7 +4,8 @@
 //!
 //! ## What is ported here, and what is not
 //!
-//! **Ported and tested** — everything `spawnInProcess.ts` does:
+//! **Migration status** — The APIs below are ported from the TypeScript
+//! implementation. This lane is parked pending product wiring.
 //!
 //! * [`TeammateRuntime`] / [`RunnerIdentity`] / [`RunnerConfig`] /
 //!   [`RunnerResult`] — the task state `createTaskStateBase` +
@@ -311,7 +312,9 @@ impl IdleCallbacks {
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
         for callback in pending {
-            callback();
+            // A panicking waiter must not prevent other waiters or the SDK
+            // termination event from being delivered after a terminal claim.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
     }
 }
@@ -636,7 +639,17 @@ pub fn handle_plan_approval_response(task_id: &str) -> bool {
 /// pill stops showing it.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn evict_terminal_task(task_id: &str) -> bool {
-    registry_lock().remove(task_id).is_some()
+    evict_terminal_task_for(task_id, None)
+}
+
+fn evict_terminal_task_for(task_id: &str, owner: Option<&AbortHandle>) -> bool {
+    let mut tasks = registry_lock();
+    if tasks.get(task_id).is_some_and(|task| {
+        task.status.is_terminal() && owner.is_none_or(|abort| abort == &task.abort)
+    }) {
+        return tasks.remove(task_id).is_some();
+    }
+    false
 }
 
 /// Everything the registry holds, for a lane that needs to reset between cases.
@@ -644,31 +657,6 @@ pub fn evict_terminal_task(task_id: &str) -> bool {
 pub fn clear_task_registry() {
     registry_lock().clear();
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// `appendCappedMessage` (`types.ts:93-101`): always a new vec; at the cap, keep
 /// the last `CAP-1` and append.
@@ -994,29 +982,63 @@ fn sample(items: &[String], random: Option<&[u8]>, offset: usize) -> Option<Stri
     Some(items[(byte as usize) % items.len()].clone())
 }
 
-/// Atomically claim a `running` task for its one terminal transition.
-///
-/// The claim both aborts the task and stamps it `Killed`, under the registry
-/// lock. The status change is load-bearing: the first phase of
-/// [`kill_in_process_teammate`] used to leave the status at `Running` while it
-/// released the lock, so two concurrent kills could both pass the `Running`
-/// check and each emit a terminal SDK event / remove the team member. (Legacy's
-/// JS is single-threaded, so its two-phase shape had no such window.) Setting
-/// the terminal status here makes the second kill observe `Killed` and return
-/// `false`.
-fn claim_running_task(task_id: &str) -> Option<TeammateRuntime> {
-    let mut snapshot: Option<TeammateRuntime> = None;
-    let claimed = update_task_state(task_id, |task| {
-        if task.status != TaskStatus::Running {
-            return false;
-        }
-        // Capture identity for the file work done outside the lock.
-        snapshot = Some(task.clone());
+impl TeammateRuntime {
+    fn running_for(&self, owner: Option<&AbortHandle>) -> bool {
+        self.task_type == "in_process_teammate"
+            && self.status == TaskStatus::Running
+            && owner.is_none_or(|abort| abort == &self.abort)
+    }
+}
+
+impl RunnerConfig {
+    /// A slow turn may return after a kill, eviction or reuse of its id.
+    /// The lifecycle controller identifies the original registration.
+    fn update_running_task<T>(&self, update: impl FnOnce(&mut TeammateRuntime) -> T) -> Option<T> {
+        let mut tasks = registry_lock();
+        let task = tasks.get_mut(&self.task_id)?;
+        task.running_for(Some(&self.abort)).then(|| update(task))
+    }
+}
+
+/// Only the caller that moves a live registration to a terminal state owns
+/// its SDK event. Keep the killed row for the stopped display window and
+/// remove other terminal rows in the same critical section as the claim.
+fn claim_running_task(
+    task_id: &str,
+    owner: Option<&AbortHandle>,
+    status: TaskStatus,
+    error: Option<&str>,
+) -> Option<TeammateRuntime> {
+    let mut tasks = registry_lock();
+    let task = tasks.get_mut(task_id)?;
+    if !task.running_for(owner) {
+        return None;
+    }
+    if status == TaskStatus::Killed {
         task.abort.abort();
-        task.status = TaskStatus::Killed;
-        true
-    });
-    if claimed { snapshot } else { None }
+    }
+    if let Some(error) = error {
+        task.error = Some(error.to_owned());
+        task.is_idle = true;
+    }
+    task.status = status;
+    task.notified = true;
+    task.end_time = Some(now_millis());
+    task.messages = task.messages.last().cloned().into_iter().collect();
+    task.pending_user_messages.clear();
+    task.in_progress_tool_use_ids.clear();
+    task.work_abort = AbortHandle::new();
+    let finished = if status == TaskStatus::Killed {
+        task.clone()
+    } else {
+        tasks.remove(task_id)?
+    };
+    drop(tasks);
+
+    // Waiters may synchronously query or update the registry.
+    finished.unregister_cleanup();
+    finished.idle_callbacks.fire_and_clear();
+    Some(finished)
 }
 
 /// `killInProcessTeammate` (`spawnInProcess.ts:227-328`).
@@ -1033,28 +1055,9 @@ pub fn kill_in_process_teammate(
     teammates: Option<&mut super::spawn::TeamContextState>,
     emit: &mut dyn FnMut(SdkTaskTerminated),
 ) -> bool {
-    let Some(previous) = claim_running_task(task_id) else {
+    let Some(previous) = claim_running_task(task_id, None, TaskStatus::Killed, None) else {
         return false;
     };
-
-    // `teammateTask.unregisterCleanup?.()` (`:259`) — aborts via the closure
-    // `registerCleanup` handed back.
-    let _ = store;
-    update_task_state(task_id, |task| {
-        task.unregister_cleanup_inner();
-        // `onIdleCallbacks?.forEach(cb => cb())` then `onIdleCallbacks: []`
-        // (`:265`, `:287`).
-        task.idle_callbacks.fire_and_clear();
-        task.status = TaskStatus::Killed;
-        task.notified = true;
-        task.end_time = Some(now_millis());
-        // `messages: teammateTask.messages?.length ? [last] : undefined` (`:288-290`)
-        task.messages = task.messages.last().cloned().into_iter().collect();
-        task.pending_user_messages.clear();
-        task.in_progress_tool_use_ids.clear();
-        task.work_abort = AbortHandle::new();
-        true
-    });
 
     // `delete prev.teamContext.teammates[agentId]` (`:268-275`).
     if let Some(teammates) = teammates {
@@ -1082,23 +1085,15 @@ pub fn kill_in_process_teammate(
     // STOPPED_DISPLAY_MS)` (`:316-319`): deferred, so the record survives the
     // "stopped" display window and is then removed. A detached timer matches
     // legacy's handle and does not require a consumer to notice the field.
-    let evict_id = task_id.to_owned();
+    let evict_id = previous.task_id;
+    let owner = previous.abort;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(
             super::state::STOPPED_DISPLAY_MS,
         ));
-        evict_terminal_task(&evict_id);
+        evict_terminal_task_for(&evict_id, Some(&owner));
     });
     true
-}
-
-impl TeammateRuntime {
-    /// Field-level access to the cleanup unregister for the paths in this file
-    /// that call it through the task record.
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    fn unregister_cleanup_inner(&self) {
-        self.unregister_cleanup()
-    }
 }
 
 /// `emitTaskTerminatedSdk(taskId, status, {toolUseId, summary})`
@@ -1355,37 +1350,30 @@ pub fn run_in_process_teammate(
         config.description.as_deref(),
     );
 
-    // `await tryClaimNextTask(identity.parentSessionId, identity.agentName)`
-    // (`:1019`): the claimed prompt is discarded on purpose — the initial
-    // prompt is already the one being run.
-    if let Some(claim) = options.claim_next_task.as_mut() {
-        let _ = claim(&identity.parent_session_id, &identity.agent_name);
-    }
-
-    update_task_state(task_id, |task| {
-        task.messages = append_capped_message(&task.messages, Json::String(current_prompt.clone()));
-        true
-    });
-
     let mut should_exit = false;
     while !lifecycle.is_aborted() && !should_exit {
         // `createAbortController()` per turn (`:1056-1063`): Escape stops the
         // turn; the lifecycle controller stops the teammate.
         let work_abort = AbortHandle::new();
-        // Do not resurrect a task a concurrent kill has already claimed: the
-        // kill sets `Killed` (and aborts) between the loop condition above and
-        // this update. Writing `Running` blindly here could then make the
-        // completion path below emit "completed" for a killed teammate.
-        let started = update_task_state(task_id, |task| {
-            if task.status.is_terminal() {
-                return false;
+        let Some(permission_mode) = config.update_running_task(|task| {
+            if all_messages.is_empty() {
+                task.messages =
+                    append_capped_message(&task.messages, Json::String(current_prompt.clone()));
             }
             task.work_abort = work_abort.clone();
-            task.status = TaskStatus::Running;
             task.is_idle = false;
-            true
-        });
-        if !started {
+            task.permission_mode.clone()
+        }) else {
+            break;
+        };
+
+        // Claim the initial task only after verifying this runner still owns it.
+        if all_messages.is_empty()
+            && let Some(claim) = options.claim_next_task.as_mut()
+        {
+            let _ = claim(&identity.parent_session_id, &identity.agent_name);
+        }
+        if lifecycle.is_aborted() {
             break;
         }
 
@@ -1393,9 +1381,6 @@ pub fn run_in_process_teammate(
         let user_message = Json::String(current_prompt.clone());
         all_messages.push(user_message);
 
-        let permission_mode = get_task(task_id)
-            .map(|task| task.permission_mode)
-            .unwrap_or_else(|| "default".to_owned());
         let request = TurnRequest {
             identity,
             prompt: &current_prompt,
@@ -1427,41 +1412,36 @@ pub fn run_in_process_teammate(
                 break;
             }
             all_messages.push(message.clone());
-            update_task_state(task_id, |task| {
+            config.update_running_task(|task| {
                 task.messages = append_capped_message(&task.messages, message.clone());
                 task.in_progress_tool_use_ids =
                     next_in_progress_tool_use_ids(&task.in_progress_tool_use_ids, message);
-                true
             });
         }
-
-        // Clear the work controller from state (it is no longer valid).
-        update_task_state(task_id, |task| {
-            task.work_abort = AbortHandle::new();
-            true
-        });
 
         if lifecycle.is_aborted() {
             break;
         }
 
         let work_was_aborted = work_abort.is_aborted();
-        if work_was_aborted {
-            update_task_state(task_id, |task| {
+        let Some((was_already_idle, callbacks)) = config.update_running_task(|task| {
+            task.work_abort = AbortHandle::new();
+            if work_was_aborted {
                 task.messages = append_capped_message(
                     &task.messages,
                     Json::String(ERROR_MESSAGE_USER_ABORT.to_owned()),
                 );
-                true
-            });
-        }
-
-        let was_already_idle = get_task(task_id).map(|task| task.is_idle).unwrap_or(false);
-        update_task_state(task_id, |task| {
-            task.idle_callbacks.fire_and_clear();
+            }
+            let was_already_idle = task.is_idle;
             task.is_idle = true;
-            true
-        });
+            (was_already_idle, task.idle_callbacks.clone())
+        }) else {
+            break;
+        };
+        callbacks.fire_and_clear();
+        if lifecycle.is_aborted() {
+            break;
+        }
 
         if !was_already_idle {
             let summary = get_last_peer_dm_summary(&all_messages);
@@ -1482,16 +1462,15 @@ pub fn run_in_process_teammate(
             );
         }
 
-        match wait_for_next_prompt(store, identity, task_id, lifecycle, options) {
+        match wait_for_next_prompt(store, config, options) {
             WaitOutcome::ShutdownRequest {
                 from,
                 original_message,
             } => {
                 current_prompt = format_as_teammate_message(&from, &original_message, None, None);
-                update_task_state(task_id, |task| {
+                config.update_running_task(|task| {
                     task.messages =
                         append_capped_message(&task.messages, Json::String(current_prompt.clone()));
-                    true
                 });
             }
             WaitOutcome::NewMessage {
@@ -1509,12 +1488,11 @@ pub fn run_in_process_teammate(
                         color.as_deref(),
                         summary.as_deref(),
                     );
-                    update_task_state(task_id, |task| {
+                    config.update_running_task(|task| {
                         task.messages = append_capped_message(
                             &task.messages,
                             Json::String(current_prompt.clone()),
                         );
-                        true
                     });
                 }
             }
@@ -1522,37 +1500,11 @@ pub fn run_in_process_teammate(
         }
     }
 
-    // `killInProcessTeammate` may have already stamped a terminal status; do
-    // not flip killed -> completed (`:1424-1431`).
-    let mut already_terminal = false;
-    let mut tool_use_id = None;
-    update_task_state(task_id, |task| {
-        if task.status != TaskStatus::Running {
-            already_terminal = true;
-            return false;
-        }
-        tool_use_id = task.tool_use_id.clone();
-        task.idle_callbacks.fire_and_clear();
-        task.unregister_cleanup_inner();
-        task.status = TaskStatus::Completed;
-        task.notified = true;
-        task.end_time = Some(now_millis());
-        task.messages = task.messages.last().cloned().into_iter().collect();
-        task.pending_user_messages.clear();
-        task.in_progress_tool_use_ids.clear();
-        task.work_abort = AbortHandle::new();
-        true
-    });
-    if !already_terminal {
-        // A kill already owns this record and asked its consumer to evict it
-        // after `STOPPED_DISPLAY_MS`. Evicting here would erase the "stopped"
-        // row before that window opens, so only the path that claims the
-        // Running status may remove it.
-        evict_terminal_task(task_id);
+    if let Some(task) = claim_running_task(task_id, Some(lifecycle), TaskStatus::Completed, None) {
         emit(SdkTaskTerminated {
             task_id: task_id.to_owned(),
             status: "completed".to_owned(),
-            tool_use_id,
+            tool_use_id: task.tool_use_id,
             summary: Some(identity.agent_id.clone()),
             evict_after_ms: None,
         });
@@ -1617,38 +1569,16 @@ fn fail_in_process_teammate(
 ) -> RunnerResult {
     let identity = &config.identity;
     let task_id = config.task_id.as_str();
-    let mut already_terminal = false;
-    let mut tool_use_id = None;
-    update_task_state(task_id, |task| {
-        if task.status != TaskStatus::Running {
-            already_terminal = true;
-            return false;
-        }
-        tool_use_id = task.tool_use_id.clone();
-        task.idle_callbacks.fire_and_clear();
-        task.unregister_cleanup_inner();
-        task.status = TaskStatus::Failed;
-        task.notified = true;
-        task.error = Some(error.clone());
-        task.is_idle = true;
-        task.end_time = Some(now_millis());
-        task.messages = task.messages.last().cloned().into_iter().collect();
-        task.pending_user_messages.clear();
-        task.in_progress_tool_use_ids.clear();
-        task.work_abort = AbortHandle::new();
-        true
-    });
-    if !already_terminal {
-        // The kill path claimed this task and already emitted its "stopped"
-        // bookend plus a deferred eviction. Reusing that record here would send
-        // the leader a "failed" idle notification for a teammate it stopped and
-        // remove the terminal row the kill intended to show for
-        // `STOPPED_DISPLAY_MS`.
-        evict_terminal_task(task_id);
+    if let Some(task) = claim_running_task(
+        task_id,
+        Some(&config.abort),
+        TaskStatus::Failed,
+        Some(&error),
+    ) {
         emit(SdkTaskTerminated {
             task_id: task_id.to_owned(),
             status: "failed".to_owned(),
-            tool_use_id,
+            tool_use_id: task.tool_use_id,
             summary: Some(identity.agent_id.clone()),
             evict_after_ms: None,
         });
@@ -1681,20 +1611,21 @@ fn fail_in_process_teammate(
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn wait_for_next_prompt(
     store: &SwarmStore,
-    identity: &RunnerIdentity,
-    task_id: &str,
-    lifecycle: &AbortHandle,
+    config: &RunnerConfig,
     options: &mut TurnLoopOptions,
 ) -> WaitOutcome {
+    let identity = &config.identity;
+    let lifecycle = &config.abort;
     let mut poll_count: u64 = 0;
     while !lifecycle.is_aborted() {
-        if let Some(message) =
-            get_task(task_id).and_then(|task| task.pending_user_messages.first().cloned())
-        {
-            update_task_state(task_id, |task| {
-                task.pending_user_messages.remove(0);
-                true
-            });
+        // A concurrent kill clears this queue. Check and pop under one lock.
+        let Some(pending) = config.update_running_task(|task| {
+            let queue = &mut task.pending_user_messages;
+            (!queue.is_empty()).then(|| queue.remove(0))
+        }) else {
+            return WaitOutcome::Aborted;
+        };
+        if let Some(message) = pending {
             return WaitOutcome::NewMessage {
                 message,
                 from: "user".to_owned(),
@@ -1913,1111 +1844,146 @@ pub fn current_dynamic_context() -> Option<DynamicTeamContext> {
     super::teammate::get_dynamic_team_context()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn worker(seed: u8) -> (TeammateRuntime, RunnerConfig) {
+        let task = spawn_in_process_teammate(
+            &InProcessSpawnConfig {
+                name: "worker".to_owned(),
+                team_name: "test".to_owned(),
+                prompt: "work".to_owned(),
+                random: Some(vec![seed; 8]),
+                ..Default::default()
+            },
+            "parent",
+            Some("tool"),
+        )
+        .expect("register worker");
+        let config = RunnerConfig {
+            identity: task.identity.clone(),
+            task_id: task.task_id.clone(),
+            prompt: task.prompt.clone(),
+            abort: task.abort.clone(),
+            ..Default::default()
+        };
+        (task, config)
+    }
+
+    struct Turn<F>(F);
+
+    impl<F: FnMut() -> Result<Vec<Json>, String>> TurnExecutor for Turn<F> {
+        fn run_turn(&mut self, _: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
+            (self.0)()
+        }
+    }
+
+    #[test]
+    fn late_turn_after_kill_and_eviction_cannot_finish_twice_or_retire_a_replacement() {
+        for (failed, replace) in [(false, false), (true, false), (true, true)] {
+            let home = tempfile::tempdir().expect("swarm home");
+            let store = SwarmStore::new(home.path());
+            let (task, config) = worker(21);
+            let (started_tx, started) = mpsc::channel();
+            let (resume_tx, resume) = mpsc::channel();
+            let (events_tx, events) = mpsc::channel();
+            let runner_events = events_tx.clone();
+            let handle = start_in_process_teammate(
+                store.clone(),
+                config,
+                Box::new(Turn(move || {
+                    started_tx.send(()).expect("signal turn");
+                    resume.recv_timeout(TIMEOUT).expect("resume turn")
+                })),
+                TurnLoopOptions::default(),
+                Box::new(move |event| runner_events.send(event.status).unwrap()),
+            );
+            started.recv_timeout(TIMEOUT).expect("turn started");
+            assert!(kill_in_process_teammate(
+                &task.task_id,
+                None,
+                None,
+                &mut |event| {
+                    events_tx.send(event.status).unwrap();
+                }
+            ));
+            // Expire the display row deterministically while the executor is blocked.
+            assert!(evict_terminal_task(&task.task_id));
+            if replace {
+                let _ = worker(21);
+            }
+            let result = if failed {
+                Err("late failure".to_owned())
+            } else {
+                Ok(Vec::new())
+            };
+            resume_tx.send(result).expect("release turn");
+            assert_eq!(handle.join().expect("runner").success, !failed);
+            assert_eq!(events.try_iter().collect::<Vec<_>>(), ["stopped"]);
+            assert!(store.read_mailbox(TEAM_LEAD_NAME, "test").is_empty());
+            if replace {
+                assert!(!evict_terminal_task(&task.task_id));
+                let replacement = get_task(&task.task_id).expect("replacement still running");
+                assert_eq!(replacement.status, TaskStatus::Running);
+                assert!(!replacement.abort.is_aborted());
+                assert!(unregister_task(&task.task_id));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_waiter_can_read_committed_state_and_end_the_runner() {
+        let home = tempfile::tempdir().expect("swarm home");
+        let (task, config) = worker(22);
+        let id = task.task_id.clone();
+        let abort = task.abort.clone();
+        let (observed_tx, observed) = mpsc::channel();
+        task.register_idle_callback(Arc::new(move || {
+            // Bound the wait so a registry-lock regression fails rather than hangs.
+            let id = id.clone();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(get_task(&id).is_some_and(|task| task.is_idle));
+            });
+            abort.abort();
+            observed_tx.send(rx.recv_timeout(TIMEOUT)).unwrap();
+        }));
+        let mut events = Vec::new();
+        run_in_process_teammate(
+            &SwarmStore::new(home.path()),
+            &config,
+            &mut Turn(|| Ok(Vec::new())),
+            &mut TurnLoopOptions::default(),
+            &mut |event| events.push(event.status),
+        );
+        assert_eq!(observed.try_recv().expect("waiter fired"), Ok(true));
+        assert_eq!(events, ["completed"]);
+        assert!(!task.registered());
+    }
+
+    #[test]
+    fn failing_waiter_cannot_suppress_terminal_event_or_other_waiters() {
+        let home = tempfile::tempdir().expect("swarm home");
+        let store = SwarmStore::new(home.path());
+        let (task, config) = worker(23);
+        let (tx, rx) = mpsc::channel();
+        task.register_idle_callback(Arc::new(|| panic!("broken waiter")));
+        task.register_idle_callback(Arc::new(move || tx.send(()).unwrap()));
+        let mut events = Vec::new();
+        run_in_process_teammate(
+            &store,
+            &config,
+            &mut Turn(|| Err("failed turn".to_owned())),
+            &mut TurnLoopOptions::default(),
+            &mut |event| events.push(event.status),
+        );
+        rx.try_recv().expect("remaining waiter fired");
+        assert_eq!(events, ["failed"]);
+        assert_eq!(store.read_mailbox(TEAM_LEAD_NAME, "test").len(), 1);
+        assert!(!task.registered());
+    }
+}

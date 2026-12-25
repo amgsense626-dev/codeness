@@ -20,11 +20,6 @@ pub const EXIT_PLAN_MODE_TOOL_NAME: &str = "ExitPlanMode";
 /// rendered by `src/tools/EnterPlanModeTool/prompt.ts` and put on the wire by
 /// `toolToAPISchema` -> `await tool.prompt({...})` (`src/utils/api.ts:169-178`).
 ///
-/// Measured, not transcribed: `tests/golden/tool_descriptions_legacy.txt` row
-/// `EnterPlanMode`, **4022 bytes**, captured off the wire under bun from a clean
-/// `src/` at `e9d4c49` (`git log e9d4c49..HEAD -- src/` is empty at this base, so
-/// the row is still current). Pure ASCII; ends with a newline, as legacy sends it.
-///
 /// The text this replaces was a 89-byte hand-written abbreviation
 /// ("Requests permission to enter plan mode for complex tasks requiring exploration
 /// and design"), which is where legacy's own `description()` getter
@@ -32,8 +27,8 @@ pub const EXIT_PLAN_MODE_TOOL_NAME: &str = "ExitPlanMode";
 /// getter is not what reaches the model; `prompt()` is. So the Rust literal was
 /// taken from the wrong field, and every one of the trigger rules above was
 /// invisible to the model, i.e. Rust invited plan mode on legacy's own terms only
-/// by accident. Pinned byte-equal by
-/// `tests/tool_description_fixture.rs::advertised_descriptions_equal_the_legacy_capture`.
+/// by accident. The historical wire fixture referenced by earlier comments is not in
+/// this checkout, so byte equality is not currently enforced by a repository test.
 pub const ENTER_PLAN_MODE_DESCRIPTION: &str = r#"Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.
 
 ## When to Use This Tool
@@ -127,18 +122,14 @@ User: "What files handle routing?"
 /// `await tool.prompt({...})` (`src/utils/api.ts:169-178`) — the field Rust's
 /// `providers.rs` `schema()` forwards as `&tool.description`.
 ///
-/// Measured, not transcribed: `tests/golden/tool_descriptions_legacy.txt` row
-/// `ExitPlanMode`, **1849 bytes**, captured off the wire under bun from a clean `src/` at
-/// `e9d4c49` (`git log e9d4c49..HEAD -- src/` is empty at this base, so the row is still
-/// current). No CR, no TAB, no `"#` sequence; ends with a newline, as legacy sends it.
-///
 /// The 51-byte string this replaces ("Prompts the user to exit plan mode and start
 /// coding") is legacy's `description()` getter
 /// (`src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.ts:151-152`), which is not what reaches
 /// the model. That mattered: the prompt text is behaviour-relevant — it tells the model to
 /// write the plan to the plan file and NOT to pass plan content as a parameter, and it
-/// forbids using `AskUserQuestion` to ask "Is this plan okay?". Pinned byte-equal by
-/// `tests/tool_description_fixture.rs::advertised_descriptions_equal_the_legacy_capture`.
+/// forbids using `AskUserQuestion` to ask "Is this plan okay?". The historical wire
+/// fixture referenced by earlier comments is not in this checkout, so byte equality is
+/// not currently enforced by a repository test.
 pub const EXIT_PLAN_MODE_DESCRIPTION: &str = r#"Use this tool when you are in plan mode and have finished writing your plan to the plan file and are ready for user approval.
 
 ## How This Tool Works
@@ -399,266 +390,3 @@ pub(crate) fn exit_definition() -> super::ToolDefinition {
     )
     .with_function_description("In plan mode, submit the implementation plan for the user's approval. Write it to the plan file named by the session before calling this tool. Include allowedPrompts only for permissions the implementation needs. Use AskUserQuestion for unresolved requirements and ExitPlanMode for plan approval.")
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

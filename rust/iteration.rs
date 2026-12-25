@@ -87,6 +87,19 @@ pub struct RunStore {
     local_lock: Arc<FairMutex<()>>,
 }
 
+/// Inputs for creating a bounded, persisted iteration run.
+#[derive(Clone, Debug)]
+pub struct CreateRunRequest {
+    pub run_id: String,
+    pub task_list_id: String,
+    pub task_ids: Vec<String>,
+    pub duration_ms: u64,
+    pub max_rounds: u32,
+    pub hard_token_budget: u64,
+    pub now_ms: u64,
+    pub checkpoint: Option<String>,
+}
+
 struct RunLock<'a> {
     // Release the OS lock before admitting the next local waiter.
     _file: File,
@@ -110,19 +123,19 @@ fn local_run_lock(path: &Path) -> Arc<FairMutex<()>> {
 
 impl RunStore {
     /// Creates a new run at `<config_home>/iteration/runs/<run_id>/state.json`.
-    pub fn create(
-        config_home: impl Into<PathBuf>,
-        run_id: &str,
-        task_list_id: &str,
-        task_ids: Vec<String>,
-        duration_ms: u64,
-        max_rounds: u32,
-        hard_token_budget: u64,
-        now_ms: u64,
-        checkpoint: Option<String>,
-    ) -> Result<Self> {
-        validate_run_id(run_id)?;
-        validate_refs(task_list_id, &task_ids)?;
+    pub fn create(config_home: impl Into<PathBuf>, request: CreateRunRequest) -> Result<Self> {
+        let CreateRunRequest {
+            run_id,
+            task_list_id,
+            task_ids,
+            duration_ms,
+            max_rounds,
+            hard_token_budget,
+            now_ms,
+            checkpoint,
+        } = request;
+        validate_run_id(&run_id)?;
+        validate_refs(&task_list_id, &task_ids)?;
         ensure!(
             duration_ms > 0 && duration_ms <= MAX_DURATION_MS,
             "duration must be between 1ms and 24h"
@@ -137,17 +150,17 @@ impl RunStore {
             .checked_add(duration_ms)
             .context("deadline overflow")?;
         let home = config_home.into();
-        let dir = home.join("iteration").join("runs").join(run_id);
+        let dir = home.join("iteration").join("runs").join(&run_id);
         fs::create_dir_all(&dir)
             .with_context(|| format!("create run directory {}", dir.display()))?;
-        let store = Self::handle(home, run_id);
-        let _lock = store.lock(true)?;
+        let store = Self::handle(home, &run_id);
+        let lock = store.lock(true)?;
         let path = store.state_path();
         ensure_absent(&path)?;
         let state = RunManifest {
             schema_version: SCHEMA_VERSION,
-            run_id: run_id.to_owned(),
-            task_list_id: task_list_id.to_owned(),
+            run_id,
+            task_list_id,
             task_ids,
             started_at_ms: now_ms,
             deadline_at_ms,
@@ -162,7 +175,7 @@ impl RunStore {
         };
         validate_state(&state)?;
         write_new(&path, &state)?;
-        drop(_lock);
+        drop(lock);
         Ok(store)
     }
 
@@ -375,7 +388,7 @@ impl RunStore {
                     });
                 }
                 Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
-                    thread::sleep(Duration::from_millis(10))
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => return Err(e).context("lock iteration run (5s timeout)"),
             }
@@ -497,437 +510,3 @@ fn write_new(path: &Path, state: &RunManifest) -> Result<()> {
     crate::fs_atomic::write_atomic(path, &bytes, &crate::fs_atomic::WriteOptions::default())?;
     Ok(())
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

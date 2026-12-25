@@ -126,6 +126,8 @@ impl PromptOutputUsage {
     }
 
     pub(crate) fn status(self, latest: ReportedOutputUsage) -> String {
+        use std::fmt::Write as _;
+
         let mut line = latest.to_string();
         if self.responses > 1 {
             let metric = |name: &str, total, reported| {
@@ -140,12 +142,13 @@ impl PromptOutputUsage {
                     )
                 }
             };
-            line.push_str(&format!(
+            let _ = write!(
+                line,
                 "\nAcross {} main-model responses, the provider reported {} and {}.",
                 self.responses,
                 metric("reasoning", self.reasoning_tokens, self.reasoning_reports),
-                metric("output", self.output_tokens, self.output_reports),
-            ));
+                metric("output", self.output_tokens, self.output_reports)
+            );
         }
         line
     }
@@ -279,8 +282,7 @@ pub fn token_count_from_last_api_response(messages: &[Value]) -> i64 {
         .iter()
         .rev()
         .find_map(get_token_usage)
-        .map(get_token_count_from_usage)
-        .unwrap_or(0)
+        .map_or(0, get_token_count_from_usage)
 }
 
 /// `finalContextTokensFromLastResponse` (`tokens.ts:78-124`).
@@ -377,13 +379,13 @@ pub fn get_assistant_message_content_length(message: &Value) -> usize {
     for block in content {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
-                length += js_len(block.get("text").and_then(Value::as_str).unwrap_or(""))
+                length += js_len(block.get("text").and_then(Value::as_str).unwrap_or(""));
             }
             Some("thinking") => {
-                length += js_len(block.get("thinking").and_then(Value::as_str).unwrap_or(""))
+                length += js_len(block.get("thinking").and_then(Value::as_str).unwrap_or(""));
             }
             Some("redacted_thinking") => {
-                length += js_len(block.get("data").and_then(Value::as_str).unwrap_or(""))
+                length += js_len(block.get("data").and_then(Value::as_str).unwrap_or(""));
             }
             Some("tool_use") => {
                 length += js_len(&crate::remote_session::json_stringify(
@@ -451,15 +453,12 @@ fn rough_token_count_estimation_for_content(content: &Value) -> i64 {
     if let Some(text) = content.as_str() {
         return rough_tokens(text);
     }
-    content
-        .as_array()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .map(rough_token_count_estimation_for_block)
-                .sum()
-        })
-        .unwrap_or(0)
+    content.as_array().map_or(0, |blocks| {
+        blocks
+            .iter()
+            .map(rough_token_count_estimation_for_block)
+            .sum()
+    })
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -541,357 +540,3 @@ pub fn token_count_with_estimation_with(
     }
     rough_token_count_estimation_for_messages_with(messages, attachment_tokens)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

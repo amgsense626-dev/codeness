@@ -1,13 +1,13 @@
-//! WebFetch: fetch a URL, convert HTML to Markdown, and answer a prompt about
+//! `WebFetch`: fetch a URL, convert HTML to Markdown, and answer a prompt about
 //! the content.
 //!
 //! Ported from `src/tools/WebFetchTool/{WebFetchTool,utils,preapproved}.ts`.
-//! The model-backed prompt-application step is behind the [`PromptProcessor`]
-//! trait: the legacy tool calls a small fast model, which this crate cannot do
-//! from the tool layer, so callers install a processor through
-//! [`super::LocalTools::set_prompt_processor`]. Without one the fetched
-//! Markdown is returned verbatim (the same shape the legacy code produces for
-//! preapproved `text/markdown` responses).
+//! The model-backed prompt-application step is behind the optional
+//! [`PromptProcessor`] trait. The legacy tool called a separate model, while
+//! this Rust checkout has no caller that installs a processor through
+//! [`super::LocalTools::set_prompt_processor`]. The default path returns fetched
+//! Markdown verbatim, matching the legacy path for preapproved
+//! `text/markdown` responses.
 use super::html::html_to_markdown;
 use super::workspace::Workspace;
 use anyhow::{Context, Result, bail};
@@ -15,6 +15,7 @@ use reqwest::{Url, blocking::Client};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     fs,
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -30,7 +31,7 @@ const MAX_HTTP_CONTENT_LENGTH: usize = 10 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const DOMAIN_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 10;
-const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(15);
 const MAX_CACHE_BYTES: usize = 50 * 1024 * 1024;
 /// Byte accounting alone lets many tiny responses retain full URLs and
 /// per-entry overhead; cap the entry count too.
@@ -46,10 +47,10 @@ const MAX_DOMAIN_CHECK_BYTES: usize = 64 * 1024;
 
 /// Legacy `DOMAIN_CHECK_CACHE` (`utils.ts:75`): hostname-keyed, 5-minute TTL
 /// (shorter than the URL cache) and 128 entries.
-const DOMAIN_CHECK_TTL: Duration = Duration::from_secs(5 * 60);
+const DOMAIN_CHECK_TTL: Duration = Duration::from_mins(5);
 const DOMAIN_CHECK_CACHE_MAX: usize = 128;
 
-/// Hostnames (or hostname + path prefixes) WebFetch may read without a rule.
+/// Hostnames (or hostname + path prefixes) `WebFetch` may read without a rule.
 const PREAPPROVED_HOSTS: &[&str] = &[
     "platform.claude.com",
     "code.claude.com",
@@ -286,10 +287,10 @@ pub(crate) fn validate_public_host(host: &str, allow_private_networks: bool) -> 
             bail!("Refusing to fetch a private host");
         }
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) {
-            bail!("Refusing to fetch a private address");
-        }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_forbidden_ip(ip)
+    {
+        bail!("Refusing to fetch a private address");
     }
     Ok(())
 }
@@ -515,10 +516,9 @@ impl DomainGate for AnthropicDomainGate {
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
+            && length > MAX_DOMAIN_CHECK_BYTES as u64
         {
-            if length > MAX_DOMAIN_CHECK_BYTES as u64 {
-                bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
-            }
+            bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
         }
         let mut body = Vec::new();
         if response
@@ -548,7 +548,7 @@ type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// occupying capacity until they are touched or evicted.
 #[derive(Default)]
 struct HostCache {
-    /// hostname -> (inserted_at, insertion sequence)
+    /// Hostname to `(inserted_at, insertion sequence)`.
     hosts: HashMap<String, (Instant, u64)>,
     next_seq: u64,
 }
@@ -634,10 +634,7 @@ impl CachingDomainGate {
     /// Number of cached hostnames (stale entries included, like lru-cache's
     /// `size` before a lazy purge).
     pub fn len(&self) -> usize {
-        self.cache
-            .lock()
-            .map(|cache| cache.hosts.len())
-            .unwrap_or(0)
+        self.cache.lock().map_or(0, |cache| cache.hosts.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -648,10 +645,10 @@ impl CachingDomainGate {
 impl DomainGate for CachingDomainGate {
     fn check(&self, host: &str) -> Result<()> {
         let now = (self.clock)();
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.is_allowed(host, now, self.ttl) {
-                return Ok(());
-            }
+        if let Ok(mut cache) = self.cache.lock()
+            && cache.is_allowed(host, now, self.ttl)
+        {
+            return Ok(());
         }
         self.inner.check(host)?;
         // Legacy sets the entry after the response arrives, so the TTL is
@@ -694,16 +691,16 @@ pub trait PromptProcessor: Send + Sync {
 pub const NO_RESPONSE_FROM_MODEL: &str = "No response from model";
 
 /// Maps the `content` array of the secondary model's assistant message to the
-/// text WebFetch returns, mirroring the tail of `applyPromptToMarkdown`: only
+/// text `WebFetch` returns, mirroring the tail of `applyPromptToMarkdown`: only
 /// the first block is inspected, and it must carry a `text` field. An empty
 /// `text` string is returned as-is — the fallback is only for a missing
 /// (non-text) first block.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn model_reply_text(content: &Value) -> String {
-    if let Some(Value::Object(block)) = content.as_array().and_then(|blocks| blocks.first()) {
-        if let Some(Value::String(text)) = block.get("text") {
-            return text.clone();
-        }
+    if let Some(Value::Object(block)) = content.as_array().and_then(|blocks| blocks.first())
+        && let Some(Value::String(text)) = block.get("text")
+    {
+        return text.clone();
     }
     NO_RESPONSE_FROM_MODEL.to_owned()
 }
@@ -1061,26 +1058,27 @@ impl WebFetcher {
         if !validate_url_with(url, self.config.allow_private_networks) {
             bail!("Invalid URL");
         }
-        if let Ok(mut cache) = self.cache.lock() {
-            if let Some(entry) = cache.get(url) {
-                return Ok(FetchOutcome::Content(FetchedContent {
-                    content: entry.content,
-                    bytes: entry.bytes,
-                    code: entry.code,
-                    code_text: entry.code_text,
-                    content_type: entry.content_type,
-                    persisted_path: entry.persisted_path,
-                    persisted_size: entry.persisted_size,
-                }));
-            }
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(entry) = cache.get(url)
+        {
+            return Ok(FetchOutcome::Content(FetchedContent {
+                content: entry.content,
+                bytes: entry.bytes,
+                code: entry.code,
+                code_text: entry.code_text,
+                content_type: entry.content_type,
+                persisted_path: entry.persisted_path,
+                persisted_size: entry.persisted_size,
+            }));
         }
         let mut upgraded = url.to_owned();
-        if let Ok(parsed) = Url::parse(url) {
-            if parsed.scheme() == "http" && self.config.upgrade_http_to_https {
-                let mut https = parsed.clone();
-                let _ = https.set_scheme("https");
-                upgraded = https.to_string();
-            }
+        if let Ok(parsed) = Url::parse(url)
+            && parsed.scheme() == "http"
+            && self.config.upgrade_http_to_https
+        {
+            let mut https = parsed.clone();
+            let _ = https.set_scheme("https");
+            upgraded = https.to_string();
         }
         let response = match self.get_with_permitted_redirects(&upgraded, 0)? {
             RawFetch::Redirect(info) => return Ok(FetchOutcome::Redirect(info)),
@@ -1246,13 +1244,12 @@ impl WebFetcher {
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
+            && length > self.config.max_content_bytes as u64
         {
-            if length > self.config.max_content_bytes as u64 {
-                bail!(
-                    "maxContentLength size of {} exceeded",
-                    self.config.max_content_bytes
-                );
-            }
+            bail!(
+                "maxContentLength size of {} exceeded",
+                self.config.max_content_bytes
+            );
         }
         let mut body = Vec::new();
         response
@@ -1332,12 +1329,13 @@ impl WebFetcher {
                     }
                 };
                 if let Some(path) = &fetched.persisted_path {
-                    result.push_str(&format!(
+                    let _ = write!(
+                        result,
                         "\n\n[Binary content ({}, {}) also saved to {}]",
                         fetched.content_type,
                         format_file_size(fetched.persisted_size.unwrap_or(fetched.bytes as u64)),
                         path.display()
-                    ));
+                    );
                 }
                 Ok(result)
             }
@@ -1349,8 +1347,7 @@ fn unique_token() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
+        .map_or_default(|duration| duration.as_nanos());
     format!("{}-{:x}", nanos, std::process::id())
 }
 
@@ -1371,7 +1368,9 @@ fn url_encode(value: &str) -> String {
             | b'\''
             | b'('
             | b')' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out
@@ -1384,7 +1383,7 @@ const WEB_FETCH_DESCRIPTION: &str = concat!(
     "\n- Fetches content from a specified URL and processes it using an AI model\n",
     "- Takes a URL and a prompt as input\n",
     "- Fetches the URL content, converts HTML to markdown\n",
-    "- Processes the content with the prompt using a small, fast model\n",
+    "- Processes the content with the prompt when a model-backed processor is configured\n",
     "- Returns the model's response about the content\n",
     "- Use this tool when you need to retrieve and analyze web content\n",
     "\nUsage notes:\n",
@@ -1394,7 +1393,7 @@ const WEB_FETCH_DESCRIPTION: &str = concat!(
     "  - The prompt should describe what information you want to extract from the page\n",
     "  - This tool is read-only and does not modify any files\n",
     "  - Results may be summarized if the content is very large\n",
-    "  - Includes a self-cleaning 15-minute cache for faster responses when repeatedly accessing the same URL\n",
+    "  - Includes a self-cleaning 15-minute cache for repeated access to the same URL\n",
     "  - When a URL redirects to a different host, the tool will inform you and provide the redirect URL in a special format. You should then make a new WebFetch request with the redirect URL to fetch the content.\n",
     "  - For GitHub URLs, prefer using the gh CLI via Bash instead (e.g., gh pr view, gh issue view, gh api).\n",
 );
@@ -1414,846 +1413,3 @@ pub(crate) fn definition() -> super::ToolDefinition {
         }),
     )
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

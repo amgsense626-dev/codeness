@@ -117,10 +117,11 @@ use super::workspace::Workspace;
 use crate::fs_atomic::{WriteOptions, write_atomic};
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use fs4::{FileExt, TryLockError};
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -140,6 +141,12 @@ pub const CRON_LIST_TOOL_NAME: &str = "CronList";
 
 /// `MAX_JOBS` (`CronCreateTool.ts:25`).
 pub const MAX_JOBS: usize = 50;
+/// Keep durable cron-store reads bounded while leaving ample room for the
+/// normal 50-job limit, including prompts larger than ordinary task metadata.
+const MAX_CRON_STORE_BYTES: u64 = 16 * 1024 * 1024;
+/// Cron lock payloads contain one small JSON owner record. Keep ownership
+/// checks bounded even when a lock path is replaced or corrupted.
+const MAX_CRON_LOCK_BYTES: u64 = 64 * 1024;
 /// Ids are only 32 bits, so a collision is possible with a corrupted store or
 /// a failed entropy source. Retry a bounded number of times rather than ever
 /// registering two jobs under one id.
@@ -926,6 +933,13 @@ impl CronFileLock {
         let bytes = crate::session::FileLockPayload::current().encode();
         let mut reclaims = 0;
         loop {
+            let Some(_transition_guard) = CronLockTransitionGuard::try_acquire_within(
+                &path,
+                deadline.saturating_duration_since(Instant::now()),
+            )?
+            else {
+                return Ok(None);
+            };
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
                     if let Err(error) = write_lock_payload(&file, &bytes) {
@@ -943,6 +957,7 @@ impl CronFileLock {
                     }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    drop(_transition_guard);
                     match crate::session::handle_existing_lock(&path)? {
                         crate::session::LockContention::Reclaimed => {
                             reclaims += 1;
@@ -978,12 +993,84 @@ impl CronFileLock {
 
 impl CronFileLock {
     fn still_held(&self) -> bool {
-        fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
+        let Ok(file) = fs::File::open(&self.path) else {
+            return false;
+        };
+        self.still_held_by_file(file)
+    }
+
+    fn still_held_by_file(&self, file: fs::File) -> bool {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_CRON_LOCK_BYTES {
+            return false;
+        }
+        read_bounded_cron_reader(file, metadata.len(), MAX_CRON_LOCK_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .is_some_and(|current| current == self.contents)
+    }
+}
+
+struct CronLockTransitionGuard {
+    _file: fs::File,
+}
+
+impl CronLockTransitionGuard {
+    fn try_acquire_within(path: &Path, budget: Duration) -> Result<Option<Self>> {
+        let mut guard_name = path
+            .file_name()
+            .context("cron lock path has no file name")?
+            .to_os_string();
+        guard_name.push(".guard");
+        let guard_path = path.with_file_name(guard_name);
+        let parent = guard_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "could not create cron lock guard directory {}",
+                parent.display()
+            )
+        })?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&guard_path)
+            .with_context(|| format!("could not open cron lock guard {}", guard_path.display()))?;
+        let deadline = Instant::now() + budget;
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(Some(Self { _file: file })),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).with_context(|| {
+                        format!("could not lock cron lock guard {}", guard_path.display())
+                    });
+                }
+            }
+        }
     }
 }
 
 impl Drop for CronFileLock {
     fn drop(&mut self) {
+        let Ok(Some(_transition_guard)) =
+            CronLockTransitionGuard::try_acquire_within(&self.path, CRON_LOCK_BUDGET)
+        else {
+            return;
+        };
         if self.still_held() {
             let _ = fs::remove_file(&self.path);
         }
@@ -1005,6 +1092,270 @@ fn write_lock_payload(file: &fs::File, text: &str) -> std::io::Result<()> {
 pub struct CronStore {
     path: PathBuf,
     session: Arc<Mutex<Vec<CronTask>>>,
+}
+
+fn read_bounded_cron_file(path: &Path) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "scheduled task store is not a regular file",
+        ));
+    }
+    let bytes = read_bounded_cron_reader(file, metadata.len(), MAX_CRON_STORE_BYTES)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod bounded_cron_store_tests {
+    use super::{
+        CronFileLock, CronRead, CronStore, MAX_CRON_LOCK_BYTES, MAX_CRON_STORE_BYTES,
+        read_bounded_cron_reader,
+    };
+    use std::{
+        fs,
+        io::{self, Read},
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempCronStore {
+        directory: PathBuf,
+        file: PathBuf,
+    }
+
+    impl TempCronStore {
+        fn new() -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let directory = std::env::temp_dir()
+                .join(format!("codeness-cron-bounds-{}-{id}", std::process::id()));
+            fs::create_dir(&directory).expect("create temporary cron test directory");
+            let file = directory.join("scheduled_tasks.json");
+            Self { directory, file }
+        }
+    }
+
+    fn store_for(path: &std::path::Path) -> CronStore {
+        CronStore {
+            path: path.to_owned(),
+            session: Default::default(),
+        }
+    }
+
+    impl Drop for TempCronStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    struct CountingReader {
+        bytes: Vec<u8>,
+        position: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let end = (self.position + output.len()).min(self.bytes.len());
+            let count = end - self.position;
+            output[..count].copy_from_slice(&self.bytes[self.position..end]);
+            self.position = end;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn cron_store_readers_accept_the_exact_byte_limit() {
+        let temp = TempCronStore::new();
+        let mut contents = vec![b' '; MAX_CRON_STORE_BYTES as usize];
+        contents[..16].copy_from_slice(br#"{"tasks":[null]}"#);
+        fs::write(&temp.file, contents).expect("write exact-limit cron document");
+
+        let store = store_for(&temp.file);
+        assert!(matches!(store.read(), CronRead::Ok { skipped: 1, .. }));
+        assert!(store.has_tasks());
+    }
+
+    #[test]
+    fn cron_store_readers_reject_an_oversized_file() {
+        let temp = TempCronStore::new();
+        let file = fs::File::create(&temp.file).expect("create oversized cron file");
+        file.set_len(MAX_CRON_STORE_BYTES + 1)
+            .expect("extend cron file past the limit");
+
+        let store = store_for(&temp.file);
+        assert!(matches!(store.read(), CronRead::Corrupt(_)));
+        assert!(!store.has_tasks());
+    }
+
+    #[test]
+    fn bounded_cron_reader_stops_at_one_byte_past_the_limit_after_growth() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 9],
+            position: 0,
+        };
+        assert!(read_bounded_cron_reader(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.position, 5);
+    }
+
+    #[test]
+    fn cron_lock_accepts_an_exact_limit_payload() {
+        let temp = TempCronStore::new();
+        let contents = "x".repeat(MAX_CRON_LOCK_BYTES as usize);
+        fs::write(&temp.file, contents.as_bytes()).expect("write exact-limit cron lock");
+        let lock = CronFileLock {
+            path: temp.file.clone(),
+            contents,
+        };
+        assert!(lock.still_held());
+    }
+
+    #[test]
+    fn cron_lock_rejects_an_oversized_payload() {
+        let temp = TempCronStore::new();
+        let file = fs::File::create(&temp.file).expect("create oversized cron lock");
+        file.set_len(MAX_CRON_LOCK_BYTES + 1)
+            .expect("extend cron lock past the limit");
+        let lock = CronFileLock {
+            path: temp.file.clone(),
+            contents: String::new(),
+        };
+        assert!(!lock.still_held());
+    }
+
+    #[test]
+    fn cron_lock_reader_stops_at_one_byte_past_the_limit_after_growth() {
+        let mut reader = CountingReader {
+            bytes: vec![b'x'; 9],
+            position: 0,
+        };
+        assert!(read_bounded_cron_reader(&mut reader, 1, 4).is_err());
+        assert_eq!(reader.position, 5);
+    }
+
+    #[test]
+    fn cron_lock_reads_the_open_file_after_its_path_is_replaced() {
+        let temp = TempCronStore::new();
+        let owned_contents = crate::session::FileLockPayload::current().encode();
+        fs::write(&temp.file, &owned_contents).expect("write owned cron lock");
+        let lock = CronFileLock {
+            path: temp.file.clone(),
+            contents: owned_contents.clone(),
+        };
+        let opened_file = fs::File::open(&temp.file).expect("open owned cron lock");
+
+        let displaced_path = temp.directory.join("displaced-owner.lock");
+        fs::rename(&temp.file, &displaced_path).expect("move opened lock away from its path");
+        let replacement_contents = "replacement owner payload".to_owned();
+        fs::write(&temp.file, &replacement_contents).expect("write replacement cron lock");
+
+        assert!(lock.still_held_by_file(opened_file));
+        assert!(!lock.still_held());
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&temp.file).expect("replacement lock remains readable"),
+            replacement_contents
+        );
+        assert_eq!(
+            fs::read_to_string(&displaced_path).expect("original opened file remains readable"),
+            owned_contents
+        );
+    }
+
+    #[test]
+    fn cron_lock_drop_waits_for_transition_guard_before_unlinking() {
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let temp = TempCronStore::new();
+        let original_contents = crate::session::FileLockPayload::current().encode();
+        fs::write(&temp.file, &original_contents).expect("write original cron lock");
+        let lock = CronFileLock {
+            path: temp.file.clone(),
+            contents: original_contents.clone(),
+        };
+        let transition =
+            super::CronLockTransitionGuard::try_acquire_within(&temp.file, Duration::from_secs(1))
+                .expect("acquire transition guard")
+                .expect("transition guard is available");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            started_tx.send(()).expect("report drop start");
+            drop(lock);
+            finished_tx.send(()).expect("report drop finish");
+        });
+        started_rx.recv().expect("dropper started");
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            assert!(
+                finished_rx.try_recv().is_err(),
+                "drop must wait while a transition guard is held"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let replacement_contents = "replacement owner payload".to_owned();
+        fs::write(&temp.file, &replacement_contents).expect("publish replacement owner");
+        drop(transition);
+        finished_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("drop completes after guard release");
+        dropper.join().expect("join cron lock dropper");
+
+        assert_eq!(
+            fs::read_to_string(&temp.file).expect("replacement lease remains readable"),
+            replacement_contents
+        );
+    }
+
+    #[test]
+    fn cron_lock_acquisition_creates_a_persistent_transition_guard() {
+        let temp = TempCronStore::new();
+        let lock_path = temp.directory.join("scheduled_tasks.lock");
+        let lock = CronFileLock::acquire(lock_path.clone()).expect("acquire cron lock");
+        let mut guard_name = lock_path
+            .file_name()
+            .expect("lock file name")
+            .to_os_string();
+        guard_name.push(".guard");
+        let guard_path = lock_path.with_file_name(guard_name);
+        assert!(guard_path.is_file());
+        drop(lock);
+        assert!(guard_path.is_file(), "transition guard must be persistent");
+        assert!(!lock_path.exists(), "owned lease is removed on drop");
+    }
+}
+
+fn read_bounded_cron_reader(
+    reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("scheduled task store exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("scheduled task store exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1082,7 +1433,7 @@ impl CronStore {
     /// `readCronTasks(dir)` (`cronTasks.ts:91-140`), with the corrupt cases
     /// reported instead of swallowed.
     pub fn read(&self) -> CronRead {
-        let raw = match fs::read_to_string(&self.path) {
+        let raw = match read_bounded_cron_file(&self.path) {
             Ok(raw) => raw,
             Err(error) => {
                 return match error.kind() {
@@ -1158,7 +1509,7 @@ impl CronStore {
     /// whether the raw array is non-empty — the legacy version does not validate
     /// entries, so neither does this one.
     pub fn has_tasks(&self) -> bool {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Ok(raw) = read_bounded_cron_file(&self.path) else {
             return false;
         };
         match serde_json::from_str::<Value>(&raw) {
@@ -2638,2329 +2989,3 @@ impl CronScheduler {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

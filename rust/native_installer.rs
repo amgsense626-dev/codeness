@@ -10,7 +10,7 @@
 //! ## What this module ports
 //!
 //! - `pidLock.ts` (whole file): `isPidBasedLockingEnabled` (env override wins
-//!   over the GrowthBook value), `VersionLockContent` /
+//!   over the `GrowthBook` value), `VersionLockContent` /
 //!   `FALLBACK_STALE_MS` (2h), `isProcessRunning` (PID <= 1 is never running),
 //!   `isClaudeProcess` (PID-reuse mitigation: trust on unknown command),
 //!   `readLockContent` (JSON + `typeof pid === 'number'` validation),
@@ -124,6 +124,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+const MAX_VERSION_LOCK_FILE_BYTES: u64 = 64 * 1024;
+
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -132,10 +134,10 @@ use serde_json::Value;
 // env-gate semantics (`src/utils/envUtils.ts`)
 // ---------------------------------------------------------------------------
 
-/// The exact set JS `String.prototype.trim` strips: WhiteSpace + LineTerminator
+/// The exact set JS `String.prototype.trim` strips: `WhiteSpace` + `LineTerminator`
 /// per the ECMAScript spec. Differs from Rust's `char::is_whitespace` at
 /// U+0085 (Rust strips, JS keeps) and U+FEFF (JS strips, Rust keeps) -- the
-/// same divergence session_memory.rs recorded for its own `js_trim`.
+/// same divergence `session_memory.rs` recorded for its own `js_trim`.
 pub fn js_trim(s: &str) -> &str {
     fn is_js_whitespace(c: char) -> bool {
         matches!(
@@ -186,7 +188,7 @@ pub fn is_env_defined_falsy(env_var: Option<&str>) -> bool {
     matches!(normalized, "0" | "false" | "no" | "off")
 }
 
-/// `pidLock.ts:35` -- explicit env wins over the GrowthBook gate; the gate
+/// `pidLock.ts:35` -- explicit env wins over the `GrowthBook` gate; the gate
 /// value (default false) is the fallthrough.
 pub fn is_pid_based_locking_enabled(env_value: Option<&str>, growthbook_value: bool) -> bool {
     if is_env_truthy(env_value) {
@@ -257,7 +259,7 @@ unsafe extern "system" {
 /// (`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, any failure = gone).
 fn system_process_exists(pid: i64) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    if pid <= 0 || pid > u32::MAX as i64 {
+    if pid <= 0 || pid > i64::from(u32::MAX) {
         return false;
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
@@ -427,7 +429,12 @@ fn unix_ms(time: std::time::SystemTime) -> i64 {
 /// a non-integral/missing `pid`, or empty/non-string `version`/`execPath`.
 /// Invalid UTF-8 decodes lossily, matching Node's Buffer-as-UTF-8 read.
 pub fn read_lock_content(lock_file_path: &Path) -> Option<VersionLockContent> {
-    let bytes = fs::read(lock_file_path).ok()?;
+    let file = fs::File::open(lock_file_path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_VERSION_LOCK_FILE_BYTES {
+        return None;
+    }
+    let bytes = read_lock_bytes_bounded(file, metadata.len(), MAX_VERSION_LOCK_FILE_BYTES).ok()?;
     let content = String::from_utf8_lossy(&bytes);
     if content.is_empty() || content.trim().is_empty() {
         return None;
@@ -443,13 +450,38 @@ pub fn read_lock_content(lock_file_path: &Path) -> Option<VersionLockContent> {
     if exec_path.is_empty() {
         return None;
     }
-    let acquired_at = object.get("acquiredAt").and_then(|value| value.as_i64());
+    let acquired_at = object.get("acquiredAt").and_then(Value::as_i64);
     Some(VersionLockContent {
         pid,
         version: version.to_string(),
         exec_path: exec_path.to_string(),
         acquired_at,
     })
+}
+
+fn read_lock_bytes_bounded(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if metadata_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version lock file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version lock file grew past its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// `pidLock.ts:101` -- PID-reuse mitigation. Trusts the PID when the command
@@ -662,81 +694,6 @@ pub fn acquire_process_lifetime_lock(
     try_acquire_lock(version_path, lock_file_path, env)
 }
 
-/// `pidLock.ts:330` -- run `callback` under a lock; `false` when the lock is
-/// held elsewhere, and the release always runs (including on unwind).
-pub fn with_lock<F: FnOnce()>(
-    version_path: &Path,
-    lock_file_path: &Path,
-    env: &LockEnv,
-    callback: F,
-) -> bool {
-    let Some(guard) = try_acquire_lock(version_path, lock_file_path, env) else {
-        return false;
-    };
-    struct Releaser<'a> {
-        guard: &'a PidLockGuard,
-        log: &'a dyn Fn(&str),
-    }
-    impl Drop for Releaser<'_> {
-        fn drop(&mut self) {
-            self.guard.release(self.log);
-        }
-    }
-    let _releaser = Releaser {
-        guard: &guard,
-        log: env.log,
-    };
-    callback();
-    true
-}
-
-/// `installer.ts:226-229` -- the retry backoff for a contended version lock:
-/// `min(minTimeout * 2^(attempt-1), maxTimeout)`, with the legacy bases
-/// (100/500ms for a plain attempt, 1000/5000ms once retries were requested).
-pub fn version_lock_backoff_ms(attempt: u32, retries: u32) -> i64 {
-    let (min_timeout, max_timeout) = if retries > 0 {
-        (1000i64, 5000i64)
-    } else {
-        (100i64, 500i64)
-    };
-    let exponent = attempt.saturating_sub(1).min(20);
-    (min_timeout.saturating_mul(1i64 << exponent)).min(max_timeout)
-}
-
-/// `installer.ts:1158` -- the non-fatal error a lost lock race produces.
-fn log_lock_acquisition_error(version_path: &Path, log_error: &dyn Fn(&str)) {
-    log_error(&format!(
-        "NON-FATAL: Lock acquisition failed for {} (expected in multi-process scenarios)",
-        version_path.display()
-    ));
-}
-
-/// `installer.ts:181-298` -- `tryWithVersionLock`'s PID arm: `retries + 1`
-/// attempts, exponential backoff between them, and the callback only ever runs
-/// under the lock. `sleep` is injected so the schedule is testable without
-/// waiting. The mtime-based (`proper-lockfile`) arm is not ported: PID-based
-/// locking is the shipped path.
-pub fn try_with_version_lock<F: FnMut()>(
-    version_path: &Path,
-    lock_file_path: &Path,
-    retries: u32,
-    env: &LockEnv,
-    sleep: &dyn Fn(i64),
-    mut callback: F,
-) -> bool {
-    let max_attempts = retries.saturating_add(1);
-    for attempt in 1..=max_attempts {
-        if with_lock(version_path, lock_file_path, env, || callback()) {
-            return true;
-        }
-        if attempt < max_attempts {
-            sleep(version_lock_backoff_ms(attempt, retries));
-        }
-    }
-    log_lock_acquisition_error(version_path, env.log_error);
-    false
-}
-
 /// `pidLock.ts:352` -- diagnostic listing; unreadable entries are skipped,
 /// a missing directory is an empty list, any other readdir failure is an
 /// error log plus an empty list.
@@ -819,11 +776,13 @@ pub fn cleanup_stale_locks(locks_dir: &Path, env: &LockEnv) -> i64 {
 /// one instance, acquires the running version through it, and calls
 /// [`ProcessLifetimeLocks::release_all`] from its shutdown path. Dropping the
 /// registry releases anything still held, which covers the early-return paths.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct ProcessLifetimeLocks {
     held: std::cell::RefCell<Vec<PidLockGuard>>,
 }
 
+#[cfg(test)]
 impl ProcessLifetimeLocks {
     pub fn new() -> Self {
         ProcessLifetimeLocks::default()
@@ -842,7 +801,6 @@ impl ProcessLifetimeLocks {
     }
 
     /// Locks currently held for this process's lifetime.
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn held_count(&self) -> usize {
         self.held.borrow().len()
     }
@@ -858,6 +816,7 @@ impl ProcessLifetimeLocks {
     }
 }
 
+#[cfg(test)]
 impl Drop for ProcessLifetimeLocks {
     fn drop(&mut self) {
         for guard in self.held.get_mut().drain(..) {
@@ -889,14 +848,6 @@ pub const ORPHAN_AGE_MS: i64 = 60 * 60 * 1000;
 /// `installer.ts:80` -- mtime-based stale window for version locks.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LOCK_STALE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-
-/// `installer.ts:1197` -- `^claude\.exe\.old\.\d+$`.
-pub fn is_windows_old_executable_name(name: &str) -> bool {
-    let Some(suffix) = name.strip_prefix("claude.exe.old.") else {
-        return false;
-    };
-    !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
-}
 
 /// `installer.ts:1266` -- `{version}.tmp.{pid}.{timestamp}`.
 pub fn is_orphaned_temp_install_name(name: &str) -> bool {
@@ -1073,28 +1024,6 @@ pub fn cleanup_old_versions(
         .cloned()
         .collect();
     Ok(outcome)
-}
-
-/// `installer.ts:1192-1213` -- Windows renames the old executable to
-/// `claude.exe.old.{timestamp}` before copying; every such file is removed at
-/// startup.
-pub fn cleanup_windows_old_executables(executable_dir: &Path) -> io::Result<usize> {
-    let entries = match fs::read_dir(executable_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut cleaned = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_windows_old_executable_name(&name) {
-            continue;
-        }
-        if fs::remove_file(executable_dir.join(&name)).is_ok() {
-            cleaned += 1;
-        }
-    }
-    Ok(cleaned)
 }
 
 // ---------------------------------------------------------------------------
@@ -1779,28 +1708,39 @@ pub fn remove_installed_symlink(executable: &Path, log: &dyn Fn(&str), log_error
 // download.ts — latest-version resolution (the head of the install chain)
 // ---------------------------------------------------------------------------
 
-/// `download.ts:25-26`.
+/// `download.ts:25-26`. Retained under `#[cfg(test)]` only; production
+/// CodeNess is source-only and must not query upstream GCS release buckets
+/// (`update_command.rs`).
+#[cfg(test)]
 pub const GCS_BUCKET_URL: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 
 /// The 30s text GET `getLatestVersionFromBinaryRepo` performs
 /// (`download.ts:81-85`, `timeout: 30000, responseType: 'text'`).
+#[cfg(test)]
 pub trait VersionFetch {
     /// The response body, or the transport/status error text. Legacy records
     /// both network and non-2xx failures through the same axios rejection.
     fn get_text(&self, url: &str) -> Result<String, String>;
 }
 
-/// Production fetch: a blocking reqwest GET with the 30s deadline. The
-/// install-path caller that constructs it is peer-owned (`update_command.rs`
-/// uses its own npm query today), so the type is exercised through the
-/// [`VersionFetch`] seam until that call site lands.
-#[allow(dead_code)]
+/// Cap version-file responses well above any semver string so an unexpected
+/// endpoint cannot force unbounded memory allocation.
+#[cfg(test)]
+const MAX_VERSION_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Blocking reqwest GET with the 30s deadline, redirects disabled, and a
+/// bounded body read. Retained only under `#[cfg(test)]` because production
+/// CodeNess is source-only and must not query upstream release buckets
+/// (`update_command.rs`).
+#[cfg(test)]
 pub struct HttpVersionFetch;
 
+#[cfg(test)]
 impl VersionFetch for HttpVersionFetch {
     fn get_text(&self, url: &str) -> Result<String, String> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?;
         let response = client.get(url).send().map_err(|error| error.to_string())?;
@@ -1810,13 +1750,24 @@ impl VersionFetch for HttpVersionFetch {
                 response.status().as_u16()
             ));
         }
-        response.text().map_err(|error| error.to_string())
+        let mut bytes = Vec::new();
+        response
+            .take((MAX_VERSION_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_VERSION_RESPONSE_BYTES {
+            return Err(format!(
+                "Version response exceeds {MAX_VERSION_RESPONSE_BYTES} bytes"
+            ));
+        }
+        String::from_utf8(bytes).map_err(|error| error.to_string())
     }
 }
 
 /// `download.ts:74-110` — `getLatestVersionFromBinaryRepo`: GET
 /// `{baseUrl}/{channel}`, trim the body, and wrap any failure as
 /// `Failed to fetch version from {url}: {message}`.
+#[cfg(test)]
 pub fn get_latest_version_from_binary_repo<F: VersionFetch + ?Sized>(
     fetch: &F,
     channel: &str,
@@ -1830,6 +1781,7 @@ pub fn get_latest_version_from_binary_repo<F: VersionFetch + ?Sized>(
 }
 
 /// JS `/^v?\d+\.\d+\.\d+(-\S+)?$/` (`download.ts:115`).
+#[cfg(test)]
 fn is_direct_version(value: &str) -> bool {
     let core = value.strip_prefix('v').unwrap_or(value);
     let (core, suffix) = match core.split_once('-') {
@@ -1852,6 +1804,7 @@ fn is_direct_version(value: &str) -> bool {
 /// `ALLOW_TEST_VERSIONS` (statically false in shipped builds). The
 /// `USER_TYPE === 'ant'` Artifactory route is not reachable in this build
 /// (`USER_TYPE` is never `ant`), so the GCS route is the whole Windows path.
+#[cfg(test)]
 pub fn get_latest_version<F: VersionFetch + ?Sized>(
     fetch: &F,
     channel_or_version: &str,
@@ -1955,8 +1908,8 @@ pub struct OsRelease {
 /// Default source path (`packageManagers.ts:32`).
 pub const DEFAULT_OS_RELEASE_PATH: &str = "/etc/os-release";
 
-/// The ECMAScript `\s` set (WhiteSpace + LineTerminator). Rust's regex `\s` is
-/// the Unicode White_Space property, which differs at U+0085 (in Rust's set,
+/// The ECMAScript `\s` set (`WhiteSpace` + `LineTerminator`). Rust's regex `\s` is
+/// the Unicode `White_Space` property, which differs at U+0085 (in Rust's set,
 /// not JS's); the ported regexes use this explicit class instead.
 const JS_WS_CLASS: &str = "\t\n\x0B\x0C\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}";
 
@@ -1964,15 +1917,11 @@ fn os_release_regexes() -> &'static (Regex, Regex) {
     static REGEXES: OnceLock<(Regex, Regex)> = OnceLock::new();
     REGEXES.get_or_init(|| {
         let id = Regex::new(&format!(
-            "^ID=[\"']?([^{ws}]+?)[\"']?[{ws}]*$",
-            ws = JS_WS_CLASS
+            "^ID=[\"']?([^{JS_WS_CLASS}]+?)[\"']?[{JS_WS_CLASS}]*$"
         ))
         .expect("os-release ID regex");
-        let id_like = Regex::new(&format!(
-            "^ID_LIKE=[\"']?(.+?)[\"']?[{ws}]*$",
-            ws = JS_WS_CLASS
-        ))
-        .expect("os-release ID_LIKE regex");
+        let id_like = Regex::new(&format!("^ID_LIKE=[\"']?(.+?)[\"']?[{JS_WS_CLASS}]*$"))
+            .expect("os-release ID_LIKE regex");
         (id, id_like)
     })
 }
@@ -1981,7 +1930,7 @@ fn os_release_regexes() -> &'static (Regex, Regex) {
 /// splits on all four and anchors per piece, which is exactly what `^`/`$`
 /// with the `m` flag match.
 fn split_js_lines(content: &str) -> impl Iterator<Item = &str> {
-    content.split(|c| c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}')
+    content.split(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 /// `packageManagers.ts:29` -- first match wins per field; missing fields are
@@ -2283,2534 +2232,235 @@ impl<'a> PackageManagerDetector<'a> {
 // tests
 // ---------------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{Cursor, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    struct AlwaysAliveProbe;
+
+    impl ProcessProbe for AlwaysAliveProbe {
+        fn is_running(&self, _pid: i64) -> bool {
+            true
+        }
+
+        fn command_of(&self, _pid: i64) -> Option<String> {
+            Some("claude.exe".to_string())
+        }
+    }
+
+    struct StubVersionFetch {
+        seen_urls: RefCell<Vec<String>>,
+        result: Result<String, String>,
+    }
+
+    impl VersionFetch for StubVersionFetch {
+        fn get_text(&self, url: &str) -> Result<String, String> {
+            self.seen_urls.borrow_mut().push(url.to_string());
+            self.result.clone()
+        }
+    }
+
+    fn serve_single_http_response(response_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&response_bytes);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn process_lifetime_locks_acquire_release_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("1.0.0.exe");
+        let v2 = dir.path().join("2.0.0.exe");
+        let l1 = dir.path().join("1.0.0.lock");
+        let l2 = dir.path().join("2.0.0.lock");
+        let logs = RefCell::new(Vec::new());
+        let log_fn = |msg: &str| logs.borrow_mut().push(msg.to_string());
+        let probe = AlwaysAliveProbe;
+        let env = LockEnv {
+            probe: &probe,
+            current_pid: 4242,
+            current_exec_path: v1.display().to_string(),
+            now_ms: 1_700_000_000_000,
+            log: &log_fn,
+            log_error: &log_fn,
+        };
+
+        let locks = ProcessLifetimeLocks::new();
+        assert_eq!(locks.held_count(), 0);
+        assert!(locks.acquire(&v1, &l1, &env));
+        assert_eq!(locks.held_count(), 1);
+        assert!(l1.exists());
+        // Already held by our PID -> second acquire returns false and does not duplicate.
+        assert!(!locks.acquire(&v1, &l1, &env));
+        assert_eq!(locks.held_count(), 1);
+
+        locks.release_all(&log_fn);
+        assert_eq!(locks.held_count(), 0);
+        assert!(!l1.exists());
+
+        // Dropping the registry releases remaining locks.
+        assert!(locks.acquire(&v2, &l2, &env));
+        assert!(l2.exists());
+        drop(locks);
+        assert!(!l2.exists());
+    }
+
+    #[test]
+    fn version_lock_reader_accepts_exact_limit_and_rejects_oversize_metadata() {
+        let exact = vec![b'x'; MAX_VERSION_LOCK_FILE_BYTES as usize];
+        assert_eq!(
+            read_lock_bytes_bounded(
+                Cursor::new(exact.clone()),
+                exact.len() as u64,
+                MAX_VERSION_LOCK_FILE_BYTES
+            )
+            .unwrap(),
+            exact
+        );
+
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized lock metadata must reject without reading");
+            }
+        }
+        assert!(
+            read_lock_bytes_bounded(
+                NoRead,
+                MAX_VERSION_LOCK_FILE_BYTES + 1,
+                MAX_VERSION_LOCK_FILE_BYTES
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn version_lock_reader_stops_after_growth_sentinel_and_path_reader_ignores_sparse_oversize() {
+        struct GrowingReader {
+            remaining: usize,
+            consumed: usize,
+        }
+        impl Read for GrowingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.remaining.min(buffer.len());
+                buffer[..count].fill(b'x');
+                self.remaining -= count;
+                self.consumed += count;
+                Ok(count)
+            }
+        }
+        let mut reader = GrowingReader {
+            remaining: 128,
+            consumed: 0,
+        };
+        assert!(read_lock_bytes_bounded(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("version.lock");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_VERSION_LOCK_FILE_BYTES + 1).unwrap();
+        assert!(read_lock_content(&path).is_none());
+        assert_eq!(
+            fs::metadata(path).unwrap().len(),
+            MAX_VERSION_LOCK_FILE_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn get_latest_version_routes_channels_and_direct_versions() {
+        let fetch = StubVersionFetch {
+            seen_urls: RefCell::new(Vec::new()),
+            result: Ok(" \u{FEFF}2.3.4\r\n".to_string()),
+        };
+
+        assert_eq!(
+            get_latest_version(&fetch, "v1.2.3-rc.1", false).unwrap(),
+            "1.2.3-rc.1"
+        );
+        assert!(get_latest_version(&fetch, "99.99.1", false).is_err());
+        assert_eq!(
+            get_latest_version(&fetch, "99.99.1", true).unwrap(),
+            "99.99.1"
+        );
+        assert!(get_latest_version(&fetch, "nightly", false).is_err());
+        assert!(fetch.seen_urls.borrow().is_empty());
+
+        assert_eq!(
+            get_latest_version(&fetch, "stable", false).unwrap(),
+            "2.3.4"
+        );
+        assert_eq!(
+            fetch.seen_urls.borrow().as_slice(),
+            &[format!("{GCS_BUCKET_URL}/stable")]
+        );
+
+        let failing = StubVersionFetch {
+            seen_urls: RefCell::new(Vec::new()),
+            result: Err("boom".to_string()),
+        };
+        let err =
+            get_latest_version_from_binary_repo(&failing, "latest", "https://example.invalid")
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "Failed to fetch version from https://example.invalid/latest: boom"
+        );
+    }
+
+    #[test]
+    fn http_version_fetch_refuses_redirects_and_caps_response_size() {
+        let (ok_base, ok_server) = serve_single_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n 2.4.0\n".to_vec(),
+        );
+        let version =
+            get_latest_version_from_binary_repo(&HttpVersionFetch, "stable", &ok_base).unwrap();
+        assert_eq!(version, "2.4.0");
+        ok_server.join().unwrap();
+
+        let (redir_base, redir_server) = serve_single_http_response(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let redir_err = HttpVersionFetch
+            .get_text(&format!("{redir_base}/stable"))
+            .unwrap_err();
+        assert!(
+            redir_err.contains("302"),
+            "expected redirect status failure, got: {redir_err}"
+        );
+        redir_server.join().unwrap();
+
+        let oversized_body = vec![b'a'; MAX_VERSION_RESPONSE_BYTES + 128];
+        let mut oversized_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            oversized_body.len()
+        )
+        .into_bytes();
+        oversized_resp.extend_from_slice(&oversized_body);
+        let (big_base, big_server) = serve_single_http_response(oversized_resp);
+        let big_err = HttpVersionFetch
+            .get_text(&format!("{big_base}/stable"))
+            .unwrap_err();
+        assert!(
+            big_err.contains("exceeds"),
+            "expected size-cap error, got: {big_err}"
+        );
+        big_server.join().unwrap();
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/native_installer_update_regressions.rs"]

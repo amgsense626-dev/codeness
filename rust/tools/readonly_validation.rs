@@ -1,4 +1,4 @@
-﻿//! Ports of the legacy read-only / command-shape validators.
+//! Ports of the legacy read-only / command-shape validators.
 //!
 //! Legacy sources (the TypeScript tree is the behavioural spec):
 //!
@@ -201,7 +201,7 @@ pub fn validate_flags(
 
                 // Handle flags with directly attached numeric arguments
                 // (e.g., -A20, -B10) — only for grep and rg.
-                if matches!(options.command_name, Some("grep") | Some("rg"))
+                if matches!(options.command_name, Some("grep" | "rg"))
                     && flag.starts_with('-')
                     && !flag.starts_with("--")
                     && flag.chars().count() > 2
@@ -3485,9 +3485,7 @@ fn jq_token_uses_env(token: &str) -> bool {
         let position = search_from + relative;
         let before = token[..position].chars().next_back();
         let after = token[position + 3..].chars().next();
-        if before.is_none_or(|c| !is_js_word_char(c))
-            && after.is_none_or(|c| !is_js_word_char(c))
-        {
+        if before.is_none_or(|c| !is_js_word_char(c)) && after.is_none_or(|c| !is_js_word_char(c)) {
             return true;
         }
         search_from = position + 3;
@@ -3512,7 +3510,11 @@ fn jq_has_shell_expansion_or_unbalanced_quotes(command: &str) -> bool {
         }
         match c {
             '\'' if quote != Some('"') => {
-                quote = if quote == Some('\'') { None } else { Some('\'') };
+                quote = if quote == Some('\'') {
+                    None
+                } else {
+                    Some('\'')
+                };
             }
             '"' if quote != Some('\'') => {
                 quote = if quote == Some('"') { None } else { Some('"') };
@@ -4084,7 +4086,7 @@ fn is_simple_target(target: Option<&ShellToken>) -> bool {
 fn has_dangerous_expansion(target: Option<&ShellToken>) -> bool {
     match target {
         Some(ShellToken::Glob(_)) => true,
-        Some(ShellToken::Op(_)) | Some(ShellToken::Comment(_)) => false,
+        Some(ShellToken::Op(_) | ShellToken::Comment(_)) => false,
         None => false,
         Some(ShellToken::Str(target)) => {
             if target.is_empty() {
@@ -4724,227 +4726,3 @@ fn reconstruct_command(kept: &[ShellToken], original_cmd: &str) -> String {
         trimmed.to_string()
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

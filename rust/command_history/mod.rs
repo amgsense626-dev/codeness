@@ -6,8 +6,6 @@ pub mod statistics;
 #[cfg(test)]
 mod tests;
 
-          
-
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::path::Path;

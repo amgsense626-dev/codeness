@@ -4,8 +4,11 @@
 //! supporting multiple transports (stdio, HTTP, SSE, WebSocket) and providing
 //! a unified interface for external tool servers.
 //!
-//! The implementation is currently concentrated in [`legacy`]; this module
-//! preserves the existing public import paths through its re-export.
+//! The implementation is split between focused submodules (such as
+//! [`elicitation_validation`]) and [`legacy`]; this module preserves the
+//! existing public import paths through its re-exports.
+mod elicitation_validation;
 mod legacy;
 
+pub use elicitation_validation::*;
 pub use legacy::*;

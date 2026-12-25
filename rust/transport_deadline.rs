@@ -16,3 +16,15 @@ pub(crate) fn send_with_response_deadline(
         BlockingResponseDeadline::StreamingIdle => request.send(),
     }
 }
+
+/// Provider streams use the client's per-read deadline, while aggregate
+/// requests also carry a total deadline through response body completion.
+pub(crate) async fn send_with_response_deadline_async(
+    request: reqwest::RequestBuilder,
+    deadline: BlockingResponseDeadline,
+) -> reqwest::Result<reqwest::Response> {
+    match deadline {
+        BlockingResponseDeadline::Aggregate(timeout) => request.timeout(timeout).send().await,
+        BlockingResponseDeadline::StreamingIdle => request.send().await,
+    }
+}

@@ -1,4 +1,4 @@
-//! Pure provider error parsing shared by live retries, property tests and benchmarks.
+//! Pure provider error parsing used by live retries and covered by the root-binary `api_error_invariant_regressions` tests.
 
 /// Legacy `parseMaxTokensContextOverflowError`'s return shape
 /// (`withRetry.ts:550-595`, example message at `:569`:
@@ -24,6 +24,7 @@ impl ContextOverflow {
     /// `thinkingConfig.type === 'enabled' ? budgetTokens : 0` (`:407-410`):
     /// the adjusted ceiling must still leave room for the thinking block plus
     /// one visible output token.
+    #[must_use]
     pub fn max_tokens_override_for(&self, thinking_budget: Option<u64>) -> Option<u32> {
         let safety_buffer = 1000;
         // Provider-controlled numbers: a hostile/overflowing `input length` sentence
@@ -37,9 +38,15 @@ impl ContextOverflow {
             return None;
         }
         let min_required = thinking_budget.map_or(1, |budget| budget.saturating_add(1));
-        let adjusted = FLOOR_OUTPUT_TOKENS
-            .max(available_context)
-            .max(i64::try_from(min_required).unwrap_or(i64::MAX));
+        // A retry is only useful when the provider's context window can fit
+        // both the thinking block and at least one visible output token. Do
+        // not raise the requested output limit above the remaining context.
+        // `available_context` was clamped to zero or greater above, so this
+        // conversion is an unsigned view of a proven nonnegative value.
+        if min_required > available_context.cast_unsigned() {
+            return None;
+        }
+        let adjusted = FLOOR_OUTPUT_TOKENS.max(available_context);
         u32::try_from(adjusted).ok()
     }
 }
@@ -55,7 +62,7 @@ pub const PROMPT_TOO_LONG_ERROR_MESSAGE: &str = "Prompt is too long";
 /// caller can compact past the overflow in one step instead of peeling one
 /// API round at a time.
 ///
-/// Rust field names are snake_case for the same two numbers legacy calls
+/// Rust field names are `snake_case` for the same two numbers legacy calls
 /// `actualTokens`/`limitTokens`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PromptTooLongTokens {
@@ -69,6 +76,7 @@ pub struct PromptTooLongTokens {
 /// (`classifyAPIError`) — because Vertex capitalizes the message while the
 /// first-party API does not (probe: `413 Prompt is too long` classifies as
 /// `prompt_too_long`).
+#[must_use]
 pub fn is_prompt_too_long_text(text: &str) -> bool {
     text.to_lowercase()
         .contains(&PROMPT_TOO_LONG_ERROR_MESSAGE.to_lowercase())
@@ -77,17 +85,16 @@ pub fn is_prompt_too_long_text(text: &str) -> bool {
 /// One `[0-9]+` capture, converted the way JavaScript converts it: the digit run
 /// becomes a `Number` and legacy only ever subtracts/compares that.
 ///
-/// Going through `f64` unconditionally is the point — `parseInt` rounds to the
-/// nearest double, so `"9007199254740993"` (2^53+1) is `9007199254740992` in
-/// legacy, measured in probe13. A `digits.parse::<u64>()` fast path would return
-/// the exact odd value here and diverge. Every count a provider can actually
-/// report is far below 2^53, where the double is exact, so the two agree on real
-/// traffic; the `as u64` conversion then saturates instead of wrapping, which is
-/// the one documented difference (legacy keeps `1e20`/`Infinity`, this yields
-/// `u64::MAX`).
+/// Every integer of at most 15 decimal digits fits exactly in a double.
+/// For longer runs, preserve the rounding of `parseInt` (e.g. 2^53+1 becomes
+/// 2^53). Fixed-point formatting recovers the rounded integer in full, with
+/// overflow and infinity saturating at `u64::MAX`.
 fn parse_js_int(digits: &str) -> Option<u64> {
+    if digits.len() <= 15 {
+        return digits.parse().ok();
+    }
     let widened = digits.parse::<f64>().ok()?;
-    Some(widened as u64)
+    Some(format!("{widened:.0}").parse().unwrap_or(u64::MAX))
 }
 
 /// Port of the legacy literal `/prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i`
@@ -126,10 +133,7 @@ pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
             "[tT][oO][kK][eE][nN][sS]?"
         );
         regex::Regex::new(&pattern).unwrap_or_else(|e| {
-            panic!(
-                "prompt-too-long regex pattern is invalid (this is a bug): {}",
-                e
-            )
+            panic!("prompt-too-long regex pattern is invalid (this is a bug): {e}")
         })
     });
     let Some(captures) = PATTERN.captures(text) else {
@@ -144,6 +148,30 @@ pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
 
 const CONTEXT_OVERFLOW_PREFIX: &str = "input length and `max_tokens` exceed context limit: ";
 
+/// Whether the reported input alone exhausts the context window.
+/// The live client also uses this verdict before learning an output cap.
+#[must_use]
+pub fn prompt_fills_context(body: &str) -> bool {
+    // JSON encoders can escape the comparison sign or whitespace. Prefer
+    // the same decoded message the client uses for reactive compaction.
+    let counts = if body.contains('\\')
+        && body.trim_start().starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(message) = value
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+    {
+        parse_prompt_too_long_token_counts(message)
+    } else {
+        parse_prompt_too_long_token_counts(body)
+    };
+    matches!(
+        (counts.actual_tokens, counts.limit_tokens),
+        (Some(actual), Some(limit)) if actual >= limit
+    )
+}
+
 /// Recognise the OpenAI-compatible spellings of a context overflow and recover
 /// the two numbers that matter.
 ///
@@ -153,7 +181,7 @@ const CONTEXT_OVERFLOW_PREFIX: &str = "input length and `max_tokens` exceed cont
 ///
 /// * `This model's maximum context length is 1000000 tokens. However, your
 ///   messages resulted in 1069037 tokens. Please reduce the length of the
-///   messages.` (OpenAI, vLLM, LiteLLM)
+///   messages.` (`OpenAI`, vLLM, `LiteLLM`)
 /// * `{"error":{"code":"context_length_exceeded","message":"..."}}`
 /// * `request too large` / `prompt is too long` with only the limit published
 ///
@@ -167,6 +195,7 @@ const CONTEXT_OVERFLOW_PREFIX: &str = "input length and `max_tokens` exceed cont
 /// is left at 0 and the caller's adjustment therefore offers the whole window;
 /// the provider's own next error then narrows it, which is still better than a
 /// dead turn.
+#[must_use]
 pub fn parse_openai_context_overflow(status: u16, body: &str) -> Option<ContextOverflow> {
     if !matches!(status, 400 | 413 | 422) || body.is_empty() {
         return None;
@@ -180,7 +209,7 @@ pub fn parse_openai_context_overflow(status: u16, body: &str) -> Option<ContextO
         || lower.contains("reduce the length of the messages")
         || lower.contains("too many tokens")
         || (lower.contains("prompt is too long") && lower.contains("maximum"));
-    if !named {
+    if !named || prompt_fills_context(body) {
         return None;
     }
     let number_before = |haystack: &str, marker: &str| -> Option<i64> {
@@ -240,24 +269,13 @@ pub fn parse_openai_context_overflow(status: u16, body: &str) -> Option<ContextO
     })
 }
 
+#[must_use]
 pub fn parse_max_tokens_context_overflow(status: u16, body: &str) -> Option<ContextOverflow> {
-    if status != 400 || body.is_empty() {
+    if status != 400 || !body.contains("input length and `max_tokens` exceed context limit") {
         return parse_openai_context_overflow(status, body);
     }
-    // The first-party prompt-too-long sentence reports the input and the
-    // window. If the input ALONE is already over the limit, lowering
-    // `max_tokens` cannot recover the request; retrying it only burns the full
-    // retry budget. Let the provider error reach prompt-too-long compaction.
-    if is_prompt_too_long_text(body) {
-        let counts = parse_prompt_too_long_token_counts(body);
-        if let (Some(actual), Some(limit)) = (counts.actual_tokens, counts.limit_tokens)
-            && actual >= limit
-        {
-            return None;
-        }
-    }
-    if !body.contains("input length and `max_tokens` exceed context limit") {
-        return parse_openai_context_overflow(status, body);
+    if prompt_fills_context(body) {
+        return None;
     }
     let rest = body.split_once(CONTEXT_OVERFLOW_PREFIX)?.1;
     let (input_tokens, rest) = take_digits(rest)?;
@@ -282,4 +300,113 @@ fn take_digits(raw: &str) -> Option<(i64, &str)> {
     }
     let value = raw[..end].parse::<i64>().ok()?;
     Some((value, &raw[end..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_filling_the_window_skips_output_retries() {
+        for status in [400, 413, 422] {
+            for body in [
+                r#"{"error":{"message":"Prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+                "prompt is too long: 200000 tokens > 200000 maximum",
+                r#"{"error":{"message":"Prompt is too long: 210000 tokens \u003e 200000 maximum"}}"#,
+                r#"{"message":"Prompt is too long: 200000 tokens\t> 200000 maximum"}"#,
+            ] {
+                assert_eq!(
+                    parse_openai_context_overflow(status, body),
+                    None,
+                    "HTTP {status}: {body}"
+                );
+                assert_eq!(
+                    parse_max_tokens_context_overflow(status, body),
+                    None,
+                    "HTTP {status}: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combined_input_and_output_overflow_can_still_lower_the_output_limit() {
+        let body = "This model's maximum context length is 20000 tokens. However, you requested \
+                    23000 tokens (15000 in the messages, 8000 in the completion).";
+        for status in [400, 413, 422] {
+            let overflow = parse_max_tokens_context_overflow(status, body).unwrap();
+            assert_eq!(overflow.max_tokens_override_for(None), Some(4000));
+        }
+    }
+
+    #[test]
+    fn thinking_budget_must_fit_the_remaining_context() {
+        let overflow = ContextOverflow {
+            input_tokens: 15_000,
+            max_tokens: 20_000,
+            context_limit: 20_000,
+        };
+
+        assert_eq!(overflow.max_tokens_override_for(Some(5_000)), None);
+        assert_eq!(overflow.max_tokens_override_for(Some(3_999)), Some(4_000));
+        assert_eq!(overflow.max_tokens_override_for(Some(4_000)), None);
+    }
+
+    #[test]
+    fn generated_context_and_budget_cases_preserve_retry_bounds() {
+        let contexts = [
+            (0, 3_999),
+            (0, 4_000),
+            (0, 4_001),
+            (15_000, 15_000),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MIN),
+            (i64::MAX, i64::MAX),
+            (-1, 2_999),
+            (-1, 3_000),
+            (-1, 3_001),
+        ];
+
+        for (input_tokens, context_limit) in contexts {
+            let available_context = context_limit
+                .saturating_sub(input_tokens)
+                .saturating_sub(1_000)
+                .max(0);
+            let available = available_context as u64;
+            let budgets = [
+                None,
+                Some(0),
+                Some(available.saturating_sub(1)),
+                Some(available),
+                Some(available.saturating_add(1)),
+                Some(u64::from(u32::MAX)),
+                Some(u64::MAX),
+            ];
+            let overflow = ContextOverflow {
+                input_tokens,
+                max_tokens: 8_192,
+                context_limit,
+            };
+
+            for thinking_budget in budgets {
+                if let Some(max_tokens) = overflow.max_tokens_override_for(thinking_budget) {
+                    assert!(
+                        available_context >= FLOOR_OUTPUT_TOKENS,
+                        "unexpected retry below floor for input={input_tokens}, context={context_limit}, budget={thinking_budget:?}, result={max_tokens}"
+                    );
+                    assert!(
+                        u64::from(max_tokens) <= available,
+                        "retry exceeds remaining context for input={input_tokens}, context={context_limit}, budget={thinking_budget:?}, result={max_tokens}, available={available_context}"
+                    );
+                    assert!(max_tokens >= FLOOR_OUTPUT_TOKENS as u32);
+                    if let Some(budget) = thinking_budget {
+                        assert!(
+                            u64::from(max_tokens) > budget,
+                            "retry leaves no visible token for input={input_tokens}, context={context_limit}, budget={budget}, result={max_tokens}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

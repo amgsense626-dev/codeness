@@ -80,15 +80,14 @@ impl EffortPickerState {
         let (subtle, highlight, selected) = picker_styles(theme);
         let level = LEVELS[self.focus];
         let active = if level == "max" {
-            theme.style("warning").unwrap_or(selected)
+            super::ui::design::max_effort_style(theme)
         } else {
-            selected
-        }
-        .add_modifier(Modifier::BOLD);
+            selected.add_modifier(Modifier::BOLD)
+        };
         let mut lines = vec![
             Line::from(Span::styled("Effort", highlight)),
             Line::from(Span::styled(
-                format!("Current: {} · {}", self.current, self.report),
+                format!("Selected: {} · Request: {}", self.current, self.report),
                 subtle,
             )),
             Line::default(),
@@ -133,14 +132,14 @@ impl EffortPickerState {
         match level {
             "max" => lines.push(Line::from(Span::styled(
                 "May use excessive tokens and cause long response times or overthinking. Use sparingly for the hardest tasks. Max applies to this session only.",
-                theme.style("warning").unwrap_or(subtle),
+                subtle,
             ))),
             "auto" => lines.push(Line::from(Span::styled(
                 "The provider chooses the effort level.",
                 subtle,
             ))),
             "none" => lines.push(Line::from(Span::styled(
-                "Request no reasoning effort (provider support varies).",
+                "Disable thinking when supported; auto instead leaves the effort level unset.",
                 subtle,
             ))),
             _ => {}
@@ -257,6 +256,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn max_selection_matches_xhigh_color_and_uses_subtle_explanation() {
+        let theme = crate::tty::theme::Theme::from_name("dark");
+        let selected_color = |level| {
+            let rendered = picker(Some(level)).render(100, &theme);
+            let rows = rendered.buffer.content.chunks(100).collect::<Vec<_>>();
+            let (row, column) = rows
+                .iter()
+                .enumerate()
+                .find_map(|(row, cells)| {
+                    let text = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+                    let is_effort_scale = LEVELS.iter().all(|label| text.contains(label));
+                    is_effort_scale
+                        .then(|| text.find(level).map(|column| (row, column)))
+                        .flatten()
+                })
+                .expect("selected effort label");
+            rendered.buffer[(column as u16, row as u16)].fg
+        };
+
+        assert_eq!(selected_color("max"), selected_color("xhigh"));
+        assert_eq!(
+            selected_color("max"),
+            crate::tty::ui::design::max_effort_style(&theme).fg.unwrap()
+        );
+
+        let rendered = picker(Some("max")).render(100, &theme);
+        let rows = rendered.buffer.content.chunks(100).collect::<Vec<_>>();
+        let (row, column) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(row, cells)| {
+                let text = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+                text.find("May use excessive tokens")
+                    .map(|column| (row, column))
+            })
+            .expect("max explanation");
+        assert_eq!(
+            rendered.buffer[(column as u16, row as u16)].fg,
+            theme.color("subtle").unwrap_or_default()
+        );
+    }
+
     fn viewport() -> super::super::InteractiveState {
         super::super::InteractiveState::with_history(
             super::super::HistoryStore::in_memory("effort-test", None),
@@ -268,11 +310,11 @@ mod tests {
         use super::super::{InteractiveReply, InteractiveRequest};
         assert!(super::super::mount_effort_picker(state, &mut |request| {
             assert_eq!(request, InteractiveRequest::LoadEffortPicker);
-            Ok(InteractiveReply::EffortPicker {
+            crate::async_host::immediate(Ok(InteractiveReply::EffortPicker {
                 level: Some("high".into()),
                 report: "requested high".into(),
                 override_note: None,
-            })
+            }))
         }));
     }
 
@@ -357,7 +399,9 @@ mod tests {
         assert!(
             super::super::apply_effort_selection_result(
                 &mut state,
-                Err(anyhow::anyhow!("could not save selected effort level to session")),
+                Err(anyhow::anyhow!(
+                    "could not save selected effort level to session"
+                )),
             )
             .is_none()
         );
@@ -370,6 +414,8 @@ mod tests {
             &mut state,
             Ok(InteractiveReply::EffortSelected {
                 client: ClientIdentity {
+                    model_id: "test-model".into(),
+                    deployment_origin: None,
                     model: "test-model".into(),
                     usage: None,
                     wire: crate::api::ProviderKind::Anthropic,

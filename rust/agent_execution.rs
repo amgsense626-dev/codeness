@@ -480,9 +480,9 @@ impl AgentExecutionContext {
         self.deadline = Some(deadline);
     }
 
-    /// Set execution timeout
+    /// Use the same start as the elapsed-time limit, including monitor setup.
     pub fn set_timeout(&mut self, duration: Duration) {
-        self.deadline = Some(Instant::now() + duration);
+        self.deadline = Some(self.start_time + duration);
     }
 
     /// Time remaining until deadline
@@ -524,7 +524,9 @@ impl AgentExecutionContext {
         if self.is_deadline_exceeded() {
             bail!("agent execution deadline exceeded");
         }
-        self.refresh_runtime_usage();
+        // The runner treats MaxToolCalls as a graceful truncation. Check for
+        // hard failures first, even when the last allowed call just finished.
+        self.ensure_no_critical_limits()?;
         if let Some(limit) = self.limits.max_tool_calls
             && self.usage.tool_calls >= limit
         {
@@ -533,7 +535,7 @@ impl AgentExecutionContext {
                 used: self.usage.tool_calls,
             }));
         }
-        self.ensure_no_critical_limits()
+        Ok(())
     }
 
     fn ensure_no_critical_limits(&mut self) -> Result<()> {
@@ -867,411 +869,47 @@ impl Default for AgentExecutor {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(limits: ResourceLimits) -> AgentExecutionContext {
+        AgentExecutionContext::new("agent".into(), "test".into(), "session".into(), limits)
+    }
+
+    #[test]
+    fn exhausted_tool_budget_preserves_memory_failure() {
+        let mut context = context(ResourceLimits {
+            max_tool_calls: Some(1),
+            max_memory_mb: Some(8192),
+            ..ResourceLimits::unlimited()
+        });
+        context.record_tool_call(true);
+        context.usage.peak_memory_mb = 8193;
+        let error = context.begin_tool_call().unwrap_err();
+        assert!(matches!(
+            limit_exceeded(&error).unwrap().limit(),
+            ResourceLimitExceeded::MaxMemory { limit: 8192, .. }
+        ));
+
+        context.limits.max_memory_mb = None;
+        let error = context.begin_tool_call().unwrap_err();
+        assert_eq!(
+            limit_exceeded(&error).unwrap().limit(),
+            &ResourceLimitExceeded::MaxToolCalls { limit: 1, used: 1 }
+        );
+    }
+
+    #[test]
+    fn delayed_timeout_setup_counts_elapsed_run_time() {
+        let timeout = Duration::from_secs(1);
+        let mut context = context(ResourceLimits {
+            max_duration: Some(timeout),
+            ..ResourceLimits::unlimited()
+        });
+        context.start_time -= Duration::from_secs(2);
+        context.set_timeout(timeout);
+        assert!(context.is_deadline_exceeded());
+        assert_eq!(context.time_remaining(), Some(Duration::ZERO));
+    }
+}

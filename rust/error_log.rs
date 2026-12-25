@@ -63,7 +63,7 @@ const ROTATION_RENAME_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// Identifier fragment matching a credential-bearing key, optionally prefixed
 /// (`CLAUDE_CODE_OAUTH_TOKEN`, `x-api-key`, ...). Kept textual so the same
 /// scrubber works for JSON, `key=value` env dumps and header lines.
-const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|session[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|api[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|credentials?|secret|password|passwd|cookie|authorization|signature|sig|set-cookie)";
+const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|private[_-]?key(?:[_-]?(?:pem|value|data|bytes))?|signing[_-]?key|encryption[_-]?key|session[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|api[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|client[_-]?(?:secret|certificate)|certificate(?:[_-]?(?:pem|value|data|bytes))?|credentials?|secret|password|passwd|cookie|authorization|signature|sig|set-cookie)";
 
 /// `Authorization: Bearer …` / `Basic …`. Without this the assignment rule
 /// below would redact only the scheme word and leave the credential after it.
@@ -336,7 +336,21 @@ fn key_is_credential(key: &str) -> bool {
             || key.ends_with(needle)
             || compact == needle.replace('_', "")
             || compact.ends_with(&needle.replace('_', ""))
-    })
+    }) || [
+        "clientcertificate",
+        "privatekey",
+        "privatekeypem",
+        "privatekeyvalue",
+        "privatekeydata",
+        "privatekeybytes",
+        "certificate",
+        "certificatepem",
+        "certificatevalue",
+        "certificatedata",
+        "certificatebytes",
+    ]
+    .iter()
+    .any(|suffix| compact.ends_with(suffix))
 }
 
 /// Recursively redact JSON-shaped log metadata. Credential and private-content
@@ -637,63 +651,45 @@ impl FileErrorLogSink {
         }
     }
 
-    
-
-
-
-
-
-
-     
-
-    fn serialize_entry(entry: &Value, max_bytes: u64) -> Option<String> {
-        let mut line = serde_json::to_string(entry).ok()?;
-        line.push('\n');
-        if line.len() as u64 <= max_bytes {
-            return Some(line);
+    fn serialize_entry(mut entry: Value, max_bytes: u64) -> Option<String> {
+        // JSON escaping can only increase the length. Skip the full encoding
+        // when even the raw message alone exceeds the file budget.
+        if entry.get("message")?.as_str()?.len() as u64 <= max_bytes {
+            let mut line = serde_json::to_string(&entry).ok()?;
+            line.push('\n');
+            if line.len() as u64 <= max_bytes {
+                return Some(line);
+            }
         }
-        drop(line);
 
-        let original = entry.get("message")?.as_str()?;
-        let mut bounded = entry.clone();
+        let Value::String(original) = entry.get_mut("message")?.take() else {
+            return None;
+        };
         let mut render = |prefix_len: usize| {
-            let mut message = String::with_capacity(
-                prefix_len.saturating_add(ERROR_LOG_TRUNCATION_MARKER.len()),
-            );
+            let mut message =
+                String::with_capacity(prefix_len.saturating_add(ERROR_LOG_TRUNCATION_MARKER.len()));
             message.push_str(&original[..prefix_len]);
             message.push_str(ERROR_LOG_TRUNCATION_MARKER);
-            *bounded.get_mut("message")? = Value::String(message);
-            let mut candidate = serde_json::to_string(&bounded).ok()?;
+            *entry.get_mut("message")? = Value::String(message);
+            let mut candidate = serde_json::to_string(&entry).ok()?;
             candidate.push('\n');
             Some(candidate)
         };
 
-        let marker_only = render(0)?;
-        if marker_only.len() as u64 > max_bytes {
-            return None;
-        }
-        let mut best = marker_only;
+        let mut best = render(0)?;
+        let budget = max_bytes.checked_sub(best.len() as u64)?;
         let mut low = 0;
-        let mut high = original.len();
-        // The full message plus the marker is known not to fit. Search only
-        // UTF-8 boundaries, and measure the encoded JSON rather than the input.
+        let mut high = original.floor_char_boundary(usize::try_from(budget).unwrap_or(usize::MAX));
+        // Both bounds are inclusive UTF-8 boundaries. Rounding a midpoint
+        // into the final character up to high must still test that prefix.
         while low < high {
-            let mut middle = (low + high) / 2;
-            if middle == low {
-                break;
-            }
-            while middle < high && !original.is_char_boundary(middle) {
-                middle += 1;
-            }
-            if middle == high {
-                break;
-            }
+            let middle = original.ceil_char_boundary(low + (high - low).div_ceil(2));
             let candidate = render(middle)?;
             if candidate.len() as u64 <= max_bytes {
                 low = middle;
                 best = candidate;
             } else {
-                high = middle;
+                high = original.floor_char_boundary(middle - 1);
             }
         }
         Some(best)
@@ -703,7 +699,7 @@ impl FileErrorLogSink {
         // Serialize and create the parent before taking the write lock: neither
         // touches shared state, and doing it here keeps the locked region to the
         // size check, a possible rename, and the append itself.
-        let Some(line) = Self::serialize_entry(&entry, self.max_bytes) else {
+        let Some(line) = Self::serialize_entry(entry, self.max_bytes) else {
             return;
         };
         if let Some(parent) = self.path.parent() {
@@ -748,6 +744,7 @@ impl FileErrorLogSink {
         }
         let file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
@@ -787,22 +784,16 @@ impl FileErrorLogSink {
         let mut backup = self.path.clone().into_os_string();
         backup.push(ERROR_LOG_BACKUP_SUFFIX);
         let backup = PathBuf::from(backup);
-        // Replacing the previous generation can itself fail while another
-        // process holds it open; retry both the removal and the rename so a
-        // transient sharing violation does not fall straight to truncation.
-        let mut renamed = false;
+        // rename replaces an existing backup. Deleting it first would lose
+        // both generations if the live file is locked against renames and
+        // the truncate fallback below succeeds.
         for attempt in 0..ROTATION_RENAME_ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(ROTATION_RENAME_RETRY_DELAY);
             }
-            let _ = fs::remove_file(&backup);
             if fs::rename(&self.path, &backup).is_ok() {
-                renamed = true;
-                break;
+                return true;
             }
-        }
-        if renamed {
-            return true;
         }
         // Still bounded even when the rename cannot happen: truncating
         // trades the older generation for the size cap. The caller holds
@@ -825,10 +816,7 @@ impl FileErrorLogSink {
 }
 
 #[cfg(test)]
-pub(crate) fn file_error_log_sink_for_test(
-    path: PathBuf,
-    max_bytes: u64,
-) -> Arc<dyn ErrorLogSink> {
+pub(crate) fn file_error_log_sink_for_test(path: PathBuf, max_bytes: u64) -> Arc<dyn ErrorLogSink> {
     Arc::new(FileErrorLogSink {
         path,
         max_bytes,
@@ -1007,6 +995,13 @@ struct WriterState {
     deadline: Option<Instant>,
 }
 
+impl WriterState {
+    fn at_capacity(&self, options: BufferedWriterOptions) -> bool {
+        self.chunks.len() >= options.max_buffer_size
+            || self.buffer_utf16_len >= options.max_buffer_bytes
+    }
+}
+
 /// `createBufferedWriter` (`bufferedWriter.ts:9-100`): chunk coalescing with a
 /// count cap and a byte cap.
 ///
@@ -1048,6 +1043,11 @@ impl BufferedWriter {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A failed overflow flush leaves the full batch pending. Retry it
+        // before accepting more data, since debug logging ignores I/O errors.
+        if state.at_capacity(self.options) {
+            Self::flush_locked(&self.write_fn, &mut state)?;
+        }
         state.chunks.push(content.to_owned());
         // JS `content.length` counts UTF-16 code units, not chars.
         state.buffer_utf16_len += content.encode_utf16().count();
@@ -1055,9 +1055,7 @@ impl BufferedWriter {
             state.deadline =
                 Instant::now().checked_add(Duration::from_millis(self.options.flush_interval_ms));
         }
-        let overflow = state.chunks.len() >= self.options.max_buffer_size
-            || state.buffer_utf16_len >= self.options.max_buffer_bytes;
-        if overflow {
+        if state.at_capacity(self.options) {
             return Self::flush_locked(&self.write_fn, &mut state);
         }
         Ok(())
@@ -1156,738 +1154,117 @@ pub fn errors_since(watermark: ErrorLogWatermark) -> Vec<String> {
         .collect()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn textual_redaction_covers_certificate_and_private_key_field_variants() {
+        for text in [
+            r#"clientCertificate: "synthetic-client-cert""#,
+            r#"client_certificate=synthetic-client-cert"#,
+            r#"privateKeyPem: "synthetic-private-key""#,
+            r#"private_key_pem=synthetic-private-key"#,
+            r#"certificateData: "synthetic-certificate-data""#,
+        ] {
+            let redacted = redact_for_log(text);
+            assert!(!redacted.contains("synthetic-client-cert"), "{redacted}");
+            assert!(!redacted.contains("synthetic-private-key"), "{redacted}");
+            assert!(
+                !redacted.contains("synthetic-certificate-data"),
+                "{redacted}"
+            );
+            assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn json_log_redaction_covers_certificate_fields() {
+        let redacted = redact_json_for_log(&json!({
+            "clientCertificate": "synthetic-client-cert",
+            "privateKeyPem": "synthetic-private-key",
+            "certificateData": "synthetic-certificate-data",
+        }));
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains("synthetic-client-cert"));
+        assert!(!rendered.contains("synthetic-private-key"));
+        assert!(!rendered.contains("synthetic-certificate-data"));
+    }
+
+    #[test]
+    fn failed_overflow_retries_the_same_bounded_batch_before_new_data() {
+        for (max_buffer_size, max_buffer_bytes) in [(2, usize::MAX), (100, 3)] {
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let calls = Arc::clone(&attempts);
+            let writer = BufferedWriter::with_options(
+                move |text| {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(text.to_owned());
+                    if calls.len() <= 2 {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    Ok(())
+                },
+                BufferedWriterOptions {
+                    max_buffer_size,
+                    max_buffer_bytes,
+                    ..Default::default()
+                },
+            );
+            writer.write("🦀").unwrap();
+            for text in ["b", "rejected"] {
+                let error = writer.write(text).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(writer.pending_len(), 2);
+            }
+            writer.write("c").unwrap();
+            writer.flush().unwrap();
+            assert_eq!(*attempts.lock().unwrap(), ["🦀b", "🦀b", "🦀b", "c"]);
+        }
+    }
+
+    #[test]
+    fn truncated_jsonl_keeps_the_longest_fitting_utf8_prefix() {
+        for prefix in ["a", "a\n", "a🦀", "a\n🦀"] {
+            let entry = json!({"message": format!("{prefix}🦀0123456789")});
+            let expected = json!({"message": format!("{prefix}[truncated]")});
+            let line = format!("{expected}\n");
+            let actual = FileErrorLogSink::serialize_entry(entry, line.len() as u64).unwrap();
+            assert_eq!(actual, line);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_live_log_preserves_backup_until_rotation_can_replace_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("error.log");
+        let backup = dir.path().join("error.log.1");
+        fs::write(&backup, "older").unwrap();
+        fs::write(&path, [b'x'; 96]).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // Allow writes, deny rename/delete.
+            .open(&path)
+            .unwrap();
+        let sink = file_error_log_sink_for_test(path.clone(), 96);
+        sink.log_error("first");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "older");
+        let first = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first).unwrap()["message"],
+            "first"
+        );
+
+        drop(reader);
+        sink.log_error("second");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), first);
+        let second = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&second).unwrap()["message"],
+            "second"
+        );
+    }
+}

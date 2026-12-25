@@ -1,13 +1,15 @@
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;
 use super::workspace::{
-    TextEncoding as WorkspaceTextEncoding, Workspace, file_mtime_ms, path_lock,
+    MAX_EDIT_FILE_BYTES, TextEncoding as WorkspaceTextEncoding, Workspace, file_mtime_ms,
+    path_lock, read_bounded_file,
 };
 use crate::fs_operations::{TextEncoding, find_similar_file, write_file_sync_and_flush};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -46,14 +48,14 @@ use std::{
 ///   tools behave the same way here.
 /// * *"NEVER create documentation files (*.md)…"* and *"Only use emojis…"* —
 ///   advice only, no executor surface.
-pub const WRITE_DESCRIPTION: &str = r#"Writes a file to the local filesystem.
+pub const WRITE_DESCRIPTION: &str = r"Writes a file to the local filesystem.
 
 Usage:
 - This tool will overwrite the existing file if there is one at the provided path.
 - If this is an existing file, you MUST use the Read tool first to read the file's contents. This tool will fail if you did not read the file first.
 - Prefer the Edit tool for modifying existing files — it only sends the diff. Only use this tool to create new files or for complete rewrites.
 - NEVER create documentation files (*.md) or README files unless explicitly requested by the User.
-- Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked."#;
+- Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.";
 
 /// Legacy's `FileEditTool.prompt()` output, verbatim
 /// (`getDefaultEditDescription` in `src/tools/FileEditTool/prompt.ts:9-31`, on the
@@ -69,14 +71,14 @@ Usage:
 /// Two inputs, both measured rather than assumed:
 ///
 /// * `process.env.USER_TYPE === 'ant'` appends a further bullet ("Use the
-///   smallest old_string that's clearly unique— ). The capture ran with
+///   smallest `old_string` that's clearly unique— ). The capture ran with
 ///   `USER_TYPE` unset, which is this repository's own stated external-build
 ///   condition, so 1095 bytes is the non-ant text. An ant build would be longer.
 /// * `isCompactLinePrefixEnabled()` chooses how the line-number prefix is
 ///   *named* in the second bullet: `"line number + tab"` when compact is on,
 ///   `"spaces + line number + arrow"` when off. Measured
 ///   `isCompactLinePrefixEnabled() === true` (`bun .tmp-r50l8-capture.ts`),
-///   because the GrowthBook killswitch `tengu_compact_line_prefix_killswitch`
+///   because the `GrowthBook` killswitch `tengu_compact_line_prefix_killswitch`
 ///   defaults false (`src/utils/file.ts:278-285`) — so "line number + tab" is
 ///   the live wording, and it is the wording that matches this port's Read output
 ///   after [`apply_read_line_numbers`].
@@ -93,7 +95,7 @@ Usage:
 ///   the `has_snapshot` / `is_partial_view` guard; pinned by
 ///   [`transformed_instruction_partial_view_cannot_authorize_edit_or_write`].
 /// * *"preserve the exact indentation … Never include any part of the line
-///   number prefix in the old_string"* — depends on Read actually emitting a
+///   number prefix in the `old_string`"* — depends on Read actually emitting a
 ///   prefix. It did not (see [`READ_DESCRIPTION`]); that is the behaviour fix
 ///   this port came with.
 /// * *"The edit will FAIL if `old_string` is not unique"* — PASS: without
@@ -122,7 +124,7 @@ pub const EDIT_DESCRIPTION: &str = concat!(
 Usage:
 - You must use your `Read` tool at least once in the conversation before editing. This tool will error if you attempt an edit without reading the file."#,
     " \n",
-    r#"- When editing text from Read tool output, ensure you preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix. The line number prefix format is: line number + tab. Everything after that is the actual file content to match. Never include any part of the line number prefix in the old_string or new_string.
+    r#"- When editing text from Read tool output, ensure you preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix. The line number prefix format is: line number + tab. Everything after that is the actual file content to match. Never include any part of the line number prefix in the `old_string` or new_string.
 - ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.
 - Only use emojis if the user explicitly requests it. Avoid adding emojis to files unless asked.
 - The edit will FAIL if `old_string` is not unique in the file. Either provide a larger string with more surrounding context to make it unique or use `replace_all` to change every instance of `old_string`.
@@ -140,7 +142,7 @@ Usage:
 /// ## Three of legacy's interpolations resolve to NOTHING, and that is measured
 ///
 /// `prompt()` computes the text from `getDefaultFileReadingLimits()`, whose two
-/// prompt-shaping fields come from the GrowthBook override `tengu_amber_wren` and
+/// prompt-shaping fields come from the `GrowthBook` override `tengu_amber_wren` and
 /// are `undefined` by default (`src/tools/FileReadTool/limits.ts:76-85`). So in
 /// the default configuration:
 ///
@@ -256,7 +258,7 @@ pub(crate) const FILE_LIMIT_BYTES: u64 = 1024 * 1024;
 pub(crate) const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// `FILE_UNCHANGED_STUB` (`src/tools/FileReadTool/prompt.ts:7-8`) — the whole
-/// tool_result for a deduped Read (`FileReadTool.ts:686-690`).
+/// `tool_result` for a deduped Read (`FileReadTool.ts:686-690`).
 ///
 /// Measured, not retyped: `.loop/r90-laneA/pdf-text-probe.ts` ran the real
 /// `mapToolResultToToolResultBlockParam` on a `file_unchanged` result and
@@ -270,7 +272,7 @@ pub(crate) const FILE_UNCHANGED_STUB: &str = "File unchanged since last read. Th
 /// `CYBER_RISK_MITIGATION_REMINDER` (`src/tools/FileReadTool/FileReadTool.ts:729-731`),
 /// verbatim — 340 UTF-8 bytes.
 ///
-/// Legacy's mapper appends it to every `text` tool_result whose selected
+/// Legacy's mapper appends it to every `text` `tool_result` whose selected
 /// content is truthy (`FileReadTool.ts:698-702`), i.e. NOT to the
 /// `file_unchanged` stub and NOT to either `<system-reminder>` empty/offset
 /// warning. Measured with the real mapper under bun
@@ -423,7 +425,7 @@ fn image_read_max_tokens() -> u64 {
 /// `attachments::js_len` reproduces. `effectiveMaxTokens` is the same env-var
 /// precedence the image arm uses ([`image_read_max_tokens`]), i.e.
 /// `getDefaultFileReadingLimits().maxTokens` (`limits.ts:67-74`) minus the
-/// unported GrowthBook tier.
+/// unported `GrowthBook` tier.
 ///
 /// The served content is the *selected* slice, not the whole file: legacy
 /// validates `content` after `readFileInRange` (`FileReadTool.ts:1030`), so
@@ -485,7 +487,7 @@ pub(crate) fn image_meta_note(file: &crate::image_resizer::ImageReadFile) -> Opt
     file.dimensions
         .as_ref()
         .and_then(|dimensions| crate::image_resizer::create_image_metadata_text(dimensions, None))
-        .map(|note| note.into_owned())
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// The `Read` tool's whole image path: produce, then hand back both halves.
@@ -513,7 +515,7 @@ pub(crate) fn image_meta_note(file: &crate::image_resizer::ImageReadFile) -> Opt
 ///
 /// ## Why a text half exists at all
 ///
-/// Legacy's image tool_result has no text in it, so [`IMAGE_BLOCK_SENT_NOTE`] is
+/// Legacy's image `tool_result` has no text in it, so [`IMAGE_BLOCK_SENT_NOTE`] is
 /// NOT wire content for this arm — it is the summary kept in `ToolResult::content`
 /// for the readers that cannot render blocks (transcript, TUI,
 /// `--output-format json`), and it stays the return value of the string-only
@@ -563,7 +565,12 @@ pub(crate) fn image_meta_note(file: &crate::image_resizer::ImageReadFile) -> Opt
 /// so any change to it is visible.
 fn read_image_result(path: &std::path::Path) -> Result<(String, Vec<Value>, Option<String>)> {
     let display_path = crate::commit_attribution::strip_verbatim(&path.display().to_string());
-    let file = crate::image_resizer::read_image_with_token_budget(
+    let source =
+        fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    Workspace::ensure_single_link_read(&source)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let file = crate::image_resizer::read_open_image_with_token_budget(
+        source,
         path,
         &display_path,
         image_read_max_tokens() as usize,
@@ -707,6 +714,13 @@ pub(crate) fn get_pdf_page_count(
 ) -> Result<Option<u64>> {
     let mut command = Command::new(program);
     command.arg(path);
+    get_pdf_page_count_with_command(command, cancelled)
+}
+
+fn get_pdf_page_count_with_command(
+    mut command: Command,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<u64>> {
     let output = match run_bounded(command, &|| cancelled(), PDFINFO_TIMEOUT) {
         Ok(output) => output,
         Err(error) => {
@@ -810,10 +824,17 @@ fn extract_pdf_pages_range(
     cancelled: &dyn Fn() -> bool,
     output_root: Option<&Path>,
 ) -> Result<PdfExtraction> {
-    let original_size = path
+    // Open the source before any external process is started. The handle is
+    // retained through the bounded snapshot below, so replacing or growing
+    // `path` after this point cannot make `pdftoppm` read a different file.
+    let source_file =
+        fs::File::open(path).with_context(|| format!("could not stat {}", path.display()))?;
+    Workspace::ensure_single_link_read(&source_file)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let source_metadata = source_file
         .metadata()
-        .with_context(|| format!("could not stat {}", path.display()))?
-        .len();
+        .with_context(|| format!("could not stat {}", path.display()))?;
+    let original_size = source_metadata.len();
     if original_size == 0 {
         bail!("PDF file is empty: {}", path.display());
     }
@@ -828,8 +849,7 @@ fn extract_pdf_pages_range(
     let available = Command::new(program)
         .arg("-v")
         .output()
-        .map(|output| output.status.success() || !output.stderr.is_empty())
-        .unwrap_or(false);
+        .is_ok_and(|output| output.status.success() || !output.stderr.is_empty());
     if !available {
         bail!(
             "pdftoppm is not installed. Install poppler-utils (e.g. `brew install poppler` or `apt-get install poppler-utils`) to enable PDF page rendering."
@@ -843,6 +863,22 @@ fn extract_pdf_pages_range(
     // Resolved here, not by the caller, because legacy resolves it at this
     // point too — AFTER the size and `pdftoppm`-availability failures — so a
     // missing home cannot mask an earlier, more specific error.
+    let output_dir = create_pdf_output_directory(output_root)?;
+    let snapshot_path = output_dir.join("source.pdf");
+    write_bounded_pdf_snapshot(source_file, original_size, &snapshot_path)?;
+    let result = run_pdf_page_extraction(
+        &snapshot_path,
+        original_size,
+        range,
+        program,
+        cancelled,
+        &output_dir,
+    );
+    let _ = fs::remove_file(&snapshot_path);
+    result
+}
+
+fn create_pdf_output_directory(output_root: Option<&Path>) -> Result<PathBuf> {
     let output_root = match output_root {
         Some(root) => root.to_path_buf(),
         None => pdf_tool_results_dir()?,
@@ -854,6 +890,17 @@ fn extract_pdf_pages_range(
     ));
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("could not create {}", output_dir.display()))?;
+    Ok(output_dir)
+}
+
+fn run_pdf_page_extraction(
+    snapshot_path: &Path,
+    original_size: u64,
+    range: Option<PdfPageRange>,
+    program: &str,
+    cancelled: &dyn Fn() -> bool,
+    output_dir: &Path,
+) -> Result<PdfExtraction> {
     let prefix = output_dir.join("page");
     let mut command = Command::new(program);
     command.args(["-jpeg", "-r", "100"]);
@@ -865,9 +912,12 @@ fn extract_pdf_pages_range(
             command.args(["-l", &last.to_string()]);
         }
     }
-    command.arg(path).arg(&prefix);
+    command.arg(&snapshot_path).arg(&prefix);
     let cancel = || cancelled();
-    let output = run_bounded(command, &cancel, PDF_EXTRACT_TIMEOUT)?;
+    let output = match run_bounded(command, &cancel, PDF_EXTRACT_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => return Err(error),
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.to_ascii_lowercase().contains("password") {
@@ -882,7 +932,7 @@ fn extract_pdf_pages_range(
         bail!("pdftoppm failed: {stderr}");
     }
     let mut pages: Vec<PathBuf> = fs::read_dir(&output_dir)?
-        .filter_map(|entry| entry.ok())
+        .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jpg"))
         .collect();
@@ -892,13 +942,67 @@ fn extract_pdf_pages_range(
     }
     Ok(PdfExtraction {
         count: pages.len(),
-        output_dir,
+        output_dir: output_dir.to_path_buf(),
         pages,
         original_size,
     })
 }
 
-/// The tool result FileReadTool maps for a `parts` result
+/// Copy an already-open PDF into a private extraction directory while keeping
+/// the source-size limit on the same file handle that was inspected. A child
+/// process receives this immutable snapshot instead of reopening the caller's
+/// path, closing the metadata/path replacement race around `pdftoppm`.
+fn write_bounded_pdf_snapshot(
+    source: fs::File,
+    metadata_len: u64,
+    destination: &Path,
+) -> Result<()> {
+    if metadata_len == 0 {
+        bail!("PDF file is empty");
+    }
+    if metadata_len > PDF_MAX_EXTRACT_SIZE {
+        bail!(
+            "PDF file exceeds maximum allowed size for text extraction ({}).",
+            format_file_size(PDF_MAX_EXTRACT_SIZE)
+        );
+    }
+
+    let mut output = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not create {}", destination.display()));
+        }
+    };
+    let mut limited = source.take(PDF_MAX_EXTRACT_SIZE.saturating_add(1));
+    let copied = match std::io::copy(&mut limited, &mut output) {
+        Ok(copied) => copied,
+        Err(error) => {
+            let _ = fs::remove_file(destination);
+            return Err(error)
+                .with_context(|| format!("could not snapshot {}", destination.display()));
+        }
+    };
+    if copied > PDF_MAX_EXTRACT_SIZE {
+        let _ = fs::remove_file(destination);
+        bail!(
+            "PDF file exceeds maximum allowed size for text extraction ({}).",
+            format_file_size(PDF_MAX_EXTRACT_SIZE)
+        );
+    }
+    if let Err(error) = output.flush() {
+        let _ = fs::remove_file(destination);
+        return Err(error)
+            .with_context(|| format!("could not flush PDF snapshot {}", destination.display()));
+    }
+    Ok(())
+}
+
+/// The tool result `FileReadTool` maps for a `parts` result
 /// (`FileReadTool.ts:679-685`). This string IS the whole `tool_result`
 /// `content`: legacy maps a `parts` result to a string (`:679-685`), while the
 /// page images travel in the separate `newMessages` turn (`:916-945`) that
@@ -940,8 +1044,7 @@ pub(crate) fn pdf_page_image_blocks(
 ) -> Result<Vec<crate::api::ContentBlock>> {
     let mut blocks = Vec::with_capacity(extraction.pages.len());
     for page in &extraction.pages {
-        let buffer =
-            fs::read(page).with_context(|| format!("could not read {}", page.display()))?;
+        let buffer = read_bounded_pdf_page_image(page)?;
         let (data, media_type) = page_image_bytes(&buffer)?;
         blocks.push(crate::api::ContentBlock::Image(format!(
             "data:image/{media_type};base64,{}",
@@ -949,6 +1052,133 @@ pub(crate) fn pdf_page_image_blocks(
         )));
     }
     Ok(blocks)
+}
+
+/// Read one generated JPEG using the same source-byte ceiling as ordinary image
+/// reads. The metadata check and cap-plus-one read use the same open file handle,
+/// so a page that grows after the metadata check cannot bypass the limit before
+/// it reaches the image resizer.
+fn read_bounded_pdf_page_image(page: &Path) -> Result<Vec<u8>> {
+    let file =
+        fs::File::open(page).with_context(|| format!("could not read {}", page.display()))?;
+    let file_size = file.metadata()?.len();
+    read_bounded_pdf_page_image_from_reader(
+        file,
+        file_size,
+        page,
+        crate::image_resizer::MAX_IMAGE_SOURCE_BYTES,
+    )
+    .with_context(|| format!("could not read {}", page.display()))
+}
+
+fn read_bounded_pdf_page_image_from_reader(
+    reader: impl Read,
+    file_size: u64,
+    page: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+
+    if file_size > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("image source is {file_size} bytes, exceeding the {max_bytes} byte limit"),
+        ));
+    }
+
+    let capacity = usize::try_from(file_size).map_err(|_| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            "image source size does not fit memory",
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "image source grew beyond the {max_bytes} byte limit while reading {}",
+                page.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod pdf_page_image_bounds_tests {
+    use super::read_bounded_pdf_page_image_from_reader;
+    use std::io::{self, Cursor, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn page_image_reader_accepts_exact_limit() {
+        assert_eq!(
+            read_bounded_pdf_page_image_from_reader(
+                Cursor::new(b"jpeg"),
+                4,
+                std::path::Path::new("page.jpg"),
+                4,
+            )
+            .unwrap(),
+            b"jpeg"
+        );
+    }
+
+    #[test]
+    fn page_image_reader_rejects_oversized_metadata_before_reading() {
+        let mut reader = GrowingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        let error = read_bounded_pdf_page_image_from_reader(
+            &mut reader,
+            17,
+            std::path::Path::new("page.jpg"),
+            16,
+        )
+        .expect_err("metadata past cap should reject");
+        assert!(
+            error
+                .to_string()
+                .contains("17 bytes, exceeding the 16 byte limit")
+        );
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn page_image_reader_detects_growth_after_metadata_with_cap_plus_one_read() {
+        let mut reader = GrowingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        let error = read_bounded_pdf_page_image_from_reader(
+            &mut reader,
+            1,
+            std::path::Path::new("page.jpg"),
+            16,
+        )
+        .expect_err("growth after metadata should reject");
+        assert!(error.to_string().contains("grew beyond the 16 byte limit"));
+        assert_eq!(reader.consumed, 17);
+    }
 }
 
 /// One extracted page, resized and media-typed. `media_type` is the BARE form
@@ -972,7 +1202,7 @@ fn page_image_bytes(buffer: &[u8]) -> Result<(Vec<u8>, String)> {
 }
 
 /// `Read` on a `.pdf` with `pages` (`FileReadTool.ts:895-945`): extract, then
-/// hand back both legacy halves — the `parts` tool_result text and the page
+/// hand back both legacy halves — the `parts` `tool_result` text and the page
 /// image blocks, which legacy returns as one separate `isMeta` user message
 /// (`:916-945`) and this port queues on `meta_out`.
 ///
@@ -1081,13 +1311,46 @@ pub(crate) fn pdf_unsupported_error() -> String {
 /// `PDF_TARGET_RAW_SIZE` (`src/constants/apiLimits.ts:54`).
 pub(crate) const PDF_TARGET_RAW_SIZE: u64 = 20 * 1024 * 1024;
 
+/// Read exactly one opened PDF handle and reject both an initially oversized
+/// file and a file that grew after the metadata snapshot.
+fn read_pdf_bytes_from_reader(
+    mut reader: impl std::io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+    display_path: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if metadata_len == 0 {
+        bail!("PDF file is empty: {display_path}");
+    }
+    if metadata_len > max_bytes {
+        bail!(
+            "PDF file exceeds maximum allowed size of {}.",
+            format_file_size(max_bytes)
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "PDF file exceeds maximum allowed size of {}.",
+            format_file_size(max_bytes)
+        );
+    }
+    Ok(bytes)
+}
+
 /// `readPDF` (`src/utils/pdf.ts:34-105`) plus legacy's `case 'pdf'` halves.
 ///
 /// Returns `(text, block)`: the text is
 /// `PDF file read: <path> (<size>)` (`FileReadTool.ts:672-678`), which is the
 /// WHOLE tool result, and the block is the one `document` block legacy sends as
 /// a SEPARATE `isMeta` user message (`:999-1016`) — never part of the
-/// tool_result content.
+/// `tool_result` content.
 ///
 /// The error strings are `readPDF`'s, with the RESOLVED path (legacy's
 /// `resolvedFilePath`) run through [`crate::commit_attribution::strip_verbatim`]
@@ -1095,19 +1358,19 @@ pub(crate) const PDF_TARGET_RAW_SIZE: u64 = 20 * 1024 * 1024;
 pub(crate) fn read_pdf_document(path: &Path) -> Result<(String, crate::api::ContentBlock)> {
     use base64::Engine;
     let display_path = crate::commit_attribution::strip_verbatim(&path.display().to_string());
-    let original_size = fs::metadata(path)
-        .with_context(|| format!("PDF file is empty: {display_path}"))?
-        .len();
-    if original_size == 0 {
+    let file =
+        fs::File::open(path).with_context(|| format!("PDF file is empty: {display_path}"))?;
+    Workspace::ensure_single_link_read(&file)
+        .with_context(|| format!("could not read {display_path}"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("PDF file is empty: {display_path}"))?;
+    if !metadata.is_file() {
         bail!("PDF file is empty: {display_path}");
     }
-    if original_size > PDF_TARGET_RAW_SIZE {
-        bail!(
-            "PDF file exceeds maximum allowed size of {}.",
-            format_file_size(PDF_TARGET_RAW_SIZE)
-        );
-    }
-    let bytes = fs::read(path)?;
+    let original_size = metadata.len();
+    let bytes =
+        read_pdf_bytes_from_reader(file, original_size, PDF_TARGET_RAW_SIZE, &display_path)?;
     // `%PDF-` magic check (`pdf.ts:70-85`): an invalid document block poisons
     // every later request in the session, so legacy refuses it up front.
     if !bytes.starts_with(b"%PDF-") {
@@ -1123,6 +1386,120 @@ pub(crate) fn read_pdf_document(path: &Path) -> Result<(String, crate::api::Cont
         data,
     };
     Ok((text, block))
+}
+
+#[cfg(test)]
+mod pdf_read_bounds_tests {
+    use super::{
+        PDF_MAX_EXTRACT_SIZE, PDF_TARGET_RAW_SIZE, read_pdf_bytes_from_reader,
+        write_bounded_pdf_snapshot,
+    };
+    use std::io::{self, Cursor, Read, Write};
+
+    struct GrowingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn pdf_reader_accepts_exact_limit_and_rejects_oversized_metadata() {
+        assert_eq!(
+            read_pdf_bytes_from_reader(Cursor::new(b"%PDF"), 4, 4, "test.pdf").unwrap(),
+            b"%PDF"
+        );
+        let error = read_pdf_bytes_from_reader(Cursor::new(b"%PDFx"), 5, 4, "test.pdf")
+            .expect_err("metadata past cap should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+    }
+
+    #[test]
+    fn pdf_reader_detects_growth_and_reads_at_most_cap_plus_one() {
+        let mut reader = GrowingReader {
+            remaining: 100,
+            consumed: 0,
+        };
+        let error = read_pdf_bytes_from_reader(&mut reader, 1, 16, "test.pdf")
+            .expect_err("growth after metadata should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert_eq!(reader.consumed, 17);
+    }
+
+    #[test]
+    fn pdf_path_reader_keeps_valid_pdf_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.pdf");
+        std::fs::write(&valid, b"%PDF-1.7\nfixture").unwrap();
+        assert!(
+            read_pdf_bytes_from_reader(
+                std::fs::File::open(&valid).unwrap(),
+                std::fs::metadata(&valid).unwrap().len(),
+                PDF_TARGET_RAW_SIZE,
+                "valid.pdf",
+            )
+            .unwrap()
+            .starts_with(b"%PDF-")
+        );
+
+        let oversized = directory.path().join("large.pdf");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(PDF_TARGET_RAW_SIZE + 1).unwrap();
+        let error = read_pdf_bytes_from_reader(
+            std::fs::File::open(&oversized).unwrap(),
+            std::fs::metadata(&oversized).unwrap().len(),
+            PDF_TARGET_RAW_SIZE,
+            "large.pdf",
+        )
+        .expect_err("sparse over-limit PDF should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert_eq!(
+            std::fs::metadata(&oversized).unwrap().len(),
+            PDF_TARGET_RAW_SIZE + 1
+        );
+    }
+
+    #[test]
+    fn pdf_snapshot_uses_open_handle_after_source_path_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.pdf");
+        let replacement = directory.path().join("replacement.pdf");
+        let snapshot = directory.path().join("snapshot.pdf");
+        std::fs::write(&source, b"%PDF-original").unwrap();
+        let source_file = std::fs::File::open(&source).unwrap();
+        let source_len = source_file.metadata().unwrap().len();
+        std::fs::rename(&source, &replacement).unwrap();
+
+        write_bounded_pdf_snapshot(source_file, source_len, &snapshot).unwrap();
+
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"%PDF-original");
+        assert_eq!(std::fs::read(&replacement).unwrap(), b"%PDF-original");
+    }
+
+    #[test]
+    fn pdf_snapshot_rejects_growth_past_extraction_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.pdf");
+        let snapshot = directory.path().join("snapshot.pdf");
+        let mut source_file = std::fs::File::create(&source).unwrap();
+        source_file.write_all(b"%PDF").unwrap();
+        source_file.set_len(PDF_MAX_EXTRACT_SIZE + 1).unwrap();
+        let source_file = std::fs::File::open(&source).unwrap();
+        let source_len = source_file.metadata().unwrap().len();
+
+        let error = write_bounded_pdf_snapshot(source_file, source_len, &snapshot)
+            .expect_err("metadata past extraction cap should reject");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert!(!snapshot.exists());
+    }
 }
 
 /// `Read` on a `.pdf` WITHOUT `pages` (`FileReadTool.ts:948-1016`), in legacy's
@@ -1205,7 +1582,7 @@ fn read_pdf_whole_result(
 /// The format is legacy's `formatFileLines` → `addLineNumbers`
 /// (`src/utils/file.ts:290-318`) in the `isCompactLinePrefixEnabled()` branch —
 /// `"<number>\t<line>"` — which is the branch that is live by default (the
-/// GrowthBook killswitch defaults false) and the branch [`EDIT_DESCRIPTION`]
+/// `GrowthBook` killswitch defaults false) and the branch [`EDIT_DESCRIPTION`]
 /// tells the model to expect. Four things the table pins that a naive
 /// implementation gets wrong:
 ///
@@ -1331,6 +1708,8 @@ fn read_oversized_range(
 
     let file =
         fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    Workspace::ensure_single_link_read(&file)
+        .with_context(|| format!("could not read {}", path.display()))?;
     let mut reader = BufReader::new(file);
     // A UTF-16 file cannot be streamed line-by-line as UTF-8, so detect from the
     // head and transcode it incrementally before applying the same line logic.
@@ -1501,7 +1880,7 @@ fn append_ranged_output(output: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> s
     if required > output.capacity() {
         output
             .try_reserve_exact(required - output.len())
-            .map_err(|error| Error::new(ErrorKind::Other, error.to_string()))?;
+            .map_err(|error| Error::other(error.to_string()))?;
     }
     output.extend_from_slice(bytes);
     Ok(())
@@ -2045,9 +2424,8 @@ fn require_fresh_read(
     Ok(())
 }
 
-/// `MAX_EDIT_FILE_SIZE` (`FileEditTool.ts:84`), a 1 GiB stat-byte guard against
+/// `MAX_EDIT_FILE_BYTES` (`FileEditTool.ts:84`), a 1 GiB stat-byte guard against
 /// OOM — not Read's 1 MiB text cap.
-const MAX_EDIT_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// `BufferEncoding` as far as the two writers care (`detectEncodingForResolvedPath`,
 /// `src/utils/fileRead.ts:20-49`): UTF-16LE only when the file opens with `FF FE`,
@@ -2064,13 +2442,24 @@ pub(crate) enum FileEncoding {
     Utf16Be,
 }
 
-/// What `readFileSyncWithMetadata` hands a writer: the CRLF-normalised text, the
-/// encoding it detected, and the line endings it sampled from the raw head
-/// (`src/utils/fileRead.ts:75-98`).
+/// Keep decoded text in its on-disk form for attribution. Only matching and
+/// freshness checks need the LF-normalised view.
 pub(crate) struct EditableFile {
-    pub content: String,
+    pub raw_content: String,
     pub encoding: FileEncoding,
     pub endings: LineEndings,
+}
+
+impl EditableFile {
+    /// A whole-file replacement must restore the BOM hidden by Read, including
+    /// when Edit fills a blank file. UTF-16 detection depends on that marker.
+    fn replacement_content(&self, text: &str) -> String {
+        let mut content = apply_line_endings(text, self.endings);
+        if self.raw_content.starts_with('\u{feff}') && !content.starts_with('\u{feff}') {
+            content.insert(0, '\u{feff}');
+        }
+        content
+    }
 }
 
 impl FileEncoding {
@@ -2105,7 +2494,7 @@ impl FileEncoding {
 
 /// The reader both writers use (`readFileSyncWithMetadata`,
 /// `src/utils/fileRead.ts:75-98`): detect the encoding from the bytes, decode,
-/// then normalise CRLF to LF for matching.
+/// and sample line endings before normalising for matching.
 ///
 /// `fs::read_to_string` alone was the port's whole reader, and it *errors* on a
 /// UTF-16 file legacy edits happily. Decoding here keeps a file that legacy can
@@ -2126,7 +2515,14 @@ impl FileEncoding {
 /// wrapper is local, so the sentences the tool has always shown keep their
 /// shape (`write requires UTF-8 text: …`).
 fn read_editable_file(path: &Path) -> Result<EditableFile> {
-    let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let (_, bytes) = read_bounded_file(path, MAX_EDIT_FILE_BYTES)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let Some(bytes) = bytes else {
+        bail!(
+            "File is too large to edit. Maximum editable file size is {}.",
+            format_file_size(MAX_EDIT_FILE_BYTES)
+        );
+    };
     let encoding = FileEncoding::from_bytes(&bytes);
     let text = encoding.shared().decode(&bytes).with_context(|| {
         let reason = match encoding {
@@ -2144,7 +2540,7 @@ fn read_editable_file(path: &Path) -> Result<EditableFile> {
     // (`:92`): after normalising, every file would look like LF.
     let endings = detect_line_endings(&text);
     Ok(EditableFile {
-        content: normalize_line_endings(&text),
+        raw_content: text,
         encoding,
         endings,
     })
@@ -2170,13 +2566,14 @@ fn write_editable_file(path: &Path, content: &str, encoding: FileEncoding) -> Re
 /// (`FileEditTool.ts` `validateInput` at `:137-362`, then `call` at `:387-574`).
 ///
 /// Returns the exact bytes to write and the exact message the model sees.
-/// `existing` is the CRLF-normalised current text, or `None` when the file does
+/// `existing` is the decoded current file, or `None` when the file does
 /// not exist — the two cases legacy distinguishes before anything else.
 fn edit_file(
     workspace: &Workspace,
     path: &Path,
     file_path: &str,
     input: &Value,
+    existing: Option<&EditableFile>,
 ) -> Result<(String, String)> {
     let old = Workspace::input_str(input, "old_string")?;
     let new = Workspace::input_str(input, "new_string")?;
@@ -2189,12 +2586,7 @@ fn edit_file(
     if old == new {
         bail!("No changes to make: old_string and new_string are exactly the same.");
     }
-    let existing = if path.exists() {
-        Some(read_editable_file(path)?)
-    } else {
-        None
-    };
-    let Some(existing) = existing.as_ref() else {
+    let Some(existing) = existing else {
         // `:224-246` — a missing file is reachable only through the
         // empty-`old_string` creation form.
         if old.is_empty() {
@@ -2206,18 +2598,25 @@ fn edit_file(
             workspace.root().display()
         );
         if let Some(similar) = find_similar_file(path) {
-            message.push_str(&format!(" Did you mean {similar}?"));
+            message.push_str(" Did you mean ");
+            message.push_str(&similar);
+            message.push('?');
         }
         bail!("{message}");
     };
-    let normalized = existing.content.as_str();
+    let normalized = normalize_line_endings(&existing.raw_content);
+    let normalized = normalized.as_str();
     // `:249-264` — an empty `old_string` against an existing file is file
     // CREATION, so it may only fill a file whose content is blank.
     if old.is_empty() {
-        if !normalized.trim().is_empty() {
+        let body = normalized.strip_prefix('\u{feff}').unwrap_or(normalized);
+        if !body.trim().is_empty() {
             bail!("Cannot create new file - file already exists.");
         }
-        return Ok((new.to_owned(), edit_success_message(file_path, replace_all)));
+        return Ok((
+            existing.replacement_content(new),
+            edit_success_message(file_path, replace_all),
+        ));
     }
     // `:266-273` — Edit refuses notebooks outright; without this the port would
     // happily rewrite notebook JSON by hand.
@@ -2328,14 +2727,14 @@ pub(crate) fn execute_with_cancel(
 /// `tool_result` `content` array (`FileReadTool.ts:656-668`) and the separate
 /// `isMeta` user messages it returns as `newMessages`.
 ///
-/// `blocks_out` is set to `Some(..)` by the one arm whose legacy tool_result is
+/// `blocks_out` is set to `Some(..)` by the one arm whose legacy `tool_result` is
 /// an ARRAY rather than a string: the image `Read` arm (`FileReadTool.ts:656-668`).
 /// Both PDF arms leave it untouched, because legacy's PDF tool_result is the
 /// `pdf` / `parts` summary STRING (`:672-685`) and their blocks travel in
 /// `newMessages` instead: `meta_out` receives the text note from the image arm
 /// (`:879-890`), the page-image array from `.pdf` + `pages` (`:916-945`) and the
 /// one `document` block from a whole-document read (`:999-1016`). The notebook
-/// `Read` arm also sets `blocks_out`: its legacy tool_result `content` is the
+/// `Read` arm also sets `blocks_out`: its legacy `tool_result` `content` is the
 /// mapped cell array (`src/utils/notebook.ts:188-215`), not a string. Every other
 /// arm (`Edit`, `Write`, text `Read`) leaves both exactly as the caller found
 /// them, so the string `content` stays the whole result for them.
@@ -2659,63 +3058,60 @@ pub(crate) fn execute_capturing_blocks(
             // file uneditable although legacy edits it.
             if name == "Edit" {
                 if let Ok(metadata) = fs::metadata(&path) {
-                    if metadata.is_file() && metadata.len() > MAX_EDIT_FILE_SIZE {
+                    if metadata.is_file() && metadata.len() > MAX_EDIT_FILE_BYTES {
                         bail!(
                             "File is too large to edit ({}). Maximum editable file size is {}.",
                             format_file_size(metadata.len()),
-                            format_file_size(MAX_EDIT_FILE_SIZE)
+                            format_file_size(MAX_EDIT_FILE_BYTES)
                         );
                     }
                 }
             }
             let existing = if path.exists() {
+                // A streamed window cannot authorize either writer. Refuse before
+                // decoding up to 1 GiB of a file we already know we cannot edit.
+                if workspace.is_partial_view(&path) {
+                    bail!("{NOT_READ_YET}");
+                }
                 Some(read_editable_file(&path)?)
             } else {
                 None
             };
-            let existing_text = existing.as_ref().map(|file| file.content.as_str());
             let encoding = existing
                 .as_ref()
                 .map(|file| file.encoding)
                 .unwrap_or(FileEncoding::Utf8);
             let (new_content, message) = if name == "Edit" {
-                edit_file(workspace, &path, &file_path, input)?
+                edit_file(workspace, &path, &file_path, input, existing.as_ref())?
             } else {
-                let content = Workspace::input_str(input, "content")?.to_owned();
-                match existing_text {
+                let content = Workspace::input_str(input, "content")?;
+                match existing.as_ref() {
                     // `FileWriteTool.ts:198-219` — the same read gate, with the
                     // Write tool's own staleness sentence.
-                    Some(raw) => {
-                        require_fresh_read(workspace, &path, Some(raw), "Write")?;
-                        // Re-apply the file's existing line-ending convention.
-                        // `Write` used to store the model's `content` verbatim,
-                        // so writing LF text to a CRLF file converted the whole
-                        // file to LF — an unrequested whitespace churn across
-                        // every line. `Edit` already re-applies `existing.endings`
-                        // (`:1747`), and `fs_operations::write_text_content`
-                        // documents re-expansion as the write path's job. A file
-                        // that was CRLF stays CRLF; the result is what a human
-                        // editor's save would produce.
-                        let endings = detect_line_endings(raw);
-                        let content = apply_line_endings(&content, endings);
+                    Some(file) => {
+                        let normalized = normalize_line_endings(&file.raw_content);
+                        require_fresh_read(workspace, &path, Some(&normalized), "Write")?;
                         (
-                            content,
+                            file.replacement_content(content),
                             format!("The file {file_path} has been updated successfully."),
                         )
                     }
                     // A brand-new file has no convention to preserve, so the
                     // model's `content` is written as given.
                     None => (
-                        content,
+                        content.to_owned(),
                         format!("File created successfully at: {file_path}"),
                     ),
                 }
             };
-            // Re-read under the path lock immediately before writing. This
-            // closes the stale-snapshot window between validation and write for
-            // all executors in this process.
-            verify_still_fresh(workspace, &path, name)?;
-            write_editable_file(&path, &new_content, encoding)?;
+            // Serialize the final comparison and replacement as one operation.
+            // A process arriving after release must check its own snapshot again.
+            {
+                #[cfg(windows)]
+                let _commit_guard = super::workspace::reserve_file_commit(&path, name)?;
+                verify_still_fresh(workspace, &path, name)?;
+                write_editable_file(&path, &new_content, encoding)?;
+            }
             // Commit attribution: legacy calls this "after Edit/Write tool
             // completes" (`src/utils/commitAttribution.ts:400`). Placed after the
             // write succeeds and before `record_read` (which moves `path` and
@@ -2745,7 +3141,7 @@ pub(crate) fn execute_capturing_blocks(
                 Some(old_file) => {
                     crate::commit_attribution::record_file_modification(
                         &attr_key,
-                        &old_file.content,
+                        &old_file.raw_content,
                         &new_content,
                         attr_mtime,
                     );
@@ -2853,3272 +3249,329 @@ fn project_root_for(roots: &[PathBuf], path: &Path) -> PathBuf {
         .unwrap_or_else(|| roots.first().cloned().unwrap_or_default())
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod text_file_regressions {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    #[cfg(windows)]
+    #[test]
+    fn competing_commit_refuses_create_and_update_without_touching_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("file.txt");
+        let mut workspace = Workspace::new(root.path(), &[])?;
+        let write = json!({"file_path": "file.txt", "content": "new"});
+        let edit = json!({"file_path": "file.txt", "old_string": "old", "new_string": "new"});
+        let other = super::super::workspace::reserve_file_commit(&path, "Write")?;
+        let error = execute(&mut workspace, "Write", &write).unwrap_err();
+        assert_eq!(error.to_string(), WRITE_STALE);
+        assert!(!path.exists());
+        assert!(!workspace.has_snapshot(&path));
+
+        let bytes = "\u{feff}old\r\n".as_bytes();
+        fs::write(&path, bytes)?;
+        execute(&mut workspace, "Read", &json!({"file_path": "file.txt"}))?;
+        for (tool, input, expected) in [("Edit", &edit, EDIT_STALE), ("Write", &write, WRITE_STALE)]
+        {
+            let error = execute(&mut workspace, tool, input).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fs::read(&path)?, bytes);
+            assert_eq!(workspace.snapshot(&path), Some("\u{feff}old\r\n"));
+        }
+        drop(other);
+        execute(&mut workspace, "Edit", &edit)?;
+        assert_eq!(fs::read(&path)?, "\u{feff}new\r\n".as_bytes());
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_replace_releases_commit_and_preserves_snapshot_for_retry() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("file.txt");
+        fs::write(&path, "before")?;
+        let mut workspace = Workspace::new(root.path(), &[])?;
+        let input = json!({"file_path": "file.txt", "content": "after"});
+        execute(&mut workspace, "Read", &input)?;
+        // Allow reads and writes, but deny the final rename over this file.
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&path)?;
+        let error = execute(&mut workspace, "Write", &input).unwrap_err();
+        assert!(error.to_string().contains("EPERM"), "{error}");
+        assert_eq!(fs::read_to_string(&path)?, "before");
+        assert_eq!(workspace.snapshot(&path), Some("before"));
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        drop(reader);
+        execute(&mut workspace, "Write", &input)?;
+        assert_eq!(fs::read_to_string(&path)?, "after");
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_utf16_window_refuses_writers_before_decoding_the_tail() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("large.txt");
+        // The surrogate pair straddles the decoder's 8192-byte boundary.
+        let head = format!("\u{feff}{}\n\u{1f642}中\r\n", "x".repeat(4093));
+        let mut file = fs::File::create(&path)?;
+        file.write_all(&WorkspaceTextEncoding::Utf16Be.encode(&head))?;
+        // An odd final byte makes a whole-file decode observably fail.
+        file.set_len(FILE_LIMIT_BYTES + 1)?;
+        drop(file);
+
+        let mut workspace = Workspace::new(root.path(), &[])?;
+        let window = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path": "large.txt", "offset": 2, "limit": 1}),
+        )?;
+        assert_eq!(window, "2\t\u{1f642}中");
+        assert!(workspace.is_partial_view(&path));
+        for (tool, input) in [
+            ("Write", json!({"file_path": "large.txt", "content": "new"})),
+            (
+                "Edit",
+                json!({"file_path": "large.txt", "old_string": "中", "new_string": "new"}),
+            ),
+        ] {
+            let error = execute(&mut workspace, tool, &input).unwrap_err();
+            assert_eq!(error.to_string(), NOT_READ_YET, "{tool}");
+        }
+        assert_eq!(fs::metadata(path)?.len(), FILE_LIMIT_BYTES + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn write_preserves_bom_crlf_and_snapshot_for_followup_edit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("text.txt");
+        for encoding in [
+            WorkspaceTextEncoding::Utf8,
+            WorkspaceTextEncoding::Utf16Le,
+            WorkspaceTextEncoding::Utf16Be,
+        ] {
+            let mut workspace = Workspace::new(root.path(), &[])?;
+            fs::write(&path, encoding.encode("\u{feff}old\r\n"))?;
+            execute(&mut workspace, "Read", &json!({"file_path": "text.txt"}))?;
+            execute(
+                &mut workspace,
+                "Write",
+                &json!({"file_path": "text.txt", "content": "新\n\u{1f642}\r\n"}),
+            )?;
+            let expected = "\u{feff}新\r\n\u{1f642}\r\n";
+            assert_eq!(fs::read(&path)?, encoding.encode(expected));
+            assert_eq!(workspace.snapshot(&path), Some(expected));
+            execute(
+                &mut workspace,
+                "Edit",
+                &json!({"file_path": "text.txt", "old_string": "新", "new_string": "next"}),
+            )?;
+            let read = execute(&mut workspace, "Read", &json!({"file_path": "text.txt"}))?;
+            assert!(read.starts_with("1\tnext\n2\t\u{1f642}\n3\t"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edit_refills_bom_only_file_after_empty_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("text.txt");
+        // Literal BOM + U+65B0 in UTF-8, UTF-16LE and UTF-16BE.
+        for (bytes, bom_len) in [
+            (b"\xef\xbb\xbf\xe6\x96\xb0".as_slice(), 3),
+            (b"\xff\xfe\xb0\x65".as_slice(), 2),
+            (b"\xfe\xff\x65\xb0".as_slice(), 2),
+        ] {
+            let mut workspace = Workspace::new(root.path(), &[])?;
+            fs::write(&path, bytes)?;
+            execute(&mut workspace, "Read", &json!({"file_path": "text.txt"}))?;
+            for new in ["新", "\u{feff}新"] {
+                execute(
+                    &mut workspace,
+                    "Write",
+                    &json!({"file_path": "text.txt", "content": ""}),
+                )?;
+                assert_eq!(fs::read(&path)?, &bytes[..bom_len]);
+                assert_eq!(workspace.snapshot(&path), Some("\u{feff}"));
+                execute(
+                    &mut workspace,
+                    "Edit",
+                    &json!({"file_path": "text.txt", "old_string": "", "new_string": new}),
+                )?;
+                assert_eq!(fs::read(&path)?, bytes);
+                assert_eq!(workspace.snapshot(&path), Some("\u{feff}新"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crlf_write_and_edit_credit_only_actual_changes() -> Result<()> {
+        use crate::commit_attribution as attribution;
+
+        let root = tempfile::tempdir()?;
+        let mut workspace = Workspace::new(root.path(), &[])?;
+        let input = json!({"file_path": "crlf.txt"});
+        let original = "a\r\nb\r\nc\r\n";
+        fs::write(root.path().join("crlf.txt"), original)?;
+        let path = workspace.resolve_file(&input)?;
+        let attr_path = attribution::strip_verbatim(&path.to_string_lossy());
+        let check = |expected: &str, contribution: i64| -> Result<()> {
+            assert_eq!(fs::read(&path)?, expected.as_bytes());
+            let tracker = attribution::tracker().expect("write installs the tracker");
+            let key =
+                attribution::normalize_file_path(&attr_path, &tracker.cwd, tracker.sep, &|_| None);
+            let state = &tracker.state.file_states[&key];
+            assert_eq!(state.claude_contribution, contribution);
+            assert_eq!(
+                state.content_hash,
+                attribution::compute_content_hash(expected)
+            );
+            Ok(())
+        };
+        execute(&mut workspace, "Read", &input)?;
+        execute(
+            &mut workspace,
+            "Write",
+            &json!({"file_path": "crlf.txt", "content": "a\nb\nc\n"}),
+        )?;
+        check(original, 0)?;
+        execute(
+            &mut workspace,
+            "Edit",
+            &json!({"file_path": "crlf.txt", "old_string": "b", "new_string": "B"}),
+        )?;
+        check("a\r\nB\r\nc\r\n", 1)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod workspace_read_hard_link_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ranged_image_pdf_and_pdf_extraction_refuse_external_hard_links() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let mut workspace = Workspace::new(root.path(), &[])?;
+        let check_rejected = |error: anyhow::Error| {
+            assert!(
+                format!("{error:#}")
+                    .contains("workspace reads refuse files with multiple NTFS hard links"),
+                "unexpected refusal: {error:#}"
+            );
+        };
+
+        let range_source = outside.path().join("range.txt");
+        let range_alias = root.path().join("range.txt");
+        fs::write(&range_source, vec![b'x'; FILE_LIMIT_BYTES as usize + 1])?;
+        fs::hard_link(&range_source, &range_alias)?;
+        let error = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"range.txt", "offset":1, "limit":1}),
+        )
+        .expect_err("oversized ranged text reads must refuse hard links");
+        check_rejected(error);
+        assert!(!workspace.has_snapshot(&range_alias));
+
+        let image_source = outside.path().join("source.png");
+        let image_alias = root.path().join("alias.png");
+        fs::write(&image_source, b"CN_SYNTHETIC_OUTSIDE_IMAGE")?;
+        fs::hard_link(&image_source, &image_alias)?;
+        let image_path = workspace.resolve_file(&json!({"file_path":"alias.png"}))?;
+        check_rejected(read_image_result(&image_path).unwrap_err());
+
+        let pdf_source = outside.path().join("source.pdf");
+        let pdf_alias = root.path().join("alias.pdf");
+        fs::write(&pdf_source, b"%PDF-1.7\nCN_SYNTHETIC_OUTSIDE_PDF")?;
+        fs::hard_link(&pdf_source, &pdf_alias)?;
+        let pdf_path = workspace.resolve_file(&json!({"file_path":"alias.pdf"}))?;
+        check_rejected(read_pdf_document(&pdf_path).unwrap_err());
+        check_rejected(
+            extract_pdf_pages_range(
+                &pdf_path,
+                Some(PdfPageRange {
+                    first: 1,
+                    last: Some(1),
+                }),
+                "unused-poppler",
+                &|| false,
+                Some(root.path()),
+            )
+            .unwrap_err(),
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dangling_symlink_write_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(windows)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[test]
+    fn write_rejects_dangling_symlink_to_external_target() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let outside = tempfile::tempdir().expect("create outside root");
+        let alias = root.path().join("alias.txt");
+        let intermediate = root.path().join("intermediate.txt");
+        let external = outside.path().join("new.txt");
+        symlink_file(&external, &intermediate).expect("create inner dangling link");
+        symlink_file(Path::new("intermediate.txt"), &alias)
+            .expect("create outer relative dangling link");
+        let mut workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+
+        let error = execute(
+            &mut workspace,
+            "Write",
+            &json!({"file_path": "alias.txt", "content": "blocked"}),
+        )
+        .expect_err("Write must reject an external dangling link");
+        assert!(error.to_string().contains("outside the workspace"));
+        assert!(!external.exists());
+    }
+
+    #[test]
+    fn write_follows_internal_dangling_symlink_without_replacing_alias() {
+        let root = tempfile::tempdir().expect("create workspace root");
+        let alias = root.path().join("alias.txt");
+        let target = root.path().join("new.txt");
+        symlink_file(Path::new("new.txt"), &alias).expect("create relative dangling link");
+        let mut workspace = Workspace::new(root.path(), &[]).expect("create workspace");
+
+        execute(
+            &mut workspace,
+            "Write",
+            &json!({"file_path": "alias.txt", "content": "written"}),
+        )
+        .expect("Write should allow an internal dangling link");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "written");
+        assert!(
+            fs::symlink_metadata(&alias)
+                .expect("inspect alias")
+                .file_type()
+                .is_symlink()
+        );
+    }
+}

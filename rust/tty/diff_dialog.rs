@@ -14,15 +14,32 @@ use crate::{
 
 const MAX_VISIBLE_FILES: usize = 5;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffFile {
     pub path: String,
+    pub source_path: Option<String>,
     pub added: i64,
     pub removed: i64,
     pub binary: bool,
     pub untracked: bool,
     pub large: bool,
     pub truncated: bool,
+}
+
+impl DiffFile {
+    // Keep the exact destination for hunk lookups. A filename from `-z` can
+    // contain controls (even a line break) that cannot go in a terminal row.
+    fn display_path(&self) -> String {
+        let label = match &self.source_path {
+            Some(source) => format!("{source} => {}", self.path),
+            None => self.path.clone(),
+        };
+        if label.contains(char::is_control) || label.contains(['\u{2028}', '\u{2029}']) {
+            label.escape_debug().to_string()
+        } else {
+            label
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -38,10 +55,14 @@ impl DiffData {
         // `DiffDialog` render its ordinary "Working tree is clean" state. The
         // port used to propagate the git error, so `/diff` outside a checkout
         // printed one stray stderr line and never mounted the dialog.
-        let Ok(inside) = git(cwd, &["rev-parse", "--is-inside-work-tree"]) else {
+        let Ok(probe) = git(
+            cwd,
+            &["rev-parse", "--is-inside-work-tree", "--revs-only", "HEAD"],
+        ) else {
             return Ok(Self::empty());
         };
-        if inside.trim() != "true" {
+        let mut probe = probe.lines();
+        if probe.next() != Some("true") {
             return Ok(Self::empty());
         }
         let git_dir = git(cwd, &["rev-parse", "--git-dir"])?;
@@ -55,95 +76,84 @@ impl DiffData {
         .iter()
         .any(|name| git_dir.join(name).exists())
         {
-            return Ok(Self {
-                stats: GitDiffStats::default(),
-                files: Vec::new(),
-                hunks: Vec::new(),
-            });
+            return Ok(Self::empty());
         }
-        if let Some(stats) = git(cwd, &["--no-optional-locks", "diff", "HEAD", "--shortstat"])
-            .ok()
-            .and_then(|text| git_diff::parse_shortstat(&text))
+        // Pin one revision for all three reads. On an unborn branch Git
+        // reports no revision. Hashing empty stdin gives the repository's
+        // empty tree ID (SHA-1 or SHA-256) without writing an object.
+        let base = match probe.next() {
+            Some(head) => head.to_owned(),
+            None => git(cwd, &["hash-object", "-t", "tree", "--stdin"])?
+                .trim_end()
+                .to_owned(),
+        };
+        let shortstat = diff(cwd, &base, &["--shortstat"])?;
+        let mut parsed = if let Some(stats) = git_diff::parse_shortstat(&shortstat)
             && stats.files_count > MAX_FILES_FOR_DETAILS
         {
-            return Ok(Self {
+            git_diff::NumstatResult {
                 stats,
-                files: Vec::new(),
-                hunks: Vec::new(),
-            });
-        }
-
-        let numstat = git(cwd, &["--no-optional-locks", "diff", "HEAD", "--numstat"])?;
-        let mut parsed = git_diff::parse_git_numstat(&numstat);
-        let remaining = MAX_FILES.saturating_sub(parsed.per_file_stats.len());
-        if remaining > 0
-            && let Ok(untracked) = git(
-                cwd,
-                &[
-                    "--no-optional-locks",
-                    "ls-files",
-                    "--others",
-                    "--exclude-standard",
-                ],
-            )
-        {
-            for path in untracked
-                .lines()
-                .filter(|line| !line.is_empty())
-                .take(remaining)
-            {
-                parsed.stats.files_count += 1;
-                parsed.per_file_stats.insert(
-                    path,
-                    git_diff::PerFileStats {
-                        added: 0,
-                        removed: 0,
-                        is_binary: false,
-                        is_untracked: Some(true),
-                    },
-                );
+                ..Default::default()
             }
-        }
-        let raw = git(
+        } else {
+            git_diff::parse_git_numstat(&diff(cwd, &base, &["--numstat", "-z"])?)
+        };
+        // Match diff's repository-relative paths even from a nested cwd.
+        let untracked = git(
             cwd,
             &[
                 "--no-optional-locks",
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "HEAD",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "-z",
                 "--",
+                ":/",
             ],
         )?;
-        let parsed_hunks = git_diff::parse_git_diff(&raw);
-        let hunks = parsed_hunks
-            .iter()
-            .map(|(path, rows)| (path.to_owned(), rows.clone()))
-            .collect::<Vec<_>>();
+        let untracked = untracked
+            .split_terminator('\0')
+            .filter(|path| !path.is_empty());
+        parsed.stats.files_count = parsed
+            .stats
+            .files_count
+            .saturating_add(untracked.clone().count());
+        if parsed.stats.files_count > MAX_FILES_FOR_DETAILS {
+            return Ok(Self {
+                stats: parsed.stats,
+                ..Self::empty()
+            });
+        }
+        let raw = diff(cwd, &base, &["--src-prefix=a/", "--dst-prefix=b/"])?;
+        let patch = git_diff::parse_git_diff_with_limits(&raw);
         let mut files = parsed
             .per_file_stats
-            .iter()
-            .map(|(path, stats)| {
-                let untracked = stats.is_untracked.unwrap_or(false);
-                let file_hunks = parsed_hunks.get(path);
-                DiffFile {
-                    path: path.to_owned(),
-                    added: stats.added,
-                    removed: stats.removed,
-                    binary: stats.is_binary,
-                    untracked,
-                    large: !stats.is_binary && !untracked && file_hunks.is_none(),
-                    truncated: !stats.is_binary
-                        && file_hunks.is_some()
-                        && stats.added + stats.removed > git_diff::MAX_LINES_PER_FILE as i64,
-                }
+            .into_entries()
+            .into_iter()
+            .map(|(path, stats)| DiffFile {
+                large: patch.oversized.contains(&path),
+                truncated: patch.truncated.contains(&path),
+                path,
+                source_path: stats.source_path,
+                added: stats.added,
+                removed: stats.removed,
+                binary: stats.is_binary,
+                untracked: stats.is_untracked.unwrap_or(false),
             })
             .collect::<Vec<_>>();
+        // A staged deletion and an untracked working copy can share a name.
+        let remaining = MAX_FILES.saturating_sub(files.len());
+        files.extend(untracked.take(remaining).map(|path| DiffFile {
+            path: path.to_owned(),
+            untracked: true,
+            ..DiffFile::default()
+        }));
         files.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(Self {
             stats: parsed.stats,
             files,
-            hunks,
+            hunks: patch.hunks.into_entries(),
         })
     }
 
@@ -162,6 +172,19 @@ impl DiffData {
             .map(|(_, hunks)| hunks.as_slice())
             .unwrap_or(&[])
     }
+}
+
+fn diff(cwd: &Path, base: &str, options: &[&str]) -> Result<String> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "diff",
+        "--no-relative",
+        "--no-ext-diff",
+        "--no-color",
+    ];
+    args.extend_from_slice(options);
+    args.extend([base, "--"]);
+    git(cwd, &args)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -303,6 +326,15 @@ impl DiffDialogState {
                     .saturating_add(1)
                     .min(self.data.files.len().saturating_sub(1));
             }
+            OverlayKey::Up if self.view == View::Detail => {
+                self.focus = self.focus.saturating_sub(1);
+            }
+            OverlayKey::Down if self.view == View::Detail => {
+                self.focus = self
+                    .focus
+                    .saturating_add(1)
+                    .min(self.data.files.len().saturating_sub(1));
+            }
             OverlayKey::Submit if self.view == View::List && !self.data.files.is_empty() => {
                 self.view = View::Detail;
             }
@@ -403,7 +435,7 @@ impl DiffDialogState {
                         .saturating_sub(marker_width + stats_width)
                         .max(4),
                 );
-                let display_path = truncate_start_to_width(&file.path, path_room);
+                let display_path = truncate_start_to_width(&file.display_path(), path_room);
                 let path = Span::styled(
                     format!("{} {}", if focused { "❯" } else { " " }, display_path),
                     if focused {
@@ -447,7 +479,7 @@ impl DiffDialogState {
             }
             let header_room = content_width.saturating_sub(suffix_width).max(4);
             let mut header = vec![Span::styled(
-                truncate_start_to_width(&file.path, header_room),
+                truncate_start_to_width(&file.display_path(), header_room),
                 highlight,
             )];
             if file.untracked {
@@ -464,11 +496,19 @@ impl DiffDialogState {
             if file.untracked {
                 let note = subtle.add_modifier(Modifier::ITALIC);
                 lines.push(Line::from(Span::styled("New file not yet staged.", note)));
+                let hint = if !file.path.starts_with('-')
+                    && file
+                        .path
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+                {
+                    // ls-files --full-name returns root-relative paths even in a subdirectory.
+                    format!("Run `git add -- :/{}` to see line counts.", file.path)
+                } else {
+                    "Stage this file to see line counts.".to_owned()
+                };
                 lines.push(Line::from(Span::styled(
-                    super::truncate_to_width(
-                        &format!("Run `git add {}` to see line counts.", file.path),
-                        content_width.max(1),
-                    ),
+                    super::truncate_to_width(&hint, content_width.max(1)),
                     note,
                 )));
             } else if file.binary {
@@ -513,7 +553,12 @@ impl DiffDialogState {
                 "↑↓ · Enter · Esc"
             }
         } else {
-            "← back · Esc close"
+            let full = "↑/↓ file · ← back · Esc close";
+            if Span::raw(full).width() + 2 <= usize::from(width) {
+                full
+            } else {
+                "↑↓ file · ← back · Esc"
+            }
         };
         lines.push(Line::from(Span::styled(
             footer,
@@ -530,245 +575,159 @@ impl DiffDialogState {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn dialog_with_files(count: usize) -> DiffDialogState {
+        DiffDialogState::new(DiffData {
+            stats: GitDiffStats {
+                files_count: count,
+                ..GitDiffStats::default()
+            },
+            files: (0..count)
+                .map(|index| DiffFile {
+                    path: format!("file-{index}.rs"),
+                    added: 1,
+                    ..DiffFile::default()
+                })
+                .collect(),
+            hunks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn detail_view_arrows_navigate_files_and_clamp_at_both_ends() {
+        let mut dialog = dialog_with_files(3);
+        assert_eq!(dialog.apply(OverlayKey::Submit), DiffDialogOutcome::Redraw);
+        assert_eq!(dialog.view, View::Detail);
+
+        dialog.apply(OverlayKey::Down);
+        assert_eq!(dialog.focus, 1);
+        dialog.apply(OverlayKey::Down);
+        dialog.apply(OverlayKey::Down);
+        assert_eq!(dialog.focus, 2);
+
+        dialog.apply(OverlayKey::Up);
+        assert_eq!(dialog.focus, 1);
+        dialog.apply(OverlayKey::Up);
+        dialog.apply(OverlayKey::Up);
+        assert_eq!(dialog.focus, 0);
+
+        dialog.apply(OverlayKey::Left);
+        assert_eq!(dialog.view, View::List);
+        assert_eq!(dialog.focus, 0);
+    }
+
+    #[test]
+    fn diff_dialog_rows_fit_narrow_unicode_widths() {
+        let mut dialog = dialog_with_files(2);
+        dialog.data.files[0].path = "src/界面/👩‍💻-変更.rs".to_owned();
+        dialog.data.hunks = vec![(
+            dialog.data.files[0].path.clone(),
+            vec![PatchHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                lines: vec!["-旧行".to_owned(), "+新しい行 👨‍👩‍👧‍👦".to_owned()],
+            }],
+        )];
+        let theme = crate::tty::theme::Theme::default();
+        for view in [View::List, View::Detail] {
+            if view == View::Detail {
+                dialog.apply(OverlayKey::Submit);
+            }
+            assert_eq!(dialog.view, view);
+            for width in [12, 16, 24, 32, 35, 48] {
+                let rendered = dialog.render(width, &theme);
+                assert_eq!(rendered.buffer.area.width, width);
+                // Wide graphemes occupy continuation cells that the terminal skips.
+                let rows = ui::plain_rows(&rendered.buffer);
+                for text in &rows {
+                    assert!(
+                        Span::raw(text.as_str()).width() <= usize::from(width),
+                        "{view:?} width={width}: {text:?}"
+                    );
+                }
+                let path = rows
+                    .iter()
+                    .find(|row| row.contains(".rs"))
+                    .expect("file path");
+                if view == View::List {
+                    assert!(path.ends_with("+1"), "{rows:?}");
+                }
+                if width >= 24 {
+                    assert!(path.contains("👩‍💻-変更.rs"), "{rows:?}");
+                    if view == View::Detail {
+                        assert!(rows.iter().any(|row| row.contains("新しい行")), "{rows:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pure_rename_and_staged_deletion_keep_their_distinct_entries() -> Result<()> {
+        let dir = crate::test_support::tempdir();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "codex/test"])?;
+        git(root, &["config", "diff.renames", "true"])?;
+        fs::write(root.join("old name"), "content\n")?;
+        fs::write(root.join("same"), "old\n")?;
+        git(root, &["add", "--all"])?;
+        // A tree is enough for diff and needs no commit or local identity.
+        let tree = git(root, &["write-tree"])?;
+        git(root, &["update-ref", "refs/fixture/base", tree.trim()])?;
+        git(root, &["symbolic-ref", "HEAD", "refs/fixture/base"])?;
+        git(root, &["mv", "--", "old name", "new name"])?;
+        git(root, &["rm", "--cached", "--", "same"])?;
+
+        let data = DiffData::load(root)?;
+        assert_eq!(data.stats.files_count, 3);
+        assert_eq!(data.files.len(), 3);
+        assert_eq!(data.files[0].path, "new name");
+        assert_eq!(data.files[0].display_path(), "old name => new name");
+        assert!(!data.files[0].large);
+        assert_eq!(data.files[1].removed, 1);
+        assert_eq!(data.hunks("same")[0].lines, ["-old"]);
+        assert!(data.files[2].untracked);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_diff_loads_unborn_tracked_and_untracked_paths_without_collisions() -> Result<()> {
+        let dir = crate::test_support::tempdir();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "codex/test"])?;
+        git(root, &["config", "core.quotePath", "true"])?;
+        git(root, &["config", "diff.relative", "true"])?;
+        assert_eq!(DiffData::load(root)?.stats.files_count, 0);
+
+        let sub = root.join("a b");
+        fs::create_dir(&sub)?;
+        fs::write(root.join("中文 文件.txt"), "++added\n")?;
+        fs::write(sub.join("file.txt"), "content\n")?;
+        fs::write(root.join("empty.txt"), "")?;
+        git(root, &["add", "--all"])?;
+        fs::write(sub.join("中文 文件.txt"), "untracked\n")?;
+        fs::write(root.join("other.txt"), "untracked\n")?;
+
+        let data = DiffData::load(&sub)?;
+        assert_eq!(data.stats.files_count, 5);
+        assert_eq!(data.stats.lines_added, 2);
+        assert_eq!(data.hunks("中文 文件.txt")[0].lines, ["+++added"]);
+        assert_eq!(data.hunks("a b/file.txt")[0].lines, ["+content"]);
+        assert!(data.files.iter().all(|file| !file.large && !file.truncated));
+        assert_eq!(
+            data.files
+                .iter()
+                .filter(|file| file.untracked)
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a b/中文 文件.txt", "other.txt"]
+        );
+        Ok(())
+    }
+}

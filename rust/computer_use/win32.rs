@@ -40,8 +40,6 @@
 //! it is the Word-bound arm of `input.typeText`, and the bound-HWND
 //! `key`/`keys`/`scroll` dispatch routes through the message scripts below.
 
-use std::collections::BTreeMap;
-
 // ---------------------------------------------------------------------------
 // Virtual-key-code maps
 // ---------------------------------------------------------------------------
@@ -657,7 +655,7 @@ pub struct WordDocInfo {
 /// `comWord.ts:openWord` — paragraphs (limit 500), tables, the raw content
 /// text, and the word/page statistics, printed as one compressed JSON object.
 pub fn open_word_script(file_path: &str) -> String {
-    let body = r#"
+    let body = r"
     # Paragraphs (limit 500)
     $paras = @()
     $paraCount = $doc.Paragraphs.Count
@@ -708,7 +706,7 @@ pub fn open_word_script(file_path: &str) -> String {
         pageCount  = $pageCount
     }
     Write-Output (ConvertTo-Json $result -Depth 5 -Compress)
-"#;
+";
     wrap_word_script(body, Some(file_path))
 }
 
@@ -743,7 +741,7 @@ pub fn find_replace_script(
     let replace = ps_escape(replace);
     let replace_const = if replace_all { 2 } else { 1 };
     let body = format!(
-        r#"
+        r"
     $content = $doc.Content
     $findObj = $content.Find
     $findObj.ClearFormatting()
@@ -770,7 +768,7 @@ pub fn find_replace_script(
         $found = $findObj.Execute('{find}', $false, $false, $false, $false, $false, $true, 0, $false, '{replace}', 1)
         if ($found) {{ $count = 1 }}
     }}
-"#,
+",
         find = find,
         replace = replace,
         replace_const = replace_const
@@ -819,7 +817,7 @@ pub fn word_table_data_literal(data: &[Vec<String>]) -> String {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_table_script(file_path: &str, rows: i64, cols: i64, data: &[Vec<String>]) -> String {
     let body = format!(
-        r#"
+        r"
     $sel = $word.Selection
     $sel.EndKey(6) | Out-Null
     $table = $doc.Tables.Add($sel.Range, {rows}, {cols})
@@ -829,7 +827,7 @@ pub fn insert_table_script(file_path: &str, rows: i64, cols: i64, data: &[Vec<St
             $table.Cell($r + 1, $c + 1).Range.Text = $data[$r][$c]
         }}
     }}
-"#,
+",
         ps_data = word_table_data_literal(data)
     );
     wrap_word_script_with_save(&body, &ps_escape(file_path))
@@ -1235,7 +1233,7 @@ impl From<bool> for ExcelWriteValue {
 /// `$count -lt 1000` guard, shared across rows and columns).
 pub fn open_excel_script(file_path: &str) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1271,7 +1269,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         cleanup = excel_cleanup_script(true),
@@ -1283,7 +1281,7 @@ try {{
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_cell_script(file_path: &str, sheet: &ExcelSheet, row: i64, col: i64) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1293,7 +1291,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         resolve = resolve_sheet_script("sheet", sheet),
@@ -1313,7 +1311,7 @@ pub fn read_range_script(
     end_col: i64,
 ) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1331,7 +1329,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         resolve = resolve_sheet_script("sheet", sheet),
@@ -1350,7 +1348,7 @@ pub fn write_cell_script(
     value: &ExcelWriteValue,
 ) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1361,7 +1359,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         resolve = resolve_sheet_script("sheet", sheet),
@@ -1402,7 +1400,7 @@ pub fn write_range_script(
     data: &[Vec<Option<ExcelWriteValue>>],
 ) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1426,7 +1424,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         resolve = resolve_sheet_script("sheet", sheet),
@@ -1445,7 +1443,7 @@ pub fn set_formula_script(
     formula: &str,
 ) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1456,7 +1454,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         resolve = resolve_sheet_script("sheet", sheet),
@@ -1474,7 +1472,7 @@ pub fn save_excel_script(file_path: &str, save_path: Option<&str>) -> String {
         None => "$wb.Save()".to_owned(),
     };
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Open('{file_path}')
@@ -1483,7 +1481,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         file_path = ps_escape(file_path),
         cleanup = excel_cleanup_script(true),
@@ -1493,7 +1491,7 @@ try {{
 /// `comExcel.ts:createExcel` — a new workbook saved at `save_path`.
 pub fn create_excel_script(save_path: &str) -> String {
     format!(
-        r#"
+        r"
 {init}
 try {{
     $wb = $excel.Workbooks.Add()
@@ -1502,7 +1500,7 @@ try {{
 }} finally {{
     {cleanup}
 }}
-"#,
+",
         init = EXCEL_INIT,
         save_path = ps_escape(save_path),
         cleanup = excel_cleanup_script(true),
@@ -1971,13 +1969,63 @@ impl Default for OcrResult {
     }
 }
 
+/// Default per-operation timeout (in milliseconds) for WinRT async tasks awaited
+/// inside the generated PowerShell OCR script (`Await` helper).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub const OCR_WINRT_WAIT_TIMEOUT_MS: u64 = 15_000;
+
+/// Default wall-clock timeout (in milliseconds) for a bounded PowerShell OCR
+/// child process execution on the Rust side.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub const OCR_PROCESS_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum bytes retained per stream (stdout / stderr) by the bounded OCR child
+/// runner while continuing to drain the pipe so the child never deadlocks.
+const OCR_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum grace period spent waiting for pipe reader threads to observe EOF
+/// after the child process (and its job object) has exited or been terminated.
+const OCR_PIPE_DRAIN_GRACE_MS: u64 = 250;
+
 /// `ocr.ts:buildOcrRegionScript` — the whole CaptureFromScreen -> PNG ->
 /// WinRT decode -> `OcrEngine.RecognizeAsync` pipeline. Coordinate formatting
 /// matches JS template interpolation (`String(number)`); the language tag is
 /// PowerShell-single-quote-escaped, which the source does not do.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ocr_region_script(x: f64, y: f64, w: f64, h: f64, lang: &str) -> String {
+    ocr_region_script_with_options(x, y, w, h, lang, OCR_WINRT_WAIT_TIMEOUT_MS, None)
+}
+
+/// Same as [`ocr_region_script`], but binds `$tmpFile` to a caller-supplied
+/// scratch PNG path so Rust-side cleanup can still unlink the file if the
+/// PowerShell child is forcefully terminated before its `finally` block runs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn ocr_region_script_with_tmp_file(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    lang: &str,
+    tmp_file: &str,
+) -> String {
+    ocr_region_script_with_options(x, y, w, h, lang, OCR_WINRT_WAIT_TIMEOUT_MS, Some(tmp_file))
+}
+
+fn ocr_region_script_with_options(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    lang: &str,
+    winrt_timeout_ms: u64,
+    tmp_file: Option<&str>,
+) -> String {
     let lang = ps_escape(lang);
+    let timeout_ms = winrt_timeout_ms.clamp(1, i32::MAX as u64);
+    let tmp_file_assignment = match tmp_file {
+        Some(path) => format!("$tmpFile = '{}'", ps_escape(path)),
+        None => r#"$tmpFile = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "ocrtemp_$([guid]::NewGuid().ToString('N')).png")"#.to_owned(),
+    };
     format!(
         r#"
 Add-Type -AssemblyName System.Drawing
@@ -1996,13 +2044,20 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
     $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
 }})[0]
-Function Await($WinRtTask, $ResultType) {{
+Function Await($WinRtTask, $ResultType, [int]$TimeoutMs = {timeout_ms}) {{
     $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
     $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
+    if (-not $netTask.Wait($TimeoutMs)) {{
+        try {{
+            if ($null -ne $WinRtTask) {{ $WinRtTask.Cancel() }}
+        }} catch [System.Exception] {{ }}
+        throw (New-Object System.TimeoutException "WinRT OCR operation timed out after $TimeoutMs ms")
+    }}
     $netTask.Result
 }}
 
+$tmpFile = $null
+$stream = $null
 try {{
     # Step 1: Screenshot region
     $bmp = New-Object System.Drawing.Bitmap({w}, {h})
@@ -2011,7 +2066,7 @@ try {{
     $g.Dispose()
 
     # Step 2: Save to temp file
-    $tmpFile = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "ocrtemp_$([guid]::NewGuid().ToString('N')).png")
+    {tmp_file_assignment}
     $bmp.Save($tmpFile, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
 
@@ -2067,11 +2122,15 @@ try {{
     }}
     Write-Output (ConvertTo-Json $output -Depth 4 -Compress)
 
-    # Cleanup
-    $stream.Dispose()
-    Remove-Item $tmpFile -ErrorAction SilentlyContinue
 }} catch {{
     Write-Output '{{"text":"","lines":[],"language":"{lang}"}}'
+}} finally {{
+    if ($null -ne $stream) {{
+        try {{ $stream.Dispose() }} catch {{ }}
+    }}
+    if ($null -ne $tmpFile) {{
+        Remove-Item $tmpFile -ErrorAction SilentlyContinue
+    }}
 }}
 "#,
         x = js_number_text(x),
@@ -2079,6 +2138,8 @@ try {{
         w = js_number_text(w),
         h = js_number_text(h),
         lang = lang,
+        timeout_ms = timeout_ms,
+        tmp_file_assignment = tmp_file_assignment,
     )
 }
 
@@ -2218,6 +2279,409 @@ pub fn ocr_window(shell: &dyn Shell, window_title: &str, lang: Option<&str>) -> 
         return OcrResult::empty(language);
     };
     ocr_region(shell, x, y, w, h, Some(language))
+}
+
+/// Failure returned by [`run_command_with_timeout`] and
+/// [`run_command_with_timeout_and_cleanup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub enum BoundedExecError {
+    /// Spawning the child process (or assigning it to its kill-on-close job) failed.
+    Spawn(String),
+    /// Polling the child process failed with an OS error.
+    Wait(String),
+    /// The child process did not exit before `timeout_ms`; its process tree was
+    /// terminated and reaped.
+    Timeout {
+        timeout_ms: u64,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+impl std::fmt::Display for BoundedExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(err) => write!(f, "failed to spawn child process: {err}"),
+            Self::Wait(err) => write!(f, "failed waiting for child process: {err}"),
+            Self::Timeout { timeout_ms, .. } => {
+                write!(f, "child process timed out after {timeout_ms} ms")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundedExecError {}
+
+/// Removes a scratch file on drop, retrying briefly if Windows is still
+/// closing handles immediately after terminating a child process tree.
+struct TempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for attempt in 0..20 {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn ocr_tmp_file() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ocrtemp_{}_{}_{}.png",
+        std::process::id(),
+        crate::computer_use::now_ms(),
+        sequence
+    ))
+}
+
+fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut reader) = pipe {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = OCR_MAX_OUTPUT_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(captured);
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+    rx
+}
+
+fn collect_pipe_lossy(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    grace: std::time::Duration,
+) -> String {
+    rx.recv_timeout(grace)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+fn terminate_and_reap(
+    child: &mut std::process::Child,
+    job: &mut Option<crate::lifecycle::windows_process::JobHandle>,
+) {
+    if let Some(job) = job.take() {
+        let _ = job.terminate(1);
+        drop(job);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Spawn `command` inside a kill-on-close Windows job object (when supported by
+/// the host), concurrently drain stdout and stderr so pipes can never deadlock,
+/// and enforce a wall-clock `timeout`. On timeout or wait failure the child
+/// process tree is terminated and reaped before returning.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn run_command_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<crate::computer_use::seams::ExecOutput, BoundedExecError> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let (mut child, mut job) = match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
+        Ok(job) => {
+            let child = job
+                .spawn_helper(command, 0)
+                .map_err(|err| BoundedExecError::Spawn(err.to_string()))?;
+            (child, Some(job))
+        }
+        Err(_) => {
+            let child = command
+                .spawn()
+                .map_err(|err| BoundedExecError::Spawn(err.to_string()))?;
+            (child, None)
+        }
+    };
+
+    let stdout_rx = spawn_pipe_drain(child.stdout.take());
+    let stderr_rx = spawn_pipe_drain(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(exit_status)) => break Some(exit_status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(err) => {
+                terminate_and_reap(&mut child, &mut job);
+                return Err(BoundedExecError::Wait(err.to_string()));
+            }
+        }
+    };
+
+    if let Some(exit_status) = status {
+        // Reap any lingering descendant processes once the primary child exits.
+        drop(job);
+        let drain_grace = Duration::from_millis(OCR_PIPE_DRAIN_GRACE_MS.max(500));
+        let stdout = collect_pipe_lossy(&stdout_rx, drain_grace);
+        let stderr = collect_pipe_lossy(&stderr_rx, drain_grace);
+        return Ok(crate::computer_use::seams::ExecOutput {
+            code: exit_status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+        });
+    }
+
+    terminate_and_reap(&mut child, &mut job);
+    let drain_grace = Duration::from_millis(OCR_PIPE_DRAIN_GRACE_MS);
+    let stdout = collect_pipe_lossy(&stdout_rx, drain_grace);
+    let stderr = collect_pipe_lossy(&stderr_rx, drain_grace);
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    Err(BoundedExecError::Timeout {
+        timeout_ms,
+        stdout,
+        stderr,
+    })
+}
+
+/// Same as [`run_command_with_timeout`], plus guaranteed Rust-side removal of
+/// `temp_file` after the child process exits or is terminated and reaped.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn run_command_with_timeout_and_cleanup(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    temp_file: Option<&std::path::Path>,
+) -> Result<crate::computer_use::seams::ExecOutput, BoundedExecError> {
+    let _cleanup = temp_file.map(TempFileGuard::new);
+    run_command_with_timeout(command, timeout)
+}
+
+/// Execute a PowerShell OCR script directly with a bounded wall-clock timeout
+/// and guaranteed Rust-side temp-file cleanup (even when the process is killed
+/// before PowerShell's `finally` block can run).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn run_ocr_powershell_bounded(
+    script: &str,
+    timeout: std::time::Duration,
+    temp_file: Option<&std::path::Path>,
+) -> Result<crate::computer_use::seams::ExecOutput, BoundedExecError> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    run_command_with_timeout_and_cleanup(&mut cmd, timeout, temp_file)
+}
+
+/// Bounded Rust-side variant of [`ocr_region`] that owns the temporary PNG path,
+/// runs PowerShell under [`run_ocr_powershell_bounded`], kills and reaps the
+/// process tree on wall-clock timeout, and removes the temp file on every path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+pub fn ocr_region_bounded(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    lang: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<OcrResult, BoundedExecError> {
+    let language = lang.unwrap_or("en-US");
+    if w <= 0.0 || h <= 0.0 {
+        return Ok(OcrResult::empty(language));
+    }
+    let tmp_path = ocr_tmp_file();
+    let tmp_text = tmp_path.to_string_lossy();
+    let script = ocr_region_script_with_tmp_file(x, y, w, h, language, &tmp_text);
+    let timeout =
+        timeout.unwrap_or_else(|| std::time::Duration::from_millis(OCR_PROCESS_TIMEOUT_MS));
+    let output = run_ocr_powershell_bounded(&script, timeout, Some(&tmp_path))?;
+    Ok(parse_ocr_output(output.stdout.trim(), language))
+}
+
+#[cfg(test)]
+mod ocr_cleanup_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct OcrScriptProbe {
+        script: Mutex<Option<String>>,
+    }
+
+    impl Shell for OcrScriptProbe {
+        fn run(
+            &self,
+            command: &str,
+            args: &[String],
+            _input: Option<&str>,
+        ) -> crate::computer_use::seams::ExecOutput {
+            assert_eq!(command, "powershell");
+            *self.script.lock().unwrap() = args.last().cloned();
+            crate::computer_use::seams::ExecOutput::ok(
+                r#"{"text":"recognized","lines":[],"language":"en-US"}"#,
+            )
+        }
+    }
+
+    #[test]
+    fn ocr_region_cleanup_is_in_finally_for_success_return_and_catch_paths() {
+        let shell = OcrScriptProbe::default();
+        let result = ocr_region(&shell, 1.0, 2.0, 3.0, 4.0, None);
+        assert_eq!(result.text, "recognized");
+
+        let script = shell.script.lock().unwrap().clone().unwrap();
+        let catch = script.find("} catch {").unwrap();
+        let finally = script.find("} finally {").unwrap();
+        let engine_null = script.find("if ($engine -eq $null)").unwrap();
+        let early_return = script[engine_null..].find("return").unwrap() + engine_null;
+        let cleanup = &script[finally..];
+
+        assert!(catch < finally);
+        assert!(engine_null < early_return && early_return < finally);
+        assert!(script.find("$tmpFile = $null").unwrap() < finally);
+        assert_eq!(script.matches("$stream.Dispose()").count(), 1);
+        assert_eq!(
+            script
+                .matches("Remove-Item $tmpFile -ErrorAction SilentlyContinue")
+                .count(),
+            1
+        );
+        assert!(cleanup.contains("if ($null -ne $stream)"));
+    }
+
+    #[test]
+    fn ocr_region_script_uses_bounded_winrt_wait_instead_of_infinite_wait() {
+        assert!(OCR_WINRT_WAIT_TIMEOUT_MS > 0);
+        assert!(OCR_PROCESS_TIMEOUT_MS >= OCR_WINRT_WAIT_TIMEOUT_MS);
+
+        let script = ocr_region_script(10.0, 20.0, 300.0, 120.0, "en-US");
+        assert!(
+            !script.contains("Wait(-1)"),
+            "WinRT Await helper must never wait infinitely with Wait(-1)"
+        );
+        assert!(script.contains(&format!("[int]$TimeoutMs = {OCR_WINRT_WAIT_TIMEOUT_MS}")));
+        assert!(script.contains("if (-not $netTask.Wait($TimeoutMs))"));
+        assert!(script.contains("$WinRtTask.Cancel()"));
+        assert!(script.contains("System.TimeoutException"));
+
+        let custom_tmp = ocr_region_script_with_tmp_file(
+            10.0,
+            20.0,
+            300.0,
+            120.0,
+            "en-US",
+            r"C:\Temp\o'cr_probe.png",
+        );
+        assert!(!custom_tmp.contains("Wait(-1)"));
+        assert!(custom_tmp.contains(r"$tmpFile = 'C:\Temp\o''cr_probe.png'"));
+        assert!(custom_tmp.contains("Remove-Item $tmpFile -ErrorAction SilentlyContinue"));
+    }
+
+    #[test]
+    fn bounded_child_wait_times_out_kills_process_tree_and_cleans_up_temp_file() {
+        use std::os::windows::process::CommandExt as _;
+
+        let tmp_file = ocr_tmp_file();
+        std::fs::write(&tmp_file, b"synthetic-ocr-temp").unwrap();
+        assert!(tmp_file.exists());
+
+        // Deliberately slow synthetic command (no desktop/OCR access) that also
+        // holds an open write handle on `tmp_file` while its descendant `ping`
+        // sleeps; cleanup can only succeed once the process tree is killed and
+        // reaped.
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").raw_arg(format!(
+            r#"echo busy & ping -n 30 127.0.0.1 >> "{}""#,
+            tmp_file.display()
+        ));
+
+        let start = Instant::now();
+        let err = run_command_with_timeout_and_cleanup(
+            &mut cmd,
+            Duration::from_millis(150),
+            Some(&tmp_file),
+        )
+        .expect_err("slow synthetic subprocess must time out");
+        let elapsed = start.elapsed();
+
+        match err {
+            BoundedExecError::Timeout { timeout_ms, .. } => {
+                assert_eq!(timeout_ms, 150);
+            }
+            other => panic!("expected Timeout error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "bounded wait took too long to terminate hanging child: {elapsed:?}"
+        );
+        assert!(
+            !tmp_file.exists(),
+            "temp file must be removed even when the subprocess is killed on timeout"
+        );
+    }
+
+    #[test]
+    fn bounded_child_wait_drains_large_stdout_without_deadlock_and_cleans_temp_file() {
+        let tmp_file = ocr_tmp_file();
+        std::fs::write(&tmp_file, b"synthetic-ocr-temp-ok").unwrap();
+        assert!(tmp_file.exists());
+
+        // Emit >12 KiB (>4 KiB Windows anonymous pipe buffer) to verify
+        // concurrent stdout draining prevents pipe deadlock.
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args([
+            "/C",
+            "for /L %i in (1,1,200) do @echo 0123456789012345678901234567890123456789012345678901234567890123",
+        ]);
+
+        let output =
+            run_command_with_timeout_and_cleanup(&mut cmd, Duration::from_secs(5), Some(&tmp_file))
+                .expect("large stdout synthetic command should complete without deadlock");
+
+        assert_eq!(output.code, 0);
+        assert!(
+            output.stdout.len() >= 12_000,
+            "expected >12 KiB drained stdout, got {} bytes",
+            output.stdout.len()
+        );
+        assert!(
+            !tmp_file.exists(),
+            "temp file must be cleaned up on normal completion"
+        );
+    }
 }
 
 /// JS `String(number)` for the values a script interpolates: `NaN` and
@@ -2920,16 +3384,6 @@ impl Win32Input {
             bound_target: get_bound_target,
         }
     }
-
-    
-
-
-
-
-
-
-
-     
 
     /// `platforms/win32.ts:scroll` global branch — the SendInput wheel script.
     fn scroll_script(&self, amount: f64, direction: ScrollDirection) -> String {
@@ -3743,2189 +4197,3 @@ pub fn windows_platform(shell: Arc<dyn Shell>) -> Platform {
         name: "win32",
     }
 }
-
-// Keep BTreeMap imported for the documentation of `EDIT_CLASSES` priority
-// (the map form is not used); this stops the unused-import warning.
-#[allow(dead_code)]
-fn _edit_class_index() -> BTreeMap<String, usize> {
-    EDIT_CLASSES
-        .iter()
-        .enumerate()
-        .map(|(i, c)| ((*c).to_owned(), i))
-        .collect()
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

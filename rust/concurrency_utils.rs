@@ -1,4 +1,4 @@
-﻿//! Concurrency utilities and safe lock access patterns.
+//! Concurrency utilities and safe lock access patterns.
 //!
 //! This module provides wrappers and helpers for safe concurrent access to shared state,
 //! addressing the lock poisoning risks from `.lock().unwrap()` patterns throughout the codebase.
@@ -27,11 +27,11 @@
 //! let items = lock_or_err(&data, "data lock")?; // Returns Result
 //! ```
 //!
-//! # Performance Characteristics
+//! # Lock Semantics
 //!
-//! - `parking_lot::Mutex`: 2-3x faster than `std::sync::Mutex`, smaller memory footprint
-//! - `parking_lot::RwLock`: Better fairness, no writer starvation
-//! - No poisoning means simpler error handling
+//! - `parking_lot::Mutex` does not poison after a panic, so callers do not receive
+//!   a poisoning error on later lock acquisition.
+//! - `parking_lot::RwLock` provides a read/write lock without std poisoning semantics.
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError, RwLock};
@@ -63,7 +63,7 @@ impl std::error::Error for LockError {}
 
 impl From<LockError> for std::io::Error {
     fn from(err: LockError) -> Self {
-        std::io::Error::new(std::io::ErrorKind::Other, err.to_string())
+        std::io::Error::other(err.to_string())
     }
 }
 
@@ -134,6 +134,7 @@ pub mod atomic_flags {
 
     /// Create a new shared atomic boolean flag.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+    #[must_use]
     pub fn new_flag(initial: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(initial))
     }
@@ -157,59 +158,3 @@ pub mod atomic_flags {
             .is_ok()
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

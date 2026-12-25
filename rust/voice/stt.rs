@@ -14,7 +14,7 @@
 //!   four legacy resolution sources: a post-close `TranscriptEndpoint`, the
 //!   1.5 s no-data timer, the 5 s safety timer, or the socket closing.
 //!
-//! No audio capture lives here: SoX / the native recorder / the microphone
+//! No audio capture lives here: `SoX` / the native recorder / the microphone
 //! permission probe are out of scope, so callers feed bytes themselves.
 //!
 //! The User-Agent template is duplicated from `crate::api::user_agent_with`
@@ -24,6 +24,7 @@
 //! `crate::bootstrap_api::live_user_agent()` is the `claude-code/` bootstrap
 //! agent and is not the same header.
 
+use std::fmt::Write as _;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -284,7 +285,7 @@ impl VoiceStream {
                     // tungstenite queues the pong automatically; flush it.
                     let _ = self.socket.flush();
                 }
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+                Ok(Message::Pong(_) | Message::Frame(_)) => {}
                 Ok(Message::Close(frame)) => {
                     self.closed = true;
                     self.promote_pending(&mut events);
@@ -299,8 +300,7 @@ impl VoiceStream {
                 {
                     break;
                 }
-                Err(tungstenite::Error::ConnectionClosed)
-                | Err(tungstenite::Error::AlreadyClosed) => {
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     self.closed = true;
                     self.promote_pending(&mut events);
                     events.push(VoiceEvent::Closed(None));
@@ -535,9 +535,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Co
     Err(ConnectError::Transport(format!(
         "could not connect to voice stream host {host}:{port} within {}ms{}",
         timeout.as_millis(),
-        last_error
-            .map(|error| format!(" ({error})"))
-            .unwrap_or_default()
+        last_error.map_or_default(|error| format!(" ({error})"))
     )))
 }
 
@@ -584,13 +582,13 @@ fn user_agent() -> String {
         .ok()
         .filter(|value| !value.is_empty())
     {
-        suffix.push_str(&format!(", agent-sdk/{version}"));
+        let _ = write!(suffix, ", agent-sdk/{version}");
     }
     if let Some(app) = std::env::var("CLAUDE_AGENT_SDK_CLIENT_APP")
         .ok()
         .filter(|value| !value.is_empty())
     {
-        suffix.push_str(&format!(", client-app/{app}"));
+        let _ = write!(suffix, ", client-app/{app}");
     }
     format!(
         "claude-cli/{} ({}, {}{suffix})",

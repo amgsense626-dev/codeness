@@ -55,15 +55,6 @@
 //!   `content_block_stop` — the same boundary at which legacy yields the
 //!   assistant message (`claude.ts:2309-2372`).
 //!
-//! ## Known edges
-//!
-//! * Legacy's per-tool abort controller aborts a *running subprocess* on a
-//!   sibling Bash error. The executor exposes the same signal as
-//!   [`ToolStart::abort`] (an [`AtomicBool`] the runner folds into its
-//!   cooperative cancellation predicate), because a Rust `ToolResult` cannot be
-//!   interrupted from outside. A runner that never checks the flag runs to
-//!   completion; its result is then replaced by the synthetic cancellation when
-//!   [`Self::complete`] observes the abort.
 //! ## Mid-stream starts
 //!
 //! [`Self::start_ready_safe`] is the seam that lets the stream consumer start a
@@ -108,7 +99,7 @@
 use crate::tools::{ToolCall, ToolResult, is_concurrency_safe_call};
 use crate::tty::ToolProgressState;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -217,7 +208,7 @@ impl ProgressReporter {
         let allowed = self
             .throttle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .should_emit(&self.tool_use_id, now);
         if !allowed {
             return None;
@@ -353,7 +344,6 @@ impl<A> Completion<A> {
 pub struct ToolStart {
     pub id: String,
     pub call: ToolCall,
-    pub concurrency_safe: bool,
     /// Set when the call is aborted by a sibling error, the user or a discard.
     /// Runners should fold it into their cooperative cancellation predicate.
     pub abort: Arc<AtomicBool>,
@@ -420,8 +410,16 @@ pub struct StreamingToolExecutor<A> {
     /// until they are applied. The stream polls after every `tool_use`, so an
     /// empty poll must not scan a growing batch behind an exclusive barrier.
     pending_progress_count: usize,
+    /// Nonempty progress queues in arrival order. A tick from a slow worker
+    /// can precede the next result without restarting the result scan.
+    progress_slots: BTreeSet<usize>,
+    /// Slots in Completed state. Between starts the remaining queue may be
+    /// large, but an empty update poll can skip it entirely.
+    pending_result_count: usize,
     #[cfg(test)]
     pending_progress_scan_visits: usize,
+    #[cfg(test)]
+    update_scan_visits: usize,
     discarded: bool,
     has_errored: bool,
     errored_tool_description: String,
@@ -442,6 +440,9 @@ pub struct StreamingToolExecutor<A> {
     /// `Yielded`; `take_update` advances this so draining N results is O(N)
     /// rather than rescanning the already-emitted prefix each time.
     yield_cursor: usize,
+    /// First slot that may be completed or an executing exclusive barrier.
+    /// An earlier worker can become ready again, so rewind on either transition.
+    result_cursor: usize,
     /// First slot that may still be `Queued`. Starts advance this cursor for
     /// the same reason, while leaving a blocked safe call in place.
     start_cursor: usize,
@@ -474,8 +475,12 @@ impl<A> StreamingToolExecutor<A> {
             tools: Vec::new(),
             tool_index: HashMap::new(),
             pending_progress_count: 0,
+            progress_slots: BTreeSet::new(),
+            pending_result_count: 0,
             #[cfg(test)]
             pending_progress_scan_visits: 0,
+            #[cfg(test)]
+            update_scan_visits: 0,
             discarded: false,
             has_errored: false,
             errored_tool_description: String::new(),
@@ -487,6 +492,7 @@ impl<A> StreamingToolExecutor<A> {
             progress_throttle: Arc::new(Mutex::new(ToolProgressState::default())),
             yielded_count: 0,
             yield_cursor: 0,
+            result_cursor: 0,
             start_cursor: 0,
             executing_total: 0,
             executing_safe: 0,
@@ -494,13 +500,6 @@ impl<A> StreamingToolExecutor<A> {
             duplicate_adds: 0,
             preserve_started_results: false,
         }
-    }
-
-    /// Limit simultaneous safe calls. Zero selects one worker so the queue can
-    /// always make progress; exclusive calls still run alone in arrival order.
-    pub fn with_max_parallel(mut self, max_parallel: usize) -> Self {
-        self.max_parallel = max_parallel.max(1);
-        self
     }
 
     /// Keep real completions from started calls even if the external cancel
@@ -590,6 +589,7 @@ impl<A> StreamingToolExecutor<A> {
         if !spec.known {
             let result =
                 ToolResult::failure(&call.id, crate::tool_loop::unknown_tool_message(&call.name));
+            self.pending_result_count += 1;
             self.tools.push(TrackedTool {
                 id: call.id.clone(),
                 call,
@@ -637,6 +637,7 @@ impl<A> StreamingToolExecutor<A> {
     /// This is not legacy's API: there, the abort controller is external. The
     /// executor accepts an explicit signal too so a caller that owns the
     /// cancellation token can drive the synthetic results before the run ends.
+    #[cfg(test)]
     pub fn cancel(&mut self) {
         self.abort_all();
     }
@@ -647,10 +648,12 @@ impl<A> StreamingToolExecutor<A> {
     /// successful worker result with a synthetic interruption.
     pub fn stop_queued(&mut self, reason: &str) {
         self.preserve_started_results = true;
-        for tool in &mut self.tools {
+        for (index, tool) in self.tools.iter_mut().enumerate() {
             if tool.status == ToolStatus::Queued {
+                self.result_cursor = self.result_cursor.min(index);
                 tool.status = ToolStatus::Completed;
                 tool.result = Some(ToolResult::failure(&tool.id, reason));
+                self.pending_result_count += 1;
             }
         }
     }
@@ -660,11 +663,13 @@ impl<A> StreamingToolExecutor<A> {
     /// started receive an explicit non-execution result.
     pub fn cancel_and_preserve_started(&mut self, reason: &str) {
         self.preserve_started_results = true;
-        for tool in &mut self.tools {
+        for (index, tool) in self.tools.iter_mut().enumerate() {
             match tool.status {
                 ToolStatus::Queued => {
+                    self.result_cursor = self.result_cursor.min(index);
                     tool.status = ToolStatus::Completed;
                     tool.result = Some(ToolResult::failure(&tool.id, reason));
+                    self.pending_result_count += 1;
                 }
                 ToolStatus::Executing => tool.abort.store(true, Ordering::SeqCst),
                 ToolStatus::Completed | ToolStatus::Yielded => {}
@@ -686,12 +691,18 @@ impl<A> StreamingToolExecutor<A> {
     /// yielded before results.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push_progress(&mut self, message: ProgressMessage) {
-        if let Some(&slot) = self.tool_index.get(&message.tool_use_id)
-            && let Some(tool) = self.tools.get_mut(slot)
-        {
-            tool.pending_progress.push_back(message);
-            self.pending_progress_count += 1;
+        if let Some(&slot) = self.tool_index.get(&message.tool_use_id) {
+            self.enqueue_progress(slot, message);
         }
+    }
+
+    fn enqueue_progress(&mut self, slot: usize, message: ProgressMessage) {
+        let queue = &mut self.tools[slot].pending_progress;
+        if queue.is_empty() {
+            self.progress_slots.insert(slot);
+        }
+        queue.push_back(message);
+        self.pending_progress_count += 1;
     }
 
     /// Report that a [`ToolStart`] finished.
@@ -712,9 +723,7 @@ impl<A> StreamingToolExecutor<A> {
     /// `Start` has been reported.
     #[cfg_attr(not(test), allow(dead_code))] // asserted by this module's tests
     pub fn finish(&mut self) -> Vec<ExecutorMessage<A>> {
-        while let Ok(completion) = self.rx.try_recv() {
-            self.apply_completion(completion);
-        }
+        self.drain_worker_messages();
         if self.discarded {
             return Vec::new();
         }
@@ -742,10 +751,7 @@ impl<A> StreamingToolExecutor<A> {
     /// A synthetic cancellation is materialized in place, exactly like
     /// [`Self::next_action`] does.
     pub fn start_ready_safe(&mut self) -> Option<ToolStart> {
-        self.drain_live_progress();
-        while let Ok(completion) = self.rx.try_recv() {
-            self.apply_completion(completion);
-        }
+        self.drain_worker_messages();
         loop {
             match self.start_next_filtered(true) {
                 StartOutcome::Started(start) => return Some(start),
@@ -763,25 +769,27 @@ impl<A> StreamingToolExecutor<A> {
     /// the provider turn is still open. Results are deliberately not taken:
     /// they need the assistant message the driver emits after the turn.
     pub fn take_pending_progress(&mut self) -> Vec<ProgressMessage> {
-        self.drain_live_progress();
-        while let Ok(completion) = self.rx.try_recv() {
-            self.apply_completion(completion);
-        }
+        self.drain_worker_messages();
         if self.discarded || self.pending_progress_count == 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for tool in &mut self.tools {
+        let mut out = Vec::with_capacity(self.pending_progress_count);
+        while let Some(slot) = self.progress_slots.pop_first() {
             #[cfg(test)]
             {
                 self.pending_progress_scan_visits += 1;
             }
-            while let Some(progress) = tool.pending_progress.pop_front() {
-                out.push(progress);
-            }
+            out.extend(self.tools[slot].pending_progress.drain(..));
         }
         self.pending_progress_count = 0;
         out
+    }
+
+    fn drain_worker_messages(&mut self) {
+        self.drain_live_progress();
+        while let Ok(completion) = self.rx.try_recv() {
+            self.apply_completion(completion);
+        }
     }
 
     fn drain_live_progress(&mut self) {
@@ -792,13 +800,14 @@ impl<A> StreamingToolExecutor<A> {
 
     fn apply_progress(&mut self, message: ProgressMessage) {
         if let Some(&slot) = self.tool_index.get(&message.tool_use_id)
-            && let Some(tool) = self.tools.get_mut(slot)
-            && matches!(tool.status, ToolStatus::Queued | ToolStatus::Executing)
+            && matches!(
+                self.tools[slot].status,
+                ToolStatus::Queued | ToolStatus::Executing
+            )
         {
             // A late tick from a worker that already reported its result must
             // not produce a frame after the result.
-            tool.pending_progress.push_back(message);
-            self.pending_progress_count += 1;
+            self.enqueue_progress(slot, message);
         }
     }
 
@@ -806,10 +815,7 @@ impl<A> StreamingToolExecutor<A> {
     pub fn next_action(&mut self) -> ExecutorAction<A> {
         loop {
             // 1. Fold in whatever workers reported since the last call.
-            self.drain_live_progress();
-            while let Ok(completion) = self.rx.try_recv() {
-                self.apply_completion(completion);
-            }
+            self.drain_worker_messages();
             if self.discarded {
                 // `getCompletedResults` returns before yielding anything, and
                 // `getRemainingResults` returns immediately (`:412-415`,
@@ -849,22 +855,41 @@ impl<A> StreamingToolExecutor<A> {
 
     /// Legacy's `getCompletedResults()` (`:412-440`) as a one-item step.
     fn take_update(&mut self) -> Option<ExecutorMessage<A>> {
+        if self.pending_progress_count == 0 && self.pending_result_count == 0 {
+            return None;
+        }
         while self.yield_cursor < self.tools.len()
             && self.tools[self.yield_cursor].status == ToolStatus::Yielded
         {
             self.yield_cursor += 1;
         }
-        for index in self.yield_cursor..self.tools.len() {
+        self.result_cursor = self.result_cursor.max(self.yield_cursor);
+        // Direct pushes to the already-yielded prefix are only visible to
+        // take_pending_progress, just as in the original arrival-order scan.
+        let start = self
+            .progress_slots
+            .range(self.yield_cursor..self.result_cursor)
+            .next()
+            .copied()
+            .unwrap_or(self.result_cursor);
+        for index in start..self.tools.len() {
+            #[cfg(test)]
+            {
+                self.update_scan_visits += 1;
+            }
             let tool = &mut self.tools[index];
             if let Some(progress) = tool.pending_progress.pop_front() {
+                self.result_cursor = self.result_cursor.max(index);
+                if tool.pending_progress.is_empty() {
+                    self.progress_slots.remove(&index);
+                }
                 self.pending_progress_count -= 1;
                 return Some(ExecutorMessage::Progress(progress));
             }
-            if tool.status == ToolStatus::Yielded {
-                continue;
-            }
             if tool.status == ToolStatus::Completed {
+                self.result_cursor = index + 1;
                 tool.status = ToolStatus::Yielded;
+                self.pending_result_count -= 1;
                 self.yielded_count += 1;
                 let result = tool.result.take().unwrap_or_else(|| {
                     ToolResult::failure(
@@ -880,13 +905,9 @@ impl<A> StreamingToolExecutor<A> {
             if tool.status == ToolStatus::Executing && !tool.concurrency_safe {
                 // `:436-438`: an exclusive call in flight blocks everything
                 // after it, so no later result can be observed early.
+                self.result_cursor = index;
                 break;
             }
-        }
-        while self.yield_cursor < self.tools.len()
-            && self.tools[self.yield_cursor].status == ToolStatus::Yielded
-        {
-            self.yield_cursor += 1;
         }
         None
     }
@@ -933,20 +954,19 @@ impl<A> StreamingToolExecutor<A> {
                 let tool = &mut self.tools[index];
                 tool.status = ToolStatus::Completed;
                 tool.result = Some(result);
+                self.pending_result_count += 1;
+                self.result_cursor = self.result_cursor.min(index);
                 return StartOutcome::Synthetic;
             }
             self.tools[index].status = ToolStatus::Executing;
             self.executing_total += 1;
             if concurrency_safe {
                 self.executing_safe += 1;
+            } else {
+                self.result_cursor = self.result_cursor.min(index);
             }
             let abort = Arc::clone(&self.tools[index].abort);
-            return StartOutcome::Started(ToolStart {
-                id,
-                call,
-                concurrency_safe,
-                abort,
-            });
+            return StartOutcome::Started(ToolStart { id, call, abort });
         }
         StartOutcome::None
     }
@@ -965,14 +985,18 @@ impl<A> StreamingToolExecutor<A> {
         if self.tools[index].status != ToolStatus::Executing {
             return;
         }
+        // Progress and completions travel on separate channels. A worker can
+        // tick after our last poll and then wake recv_timeout with its result.
+        // Drain again while the call still accepts ticks, before appending
+        // completion progress and closing the slot.
+        self.drain_live_progress();
         self.executing_total = self.executing_total.saturating_sub(1);
         if self.tools[index].concurrency_safe {
             self.executing_safe = self.executing_safe.saturating_sub(1);
         }
-        self.pending_progress_count += completion.progress.len();
-        self.tools[index]
-            .pending_progress
-            .extend(completion.progress);
+        for progress in completion.progress {
+            self.enqueue_progress(index, progress);
+        }
         // A sibling Bash error cascades (`:347-364`). The failing call keeps its
         // own error result ("`thisToolErrored`", `:330-345`); every other call
         // is cancelled by the synthetic message in `synthetic_result`.
@@ -988,6 +1012,8 @@ impl<A> StreamingToolExecutor<A> {
         tool.result = Some(result);
         tool.attachment = completion.attachment;
         tool.status = ToolStatus::Completed;
+        self.pending_result_count += 1;
+        self.result_cursor = self.result_cursor.min(index);
         if cascade && !self.has_errored {
             self.has_errored = true;
             self.errored_tool_description = description;
@@ -1154,1409 +1180,341 @@ fn describe_call(call: &ToolCall) -> String {
 #[path = "../tests/streaming_progress_regressions.rs"]
 mod streaming_progress_regressions;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+
+    const READ: ToolSpec = ToolSpec {
+        known: true,
+        concurrency_safe: true,
+        interrupt_behavior: InterruptBehavior::Block,
+    };
+
+    fn read(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "Read".to_owned(),
+            input: serde_json::json!({"file_path": "synthetic"}),
+        }
+    }
+
+    #[test]
+    fn reporter_clones_share_first_tick_and_throttle_window() {
+        let executor = StreamingToolExecutor::<()>::new();
+        let reporter = executor.progress_reporter("a", "Read");
+        let clone = reporter.clone();
+        assert!(Arc::ptr_eq(&reporter.throttle, &clone.throttle));
+        assert!(Arc::ptr_eq(&reporter.reported, &clone.reported));
+
+        let first = reporter.started + Duration::from_secs(2);
+        let elapsed = |frame: ProgressMessage| frame.elapsed_seconds;
+        assert_eq!(reporter.tick_frame_at(first).map(elapsed), Some(0.0));
+        let boundary = first + Duration::from_secs(30);
+        let before = boundary - Duration::from_millis(1);
+        assert!(clone.tick_frame_at(before).is_none());
+        assert_eq!(clone.tick_frame_at(boundary).map(elapsed), Some(32.0));
+    }
+
+    #[test]
+    fn evicts_least_recently_emitted_key_at_capacity() {
+        let mut throttle = ToolProgressState::default();
+        let first = Instant::now();
+        assert!(throttle.should_emit("first", first));
+        let later = first + Duration::from_secs(1);
+        for id in 1..100 {
+            assert!(throttle.should_emit(&id.to_string(), later));
+        }
+        assert_eq!(throttle.tracked_keys(), 100);
+
+        // Only the first key is eligible for a refresh. The suppressed poll
+        // for key 1 leaves it at the front of the eviction queue.
+        let boundary = first + Duration::from_secs(30);
+        assert!(throttle.should_emit("first", boundary));
+        assert!(!throttle.should_emit("1", boundary));
+        assert!(throttle.should_emit("overflow", boundary));
+        assert_eq!(throttle.tracked_keys(), 100);
+        assert!(!throttle.should_emit("first", boundary));
+        assert!(!throttle.should_emit("2", boundary));
+        assert!(throttle.should_emit("1", boundary));
+    }
+
+    #[test]
+    fn dispatching_a_wide_exclusive_batch_scans_only_ready_results() {
+        const CALLS: usize = 1024;
+        let mut executor = StreamingToolExecutor::<()>::new();
+        let exclusive = ToolSpec {
+            concurrency_safe: false,
+            ..READ
+        };
+        for index in 0..CALLS {
+            executor.add_tool(read(&index.to_string()), exclusive);
+        }
+        for index in 0..CALLS {
+            let ExecutorAction::Start(start) = executor.next_action() else {
+                panic!("expected start for call {index}");
+            };
+            assert_eq!(start.id, index.to_string());
+            let expected = ToolResult::success(&start.id, "ok");
+            executor.complete(Completion::new(start.id, expected.clone()));
+            let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) =
+                executor.next_action()
+            else {
+                panic!("expected result for call {index}");
+            };
+            assert_eq!(result, expected);
+        }
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+        assert_eq!(executor.update_scan_visits, CALLS);
+    }
+
+    #[test]
+    fn cancelled_tail_drains_once_while_multiple_workers_are_pending() {
+        const QUEUED: usize = 1024;
+        let mut executor = StreamingToolExecutor::<()>::new();
+        let workers = ["a", "b", "c"].map(|id| {
+            executor.add_tool(read(id), READ);
+            let worker = executor.start_ready_safe().unwrap();
+            let sender = executor.sender();
+            let (release, resume) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                resume.recv().unwrap();
+                assert!(worker.abort.load(Ordering::SeqCst));
+                let result = ToolResult::success(&worker.id, "real");
+                sender.send(Completion::new(worker.id, result)).unwrap();
+            });
+            (release, handle)
+        });
+        for index in 0..QUEUED {
+            executor.add_tool(read(&index.to_string()), READ);
+        }
+        executor.cancel_and_preserve_started("not started");
+        for index in 0..QUEUED {
+            if index == QUEUED / 2 {
+                executor.progress_reporter("b", "Read").tick();
+                let ExecutorAction::Update(ExecutorMessage::Progress(frame)) =
+                    executor.next_action()
+                else {
+                    panic!("expected live progress from an earlier worker");
+                };
+                assert_eq!(frame.tool_use_id, "b");
+            }
+            let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) =
+                executor.next_action()
+            else {
+                panic!("expected cancellation for call {index}");
+            };
+            assert_eq!(
+                result,
+                ToolResult::failure(index.to_string(), "not started")
+            );
+        }
+        assert!(executor.update_scan_visits <= QUEUED + workers.len() + 1);
+        assert_eq!(executor.pending_result_count, 0);
+
+        // Complete in reverse order before the next poll. The executor must
+        // still hand back each real result in arrival order.
+        for (release, handle) in workers.into_iter().rev() {
+            release.send(()).unwrap();
+            handle.join().unwrap();
+        }
+        for id in ["a", "b", "c"] {
+            let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) =
+                executor.next_action()
+            else {
+                panic!("expected preserved result for {id}");
+            };
+            assert_eq!(result, ToolResult::success(id, "real"));
+        }
+        assert_eq!(executor.yielded_count(), QUEUED + 3);
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+    }
+
+    #[test]
+    fn exclusive_start_before_a_yielded_slot_blocks_new_cancellations() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(
+            read("exclusive"),
+            ToolSpec {
+                concurrency_safe: false,
+                ..READ
+            },
+        );
+        executor.add_tool(read("unknown"), ToolSpec::unknown());
+        let Some(ExecutorMessage::Result { result, .. }) = executor.take_update() else {
+            panic!("a queued exclusive call still allows the unknown result");
+        };
+        assert_eq!(result.id, "unknown");
+        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
+        executor.add_tool(read("tail"), READ);
+        executor.cancel_and_preserve_started("cancelled");
+        assert!(executor.finish().is_empty());
+        let real = ToolResult::success("exclusive", "done");
+        executor.complete(Completion::new("exclusive", real.clone()));
+        let messages = executor.finish();
+        let [
+            ExecutorMessage::Result { result: first, .. },
+            ExecutorMessage::Result { result: second, .. },
+        ] = messages.as_slice()
+        else {
+            panic!("expected both results after exclusive completion");
+        };
+        assert_eq!(*first, real);
+        assert_eq!(*second, ToolResult::failure("tail", "cancelled"));
+    }
+
+    #[test]
+    fn completion_rechecks_live_ticks_sent_after_the_first_progress_poll() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        for id in ["a", "b"] {
+            executor.add_tool(read(id), READ);
+            executor.start_ready_safe().unwrap();
+        }
+        let sender = executor.sender();
+        sender
+            .send(Completion::new("a", ToolResult::success("a", "done")))
+            .unwrap();
+        let reporter = executor.progress_reporter("b", "Read");
+        let once = AtomicBool::new(false);
+        // While applying A, send B's tick and completion between channel polls.
+        let mut executor = executor.with_cancel(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                reporter.tick();
+                let mut completion = Completion::new("b", ToolResult::success("b", "done"));
+                completion.progress.push(ProgressMessage {
+                    tool_use_id: "b".into(),
+                    tool_name: "Read".into(),
+                    elapsed_seconds: 1.0,
+                    mcp: None,
+                });
+                sender.send(completion).unwrap();
+            }
+            false
+        }));
+        let progress = executor.take_pending_progress();
+        assert_eq!(progress.len(), 2);
+        assert_eq!(progress[0].elapsed_seconds, 0.0);
+        assert_eq!(progress[1].elapsed_seconds, 1.0);
+        assert!(progress.iter().all(|frame| frame.tool_use_id == "b"));
+        assert_eq!(executor.finish().len(), 2);
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+    }
+
+    #[test]
+    fn finish_drains_live_ticks_before_inline_and_worker_results() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        for id in ["inline", "worker", "pending"] {
+            executor.add_tool(read(id), READ);
+            executor.start_ready_safe().unwrap();
+        }
+        executor.progress_reporter("inline", "Read").tick();
+        executor.complete(Completion::new(
+            "inline",
+            ToolResult::success("inline", "done"),
+        ));
+        executor.progress_reporter("worker", "Read").tick();
+        executor
+            .sender()
+            .send(Completion::new(
+                "worker",
+                ToolResult::success("worker", "done"),
+            ))
+            .unwrap();
+        let mut messages = executor.finish().into_iter();
+        for id in ["inline", "worker"] {
+            let Some(ExecutorMessage::Progress(frame)) = messages.next() else {
+                panic!("expected live progress for {id}");
+            };
+            assert_eq!(frame.tool_use_id, id);
+            let Some(ExecutorMessage::Result { result, .. }) = messages.next() else {
+                panic!("expected result for {id}");
+            };
+            assert_eq!(result.id, id);
+        }
+        assert!(messages.next().is_none());
+        executor.progress_reporter("pending", "Read").tick();
+        assert!(
+            matches!(executor.finish().as_slice(), [ExecutorMessage::Progress(frame)] if frame.tool_use_id == "pending")
+        );
+        assert!(executor.take_pending_progress().is_empty());
+    }
+
+    #[test]
+    fn pending_results_cover_unknown_stopped_and_cancelled_calls_once() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(read("running"), READ);
+        let running = executor.start_ready_safe().unwrap();
+        executor.add_tool(read("unknown"), ToolSpec::unknown());
+        executor.add_tool(read("stopped"), READ);
+        executor.stop_queued("stopped");
+        assert!(!running.abort.load(Ordering::SeqCst));
+        assert_eq!(executor.pending_result_count, 2);
+        executor.add_tool(read("cancelled"), READ);
+        executor.cancel_and_preserve_started("cancelled");
+        assert!(running.abort.load(Ordering::SeqCst));
+        assert_eq!(executor.pending_result_count, 3);
+
+        // The running safe call can finish after later results have drained.
+        for id in ["unknown", "stopped", "cancelled"] {
+            let Some(ExecutorMessage::Result { result, .. }) = executor.take_update() else {
+                panic!("expected result for {id}");
+            };
+            assert_eq!(result.id, id);
+            assert!(result.is_error);
+        }
+        assert_eq!(executor.pending_result_count, 0);
+        let expected = ToolResult::success(&running.id, "done");
+        executor.complete(Completion::new(running.id, expected.clone()));
+        let Some(ExecutorMessage::Result { result, .. }) = executor.take_update() else {
+            panic!("expected preserved result");
+        };
+        assert_eq!(result, expected);
+        assert_eq!(executor.pending_result_count, 0);
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+    }
+
+    #[test]
+    fn duplicate_and_blank_ids_never_start_a_second_call() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(read("a"), READ);
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        for id in ["a", "", "  "] {
+            executor.add_tool(read(id), READ);
+        }
+        assert_eq!(executor.duplicate_adds(), 3);
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("a", ToolResult::success("a", "ok")));
+        assert_eq!(executor.finish().len(), 1);
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+    }
+
+    #[test]
+    fn interrupt_rejects_only_cancel_calls_in_a_mixed_batch() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        let cancel = READ.with_interrupt_behavior(InterruptBehavior::Cancel);
+        executor.add_tool(read("a"), cancel);
+        executor.add_tool(read("b"), READ);
+        assert!(!executor.has_interruptible_tool_in_progress());
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        assert!(executor.has_interruptible_tool_in_progress());
+        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
+        assert!(!executor.has_interruptible_tool_in_progress());
+
+        let mut executor = executor.with_cancel_reason(Arc::new(|| Some(CancelReason::Interrupt)));
+        let kept = ToolResult::success("b", "kept");
+        executor.complete(Completion::new("b", kept.clone()));
+        assert!(executor.has_interruptible_tool_in_progress());
+        executor.complete(Completion::new("a", ToolResult::success("a", "late")));
+        assert!(!executor.has_interruptible_tool_in_progress());
+        let messages = executor.finish();
+        let [
+            ExecutorMessage::Result { result: a, .. },
+            ExecutorMessage::Result { result: b, .. },
+        ] = messages.as_slice()
+        else {
+            panic!("expected two results, got {messages:?}");
+        };
+        let rejected = ToolResult::failure("a", crate::permissions::REJECT_MESSAGE);
+        assert_eq!(*a, rejected);
+        assert_eq!(*b, kept);
+    }
+}

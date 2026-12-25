@@ -58,7 +58,8 @@
 //    `=1e4` the real effective window is -19999 (oracle-math.json
 //    `parseIntSemantics.window`). Saturating to 0 changes `percentLeft`
 //    (legacy reports 138 at usage 5000 where the saturating form cannot) and
-//    changes every `>=` comparison below zero. This module keeps the sign.
+//    changes every `>=` comparison below zero. The pure compatibility helpers
+//    keep the sign. Live deployments scale reserves to the working window.
 //
 // 2. `percent_left` is `f64`, not `i64`, because legacy can produce NaN. With
 //    `CLAUDE_CODE_AUTO_COMPACT_WINDOW=33000` the threshold is exactly 0 and
@@ -286,6 +287,8 @@ pub fn effective_context_window_size(
 /// `getAutoCompactThreshold` (autoCompact.ts:72), including the
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` branch. `percent_override` is the raw env
 /// string; the legacy gate is `!isNaN(parsed) && parsed > 0 && parsed <= 100`.
+/// Live callers use [`auto_compact_threshold_for_deployment`] for bounded buffers.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn auto_compact_threshold(
     context_window: i64,
     max_output_tokens: i64,
@@ -295,6 +298,14 @@ pub fn auto_compact_threshold(
     let effective =
         effective_context_window_size(context_window, max_output_tokens, window_override);
     let autocompact_threshold = effective.saturating_sub(AUTOCOMPACT_BUFFER_TOKENS);
+    apply_percent_override(effective, autocompact_threshold, percent_override)
+}
+
+fn apply_percent_override(
+    effective: i64,
+    autocompact_threshold: i64,
+    percent_override: Option<&str>,
+) -> i64 {
     let Some(raw) = percent_override else {
         return autocompact_threshold;
     };
@@ -346,6 +357,7 @@ pub struct TokenWarningState {
 ///
 /// `blocking_limit_override` is `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE` parsed
 /// with [`js_parse_int_radix10`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn calculate_token_warning_state(
     token_usage: i64,
     context_window: i64,
@@ -363,20 +375,31 @@ pub fn calculate_token_warning_state(
         window_override,
         percent_override,
     );
-    let threshold = if auto_compact_enabled {
-        auto_compact_threshold
-    } else {
-        effective
-    };
+    warning_state_from_thresholds(
+        token_usage,
+        effective,
+        auto_compact_enabled.then_some(auto_compact_threshold),
+        blocking_limit_override,
+        i64::saturating_sub,
+    )
+}
 
+fn warning_state_from_thresholds(
+    token_usage: i64,
+    effective: i64,
+    auto_compact_threshold: Option<i64>,
+    blocking_limit_override: Option<i64>,
+    subtract_buffer: fn(i64, i64) -> i64,
+) -> TokenWarningState {
+    let threshold = auto_compact_threshold.unwrap_or(effective);
     let percent_left = js_max_zero(js_round(
         (threshold.saturating_sub(token_usage) as f64 / threshold as f64) * 100.0,
     ));
 
-    let warning_threshold = threshold.saturating_sub(WARNING_THRESHOLD_BUFFER_TOKENS);
-    let error_threshold = threshold.saturating_sub(ERROR_THRESHOLD_BUFFER_TOKENS);
+    let warning_threshold = subtract_buffer(threshold, WARNING_THRESHOLD_BUFFER_TOKENS);
+    let error_threshold = subtract_buffer(threshold, ERROR_THRESHOLD_BUFFER_TOKENS);
 
-    let default_blocking_limit = effective.saturating_sub(MANUAL_COMPACT_BUFFER_TOKENS);
+    let default_blocking_limit = subtract_buffer(effective, MANUAL_COMPACT_BUFFER_TOKENS);
     let blocking_limit = match blocking_limit_override {
         Some(parsed) if parsed > 0 => parsed,
         _ => default_blocking_limit,
@@ -386,8 +409,8 @@ pub fn calculate_token_warning_state(
         percent_left,
         is_above_warning_threshold: token_usage >= warning_threshold,
         is_above_error_threshold: token_usage >= error_threshold,
-        is_above_auto_compact_threshold: auto_compact_enabled
-            && token_usage >= auto_compact_threshold,
+        is_above_auto_compact_threshold: auto_compact_threshold
+            .is_some_and(|limit| token_usage >= limit),
         is_at_blocking_limit: token_usage >= blocking_limit,
     }
 }
@@ -398,45 +421,6 @@ pub fn calculate_token_warning_state(
 
 /// One message reduced to the two fields `groupMessagesByApiRound` reads.
 ///
-/// Legacy keys the boundary on `message.message.id`, the API-assigned response
-/// id that streaming chunks of one response share. `crate::api::Message` does
-/// not carry that id (it is role + text only), so the caller supplies it here —
-/// that is why this type exists instead of the module taking `&[Message]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoundMessage<'a> {
-    pub is_assistant: bool,
-    /// `message.id`. `None` models a message with no id at all; legacy starts
-    /// from `undefined`, and `"" !== undefined`, so an empty-string id DOES
-    /// open a boundary on first sight (measured at oracle-micro.json
-    /// `grouping["assistant-undefined-id-first"]`).
-    pub api_message_id: Option<&'a str>,
-}
-
-/// `groupMessagesByApiRound` (grouping.ts:22), as half-open index ranges.
-///
-/// A boundary fires when an assistant message carries a different id from the
-/// previous assistant AND the current group is non-empty. The result partitions
-/// `0..messages.len()`.
-pub fn group_messages_by_api_round(messages: &[RoundMessage<'_>]) -> Vec<(usize, usize)> {
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    let mut last_assistant_id: Option<&str> = None;
-
-    for (index, message) in messages.iter().enumerate() {
-        if message.is_assistant && message.api_message_id != last_assistant_id && index > start {
-            groups.push((start, index));
-            start = index;
-        }
-        if message.is_assistant {
-            last_assistant_id = message.api_message_id;
-        }
-    }
-    if start < messages.len() {
-        groups.push((start, messages.len()));
-    }
-    groups
-}
-
 /// Rich histories contain one assembled assistant message per provider turn,
 /// without response ids. Keep the newest entire round, including its results.
 pub fn rich_compact_prefix_end(messages: &[crate::api::RichMessage]) -> Option<usize> {
@@ -477,7 +461,6 @@ pub(crate) struct CompactProjectionStats {
 #[derive(Debug)]
 pub(crate) struct CompactProjection {
     pub text: String,
-    pub stats: CompactProjectionStats,
 }
 
 #[derive(Debug)]
@@ -529,7 +512,7 @@ fn projection_omission(stats: &CompactProjectionStats) -> String {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ProjectionBudget {
     Record,
     Total,
@@ -568,41 +551,36 @@ fn projection_record(
     let mut remaining = body;
     while !remaining.is_empty() {
         let chunk_prefix = format!(
-            "{prefix},\"offset_utf16\":{offset},\"original_utf16\":{original}"
+            "{prefix},\"offset_utf16\":{offset},\"original_utf16\":{original},\"{field}\":{{\"text\":"
         );
-        // At most `limit` scalars can fit. Search scalar boundaries using the
-        // escaped record size, including metadata, quotes and its newline.
-        let ends: Vec<usize> = remaining
-            .char_indices()
-            .take(limit)
-            .map(|(index, ch)| index + ch.len_utf8())
-            .collect();
-        let mut low = 0;
-        let mut high = ends.len();
-        let mut best = String::new();
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            let candidate = format!(
-                "{chunk_prefix},\"{field}\":{{\"text\":{}}}}}\n",
-                projection_quote(&remaining[..ends[middle - 1]])
-            );
-            if utf16_length(&candidate) <= limit {
-                best = candidate;
-                low = middle;
-            } else {
-                high = middle - 1;
+        // Reserve both quotes, the closing braces and the newline. Count the
+        // escaped width used by js_escape_str, but advance the source offset
+        // by the original UTF-16 width of each complete scalar.
+        let mut units = utf16_length(&chunk_prefix) + "\"\"}}\n".len();
+        let mut end = 0;
+        for ch in remaining.chars() {
+            let escaped = match ch {
+                '"' | '\\' | '\u{08}' | '\t' | '\n' | '\u{0c}' | '\r' => 2,
+                '\0'..='\u{1f}' => 6,
+                _ => ch.len_utf16(),
+            };
+            if units + escaped > limit {
+                break;
             }
+            units += escaped;
+            offset += ch.len_utf16();
+            end += ch.len_utf8();
         }
-        if low == 0 {
+        if end == 0 {
             return Err(ProjectionBudget::Record);
         }
-        rendered_units = rendered_units.saturating_add(utf16_length(&best));
+        rendered_units = rendered_units.saturating_add(units);
         if rendered_units > total_limit {
             return Err(ProjectionBudget::Total);
         }
-        let end = ends[low - 1];
-        offset += utf16_length(&remaining[..end]);
-        rendered.push_str(&best);
+        rendered.push_str(&chunk_prefix);
+        crate::chrome::js_escape_str(&remaining[..end], &mut rendered);
+        rendered.push_str("}}\n");
         remaining = &remaining[end..];
     }
     if rendered.is_empty() {
@@ -620,17 +598,19 @@ fn projection_block(
     total_limit: usize,
 ) -> Result<Option<String>, ProjectionBudget> {
     use crate::api::ContentBlock;
+    use std::borrow::Cow;
+
     let block = &message.content[b];
     let (kind, metadata, body) = match block {
         ContentBlock::ResponsesReasoning(item) => (
             "reasoning_summary",
             String::new(),
-            Some(("content", item.summary_text())),
+            Some(("content", Cow::Owned(item.summary_text()))),
         ),
         ContentBlock::Text(text) => (
             "text",
             String::new(),
-            Some(("content", text.clone())),
+            Some(("content", Cow::Borrowed(text.as_str()))),
         ),
         ContentBlock::ToolUse(call) => (
             "tool_use",
@@ -639,7 +619,10 @@ fn projection_block(
                 projection_quote(&call.id),
                 projection_quote(&call.name)
             ),
-            Some(("input_json", compact_json_stringify(&call.input))),
+            Some((
+                "input_json",
+                Cow::Owned(compact_json_stringify(&call.input)),
+            )),
         ),
         ContentBlock::ToolResult(result) => (
             "tool_result",
@@ -648,17 +631,17 @@ fn projection_block(
                 projection_quote(&result.id),
                 result.is_error
             ),
-            Some(("content", result.content.clone())),
+            Some(("content", Cow::Borrowed(result.content.as_str()))),
         ),
         ContentBlock::InstructionAttachment { path, content } => (
             "instruction_attachment",
             format!(",\"path\":{}", projection_quote(path)),
-            Some(("content", content.clone())),
+            Some(("content", Cow::Borrowed(content.as_str()))),
         ),
         ContentBlock::Thinking { thinking, .. } | ContentBlock::Reasoning(thinking) => (
             "reasoning",
             String::new(),
-            Some(("content", thinking.clone())),
+            Some(("content", Cow::Borrowed(thinking.as_str()))),
         ),
         ContentBlock::Image(_) => ("image", String::new(), None),
         ContentBlock::Document { media_type, .. } => (
@@ -671,14 +654,14 @@ fn projection_block(
             format!(",\"id\":{},\"is_error\":false", projection_quote(id)),
             Some((
                 "names_json",
-                format!(
+                Cow::Owned(format!(
                     "[{}]",
                     names
                         .iter()
                         .map(|name| projection_quote(name))
                         .collect::<Vec<_>>()
                         .join(",")
-                ),
+                )),
             )),
         ),
         // Signatures and opaque redacted thinking are replay credentials, not
@@ -864,7 +847,9 @@ fn project_rich_compact_with_limits(
         .iter()
         .zip(&eligible)
         .filter(|(_, keep)| **keep)
-        .fold(0usize, |total, (group, _)| total.saturating_add(group.units));
+        .fold(0usize, |total, (group, _)| {
+            total.saturating_add(group.units)
+        });
     let all_fit = all_units <= total_limit
         && groups
             .iter()
@@ -932,7 +917,7 @@ fn project_rich_compact_with_limits(
             stats,
         });
     }
-    Ok(CompactProjection { text, stats })
+    Ok(CompactProjection { text })
 }
 
 /// The caller owns prefix/range selection; this helper never mutates history.
@@ -941,48 +926,6 @@ pub(crate) fn project_rich_compact_transcript(
 ) -> Result<CompactProjection, CompactProjectionError> {
     project_rich_compact_with_limits(messages, COMPACT_RECORD_UTF16, COMPACT_TRANSCRIPT_UTF16)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// Plain legacy-history fallback has no structured records or recoverable tool
 /// identities. Its marker still counts against the final UTF-16 budget.
@@ -1027,18 +970,31 @@ pub(crate) fn shrink_compact_transcript(transcript: &str, token_gap: u64) -> Opt
         return None;
     }
     let gap = usize::try_from(token_gap).unwrap_or(usize::MAX);
-    let target = gap.saturating_mul(4).saturating_add(total / 10)
-        .max(total.div_ceil(4)).min(total);
+    let target = gap
+        .saturating_mul(4)
+        .saturating_add(total / 10)
+        .max(total.div_ceil(4))
+        .min(total);
     let lines: Vec<&str> = transcript.split_inclusive('\n').collect();
-    let groups: Option<Vec<Option<u64>>> = lines.iter().map(|line| {
-        let record: serde_json::Value = serde_json::from_str(line).ok()?;
-        match record.get("group").and_then(serde_json::Value::as_u64) {
-            Some(group) => Some(Some(group)),
-            None if record.get("kind").and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| kind == "omitted_history" || kind == "omitted_history_retry") => Some(None),
-            _ => None,
-        }
-    }).collect();
+    let groups: Option<Vec<Option<u64>>> = lines
+        .iter()
+        .map(|line| {
+            let record: serde_json::Value = serde_json::from_str(line).ok()?;
+            match record.get("group").and_then(serde_json::Value::as_u64) {
+                Some(group) => Some(Some(group)),
+                None if record
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|kind| {
+                        kind == "omitted_history" || kind == "omitted_history_retry"
+                    }) =>
+                {
+                    Some(None)
+                }
+                _ => None,
+            }
+        })
+        .collect();
     // JSON records without known group metadata are not safe to split. Plain
     // legacy transcripts retain the line-boundary fallback.
     if groups.is_none() && transcript.trim_start().starts_with('{') {
@@ -1053,8 +1009,10 @@ pub(crate) fn shrink_compact_transcript(transcript: &str, token_gap: u64) -> Opt
         cut_line += 1;
     }
     if let Some(groups) = groups {
-        while cut_line < lines.len() && cut_line > 0
-            && groups[cut_line - 1].is_some() && groups[cut_line] == groups[cut_line - 1]
+        while cut_line < lines.len()
+            && cut_line > 0
+            && groups[cut_line - 1].is_some()
+            && groups[cut_line] == groups[cut_line - 1]
         {
             cut += lines[cut_line].len();
             cut_line += 1;
@@ -1078,346 +1036,54 @@ pub(crate) fn shrink_compact_transcript(transcript: &str, token_gap: u64) -> Opt
 
 // R15_PROJECTION_TESTS_BEGIN
 
+#[cfg(test)]
+mod projection_budget_tests {
+    use super::*;
+
+    #[test]
+    fn fragments_are_maximal_and_preserve_unescaped_utf16_offsets() {
+        let controls: String = ('\0'..='\u{1f}').collect();
+        let body = format!("{controls}\"\\汉🦀\u{2028}").repeat(200);
+        let history = [crate::api::RichMessage::user(&body)];
+        let projected = project_rich_compact_transcript(&history).unwrap();
+        let original = body.encode_utf16().count();
+        let mut remaining = body.as_str();
+        let mut offset = 0;
+        for line in projected.text.split_inclusive('\n') {
+            let units = line.encode_utf16().count();
+            assert!(line.ends_with('\n') && units <= COMPACT_RECORD_UTF16);
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["offset_utf16"], offset);
+            assert_eq!(record["original_utf16"], original);
+            let chunk = record["content"]["text"].as_str().unwrap();
+            assert!(!chunk.is_empty());
+            remaining = remaining.strip_prefix(chunk).unwrap();
+            offset += chunk.encode_utf16().count();
+            if let Some(next) = remaining.chars().next() {
+                let width = projection_quote(&next.to_string()).encode_utf16().count() - 2;
+                assert!(units + width > COMPACT_RECORD_UTF16);
+            }
+        }
+        assert_eq!(offset, original);
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn fragment_limits_include_quoted_metadata_and_newlines() {
+        let body = "\0🦀\n".repeat(50);
+        let render =
+            |limit, total| projection_record(r#"{"id":"工具🦀""#, "content", &body, limit, total);
+        let text = render(100, 10_000).unwrap();
+        let exact = text.encode_utf16().count();
+        assert_eq!(render(100, exact).unwrap(), text);
+        assert!(matches!(
+            render(100, exact - 1),
+            Err(ProjectionBudget::Total)
+        ));
+        assert!(matches!(render(32, exact), Err(ProjectionBudget::Record)));
+    }
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 // R15_PROJECTION_TESTS_END
 
 // ===========================================================================
@@ -1434,8 +1100,8 @@ pub const IMAGE_MAX_TOKEN_SIZE: i64 = 2000;
 fn utf16_length(text: &str) -> usize {
     // `String.prototype.length` is the UTF-16 code-unit count. For ASCII that
     // is exactly the byte length, and `is_ascii` is vectorized by the standard
-    // library; the mixed-script fallback stays on `encode_utf16`, which is
-    // faster than a hand-written UTF-8 lead-byte scan for non-ASCII text.
+    // library; the mixed-script fallback stays on `encode_utf16` to count UTF-16
+    // code units directly.
     if text.is_ascii() {
         text.len()
     } else {
@@ -1508,7 +1174,7 @@ pub enum ToolResultContent {
 /// `calculateToolResultTokens` (microCompact.ts:148-156) has only three arms —
 /// `text`, `image`/`document`, and an implicit `return sum` that DISCARDS
 /// anything else. A `thinking` or nested `tool_result` item inside a
-/// tool_result contributes nothing, which is measured, not inferred:
+/// `tool_result` contributes nothing, which is measured, not inferred:
 /// oracle-misc.json `tool_result_edge_shapes.nested_thinking_item` = 0 for 400
 /// characters, and `nested_text_plus_unknown` = 14 (the 40-character text only,
 /// the 400-character `redacted_thinking` dropped).
@@ -2185,14 +1851,14 @@ pub fn cached_mc_compaction_enabled(
 /// `NO_TOOLS_PREAMBLE` (prompt.ts:19). The two em-dashes are U+2014, measured
 /// (p22 `utf16len=5581 emdash=2`), NOT the `U+9225` mojibake a PowerShell
 /// text pipeline would have produced.
-pub const NO_TOOLS_PREAMBLE: &str = r##"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
+pub const NO_TOOLS_PREAMBLE: &str = r#"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
 
 - Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
 - You already have all the context you need in the conversation above.
 - Tool calls will be REJECTED and will waste your only turn — you will fail the task.
 - Your entire response must be plain text: an <analysis> block followed by a <summary> block.
 
-"##;
+"#;
 
 /// `BASE_COMPACT_PROMPT` (prompt.ts:61) — template only; the callers prepend
 /// [`NO_TOOLS_PREAMBLE`] and append [`NO_TOOLS_TRAILER`].
@@ -2206,7 +1872,7 @@ pub const NO_TOOLS_PREAMBLE: &str = r##"CRITICAL: Respond with TEXT ONLY. Do NOT
 /// template's sha256 to the oracle, so any drift (including a lost space)
 /// fails the suite.
 const BASE_COMPACT_PROMPT: &str = concat!(
-    r##"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
+    r#"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
 This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
 
 Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points. In your analysis process:
@@ -2271,12 +1937,12 @@ Here's an example of how your output should be structured:
 5. Problem Solving:
    [Description of solved problems and ongoing troubleshooting]
 
-"##,
+"#,
     // prompt.ts:113 — the legacy line ends with a single space. Carried in a
     // normal literal (the space sits before `\n`, inside the quotes, so
     // trailing-whitespace trimmers cannot reach it).
     "6. All user messages: \n",
-    r##"    - [Detailed non tool use user message]
+    r#"    - [Detailed non tool use user message]
     - [...]
 
 7. Pending Tasks:
@@ -2293,10 +1959,10 @@ Here's an example of how your output should be structured:
 </summary>
 </example>
 
-Please provide your summary based on the conversation so far, following this structure and ensuring precision and thoroughness in your response."##,
+Please provide your summary based on the conversation so far, following this structure and ensuring precision and thoroughness in your response."#,
     // prompt.ts:131 — single trailing space, same trimmer hazard as above.
     " ",
-    r##"
+    r#"
 
 There may be additional summarization instructions provided in the included context. If so, remember to follow these instructions when creating the above summary. Examples of instructions include:
 <example>
@@ -2308,13 +1974,13 @@ When summarizing the conversation focus on typescript code changes and also reme
 # Summary instructions
 When you are using compact - please focus on test output and code changes. Include file reads verbatim.
 </example>
-"##
+"#
 );
 
 /// `PARTIAL_COMPACT_PROMPT` (prompt.ts:145) — direction `'from'`: summarize
 /// the RECENT tail, earlier context stays verbatim. Note the em-dash after
 /// "conversation" (measured at UTF-16 offset 84 of this template).
-const PARTIAL_COMPACT_PROMPT: &str = r##"Your task is to create a detailed summary of the RECENT portion of the conversation — the messages that follow earlier retained context. The earlier messages are being kept intact and do NOT need to be summarized. Focus your summary on what was discussed, learned, and accomplished in the recent messages only.
+const PARTIAL_COMPACT_PROMPT: &str = r#"Your task is to create a detailed summary of the RECENT portion of the conversation — the messages that follow earlier retained context. The earlier messages are being kept intact and do NOT need to be summarized. Focus your summary on what was discussed, learned, and accomplished in the recent messages only.
 
 Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points. In your analysis process:
 
@@ -2386,11 +2052,11 @@ Here's an example of how your output should be structured:
 </example>
 
 Please provide your summary based on the RECENT messages only (after the retained earlier context), following this structure and ensuring precision and thoroughness in your response.
-"##;
+"#;
 
 /// `PARTIAL_COMPACT_UP_TO_PROMPT` (prompt.ts:208) — direction `'up_to'`:
 /// summary will PRECEDE kept newer messages, so it re-words sections 8/9.
-const PARTIAL_COMPACT_UP_TO_PROMPT: &str = r##"Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary (you do not see them here). Summarize thoroughly so that someone reading only your summary and then the newer messages can fully understand what happened and continue the work.
+const PARTIAL_COMPACT_UP_TO_PROMPT: &str = r#"Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary (you do not see them here). Summarize thoroughly so that someone reading only your summary and then the newer messages can fully understand what happened and continue the work.
 
 Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points. In your analysis process:
 
@@ -2462,12 +2128,12 @@ Here's an example of how your output should be structured:
 </example>
 
 Please provide your summary following this structure, ensuring precision and thoroughness in your response.
-"##;
+"#;
 
 /// `NO_TOOLS_TRAILER` (prompt.ts:269).
-pub const NO_TOOLS_TRAILER: &str = r##"
+pub const NO_TOOLS_TRAILER: &str = r#"
 
-REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."##;
+REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."#;
 
 /// Which partial-compact template to use (`PartialCompactDirection`,
 /// types/message.ts; prompt.ts:274-291).
@@ -2546,9 +2212,7 @@ pub const ERROR_MESSAGE_NO_SUMMARY: &str =
 ///
 /// * prompt-too-long after the head-drop retry is exhausted
 ///   (`compactConversation` compact.ts:477, `partialCompactConversation`
-///   :886) -> [`ERROR_MESSAGE_PROMPT_TOO_LONG`]. The retry helper
-///   ([`crate::api::compact_prompt_too_long_retry`]) deliberately returns the
-///   original [`crate::api::ProviderError`] so the caller can pick this text.
+///   :886) -> [`ERROR_MESSAGE_PROMPT_TOO_LONG`].
 /// * a stream/transport failure that ended the summary request before any
 ///   text (`streamCompactSummary` compact.ts:1388-1392) ->
 ///   [`ERROR_MESSAGE_INCOMPLETE_RESPONSE`].
@@ -2568,9 +2232,6 @@ pub fn compact_summary_failure_text(error: &anyhow::Error) -> Option<&'static st
     None
 }
 
-/// `PTL_RETRY_MARKER` (compact.ts:228) — the synthetic user message inserted
-/// in front of an assistant-first truncation so the API accepts the request.
-pub const PTL_RETRY_MARKER: &str = "[earlier conversation truncated for compaction retry]";
 /// `MAX_PTL_RETRIES` (compact.ts:227).
 pub const MAX_PTL_RETRIES: i64 = 3;
 
@@ -2631,54 +2292,6 @@ impl PostCompactSectionSizes {
             .saturating_add(self.attachments)
             .saturating_add(self.hook_results)
     }
-}
-
-/// `truncateHeadForPTLRetry` (compact.ts:243) in terms of the API-round
-/// grouping already ported above. Input: the group sizes of the summarize set
-/// (after stripping a previous synthetic marker, which the caller does because
-/// only the caller knows which messages are `isMeta` user messages).
-///
-/// Returns `Some(drop_count)` — how many LEADING groups to drop, always
-/// `1..=groups-1` — or `None` where legacy returns null (fewer than two
-/// groups, or nothing safely droppable). `token_gap` is
-/// `getPromptTooLongTokenGap` (already ported in `api.rs`); when it is
-/// `None` legacy falls back to dropping `max(1, floor(20%))` of the groups.
-/// Group token weights use `roughTokenCountEstimationForMessages`; the caller
-/// passes one weight per group (the module stays message-type agnostic).
-pub fn ptl_retry_drop_count(
-    group_sizes: &[usize],
-    group_token_weights: &[i64],
-    token_gap: Option<i64>,
-) -> Option<usize> {
-    let groups = group_sizes.len();
-    if groups < 2 {
-        return None;
-    }
-    let drop_count = match token_gap {
-        Some(gap) => {
-            let mut acc: i64 = 0;
-            let mut drops = 0usize;
-            for weight in group_token_weights.iter().take(groups) {
-                acc = acc.saturating_add(*weight);
-                drops += 1;
-                if acc >= gap {
-                    break;
-                }
-            }
-            drops
-        }
-        None => {
-            // Math.max(1, Math.floor(groups.length * 0.2)) — groups >= 2 here,
-            // integer form of floor(n/5).
-            (groups / 5).max(1)
-        }
-    };
-    // Keep at least one group so there's something to summarize.
-    let drop_count = drop_count.min(groups - 1);
-    if drop_count < 1 {
-        return None;
-    }
-    Some(drop_count)
 }
 
 // ===========================================================================
@@ -2928,7 +2541,19 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
 /// (unknown to the catalog, so the 200k conservative default applied) read
 /// as 200k no matter what the user configured. The `[<n>]`/`[<n>k]`/`[<n>m]`
 /// suffix remains the per-model spelling of the same declaration.
-pub fn model_context_window(model: &str) -> i64 {
+pub fn model_context_window(model: &str) -> Option<i64> {
+    model_context_window_for_deployment(model, None)
+}
+
+/// Resolve a context window in the context of the selected provider deployment.
+///
+/// Live sessions must pass their origin here: two gateways can expose the same
+/// model id with different limits, so a process-wide model-only lookup is only
+/// a compatibility fallback for callers without a resolved deployment.
+pub(crate) fn model_context_window_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> Option<i64> {
     // (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` is read in the unknown-id fallback
     // below; it is a clamp for known models and a declaration for unknown
     // ones.)
@@ -2957,7 +2582,7 @@ pub fn model_context_window(model: &str) -> i64 {
             .and_then(|tokens| i64::try_from(tokens).ok())
     }
     .or_else(|| {
-        crate::deployment_limits::context_window_for(None, model)
+        crate::deployment_limits::context_window_for(origin, model)
             .and_then(|tokens| i64::try_from(tokens).ok())
     })
     // Provider-agnostic: the caller only has a model id, and the table knows
@@ -2973,32 +2598,19 @@ pub fn model_context_window(model: &str) -> i64 {
             .lookup_any_known(model)
             .map(|descriptor| descriptor.context_window as i64)
     });
-    let published = known_published.unwrap_or_else(|| {
-        // Nothing published this id: no suffix, no `/models` row and no
-        // catalogue entry. A gateway deployment (`raccoon/…`, `scnet/…`) lands
-        // here, and the 200k conservative default then made the footer, the
-        // context panel and auto-compact all believe a 1M deployment had a
-        // fifth of its real room — the exact "reads 200k, the model is 1M"
-        // defect. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is the one number such a
-        // user already writes down; for an otherwise unknown id it is the only
-        // evidence of the real window, so it becomes the capacity instead of a
-        // silent clamp over a guessed default.
-        auto_compact_declared_window().unwrap_or_else(|| {
-            crate::model_catalog::catalog()
-                .lookup_any(model)
-                .context_window as i64
-        })
-    });
-    match declared {
+    let published = known_published.or_else(auto_compact_declared_window);
+    match (declared, published) {
+        (Some(declared), None) => Some(declared),
+        (None, None) => None,
         // `200000` is the conservative default that hosts and stale global
         // profiles export. When the model publishes any other window, the
         // published fact wins: a 1M model must not read 200k, and a 128k
         // model (gpt-4o) must not be inflated to 200k either.
-        Some(200_000) if published != 200_000 => published,
+        (Some(200_000), Some(published)) if published != 200_000 => Some(published),
         // Any other explicit declaration is the user's real-window override,
         // including raising an unknown gateway model to 1M.
-        Some(declared) => declared,
-        None => published,
+        (Some(declared), Some(_)) => Some(declared),
+        (None, Some(published)) => Some(published),
     }
 }
 
@@ -3026,6 +2638,15 @@ fn auto_compact_declared_window() -> Option<i64> {
 /// retained under `cfg(test)` as the differential oracle; production no longer
 /// re-derives a family from the id's spelling.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
+    model_output_token_limits_for_deployment(model, None)
+}
+
+/// Resolve output limits for one selected deployment, avoiding model-id-only
+/// global state when multiple gateways serve the same id concurrently.
+pub(crate) fn model_output_token_limits_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> (i64, i64) {
     // Provider-agnostic for the same reason as [`model_context_window`]: the
     // caller only has an id, and an id is unambiguous within the table. This
     // also lets a router-qualified (`anthropic/claude-opus-4-6`) spelling reach
@@ -3035,7 +2656,7 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
     // more than the gateway accepts is a hard 400 on every turn, so the smaller
     // of the two wins. The default stays the family value unless the
     // deployment publishes an even smaller one.
-    let published = crate::deployment_limits::max_output_for(None, model)
+    let published = crate::deployment_limits::max_output_for(origin, model)
         .and_then(|tokens| i64::try_from(tokens).ok())
         .filter(|tokens| *tokens > 0);
     let default = descriptor.max_output_default as i64;
@@ -3060,62 +2681,22 @@ pub fn model_thinking_budget_upper(model: &str) -> u64 {
         .thinking_budget_upper
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// `getMaxOutputTokensForModel` (`src/services/api/claude.ts:3538-3558`).
 ///
 /// The 8k slot-reservation cap is gated on `isMaxTokensCapEnabled()` —
 /// GrowthBook `tengu_otk_slot_v1`, default `false` (`claude.ts:3494-3497`) — so
 /// it does not apply and the default is the model's own.
 pub fn model_max_output_tokens(model: &str) -> i64 {
-    max_output_tokens_with_env(
+    model_max_output_tokens_for_deployment(model, None)
+}
+
+pub(crate) fn model_max_output_tokens_for_deployment(model: &str, origin: Option<&str>) -> i64 {
+    max_output_tokens_with_env_for_deployment(
         model,
         std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
             .ok()
             .as_deref(),
+        origin,
     )
 }
 
@@ -3125,7 +2706,15 @@ pub fn model_max_output_tokens(model: &str) -> i64 {
 /// is `<= 0` is the default, and one above the model's upper limit is capped to
 /// it.
 pub fn max_output_tokens_with_env(model: &str, env: Option<&str>) -> i64 {
-    let (default, upper_limit) = model_output_token_limits(model);
+    max_output_tokens_with_env_for_deployment(model, env, None)
+}
+
+pub(crate) fn max_output_tokens_with_env_for_deployment(
+    model: &str,
+    env: Option<&str>,
+    origin: Option<&str>,
+) -> i64 {
+    let (default, upper_limit) = model_output_token_limits_for_deployment(model, origin);
     match env {
         None | Some("") => default,
         Some(raw) => match js_parse_int_radix10(raw) {
@@ -3135,36 +2724,66 @@ pub fn max_output_tokens_with_env(model: &str, env: Option<&str>) -> i64 {
     }
 }
 
-/// Process-level `calculateTokenWarningState` reading the legacy env overrides.
-// Kept as the measured `TokenWarning.tsx` form; the live loop uses the
-// auto-compact decision layer, and the process-wrapper tests exercise this.
+/// The shared live input budget for token attachments, warnings and compaction.
+/// Clamp the working window first. A gateway may publish a window alone and
+/// inherit a much larger family output allowance. Reserve at most a quarter
+/// for the summary, following the gateway's window-derived output allowance.
+pub(crate) fn effective_context_window_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> Option<i64> {
+    let capacity = model_context_window_for_deployment(model, origin).filter(|n| *n > 0)?;
+    let window = auto_compact_declared_window().map_or(capacity, |cap| capacity.min(cap));
+    let output = model_max_output_tokens_for_deployment(model, origin);
+    Some(effective_context_window_size(
+        window,
+        output.min(window / 4),
+        None,
+    ))
+}
+
+/// Leave at least half the remaining budget usable at each buffer boundary.
+/// Even a one-token window has a positive trigger and starts at 100% free.
+fn subtract_live_buffer(available: i64, buffer: i64) -> i64 {
+    available - buffer.min(available / 2)
+}
+
+fn live_auto_compact_threshold(effective: i64) -> i64 {
+    let threshold = subtract_live_buffer(effective, AUTOCOMPACT_BUFFER_TOKENS);
+    let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    // A valid fractional percentage can round down to zero on a small window.
+    apply_percent_override(effective, threshold, percent_override.as_deref()).max(1)
+}
+
+/// Process-level warning state using the same working window as the live loop.
 #[allow(dead_code)]
 pub fn warning_state_for_process(
     token_usage: i64,
     model: &str,
     auto_compact_enabled: bool,
 ) -> TokenWarningState {
-    let context_window = model_context_window(model);
-    let max_output_tokens = model_max_output_tokens(model);
-    let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-        .ok()
-        .and_then(|raw| js_parse_int_radix10(&raw));
-    let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    let Some(effective) = effective_context_window_for_deployment(model, None) else {
+        return TokenWarningState {
+            percent_left: f64::NAN,
+            is_above_warning_threshold: false,
+            is_above_error_threshold: false,
+            is_above_auto_compact_threshold: false,
+            is_at_blocking_limit: false,
+        };
+    };
     let blocking_override = std::env::var("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE")
         .ok()
         .and_then(|raw| js_parse_int_radix10(&raw));
-    calculate_token_warning_state(
+    warning_state_from_thresholds(
         token_usage,
-        context_window,
-        max_output_tokens,
-        window_override,
-        auto_compact_enabled,
-        percent_override.as_deref(),
+        effective,
+        auto_compact_enabled.then(|| live_auto_compact_threshold(effective)),
         blocking_override,
+        subtract_live_buffer,
     )
 }
 
-/// Count tokens in a ToolResult, handling both `content` string and `content_blocks` array.
+/// Count tokens in a `ToolResult`, handling both `content` string and `content_blocks` array.
 /// Mirrors the token counting logic from `calculate_tool_result_tokens` and
 /// `tool_result_budget.rs:233-258`.
 fn count_tool_result_tokens(result: &crate::tools::ToolResult) -> i64 {
@@ -3174,9 +2793,8 @@ fn count_tool_result_tokens(result: &crate::tools::ToolResult) -> i64 {
                 Some("text") => block
                     .get("text")
                     .and_then(Value::as_str)
-                    .map(rough_token_count)
-                    .unwrap_or(0),
-                Some("image") | Some("document") => IMAGE_MAX_TOKEN_SIZE,
+                    .map_or(0, rough_token_count),
+                Some("image" | "document") => IMAGE_MAX_TOKEN_SIZE,
                 _ => 0,
             };
             total.saturating_add(tokens)
@@ -3217,34 +2835,33 @@ fn estimate_rich_message_iter_tokens<'a>(
 ) -> i64 {
     use crate::api::ContentBlock;
 
-    let total = messages
-        .fold(0i64, |total, msg| {
-            let message_tokens = msg.content.iter().fold(0i64, |total, block| {
-                let tokens = match block {
-                    ContentBlock::ResponsesReasoning(item) => item.estimated_serialized_tokens(),
-                    ContentBlock::Text(text) => rough_token_count(text),
-                    ContentBlock::Reasoning(thinking) | ContentBlock::Thinking { thinking, .. } => {
-                        rough_token_count(thinking)
-                    }
-                    ContentBlock::RedactedThinking { data } => rough_token_count(data),
-                    ContentBlock::Image(_) | ContentBlock::Document { .. } => IMAGE_MAX_TOKEN_SIZE,
-                    ContentBlock::ToolUse(call) => {
-                        let serialized = compact_json_stringify(&call.input);
-                        rough_token_count_utf16_units(
-                            utf16_length(&call.name).saturating_add(utf16_length(&serialized)),
-                            4,
-                        )
-                    }
-                    // `Some(Text)` and the empty-content `None` arm both round
-                    // the string length; the empty string is 0 either way.
-                    ContentBlock::ToolResult(result) => count_tool_result_tokens(result),
-                    ContentBlock::ToolReferences { .. }
-                    | ContentBlock::InstructionAttachment { .. } => 0,
-                };
-                total.saturating_add(tokens)
-            });
-            total.saturating_add(message_tokens)
+    let total = messages.fold(0i64, |total, msg| {
+        let message_tokens = msg.content.iter().fold(0i64, |total, block| {
+            let tokens = match block {
+                ContentBlock::ResponsesReasoning(item) => item.estimated_serialized_tokens(),
+                ContentBlock::Text(text) => rough_token_count(text),
+                ContentBlock::Reasoning(thinking) | ContentBlock::Thinking { thinking, .. } => {
+                    rough_token_count(thinking)
+                }
+                ContentBlock::RedactedThinking { data } => rough_token_count(data),
+                ContentBlock::Image(_) | ContentBlock::Document { .. } => IMAGE_MAX_TOKEN_SIZE,
+                ContentBlock::ToolUse(call) => {
+                    let serialized = compact_json_stringify(&call.input);
+                    rough_token_count_utf16_units(
+                        utf16_length(&call.name).saturating_add(utf16_length(&serialized)),
+                        4,
+                    )
+                }
+                // `Some(Text)` and the empty-content `None` arm both round
+                // the string length; the empty string is 0 either way.
+                ContentBlock::ToolResult(result) => count_tool_result_tokens(result),
+                ContentBlock::ToolReferences { .. }
+                | ContentBlock::InstructionAttachment { .. } => 0,
+            };
+            total.saturating_add(tokens)
         });
+        total.saturating_add(message_tokens)
+    });
     pad_token_estimate(total)
 }
 
@@ -3351,11 +2968,7 @@ mod token_estimation_invariant_tests {
             );
             assert!(i128::from(estimate) <= units as i128);
             assert!(
-                estimate
-                    >= rough_token_count_utf16_units(
-                        units.saturating_sub(1),
-                        bytes_per_token
-                    )
+                estimate >= rough_token_count_utf16_units(units.saturating_sub(1), bytes_per_token)
             );
         }
     }
@@ -3458,7 +3071,10 @@ mod token_estimation_invariant_tests {
                 });
                 let transcript = estimate_rich_messages_tokens(&history);
                 let request = estimate_request_messages_tokens(&history);
-                assert!(transcript >= previous_transcript, "role={role:?} index={index}");
+                assert!(
+                    transcript >= previous_transcript,
+                    "role={role:?} index={index}"
+                );
                 assert!(request >= previous_request, "role={role:?} index={index}");
                 assert!(request >= transcript, "role={role:?} index={index}");
                 previous_transcript = transcript;
@@ -4341,12 +3957,12 @@ impl CompactFeatureGates {
 ///
 /// `token_count` is `tokenCountWithEstimation(messages)`; `snip_tokens_freed`
 /// is the delta snip already removed from the surviving assistant's usage.
-/// `auto_compact_threshold` is [`auto_compact_threshold`] for the live model.
+/// `auto_compact_threshold` comes from [`auto_compact_threshold_for_deployment`].
 #[derive(Clone, Copy, Debug)]
 pub struct AutoCompactInputs<'a> {
     pub token_count: i64,
     pub snip_tokens_freed: i64,
-    pub auto_compact_threshold: i64,
+    pub auto_compact_threshold: Option<i64>,
     pub auto_compact_enabled: bool,
     pub query_source: Option<&'a str>,
     pub gates: CompactFeatureGates,
@@ -4422,8 +4038,9 @@ fn auto_compact_skip_reason(inputs: &AutoCompactInputs<'_>) -> Option<AutoCompac
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_auto_compact(inputs: &AutoCompactInputs<'_>) -> bool {
     auto_compact_skip_reason(inputs).is_none()
-        && inputs.token_count.saturating_sub(inputs.snip_tokens_freed)
-            >= inputs.auto_compact_threshold
+        && inputs.auto_compact_threshold.is_some_and(|threshold| {
+            inputs.token_count.saturating_sub(inputs.snip_tokens_freed) >= threshold
+        })
 }
 
 /// `autoCompactIfNeeded`'s decision, without performing the compaction.
@@ -4446,7 +4063,10 @@ pub fn auto_compact_decision(
     if let Some(reason) = auto_compact_skip_reason(inputs) {
         return AutoCompactDecision::Skip(reason);
     }
-    if inputs.token_count.saturating_sub(inputs.snip_tokens_freed) < inputs.auto_compact_threshold {
+    let Some(auto_compact_threshold) = inputs.auto_compact_threshold else {
+        return AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold);
+    };
+    if inputs.token_count.saturating_sub(inputs.snip_tokens_freed) < auto_compact_threshold {
         return AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold);
     }
     AutoCompactDecision::Compact(RecompactionInfo {
@@ -4455,26 +4075,21 @@ pub fn auto_compact_decision(
         previous_compact_turn_id: tracking
             .filter(|state| !state.turn_id.is_empty())
             .map(|state| state.turn_id.clone()),
-        auto_compact_threshold: inputs.auto_compact_threshold,
+        auto_compact_threshold,
         query_source: inputs.query_source.map(str::to_owned),
     })
 }
 
-/// Process-level [`auto_compact_threshold`], reading the same two env
-/// overrides as [`warning_state_for_process`].
-pub fn auto_compact_threshold_for_process(model: &str) -> i64 {
-    let context_window = model_context_window(model);
-    let max_output_tokens = model_max_output_tokens(model);
-    let window_override = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-        .ok()
-        .and_then(|raw| js_parse_int_radix10(&raw));
-    let percent_override = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
-    auto_compact_threshold(
-        context_window,
-        max_output_tokens,
-        window_override,
-        percent_override.as_deref(),
-    )
+/// Live threshold for callers without a selected deployment origin.
+pub fn auto_compact_threshold_for_process(model: &str) -> Option<i64> {
+    auto_compact_threshold_for_deployment(model, None)
+}
+
+pub(crate) fn auto_compact_threshold_for_deployment(
+    model: &str,
+    origin: Option<&str>,
+) -> Option<i64> {
+    effective_context_window_for_deployment(model, origin).map(live_auto_compact_threshold)
 }
 
 // ===========================================================================
@@ -4496,7 +4111,7 @@ pub fn auto_compact_threshold_for_process(model: &str) -> i64 {
 /// one (autoCompact.ts:171), and a prompt-too-long inside one has nowhere to
 /// recurse to, so the reactive path surfaces it.
 pub fn is_compaction_query_source(query_source: Option<&str>) -> bool {
-    matches!(query_source, Some("compact") | Some("session_memory"))
+    matches!(query_source, Some("compact" | "session_memory"))
 }
 
 /// What the loop should do with a failed request.
@@ -4555,63 +4170,6 @@ impl CompactionProgress {
         *self = Self::Ready;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// The `hasAttemptedReactiveCompact` mutable cell (`query.ts:209`).
 ///
@@ -4786,4313 +4344,364 @@ pub fn strip_images_from_messages(
 // Tests — every expectation is a number quoted from an oracle file
 // ===========================================================================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod model_context_window_option_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_MODEL_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn opaque_model(label: &str) -> String {
+        let sequence = NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed);
+        format!("codeness-test/{label}-{}-{sequence}", std::process::id())
+    }
+
+    #[test]
+    fn context_window_sources_follow_the_declared_precedence() {
+        struct Case {
+            name: &'static str,
+            model: String,
+            max_context: Option<&'static str>,
+            auto_compact_window: Option<&'static str>,
+            disable_1m: Option<&'static str>,
+            deployment_window: Option<i64>,
+            expected: Option<i64>,
+        }
+
+        let deployment_model = opaque_model("deployment");
+        let cases = [
+            Case {
+                name: "unknown without a declaration has no capacity",
+                model: opaque_model("unknown"),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: None,
+            },
+            Case {
+                name: "explicit max context declares an unknown model window",
+                model: opaque_model("max-context"),
+                max_context: Some("64000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(64_000),
+            },
+            Case {
+                name: "auto compact window declares only an unknown model window",
+                model: opaque_model("auto-window"),
+                max_context: None,
+                auto_compact_window: Some("90000"),
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(90_000),
+            },
+            Case {
+                name: "known catalog capacity beats a stale conservative default",
+                model: "gpt-4o".to_owned(),
+                max_context: Some("200000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(128_000),
+            },
+            Case {
+                name: "non-default explicit declaration overrides catalog capacity",
+                model: "gpt-4o".to_owned(),
+                max_context: Some("96000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(96_000),
+            },
+            Case {
+                name: "published deployment capacity beats a stale conservative default",
+                model: deployment_model.clone(),
+                max_context: Some("200000"),
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: Some(1_000_000),
+                expected: Some(1_000_000),
+            },
+            Case {
+                name: "numeric context suffix declares the unknown model capacity",
+                model: format!("{}[2m]", opaque_model("suffix")),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: None,
+                deployment_window: None,
+                expected: Some(2_000_000),
+            },
+            Case {
+                name: "disabling one-million context suppresses an opaque suffix",
+                model: format!("{}[1m]", opaque_model("disabled-suffix")),
+                max_context: None,
+                auto_compact_window: None,
+                disable_1m: Some("1"),
+                deployment_window: None,
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                (
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+                    case.max_context.unwrap_or_default(),
+                ),
+                (
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    case.auto_compact_window.unwrap_or_default(),
+                ),
+                (
+                    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+                    case.disable_1m.unwrap_or_default(),
+                ),
+            ]);
+            if let Some(context_window) = case.deployment_window {
+                let origin = format!("https://{}.gateway.invalid", case.model.replace('/', "-"));
+                crate::deployment_limits::register(
+                    &origin,
+                    &case.model,
+                    crate::deployment_limits::DeploymentLimits {
+                        context_window: Some(context_window as u64),
+                        max_output: None,
+                    },
+                );
+            }
+            assert_eq!(
+                model_context_window(&case.model),
+                case.expected,
+                "case: {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_capacity_disables_warning_percentages_and_auto_compaction() {
+        let model = opaque_model("uncalibrated");
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+        ]);
+
+        let warning = warning_state_for_process(500_000, &model, true);
+        assert!(warning.percent_left.is_nan());
+        assert!(!warning.is_above_warning_threshold);
+        assert!(!warning.is_above_error_threshold);
+        assert!(!warning.is_above_auto_compact_threshold);
+        assert!(!warning.is_at_blocking_limit);
+        assert_eq!(auto_compact_threshold_for_process(&model), None);
+
+        let decision = auto_compact_decision(
+            &AutoCompactInputs {
+                token_count: 500_000,
+                snip_tokens_freed: 0,
+                auto_compact_threshold: None,
+                auto_compact_enabled: true,
+                query_source: None,
+                gates: CompactFeatureGates::default(),
+            },
+            None,
+            false,
+        );
+        assert!(matches!(
+            decision,
+            AutoCompactDecision::Skip(AutoCompactSkip::BelowThreshold)
+        ));
+    }
+
+    #[test]
+    fn small_deployment_without_an_output_cap_keeps_short_turns_below_threshold() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", ""),
+            ("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", ""),
+        ]);
+        let model = opaque_model("small-window");
+        let origin = "https://small-window.gateway.invalid";
+        crate::deployment_limits::register(
+            origin,
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(32_768),
+                max_output: None,
+            },
+        );
+        assert_eq!(
+            effective_context_window_for_deployment(&model, Some(origin)),
+            Some(24_576)
+        );
+        let threshold = auto_compact_threshold_for_deployment(&model, Some(origin)).unwrap();
+        assert_eq!(auto_compact_threshold_for_process(&model), Some(threshold));
+        assert_eq!(threshold, 12_288);
+        for token_count in [
+            0,
+            512,
+            1_024,
+            1_536,
+            2_048,
+            6_143,
+            6_144,
+            threshold - 1,
+            threshold,
+        ] {
+            let inputs = AutoCompactInputs {
+                token_count,
+                snip_tokens_freed: 0,
+                auto_compact_threshold: Some(threshold),
+                auto_compact_enabled: true,
+                query_source: Some("repl_main_thread"),
+                gates: CompactFeatureGates::default(),
+            };
+            let state = warning_state_for_process(token_count, &model, true);
+            assert!((0.0..=100.0).contains(&state.percent_left));
+            assert_eq!(
+                state.is_above_auto_compact_threshold,
+                token_count >= threshold
+            );
+            assert_eq!(
+                auto_compact_decision(&inputs, None, false).should_compact(),
+                state.is_above_auto_compact_threshold
+            );
+            assert_eq!(state.is_above_warning_threshold, token_count >= 6_144);
+            assert_eq!(state.is_above_error_threshold, token_count >= 6_144);
+            assert!(!state.is_at_blocking_limit);
+        }
+        let manual = warning_state_for_process(threshold, &model, false);
+        assert_eq!(manual.percent_left, 50.0);
+        assert!(!manual.is_above_auto_compact_threshold);
+        assert!(!warning_state_for_process(21_575, &model, true).is_at_blocking_limit);
+        assert!(warning_state_for_process(21_576, &model, true).is_at_blocking_limit);
+    }
+
+    #[test]
+    fn compact_budget_honors_window_output_percentage_and_blocking_overrides() {
+        for (pct, expected) in [("", 16_904), ("100", 16_904), ("25", 7_476)] {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "128000"),
+                ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "34000"),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096"),
+                ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", pct),
+                ("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", "18000"),
+            ]);
+            let model = opaque_model("overrides");
+            assert_eq!(
+                effective_context_window_for_deployment(&model, None),
+                Some(29_904)
+            );
+            assert_eq!(auto_compact_threshold_for_process(&model), Some(expected));
+            assert!(
+                warning_state_for_process(expected, &model, true).is_above_auto_compact_threshold
+            );
+            assert!(!warning_state_for_process(17_999, &model, false).is_at_blocking_limit);
+            assert!(warning_state_for_process(18_000, &model, false).is_at_blocking_limit);
+        }
+    }
+
+    #[test]
+    fn live_window_clamps_before_reserving_and_never_starts_above_a_limit() {
+        let model = format!("{}[200000]", opaque_model("working-window"));
+        for (cap, pct, effective, threshold) in [
+            ("", "", 180_000, 167_000),
+            ("500000", "50", 180_000, 90_000),
+            ("32768", "25", 24_576, 6_144),
+            ("32768", "101", 24_576, 12_288),
+            ("4096", "", 3_072, 1_536),
+            ("1", "0.01", 1, 1),
+        ] {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+                ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+                ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cap),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+                ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", pct),
+                ("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", ""),
+            ]);
+            assert_eq!(
+                effective_context_window_for_deployment(&model, None),
+                Some(effective)
+            );
+            assert_eq!(auto_compact_threshold_for_process(&model), Some(threshold));
+            let empty = warning_state_for_process(0, &model, true);
+            assert_eq!(empty.percent_left, 100.0);
+            assert!(!empty.is_above_warning_threshold);
+            assert!(!empty.is_above_error_threshold);
+            assert!(!empty.is_above_auto_compact_threshold);
+            assert!(!empty.is_at_blocking_limit);
+        }
+    }
+
+    #[test]
+    fn legacy_threshold_math_retains_signed_and_zero_window_results() {
+        assert_eq!(auto_compact_threshold(32_768, 128_000, None, None), -232);
+        assert_eq!(
+            auto_compact_threshold(200_000, 32_000, Some(20_000), None),
+            -13_000
+        );
+        let zero =
+            calculate_token_warning_state(0, 200_000, 32_000, Some(33_000), true, None, None);
+        assert!(zero.percent_left.is_nan());
+        assert!(zero.is_above_auto_compact_threshold);
+    }
+
+    #[test]
+    fn deployment_scoped_limits_do_not_cross_between_gateways_with_same_model_id() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", ""),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", ""),
+        ]);
+        let model = format!("provider/shared-session-model-{}", std::process::id());
+        let gateway_a = format!("https://a-{}.gateway.invalid", std::process::id());
+        let gateway_b = format!("https://b-{}.gateway.invalid", std::process::id());
+        crate::deployment_limits::register(
+            &gateway_a,
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(100_000),
+            },
+        );
+        crate::deployment_limits::register(
+            &gateway_b,
+            &model,
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(64_000),
+                max_output: Some(8_192),
+            },
+        );
+
+        assert_eq!(
+            model_context_window_for_deployment(&model, Some(&gateway_a)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            model_context_window_for_deployment(&model, Some(&gateway_b)),
+            Some(64_000)
+        );
+        assert_eq!(
+            model_output_token_limits_for_deployment(&model, Some(&gateway_a)).1,
+            100_000
+        );
+        assert_eq!(
+            model_output_token_limits_for_deployment(&model, Some(&gateway_b)).1,
+            8_192
+        );
+        assert_eq!(
+            auto_compact_threshold_for_deployment(&model, Some(&gateway_a)),
+            Some(967_000)
+        );
+        assert_eq!(
+            auto_compact_threshold_for_deployment(&model, Some(&gateway_b)),
+            Some(42_808)
+        );
+    }
+}

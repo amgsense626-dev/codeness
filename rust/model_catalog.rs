@@ -238,35 +238,6 @@ impl ModelCatalog {
         }
         None
     }
-
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-     
-
-    
-
-
-
-     
 }
 
 fn provider_scope(provider: ProviderKind) -> Option<ProviderScope> {
@@ -396,29 +367,11 @@ fn builtin() -> &'static ModelCatalog {
     BUILTIN.get_or_init(ModelCatalog::builtin)
 }
 
-/// First-party deployment used for a capability when nothing configures one.
-///
-/// This is the only production table that spells out the shipped deployment
-/// IDs for the three capability tiers. Selection, display, and Agent code ask
-/// for a tier instead of naming a model family.
-pub(crate) fn builtin_id_for_tier(kind: ProviderKind, tier: ModelTier) -> Option<&'static str> {
-    let first_party = match tier {
-        ModelTier::Fast => "claude-haiku-4-5-20251001",
-        ModelTier::Balance => "claude-sonnet-4-6",
-        ModelTier::Quality => "claude-opus-4-6",
-    };
-    Some(match kind {
-        ProviderKind::Bedrock if tier == ModelTier::Balance => {
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        }
-        ProviderKind::Vertex if tier == ModelTier::Balance => "claude-sonnet-4-5@20250929",
-        ProviderKind::Bedrock if tier == ModelTier::Fast => {
-            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
-        }
-        ProviderKind::Vertex if tier == ModelTier::Fast => "claude-haiku-4-5@20251001",
-        ProviderKind::Bedrock if tier == ModelTier::Quality => "us.anthropic.claude-opus-4-6-v1",
-        _ => first_party,
-    })
+/// The metadata catalog never chooses a deployment for an unconfigured tier.
+/// Kept as an absence-returning compatibility seam for existing callers.
+#[allow(dead_code)]
+pub(crate) fn builtin_id_for_tier(_kind: ProviderKind, _tier: ModelTier) -> Option<&'static str> {
+    None
 }
 
 /// Map a first-party canonical deployment ID to the spelling a provider needs.
@@ -470,26 +423,13 @@ pub(crate) fn tier_for_builtin_id(reference: &str) -> Option<ModelTier> {
     }
 }
 
-/// Defaults the retired `ANTHROPIC_DEFAULT_*` variables replaced. Kept for the
-/// explicit `CODENESS_LEGACY_MODEL_MIGRATION` boundary only.
-pub(crate) fn legacy_default_ids(kind: ProviderKind) -> (&'static str, &'static str, &'static str) {
-    match kind {
-        ProviderKind::Bedrock => (
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "us.anthropic.claude-opus-4-6-v1",
-            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        ),
-        ProviderKind::Vertex => (
-            "claude-sonnet-4-5@20250929",
-            "claude-opus-4-6",
-            "claude-haiku-4-5@20251001",
-        ),
-        _ => (
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-haiku-4-5-20251001",
-        ),
-    }
+/// Legacy migration may import explicit variables, but supplies no defaults.
+/// Empty strings preserve the old signature without inventing deployments.
+#[allow(dead_code)]
+pub(crate) fn legacy_default_ids(
+    _kind: ProviderKind,
+) -> (&'static str, &'static str, &'static str) {
+    ("", "", "")
 }
 
 fn builtin_entries() -> Vec<CatalogEntry> {
@@ -1091,497 +1031,59 @@ static OPENAI_ENTRIES: &[CatalogEntry] = &[
     },
 ];
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod deployment_default_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_does_not_supply_deployments_for_any_provider() {
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            for tier in ModelTier::ALL {
+                assert_eq!(builtin_id_for_tier(kind, tier), None);
+            }
+            assert_eq!(legacy_default_ids(kind), ("", "", ""));
+        }
+    }
+
+    #[test]
+    fn explicit_known_ids_retain_passive_metadata() {
+        let catalog = ModelCatalog::builtin();
+        for (kind, model) in [
+            (ProviderKind::Anthropic, "claude-opus-4-1-20250805"),
+            (ProviderKind::OpenAiChat, "gpt-5.4"),
+        ] {
+            let descriptor = catalog.lookup_known(model, kind).unwrap();
+            assert!(descriptor.display_name.is_some());
+            assert!(descriptor.context_window > 0);
+        }
+    }
+
+    #[test]
+    fn unknown_deployments_get_a_128k_output_allowance() {
+        let descriptor = ModelCatalog::builtin().lookup(
+            "raccoon/sn-deepseek-v4-1-flash-1017",
+            ProviderKind::Anthropic,
+        );
+        assert_eq!(descriptor.max_output_default, 128_000);
+        assert_eq!(descriptor.max_output_upper, 128_000);
+        assert_eq!(descriptor.thinking_budget_upper, 128_000);
+        assert_eq!(
+            crate::compact::max_output_tokens_with_env("raccoon/sn-deepseek-v4-1-flash-1017", None),
+            128_000
+        );
+        assert_eq!(
+            crate::compact::max_output_tokens_with_env(
+                "raccoon/sn-deepseek-v4-1-flash-1017",
+                Some("128000")
+            ),
+            128_000
+        );
+    }
+}

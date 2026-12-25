@@ -224,7 +224,7 @@ pub fn window_start(focused: Option<usize>, len: usize, visible: usize) -> usize
 /// `readFileInRange`'s content for a match, or [`PREVIEW_UNAVAILABLE`] when the
 /// read fails or the file looks binary (legacy's `catch` arm).
 fn read_preview(root: &Path, matched: &Match) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(root.join(&matched.file)) else {
+    let Ok(bytes) = read_bounded_search_file(&root.join(&matched.file)) else {
         return vec![PREVIEW_UNAVAILABLE.to_owned()];
     };
     if bytes.iter().take(8192).any(|byte| *byte == 0) {
@@ -322,13 +322,7 @@ fn walk(
 }
 
 fn scan_file(path: &Path, rel: &str, needle: &str, out: &mut Vec<Match>, truncated: &mut bool) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return;
-    }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = read_bounded_search_file(path) else {
         return;
     };
     if bytes.iter().take(8192).any(|b| *b == 0) {
@@ -353,6 +347,148 @@ fn scan_file(path: &Path, rel: &str, needle: &str, out: &mut Vec<Match>, truncat
                 return;
             }
         }
+    }
+}
+
+/// Read one search or preview file through the same handle used for its size
+/// check. The extra byte makes growth after metadata inspection observable
+/// without allowing an unbounded allocation.
+fn read_bounded_search_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "workspace search input is not a regular file",
+        ));
+    }
+    read_search_file_from_reader(file, metadata.len())
+}
+
+fn read_search_file_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if initial_len > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "workspace search input exceeds 1 MiB",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "workspace search input exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod search_file_read_bounds_tests {
+    use super::{
+        MAX_FILE_BYTES, Match, PREVIEW_UNAVAILABLE, read_bounded_search_file, read_preview,
+        read_search_file_from_reader, scan_file,
+    };
+    use std::io::{Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl CountingReader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                inner: Cursor::new(bytes),
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn search_file_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("temporary global search directory");
+        let path = directory.path().join("search.txt");
+        std::fs::write(&path, vec![b'x'; MAX_FILE_BYTES as usize]).unwrap();
+        assert_eq!(
+            read_bounded_search_file(&path).unwrap().len() as u64,
+            MAX_FILE_BYTES
+        );
+
+        std::fs::write(&path, vec![b'x'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_bounded_search_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn search_file_reader_rejects_oversized_metadata_without_reading() {
+        let mut reader = CountingReader::new(vec![b'x'; MAX_FILE_BYTES as usize + 1]);
+        let error = read_search_file_from_reader(&mut reader, MAX_FILE_BYTES + 1)
+            .expect_err("initial oversized metadata is rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(reader.bytes_read, 0);
+    }
+
+    #[test]
+    fn search_file_reader_stops_at_limit_plus_one_after_growth() {
+        let mut reader = CountingReader::new(vec![b'x'; MAX_FILE_BYTES as usize + 64]);
+        let error = read_search_file_from_reader(&mut reader, 1)
+            .expect_err("growth after metadata inspection is rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(reader.bytes_read as u64, MAX_FILE_BYTES + 1);
+    }
+
+    #[test]
+    fn oversized_preview_falls_back_to_unavailable() {
+        let directory = tempfile::tempdir().expect("temporary global search directory");
+        std::fs::write(
+            directory.path().join("search.txt"),
+            vec![b'x'; MAX_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let matched = Match {
+            file: "search.txt".to_owned(),
+            line: 1,
+            text: "x".to_owned(),
+        };
+        assert_eq!(
+            read_preview(directory.path(), &matched),
+            vec![PREVIEW_UNAVAILABLE.to_owned()]
+        );
+    }
+
+    #[test]
+    fn workspace_scan_uses_the_bounded_file_reader() {
+        let directory = tempfile::tempdir().expect("temporary global search directory");
+        let path = directory.path().join("search.txt");
+        let mut content = b"needle\n".to_vec();
+        content.resize(MAX_FILE_BYTES as usize, b'x');
+        std::fs::write(&path, content).unwrap();
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        scan_file(&path, "search.txt", "needle", &mut matches, &mut truncated);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 1);
+        assert!(!truncated);
     }
 }
 
@@ -1184,695 +1320,3 @@ impl GlobalSearchState {
         self.render_with_theme(width, rows, &theme::current())
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

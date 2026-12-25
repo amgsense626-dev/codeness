@@ -10,17 +10,7 @@
 
 它是 WTFPL 风格的自定义一句话文本。仅凭这句话，本文不把当前文件声明为标准 WTFPL，也不赋予它 MIT、Apache-2.0 或其他 SPDX 标识。
 
-## 当前元数据一致性
-
-| 位置 | 当前值 | 一致性判断 |
-| --- | --- | --- |
-| `LICENSE` | 上述一句话文本 | 是所有许可证元数据共同指向的文件；标准许可证身份与完整文本仍待权利人确认。 |
-| `Cargo.toml` | `license-file = "LICENSE"`，没有同时设置 `license` | 与使用仓库内许可证文件的做法一致，未声称标准 SPDX 许可证。 |
-| `package.json` | `"license": "SEE LICENSE IN LICENSE"` | 与 Cargo 和 README 指向同一文件，没有另选许可证。 |
-| `README.md` | “许可条款见 LICENSE” | 路径一致；选择标准许可证后仍需同步说明。 |
-| 发布控制 | Cargo `publish = false`，npm `private = true` | 只表示不发布到相应包仓库，不决定源码分发权或许可证类型。 |
-
-因此，**当前的文件引用彼此一致，标准法律标识和合规材料仍不完整**。source-only 描述的是交付形式，本身不构成许可证。
+标准法律标识和合规材料仍需确认。source-only 描述交付形式。
 
 ## 可选方案
 

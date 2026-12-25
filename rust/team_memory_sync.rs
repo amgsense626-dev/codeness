@@ -13,7 +13,7 @@
 //! GET  {base}/api/claude_code/team_memory?repo={owner/name}             → TeamMemoryData
 //! GET  {base}/api/claude_code/team_memory?repo={owner/name}&view=hashes → metadata + entryChecksums only
 //! PUT  {base}/api/claude_code/team_memory?repo={owner/name}             → upsert entries
-//! 404 = no data yet, 304 = ETag matched, 412 = precondition failed, 413 = too
+//! 404 = no data yet, 304 = `ETag` matched, 412 = precondition failed, 413 = too
 //! many entries (structured body)
 //! ```
 //!
@@ -28,7 +28,7 @@
 //! * **Deletions never propagate.** Deleting a local file leaves it on the
 //!   server, and the next pull restores it — asserted by
 //!   `pull_restores_a_locally_deleted_file`.
-//! * **ETag**: `state.last_known_checksum` threads `If-None-Match` on GET and
+//! * **`ETag`**: `state.last_known_checksum` threads `If-None-Match` on GET and
 //!   `If-Match` on PUT. A 412 means a teammate committed between our read and
 //!   our write; the conflict loop refetches only per-key hashes
 //!   (`?view=hashes`), so the retry delta naturally drops keys the teammate's
@@ -105,17 +105,18 @@ pub const TEAM_MEMORY_SYNC_URL_ENV: &str = "TEAM_MEMORY_SYNC_URL";
 /// deliberately needs only the latter, so the two predicates differ on purpose.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_PROFILE_SCOPE: &str = "user:profile";
+const EMPTY_BODY_BYTES: usize = 14;
 
 // ─── Sync state (`index.ts:93-127`) ─────────────────────────
 
 /// Mutable per-session state, created once by the caller and threaded through
-/// every call. Legacy's comment: "All mutable state … lives in a SyncState
+/// every call. Legacy's comment: "All mutable state … lives in a `SyncState`
 /// object created by the caller and threaded through every call. This avoids
 /// module-level mutable state and gives tests natural isolation."
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SyncState {
-    /// Last known server checksum (ETag) for conditional requests.
+    /// Last known server checksum (`ETag`) for conditional requests.
     pub last_known_checksum: Option<String>,
     /// Per-key `sha256:<hex>` of what we believe the server holds. Filled from
     /// `entryChecksums` on pull and from local hashes on a successful push; the
@@ -148,7 +149,7 @@ pub fn hash_content(content: &str) -> String {
 /// `batchDeltaByBytes()`: greedy bin-packing over **sorted** keys, measured on
 /// the serialized body so what we count is what goes on the wire.
 ///
-/// Sorting is load-bearing, not cosmetic: deterministic batches keep the ETag
+/// Sorting is load-bearing, not cosmetic: deterministic batches keep the `ETag`
 /// chain stable when the conflict loop retries after a partial commit. A single
 /// entry larger than [`MAX_PUT_BODY_BYTES`] gets its own solo batch, which is
 /// safe because [`MAX_FILE_SIZE_BYTES`] already caps a file at 250K and the
@@ -159,7 +160,6 @@ pub fn batch_delta_by_bytes(delta: &BTreeMap<String, String>) -> Vec<BTreeMap<St
         return Vec::new();
     }
     // `Buffer.byteLength('{"entries":{}}', 'utf8')`.
-    const EMPTY_BODY_BYTES: usize = 14;
     // `jsonStringify(k)` + `jsonStringify(v)` + 2 for "colon + comma". The comma
     // over-counts by one on the final entry of a batch — harmless slack legacy
     // also carries (`index.ts:436-440`).
@@ -360,8 +360,7 @@ impl TeamMemoryTransportError {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn status(&self) -> Option<u16> {
         match self {
-            Self::Auth { status, .. } => Some(*status),
-            Self::Http { status, .. } => Some(*status),
+            Self::Auth { status, .. } | Self::Http { status, .. } => Some(*status),
             Self::Timeout { .. } | Self::Network { .. } | Self::Other { .. } => None,
         }
     }
@@ -412,10 +411,14 @@ pub struct ReqwestTeamMemoryTransport {
     client: reqwest::blocking::Client,
 }
 
+const MAX_TEAM_MEMORY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 impl ReqwestTeamMemoryTransport {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(TEAM_MEMORY_SYNC_TIMEOUT_MS))
             .timeout(Duration::from_millis(TEAM_MEMORY_SYNC_TIMEOUT_MS))
             .build()?;
         Ok(Self { client })
@@ -449,11 +452,35 @@ impl TeamMemoryTransport for ReqwestTeamMemoryTransport {
         // A body read that fails after the status arrived is a transport
         // failure with no usable status, which is what axios' own
         // `ECONNABORTED` arm looks like.
-        let body = response
-            .text()
-            .map_err(|error| TeamMemoryTransportError::Other {
-                message: error.to_string(),
-            })?;
+        let body = {
+            use std::io::Read as _;
+
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_TEAM_MEMORY_RESPONSE_BYTES as u64)
+            {
+                return Err(TeamMemoryTransportError::Other {
+                    message: format!(
+                        "team memory sync response exceeds {MAX_TEAM_MEMORY_RESPONSE_BYTES} bytes"
+                    ),
+                });
+            }
+            let mut bytes = Vec::new();
+            response
+                .take(MAX_TEAM_MEMORY_RESPONSE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| TeamMemoryTransportError::Other {
+                    message: error.to_string(),
+                })?;
+            if bytes.len() > MAX_TEAM_MEMORY_RESPONSE_BYTES {
+                return Err(TeamMemoryTransportError::Other {
+                    message: format!(
+                        "team memory sync response exceeds {MAX_TEAM_MEMORY_RESPONSE_BYTES} bytes"
+                    ),
+                });
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         Ok(TeamMemoryHttpResponse { status, etag, body })
     }
 }
@@ -521,7 +548,7 @@ pub enum FetchOutcome {
         data: TeamMemoryData,
         checksum: Option<String>,
     },
-    /// 304: ETag matched, nothing changed.
+    /// 304: `ETag` matched, nothing changed.
     NotModified { checksum: Option<String> },
     /// 404: no data exists yet — success, not an error.
     Empty,
@@ -925,7 +952,7 @@ pub fn fetch_team_memory(
 /// the 412 conflict loop, so a conflict costs one small GET instead of ~300KB
 /// of entry bodies.
 ///
-/// A 404 clears the ETag and reports success with an empty map — the server
+/// A 404 clears the `ETag` and reports success with an empty map — the server
 /// legitimately has nothing yet. Missing `entryChecksums` on a 200 is a *parse*
 /// failure, not success: it means the deploy is pre-#283027, and legacy fails
 /// the push rather than silently uploading a full snapshot mid-conflict.
@@ -1101,17 +1128,17 @@ fn upload_failure_from_transport(error: &TeamMemoryTransportError) -> UploadResu
     // matches the schema contributes; the gateway's unstructured HTML 413
     // leaves all three fields empty, which is the distinction legacy's comment
     // at `index.ts:80-88` measures by latency.
-    if http_status == Some(413) && error.has_response() {
-        if let Some((code, max_entries, received_entries)) =
+    if http_status == Some(413)
+        && error.has_response()
+        && let Some((code, max_entries, received_entries)) =
             serde_json::from_str::<Value>(error.body())
                 .ok()
                 .as_ref()
                 .and_then(parse_too_many_entries)
-        {
-            result.server_error_code = Some(code);
-            result.server_max_entries = Some(max_entries);
-            result.server_received_entries = Some(received_entries);
-        }
+    {
+        result.server_error_code = Some(code);
+        result.server_max_entries = Some(max_entries);
+        result.server_received_entries = Some(received_entries);
     }
     result
 }
@@ -1178,10 +1205,7 @@ fn is_link_like(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return true;
     };
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    false
+    metadata.file_type().is_symlink()
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1244,8 +1268,7 @@ fn walk_team_dir(
         let rel_path = relative_forward_slashed(root, &path);
         let name = path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         match crate::team_secret_scanner::team_mem_upload_choice(
             &name,
             &rel_path,
@@ -2017,10 +2040,10 @@ impl TeamMemoryWatcher {
         if is_permanent_failure(result) && self.suppressed_reason.is_none() {
             self.suppressed_reason = Some(match result.http_status {
                 Some(status) => format!("http_{status}"),
-                None => result
-                    .error_type
-                    .map(|error_type| error_type.as_str().to_owned())
-                    .unwrap_or_else(|| "unknown".to_owned()),
+                None => result.error_type.map_or_else(
+                    || "unknown".to_owned(),
+                    |error_type| error_type.as_str().to_owned(),
+                ),
             });
         }
     }
@@ -2029,18 +2052,9 @@ impl TeamMemoryWatcher {
     /// the event silently.
     pub fn on_watch_event(&mut self, event: &WatcherEvent) -> WatcherDecision {
         match event {
-            WatcherEvent::Unnamed => {
+            WatcherEvent::Unnamed | WatcherEvent::Changed { .. } => {
                 if self.suppressed_reason.is_some() {
-                    // Legacy returns before scheduling in this arm
-                    // (`watcher.ts:183-186`): `filename === null` cannot be
-                    // stat'd, so it cannot clear suppression.
-                    return WatcherDecision::Idle;
-                }
-                self.has_pending_changes = true;
-                WatcherDecision::SchedulePush
-            }
-            WatcherEvent::Changed { .. } => {
-                if self.suppressed_reason.is_some() {
+                    // A null filename cannot be stat'd to clear suppression.
                     return WatcherDecision::Idle;
                 }
                 self.has_pending_changes = true;
@@ -2158,8 +2172,8 @@ pub fn github_repo(remote_url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// The process-level production entry points. Kept in one place so the wiring
-/// lane has a single call site to reach.
+// The process-level production entry points. Kept in one place so the wiring
+// lane has a single call site to reach.
 
 /// Resolve the live sync request, or `None` when the caller should not sync:
 /// no OAuth token, no first-party base, or no github.com remote.
@@ -2177,8 +2191,7 @@ pub fn process_team_memory_request()
     let eligibility = TeamMemoryEligibility {
         api_provider_first_party: provider_is_first_party(),
         base_url_first_party: reqwest::Url::parse(&base_api_url)
-            .map(|url| crate::api::is_first_party_base_url(&url))
-            .unwrap_or(false),
+            .is_ok_and(|url| crate::api::is_first_party_base_url(&url)),
         oauth_access_token: Some(access_token.clone()),
         oauth_scopes: scopes,
     };
@@ -2220,1561 +2233,3 @@ fn git_remote_url() -> Option<String> {
     let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!url.is_empty()).then_some(url)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

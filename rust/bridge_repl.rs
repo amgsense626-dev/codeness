@@ -1,4 +1,4 @@
-﻿//! Remote Control bridge — REPL (env-based) and env-less cores.
+//! Remote Control bridge — REPL (env-based) and env-less cores.
 //!
 //! Port of `src/bridge/replBridge.ts` (2,406 lines) and
 //! `src/bridge/remoteBridgeCore.ts` (1,008 lines), plus the pure helpers those
@@ -38,8 +38,8 @@
 //! # Transport construction and remaining seams
 //!
 //! Both transport adapters now live in this module: [`WsPostTransport`]
-//! (`createV1ReplTransport`, HybridTransport's WS-read/POST-write surface) and
-//! [`CcrSseTransport`] (`createV2ReplTransport`, SSETransport reads + CCRClient
+//! (`createV1ReplTransport`, `HybridTransport`'s WS-read/POST-write surface) and
+//! [`CcrSseTransport`] (`createV2ReplTransport`, `SSETransport` reads + `CCRClient`
 //! writes, including the `registerWorker` epoch fallback and the 4090/4091/
 //! 4092 close codes). [`ProductionTransportFactory`] selects between them.
 //!
@@ -405,8 +405,7 @@ pub fn handle_error_status(status: u16, data: &Value, context: &str) -> Result<(
     let detail_suffix = detail
         .as_deref()
         .filter(|d| !d.is_empty())
-        .map(|d| format!(": {d}"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |d| format!(": {d}"));
     match status {
         401 => Err(BridgeError::Fatal(BridgeFatalError::new(
             format!(
@@ -569,19 +568,19 @@ impl std::fmt::Debug for WorkSecret {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn redact_url_for_log(url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .map(|mut parsed| {
-            parsed.set_query(None);
-            parsed.to_string()
-        })
-        .unwrap_or_else(|| {
+    reqwest::Url::parse(url).ok().map_or_else(
+        || {
             url.split(['?', '#'])
                 .next()
                 .filter(|head| !head.is_empty())
                 .unwrap_or("<redacted-url>")
                 .to_owned()
-        })
+        },
+        |mut parsed| {
+            parsed.set_query(None);
+            parsed.to_string()
+        },
+    )
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
@@ -621,8 +620,7 @@ pub fn decode_work_secret(secret: &str) -> Result<WorkSecret, String> {
     let version_ok = parsed
         .get("version")
         .and_then(Value::as_f64)
-        .map(|v| v == 1.0)
-        .unwrap_or(false);
+        .is_some_and(|v| v.total_cmp(&1.0).is_eq());
     if !parsed.is_object() || !version_ok {
         let shown = match parsed.get("version") {
             Some(v) => js_display(v),
@@ -722,18 +720,17 @@ pub fn strip_display_tags_allow_empty(text: &str) -> String {
     let mut i = 0usize;
     let bytes = text.as_bytes();
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some((name, open_end)) = match_open_tag(text, i) {
-                if let Some(close_end) = find_close_tag(text, &name, open_end) {
-                    // The trailing `\n?` is consumed with the block.
-                    let mut next = close_end;
-                    if bytes.get(next) == Some(&b'\n') {
-                        next += 1;
-                    }
-                    i = next;
-                    continue;
-                }
+        if bytes[i] == b'<'
+            && let Some((name, open_end)) = match_open_tag(text, i)
+            && let Some(close_end) = find_close_tag(text, &name, open_end)
+        {
+            // The trailing `\n?` is consumed with the block.
+            let mut next = close_end;
+            if bytes.get(next) == Some(&b'\n') {
+                next += 1;
             }
+            i = next;
+            continue;
         }
         // Copy one UTF-8 scalar, not one byte, so multibyte text survives.
         let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
@@ -748,11 +745,10 @@ pub fn strip_display_tags_allow_empty(text: &str) -> String {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_field_truthy(value: &Value, key: &str) -> bool {
     match value.get(key) {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(false),
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
         Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
-        Some(Value::Bool(true)) => true,
+        Some(Value::Array(_) | Value::Object(_) | Value::Bool(true)) => true,
     }
 }
 
@@ -780,10 +776,10 @@ pub fn extract_title_text(m: &Value) -> Option<String> {
     {
         return None;
     }
-    if let Some(origin) = m.get("origin") {
-        if origin.get("kind").and_then(Value::as_str) != Some("human") {
-            return None;
-        }
+    if let Some(origin) = m.get("origin")
+        && origin.get("kind").and_then(Value::as_str) != Some("human")
+    {
+        return None;
     }
     let content = m
         .get("message")
@@ -809,7 +805,7 @@ pub fn extract_title_text(m: &Value) -> Option<String> {
 /// `bridgeMessaging.ts:36-43`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sdk_message(value: &Value) -> bool {
-    value.get("type").map(Value::is_string).unwrap_or(false)
+    value.get("type").is_some_and(Value::is_string)
 }
 
 /// `bridgeMessaging.ts:46-56`.
@@ -827,23 +823,24 @@ pub fn is_sdk_control_request(value: &Value) -> bool {
         && value.get("request").is_some()
 }
 
-/// `controlMessageCompat.ts:13-32` — camelCase `requestId` → snake_case
-/// `request_id`; snake_case wins when both are present. Mutates in place.
+/// `controlMessageCompat.ts:13-32` — camelCase `requestId` → `snake_case`
+/// `request_id`; `snake_case` wins when both are present. Mutates in place.
 pub fn normalize_control_message_keys(value: &mut Value) {
     let Some(record) = value.as_object_mut() else {
         return;
     };
-    if record.contains_key("requestId") && !record.contains_key("request_id") {
-        if let Some(v) = record.remove("requestId") {
-            record.insert("request_id".to_string(), v);
-        }
+    if record.contains_key("requestId")
+        && !record.contains_key("request_id")
+        && let Some(v) = record.remove("requestId")
+    {
+        record.insert("request_id".to_string(), v);
     }
-    if let Some(response) = record.get_mut("response").and_then(Value::as_object_mut) {
-        if response.contains_key("requestId") && !response.contains_key("request_id") {
-            if let Some(v) = response.remove("requestId") {
-                response.insert("request_id".to_string(), v);
-            }
-        }
+    if let Some(response) = record.get_mut("response").and_then(Value::as_object_mut)
+        && response.contains_key("requestId")
+        && !response.contains_key("request_id")
+        && let Some(v) = response.remove("requestId")
+    {
+        response.insert("request_id".to_string(), v);
     }
 }
 
@@ -941,9 +938,9 @@ pub trait ServerControlHandlers {
     fn on_set_model(&mut self, _model: Option<String>) {}
     fn on_set_max_thinking_tokens(&mut self, _max_tokens: Option<i64>) {}
 
-    /// `Ok(())` = success verdict; `Err(text)` = error control_response.
+    /// `Ok(())` = success verdict; `Err(text)` = error `control_response`.
     /// `None` = callback not registered (legacy replies with the
-    /// "set_permission_mode is not supported in this context" error).
+    /// "`set_permission_mode` is not supported in this context" error).
     fn on_set_permission_mode(&mut self, _mode: &str) -> Option<Result<(), String>> {
         None
     }
@@ -971,7 +968,7 @@ fn control_success(request_id: &Value) -> Value {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn control_success_with_body(request_id: &Value, body: Value) -> Value {
+fn control_success_with_body(request_id: &Value, body: &Value) -> Value {
     json!({
         "type": "control_response",
         "response": {
@@ -1006,7 +1003,7 @@ fn stamp_session_id(frame: Value, session_id: &str) -> Value {
 /// `bridgeMessaging.ts:243-391`.
 ///
 /// Returns `None` when there is no transport to reply on (legacy logs
-/// "Cannot respond to control_request: transport not configured" and drops).
+/// "Cannot respond to `control_request`: transport not configured" and drops).
 /// Otherwise returns the full `control_response` frame, already stamped with
 /// `session_id`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1038,7 +1035,7 @@ pub fn handle_server_control_request(
     let frame = match subtype.as_str() {
         "initialize" => control_success_with_body(
             &request_id,
-            json!({
+            &json!({
                 "commands": [],
                 "output_style": "normal",
                 "available_output_styles": ["normal"],
@@ -1207,9 +1204,7 @@ impl BoundedUuidSet {
 
     pub fn clear(&mut self) {
         self.set.clear();
-        for slot in &mut self.ring {
-            *slot = None;
-        }
+        self.ring.fill(None);
         self.write_idx = 0;
     }
 
@@ -2067,12 +2062,6 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<
         })
     }
 
-    
-
-
-
-     
-
     pub fn epoch(&self) -> i64 {
         self.epoch
     }
@@ -2158,20 +2147,6 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<
             }
         }));
     }
-
-    
-
-
-     
-
-    
-
-
-
-
-
-
-     
 }
 
 impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> ReplBridgeTransport
@@ -2475,7 +2450,12 @@ impl WsPostTransport {
 
     fn post_batch(&self, events: &[Value]) -> Result<(), String> {
         let body = serde_json::json!({"events": events});
-        let client = reqwest::blocking::Client::new();
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(V1_POST_TIMEOUT)
+            .timeout(V1_POST_TIMEOUT)
+            .build()
+            .map_err(|error| format!("failed to build bridge POST HTTP client: {error}"))?;
         let mut attempt = 0u32;
         loop {
             // `postOnce` resolves the token per attempt (`HybridTransport.ts:203`):
@@ -2500,6 +2480,9 @@ impl WsPostTransport {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) => {
                     let status = response.status().as_u16();
+                    if (300..400).contains(&status) {
+                        return Err(format!("refused HTTP redirect ({status})"));
+                    }
                     if (400..500).contains(&status) && status != 429 {
                         // Permanent: drop, do not retry.
                         return Ok(());
@@ -2611,7 +2594,11 @@ impl ReplBridgeTransport for WsPostTransport {
             let request = tungstenite::ClientRequestBuilder::new(uri)
                 .with_header("Authorization", format!("Bearer {token}"))
                 .with_header("anthropic-version", "2023-06-01");
-            let result = tungstenite::connect(request);
+            let result = tungstenite::client::connect_with_config(
+                request,
+                Some(crate::remote_transport::bounded_ws_config()),
+                crate::remote_transport::WS_MAX_REDIRECTS,
+            );
             let mut socket = match result {
                 Ok((socket, _response)) => socket,
                 Err(_) => {
@@ -3637,6 +3624,8 @@ pub struct FileBridgePointerStore {
     projects_dir: std::path::PathBuf,
 }
 
+const MAX_BRIDGE_POINTER_BYTES: u64 = 64 * 1024;
+
 impl FileBridgePointerStore {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(projects_dir: std::path::PathBuf) -> Self {
@@ -3653,21 +3642,23 @@ impl FileBridgePointerStore {
 impl BridgePointerStore for FileBridgePointerStore {
     fn read(&mut self, dir: &str) -> Option<BridgePointerRecord> {
         let path = self.pointer_path(dir);
-        let mtime_ms = std::fs::metadata(&path)
-            .ok()?
-            .modified()
-            .ok()
-            .and_then(|modified| {
-                let now = std::time::SystemTime::now();
-                now.duration_since(modified)
-                    .ok()
-                    .map(|age| age.as_millis() as u64)
-            })?;
+        let file = std::fs::File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            self.clear(dir);
+            return None;
+        }
+        let mtime_ms = metadata.modified().ok().and_then(|modified| {
+            let now = std::time::SystemTime::now();
+            now.duration_since(modified)
+                .ok()
+                .map(|age| age.as_millis() as u64)
+        })?;
         if mtime_ms > BRIDGE_POINTER_TTL_MS {
             self.clear(dir);
             return None;
         }
-        let value = std::fs::read_to_string(&path)
+        let value = read_bridge_pointer_text(file, metadata.len())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
         let record = value.as_ref().and_then(|value| {
@@ -3703,6 +3694,113 @@ impl BridgePointerStore for FileBridgePointerStore {
 
     fn clear(&mut self, dir: &str) {
         let _ = std::fs::remove_file(self.pointer_path(dir));
+    }
+}
+
+fn read_bridge_pointer_text(file: std::fs::File, initial_len: u64) -> std::io::Result<String> {
+    read_bridge_pointer_text_from_reader(file, initial_len, MAX_BRIDGE_POINTER_BYTES)
+}
+
+fn read_bridge_pointer_text_from_reader(
+    mut reader: impl std::io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge pointer exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge pointer grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod bridge_pointer_read_bounds_tests {
+    use super::*;
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.consumed += read;
+            Ok(read)
+        }
+    }
+
+    fn read_with_limit(
+        reader: &mut impl Read,
+        initial_len: u64,
+        max_bytes: u64,
+    ) -> io::Result<String> {
+        super::read_bridge_pointer_text_from_reader(reader, initial_len, max_bytes)
+    }
+
+    #[test]
+    fn bounded_pointer_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let mut exact = Cursor::new(b"1234".to_vec());
+        assert_eq!(read_with_limit(&mut exact, 4, 4).unwrap(), "1234");
+
+        let mut over = Cursor::new(b"12345".to_vec());
+        assert_eq!(
+            read_with_limit(&mut over, 5, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn bounded_pointer_reader_stops_at_limit_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 100]),
+            consumed: 0,
+        };
+        assert!(read_with_limit(&mut reader, 1, 16).is_err());
+        assert_eq!(reader.consumed, 17);
+    }
+
+    #[test]
+    fn oversized_pointer_metadata_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(b"{}".to_vec()),
+            consumed: 0,
+        };
+        assert!(read_with_limit(&mut reader, 17, 16).is_err());
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn file_pointer_over_limit_is_cleared_without_unbounded_read() {
+        let directory = tempfile::tempdir().expect("bridge pointer directory");
+        let pointer_dir = directory.path().join("demo");
+        std::fs::create_dir_all(&pointer_dir).expect("pointer parent");
+        let pointer = pointer_dir.join("bridge-pointer.json");
+        let file = std::fs::File::create(&pointer).expect("pointer file");
+        file.set_len(MAX_BRIDGE_POINTER_BYTES + 1)
+            .expect("oversized pointer");
+
+        let mut store = FileBridgePointerStore::new(directory.path().to_owned());
+        assert!(store.read("demo").is_none());
+        assert!(!pointer.exists(), "invalid oversized pointers are cleared");
     }
 }
 
@@ -4761,10 +4859,9 @@ pub fn init_bridge_core(
     } else {
         None
     };
-    let prior_suffix = prior
-        .as_ref()
-        .map(|pointer| format!(" perpetual prior=env:{}", pointer.environment_id))
-        .unwrap_or_default();
+    let prior_suffix = prior.as_ref().map_or_else(String::new, |pointer| {
+        format!(" perpetual prior=env:{}", pointer.environment_id)
+    });
     deps.debug(format!(
         "[bridge:repl] initBridgeCore #{seq} starting (initialMessages={}{prior_suffix})",
         params.initial_messages.len()
@@ -5491,7 +5588,7 @@ impl EnvBasedBridgeDriver {
                 "[bridge:repl] Ignoring non-user message type={typ}"
             )),
             IngressAction::IgnoredUnknown => {
-                self.log("[bridge:repl] Ignoring unknown ingress message")
+                self.log("[bridge:repl] Ignoring unknown ingress message");
             }
             IngressAction::ParseError(err) => self.log(format!(
                 "[bridge:repl] Failed to parse ingress message: {err}"
@@ -6345,7 +6442,7 @@ impl EnvLessBridgeDriver {
                 "[remote-bridge] Ignoring non-user message type={typ}"
             )),
             IngressAction::IgnoredUnknown => {
-                self.log("[remote-bridge] Ignoring unknown ingress message")
+                self.log("[remote-bridge] Ignoring unknown ingress message");
             }
             IngressAction::ParseError(err) => self.log(format!(
                 "[remote-bridge] Failed to parse ingress message: {err}"
@@ -6370,7 +6467,7 @@ impl EnvLessBridgeDriver {
         match classify_transport_close(close_code, self.auth_recovery_in_flight) {
             TransportCloseAction::RecoverAuth => self.recover_from_auth_failure(),
             TransportCloseAction::Fail(detail) => {
-                self.notify_state(BridgeState::Failed, Some(&detail))
+                self.notify_state(BridgeState::Failed, Some(&detail));
             }
         }
     }
@@ -6809,3495 +6906,69 @@ impl BridgeDriverApi for crate::bridge_api::BridgeApiClient {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod transport_security_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn ws_post_transport_refuses_http_302_redirect_without_forwarding_credentials() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let stop_bg = Arc::clone(&stop);
+        let target_server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = std::thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let transport = WsPostTransport::new(V1TransportOptions {
+            ws_url: format!("ws://{origin_addr}/v1/session_ingress/ws/test"),
+            oauth_token: "synthetic-bridge-token".to_owned(),
+            session_id: "test-session".to_owned(),
+            max_consecutive_failures: 2,
+            is_bridge: true,
+        });
+        let result = transport.post_batch(&[serde_json::json!({"type": "heartbeat"})]);
+
+        stop.store(true, Ordering::SeqCst);
+        origin_server.join().unwrap();
+        target_server.join().unwrap();
+
+        let err = result.expect_err("302 redirect on bridge POST must be refused");
+        assert!(err.contains("redirect"), "unexpected error: {err}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive bridge POST or credentials"
+        );
+    }
+}

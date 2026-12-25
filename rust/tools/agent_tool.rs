@@ -28,8 +28,8 @@
 //! warning-visible, matching how `super::` handles the same situation.
 
 use crate::agents::{
-    AgentDefinition, AgentSource, AgentToolInput, AgentToolResult, BackgroundAgentHandle,
-    SubagentRunner, active_agents, build_subagent_request, filter_agents_by_mcp_requirements,
+    AgentDefinition, AgentToolInput, AgentToolResult, BackgroundAgentHandle, SubagentRunner,
+    active_agents, build_subagent_request, filter_agents_by_mcp_requirements,
     has_required_mcp_servers, next_agent_id, parse_agent_tool_input, run_subagent_with_cancel,
 };
 use crate::api::CancellationToken;
@@ -40,7 +40,10 @@ use crate::api::subagent_runner::{AgentResumePlan, ResumeBudget};
 use crate::tools::background_tasks::RunningTask;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::{ToolCall, ToolDefinition, ToolResult};
 
@@ -416,23 +419,9 @@ fn run_options(context: &AgentRunContext, background: bool) -> crate::agents::Su
 /// runs `enhanceSystemPromptWithEnvDetails` over it, so every agent except the
 /// two that set `omitClaudeMd` (Explore/Plan) starts with the project rules the
 /// parent already loaded. This returns the rendered memory block for that
-/// append, or `None` when the definition opted out, the session suppresses
+/// append, or `Ok(None)` when the definition opted out, the session suppresses
 /// instructions (`--bare`/`CLAUDE_CODE_SIMPLE`), or there are no files.
 ///
-/// Compatibility path for external runners that do not own an instruction
-/// surface. This uses the shared context loader (exclusions and external-include
-/// approval included), but only has ambient settings homes. The production local
-/// host instead loads once with the parent's pinned --settings and its canonical
-/// child workspace. Environment notes are appended separately by the runner.
-/// This legacy Option surface suppresses errors; internal ownership decisions
-/// must use `try_child_instruction_block` to distinguish failure from empty.
-pub fn child_instruction_block(
-    definition: &AgentDefinition,
-    cwd: &std::path::Path,
-) -> Option<String> {
-    try_child_instruction_block(definition, cwd).ok().flatten()
-}
-
 /// A successful empty load is authoritative; a failed load must stay retryable.
 pub(crate) fn try_child_instruction_block(
     definition: &AgentDefinition,
@@ -448,13 +437,8 @@ pub(crate) fn try_child_instruction_block(
     }
     let mut paths = crate::config::SettingsPaths::resolve()?;
     paths.cwd = cwd.to_path_buf();
-    let context = crate::context::ConversationContext::load_at(
-        &paths,
-        &[],
-        false,
-        true,
-        &|| false,
-    )?;
+    let context =
+        crate::context::ConversationContext::load_at(&paths, &[], false, true, &|| false)?;
     let rendered = crate::agents::render_memory_files(&context.files);
     // `render_memory_files` starts with `MEMORY_INSTRUCTION_PROMPT` and the
     // `Contents of …` entries target the PARENT conversation ("shown below"),
@@ -473,41 +457,6 @@ pub(crate) fn try_child_instruction_block(
 
 {entries}"
     )))
-}
-
-/// A compatibility request with the child's project instructions explicitly
-/// folded into its system prompt.
-///
-/// Explicit compatibility helper for a caller that needs embedded instructions.
-/// Marks only a successful load authoritative, including an empty one. A failure
-/// leaves Load so an authoritative host can retry with its settings and report
-/// errors instead of silently dropping instructions. For the production runner
-/// use [`build_request`] and let its host load the context.
-pub fn build_request_with_instructions(
-    definition: &AgentDefinition,
-    input: &AgentToolInput,
-    context: &AgentRunContext,
-) -> crate::agents::SubagentRequest {
-    let mut request = build_subagent_request(
-        definition,
-        input,
-        &run_options(context, input.run_in_background),
-        &next_agent_id(),
-    );
-    if let Ok(instructions) = try_child_instruction_block(definition, &request.cwd) {
-        if let Some(instructions) = instructions {
-            request.system_prompt = format!(
-                "{}
-
-{instructions}",
-                request.system_prompt
-            );
-        }
-        if !definition.omit_claude_md {
-            request.initial_instructions = crate::agents::SubagentInitialInstructions::Embedded;
-        }
-    }
-    request
 }
 
 /// The roster the Agent **prompt** advertises — what `AgentTool.prompt()`
@@ -717,74 +666,74 @@ pub fn default_roster() -> Vec<AgentDefinition> {
     )
 }
 
-/// The Agent tool's model-facing description: a port of `getPrompt()`
-/// (`src/tools/AgentTool/prompt.ts:66-287`) — the text legacy actually SENDS, because
-/// `toolToAPISchema` sets `description: await tool.prompt({...})`
-/// (`src/utils/api.ts:171-176`). This is NOT [`AGENT_TOOL_DESCRIPTION`], which is the
-/// 18-byte `description()` getter legacy uses for nothing on the wire
-/// (`src/tools/AgentTool/AgentTool.tsx:230-232`).
-///
-/// ## Where these bytes come from
-///
-/// Every literal in this block was sliced out of a legacy capture, not retyped: the
-/// driver runs `assembleToolPool(getEmptyToolPermissionContext(), [])` and
-/// `toolToAPISchema(AgentTool, { agents: ROSTER, … })` under bun against `src/` at the
-/// lane's base, and the three slices below are asserted here to rebuild the captured
-/// string byte for byte. The capture harness is validated by a CONTROL cell: run the
-/// same driver with `agents: []` and it reproduces the existing
-/// `tests/golden/tool_descriptions_legacy.txt` `Agent` row (5244 bytes) identically, so
-/// the tool-chain and the cell match the one that produced the golden other lanes cite.
-///
-///   * `tests/golden/tool_description_agent_roster.txt` — the roster arm, 5599 bytes.
-///   * `tests/golden/tool_description_agent_attach.txt` — the attachment arm, 5131 bytes.
-///   * `tests/golden/agent_roster_fixture.json` — the five-entry roster BOTH sides read,
-///     chosen so all four branches of `getToolsDescription()` (`prompt.ts:15-37`) are
-///     exercised: no restrictions, allowlist only, denylist only, both (non-empty and
-///     empty intersection).
-///
-/// ## Which gates are ported, and which are pinned off
-///
-/// `getPrompt()` has eight inputs. Two are ported as data here: the roster
-/// ([`agent_prompt_line`]) and the list-delivery gate
-/// ([`should_inject_agent_list_in_messages`] / [`agent_prompt_description_for`]).
-/// The remaining six are pinned to the value they hold in the measured cell, and the
-/// pin is the honest limit of this port, not an oversight:
-///
-///   * `forkEnabled` — `isForkSubagentEnabled()` is a `bun:bundle` compile-time define
-///     and measured `false` here; it also returns false for a non-interactive session
-///     (`src/tools/AgentTool/forkSubagent.ts:31-40`). The fork arm swaps in ~2 KB of
-///     `whenToForkSection` + `forkExamples` (`prompt.ts:80-154`) that is UNREACHABLE in
-///     this build and therefore NOT ported; recording it as a silent boolean would be a
-///     trap, so there is no boolean. See `.loop/r63-lanes/AGENTDESC-NOTES.md`.
-///   * `isCoordinator` — `feature('COORDINATOR_MODE')` likewise false
-///     (`AgentTool.tsx:225-226`); the coordinator arm returns `shared` early
-///     (`prompt.ts:216-218`), which IS the subset of text ported here, so the pin costs
-///     nothing: `agent_prompt_description_for(roster, _, true)` is the coordinator
-///     prompt.
-///   * `getSubscriptionType() !== 'pro'` — measured true (no OAuth tokens: `auth.ts:1666`
-///     returns null with no tokens), so [`AGENT_PROMPT_CONCURRENCY_BULLET`] is present in
-///     the inline arm. The pro arm is "omit the bullet", which the attachment arm already
-///     exercises through the same slice, so the code path is real, not dead.
-///   * `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` unset, `isInProcessTeammate()` /
-///     `isTeammate()` false, `USER_TYPE !== 'ant'`, `hasEmbeddedSearchTools()` false →
-///     the background bullets, no teammate suffix, no `isolation: "remote"` line, and
-///     `the Glob tool` in the search hints (`prompt.ts:236-237,273-283`).
-///
-/// Pinned arms are still byte-exact for the cell they claim; they are simply not every
-/// cell legacy can reach.
+// The Agent tool's model-facing description: a port of `getPrompt()`
+// (`src/tools/AgentTool/prompt.ts:66-287`) — the text legacy actually SENDS, because
+// `toolToAPISchema` sets `description: await tool.prompt({...})`
+// (`src/utils/api.ts:171-176`). This is NOT [`AGENT_TOOL_DESCRIPTION`], which is the
+// 18-byte `description()` getter legacy uses for nothing on the wire
+// (`src/tools/AgentTool/AgentTool.tsx:230-232`).
+//
+// ## Where these bytes come from
+//
+// Every literal in this block was sliced out of a legacy capture, not retyped: the
+// driver runs `assembleToolPool(getEmptyToolPermissionContext(), [])` and
+// `toolToAPISchema(AgentTool, { agents: ROSTER, … })` under bun against `src/` at the
+// lane's base, and the three slices below are asserted here to rebuild the captured
+// string byte for byte. The capture harness is validated by a CONTROL cell: run the
+// same driver with `agents: []` and it reproduces the existing
+// `tests/golden/tool_descriptions_legacy.txt` `Agent` row (5244 bytes) identically, so
+// the tool-chain and the cell match the one that produced the golden other lanes cite.
+//
+//   * `tests/golden/tool_description_agent_roster.txt` — the roster arm, 5599 bytes.
+//   * `tests/golden/tool_description_agent_attach.txt` — the attachment arm, 5131 bytes.
+//   * `tests/golden/agent_roster_fixture.json` — the five-entry roster BOTH sides read,
+//     chosen so all four branches of `getToolsDescription()` (`prompt.ts:15-37`) are
+//     exercised: no restrictions, allowlist only, denylist only, both (non-empty and
+//     empty intersection).
+//
+// ## Which gates are ported, and which are pinned off
+//
+// `getPrompt()` has eight inputs. Two are ported as data here: the roster
+// ([`agent_prompt_line`]) and the list-delivery gate
+// ([`should_inject_agent_list_in_messages`] / [`agent_prompt_description_for`]).
+// The remaining six are pinned to the value they hold in the measured cell, and the
+// pin is the honest limit of this port, not an oversight:
+//
+//   * `forkEnabled` — `isForkSubagentEnabled()` is a `bun:bundle` compile-time define
+//     and measured `false` here; it also returns false for a non-interactive session
+//     (`src/tools/AgentTool/forkSubagent.ts:31-40`). The fork arm swaps in ~2 KB of
+//     `whenToForkSection` + `forkExamples` (`prompt.ts:80-154`) that is UNREACHABLE in
+//     this build and therefore NOT ported; recording it as a silent boolean would be a
+//     trap, so there is no boolean. See `.loop/r63-lanes/AGENTDESC-NOTES.md`.
+//   * `isCoordinator` — `feature('COORDINATOR_MODE')` likewise false
+//     (`AgentTool.tsx:225-226`); the coordinator arm returns `shared` early
+//     (`prompt.ts:216-218`), which IS the subset of text ported here, so the pin costs
+//     nothing: `agent_prompt_description_for(roster, _, true)` is the coordinator
+//     prompt.
+//   * `getSubscriptionType() !== 'pro'` — measured true (no OAuth tokens: `auth.ts:1666`
+//     returns null with no tokens), so [`AGENT_PROMPT_CONCURRENCY_BULLET`] is present in
+//     the inline arm. The pro arm is "omit the bullet", which the attachment arm already
+//     exercises through the same slice, so the code path is real, not dead.
+//   * `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` unset, `isInProcessTeammate()` /
+//     `isTeammate()` false, `USER_TYPE !== 'ant'`, `hasEmbeddedSearchTools()` false →
+//     the background bullets, no teammate suffix, no `isolation: "remote"` line, and
+//     `the Glob tool` in the search hints (`prompt.ts:236-237,273-283`).
+//
+// Pinned arms are still byte-exact for the cell they claim; they are simply not every
+// cell legacy can reach.
 
 /// Everything before the roster: `shared`'s first two paragraphs plus the inline list
 /// heading (`prompt.ts:202-198`). Ends with the `\n` that puts entry 1 on its own line.
-pub const AGENT_PROMPT_HEAD: &str = r#"Launch a new agent to handle complex, multi-step tasks autonomously.
+pub const AGENT_PROMPT_HEAD: &str = r"Launch a new agent to handle complex, multi-step tasks autonomously.
 
 The Agent tool launches specialized agents (subprocesses) that autonomously handle complex tasks. Each agent type has specific capabilities and tools available to it.
 
 Available agent types and the tools they have access to:
-"#;
+";
 /// The one-line replacement for the roster when the list travels as an
 /// `agent_listing_delta` attachment instead (`prompt.ts:196-197`).
 pub const AGENT_PROMPT_LIST_VIA_ATTACHMENT: &str =
-    r#"Available agent types are listed in <system-reminder> messages in the conversation."#;
+    r"Available agent types are listed in <system-reminder> messages in the conversation.";
 /// Tail up to (not including) the concurrency bullet.
 pub const AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY: &str = r#"
 
@@ -801,8 +750,8 @@ Usage notes:
 - Always include a short description (3-5 words) summarizing what the agent will do"#;
 /// The "launch multiple agents concurrently" bullet, present when the list is inline
 /// AND the subscription is not `pro` (`prompt.ts:245-249`).
-pub const AGENT_PROMPT_CONCURRENCY_BULLET: &str = r#"
-- Launch multiple agents concurrently whenever possible, to maximize performance; to do that, use a single message with multiple tool uses"#;
+pub const AGENT_PROMPT_CONCURRENCY_BULLET: &str = r"
+- Launch multiple agents concurrently whenever possible, to maximize performance; to do that, use a single message with multiple tool uses";
 /// Tail after the concurrency bullet, through the closing `</example>`.
 pub const AGENT_PROMPT_TAIL_AFTER_CONCURRENCY: &str = r#"
 - When the agent is done, it will return a single message back to you. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result.
@@ -984,6 +933,15 @@ pub fn agent_prompt_description_for(
     roster: &[AgentDefinition],
     list_via_attachment: bool,
 ) -> String {
+    let tail = if roster.is_empty() || has_general_purpose(roster) {
+        std::borrow::Cow::Borrowed(AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY)
+    } else {
+        // Only edit the built-in template. An agent description can quote it verbatim.
+        std::borrow::Cow::Owned(AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY.replace(
+            " If omitted, the general-purpose agent is used.",
+            "",
+        ))
+    };
     if list_via_attachment {
         // No roster inline, and the concurrency bullet moves to the attachment message
         // (`prompt.ts:196-197`, `:245-249`).
@@ -991,7 +949,7 @@ pub fn agent_prompt_description_for(
             "{}{}{}{}",
             agent_prompt_head_without_list(),
             AGENT_PROMPT_LIST_VIA_ATTACHMENT,
-            AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY,
+            tail,
             AGENT_PROMPT_TAIL_AFTER_CONCURRENCY
         )
     } else {
@@ -999,7 +957,7 @@ pub fn agent_prompt_description_for(
             "{}{}{}{}{}",
             AGENT_PROMPT_HEAD,
             agent_prompt_roster_lines(roster),
-            AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY,
+            tail,
             AGENT_PROMPT_CONCURRENCY_BULLET,
             AGENT_PROMPT_TAIL_AFTER_CONCURRENCY
         )
@@ -1025,14 +983,33 @@ pub fn agent_prompt_description(roster: &[AgentDefinition]) -> String {
     agent_prompt_description_for(roster, should_inject_agent_list_in_messages())
 }
 
+fn has_general_purpose(roster: &[AgentDefinition]) -> bool {
+    roster.iter().any(|agent| agent.agent_type == "general-purpose")
+}
+
 /// Keep the advertised roster in both tool formats whenever the session replaces it.
 pub(crate) fn set_agent_tool_roster(tool: &mut ToolDefinition, roster: &[AgentDefinition]) {
+    if roster.is_empty() {
+        let unavailable = "No agent types are available. Do not call this tool.";
+        tool.description = unavailable.to_owned();
+        tool.function_description = Some(unavailable.into());
+        return;
+    }
     tool.description = agent_prompt_description(roster);
+    let selection = if has_general_purpose(roster) {
+        "Unspecified subagent_type selects general-purpose. "
+    } else {
+        "Specify subagent_type from the list below. "
+    };
     let mut brief = String::from(concat!(
         "Delegate a self-contained task that benefits from a specialized agent. Supply a short ",
         "description and a prompt covering the goal, relevant context, expected result and whether ",
-        "changes are requested. Unspecified subagent_type selects general-purpose. Launch independent ",
-        "assignments together. Foreground runs return their result, and background runs notify you ",
+        "changes are requested. "
+    ));
+    brief.push_str(selection);
+    brief.push_str(concat!(
+        "Launch independent assignments together. Foreground runs return their result, and ",
+        "background runs notify you ",
         "when complete. Each new run starts fresh. Use the reported result to answer the user.\n\n"
     ));
     // The function-calling providers do not emit agent_listing_delta attachments.
@@ -1339,10 +1316,10 @@ fn looks_like_agent_id(value: &str) -> bool {
 /// `Some(empty)` is a readable session that recorded no replacement — the
 /// feature was on but nothing needed replacing.
 fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>> {
-    if session_path.trim().is_empty() {
-        return None;
-    }
-    let contents = std::fs::read_to_string(session_path).ok()?;
+    let contents = read_parent_session_file(
+        Path::new(session_path),
+        crate::session::MAX_NATIVE_SESSION_BYTES,
+    )?;
     let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     let session: crate::session::Session = serde_json::from_str(stripped).ok()?;
     Some(
@@ -1353,6 +1330,14 @@ fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>
             .map(|record| (record.tool_use_id, record.replacement))
             .collect(),
     )
+}
+
+fn read_parent_session_file(path: &Path, max_bytes: u64) -> Option<String> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    let bytes = crate::session::read_bounded_document(path, max_bytes, "Rust session").ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// `SendMessageTool.ts:790-885`'s in-process branch, executed at the point the
@@ -1372,9 +1357,14 @@ fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>
 /// data rather than an error.
 impl super::LocalTools {
     /// Refresh the installed runner before dispatching a new local child.
-    pub fn set_subagent_parent_turn(&mut self, model: String, options: &crate::api::RichOptions) {
+    pub fn set_subagent_parent_turn(
+        &mut self,
+        model: String,
+        options: &crate::api::RichOptions,
+        effort_source: &'static str,
+    ) {
         if let Some(runner) = &self.subagent_runner {
-            runner.set_parent_turn(model.clone(), options);
+            runner.set_parent_turn(model.clone(), options, effort_source);
         }
         self.set_team_lead_model(model);
     }
@@ -1410,14 +1400,7 @@ impl super::LocalTools {
             return None;
         }
         let spawner = self.background_spawner.clone()?;
-        let roster = match &self.agent_roster {
-            Some(roster) => roster.clone(),
-            None => {
-                let roster = default_roster();
-                self.agent_roster = Some(roster.clone());
-                roster
-            }
-        };
+        let roster = self.dispatch_roster();
         let description = task
             .as_ref()
             .map(|task| task.description.clone())
@@ -1428,8 +1411,8 @@ impl super::LocalTools {
             parent_tool_use_id: crate::tty::agent_tool_use_id_for_agent(to),
             prompt: message.clone(),
             description: Some(description.clone()),
-            roster,
-            available_tools: self.advertised_tool_names(),
+            roster: roster.to_vec(),
+            available_tools: self.advertised_tool_names().to_vec(),
             cwd: self.workspace.root().to_path_buf(),
             permission_mode: Some(self.plan_mode().as_str().to_owned()),
             parent_session_id: self.session_id.clone().unwrap_or_default(),
@@ -1511,1740 +1494,35 @@ fn send_message_json(success: bool, message: &str) -> String {
     format!("{{\"success\":{success},\"message\":{quoted}}}")
 }
 
+#[cfg(test)]
+mod parent_replacement_read_bounds_tests {
+    use super::read_parent_session_file;
+    use std::fs;
+
+    #[test]
+    fn parent_session_reader_accepts_exact_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        fs::write(&path, b"small session payload").unwrap();
+        assert_eq!(
+            read_parent_session_file(&path, b"small session payload".len() as u64).as_deref(),
+            Some("small session payload")
+        );
+    }
+
+    #[test]
+    fn parent_session_reader_falls_back_for_oversized_documents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let bytes =
+            br#"{"contentReplacementRecords":[{"toolUseId":"tool-1","replacement":"short"}]}"#;
+        fs::write(&path, bytes).unwrap();
+        assert!(read_parent_session_file(&path, bytes.len() as u64 - 1).is_none());
+        assert!(path.exists(), "oversized source session is not modified");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 // --------------------------------------------------------------------------------
 // the prompt renderer (getPrompt port)
 // --------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -66,7 +66,7 @@ impl OutputSchema {
         }
         self.synthetic
             .as_ref()
-            .map(|tool| tool.definition())
+            .map(crate::tools::synthetic_output::SyntheticOutputTool::definition)
             .context("StructuredOutput tool requires an object JSON Schema")
     }
 
@@ -231,13 +231,12 @@ pub enum StreamInput {
 
 pub fn stream_input(value: &Value) -> Result<StreamInput> {
     match value.get("type").and_then(Value::as_str) {
-        Some("user" | "message") => prompt_from_envelope(value).map(StreamInput::Prompt),
+        None | Some("user" | "message") => prompt_from_envelope(value).map(StreamInput::Prompt),
         Some("assistant") => Ok(StreamInput::Assistant(value.clone())),
         Some("system") => Ok(StreamInput::System),
         Some("control_response") => Ok(StreamInput::ControlResponse(value.clone())),
         Some("keep_alive" | "ping" | "update_environment_variables") => Ok(StreamInput::Ignore),
         Some(_) => bail!("unsupported stream-json input type"),
-        None => prompt_from_envelope(value).map(StreamInput::Prompt),
     }
 }
 
@@ -271,14 +270,14 @@ fn prompt_from_envelope(value: &Value) -> Result<String> {
     if let Some(text) = content.as_str() {
         return Ok(text.to_owned());
     }
-    if let Some(block) = content.as_object() {
-        if block.get("type").and_then(Value::as_str) == Some("text") {
-            return block
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .context("stream-json text block requires text");
-        }
+    if let Some(block) = content.as_object()
+        && block.get("type").and_then(Value::as_str) == Some("text")
+    {
+        return block
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("stream-json text block requires text");
     }
     let blocks = content
         .as_array()
@@ -403,7 +402,7 @@ fn digit_after(text: &str, anchor: &str) -> Option<String> {
     let digits: String = text[from..]
         .chars()
         .skip_while(|character| !character.is_ascii_digit())
-        .take_while(|character| character.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     (!digits.is_empty()).then_some(digits)
 }
@@ -516,7 +515,7 @@ pub fn tool_progress_is_forwardable(
     if frame.mcp.is_some() {
         return true;
     }
-    let remote = remote.is_some_and(|value| crate::config::is_env_truthy(value));
+    let remote = remote.is_some_and(crate::config::is_env_truthy);
     let container = container.is_some_and(|value| !value.is_empty());
     remote || container
 }
@@ -588,11 +587,20 @@ pub struct RunStats {
     pub usage: Option<Value>,
     /// Legacy `modelUsage: getModelUsage()`.
     pub model_usage: Option<Map<String, Value>>,
+    /// Private per-model limit consensus from provider accounting. This map is
+    /// merged internally and is never written to the public result envelope.
+    pub(crate) provider_model_limits: Option<BTreeMap<String, (Option<u64>, Option<u64>)>>,
     /// Legacy `permission_denials: this.permissionDenials`, pushed for every
     /// non-`allow` decision (`QueryEngine.ts:261-268`). `None` omits the field
     /// because the caller has no denial list to hand over; `Some(vec![])` is the
     /// affirmative "the run denied nothing" that legacy emits.
     pub permission_denials: Option<Vec<PermissionDenial>>,
+    /// Per-prompt evidence from the verification tracker, independent of the
+    /// provider's success or failure and the transport's permission denials.
+    pub verification: Option<Value>,
+    /// The transport's allowlisted parameter report for the actual request.
+    /// This carries neither model reasoning content nor raw provider bodies.
+    pub reasoning: Option<Value>,
     /// Legacy
     /// `fast_mode_state: getFastModeState(mainLoopModel, initialAppState.fastMode)`
     /// (`src/QueryEngine.ts:1147-1150`, repeated on the max-turns/budget/`ede`
@@ -634,10 +642,13 @@ impl RunStats {
         }
         if self.model_usage.is_none() {
             let mut object = Map::new();
-            for (model, usage) in accounting.models {
-                object.insert(model, usage.to_legacy_json());
+            for (model, usage) in &accounting.models {
+                object.insert(model.clone(), usage.to_legacy_json());
             }
             self.model_usage = Some(object);
+        }
+        if self.provider_model_limits.is_none() {
+            self.provider_model_limits = Some(accounting.model_limits);
         }
         if self.usage.is_none() {
             self.usage = Some(accounting.cumulative_usage);
@@ -682,13 +693,16 @@ impl RunStats {
             insert(object, "usage", value.clone());
         }
         if let Some(value) = &self.model_usage {
-            // Legacy's `getModelUsage()` reports the model's own limits
-            // (`cost-tracker.ts:272-274`). The transport records token counts but
-            // leaves `contextWindow`/`maxOutputTokens` at 0 (`api.rs:1097-1113`),
-            // so fill them here from the same model table legacy reads.
+            // Only use limits observed for a single deployment, or when every
+            // observed deployment agreed. A same-named model across gateways
+            // must not inherit whichever gateway happened to register last.
             let mut models = Map::new();
             for (model, usage) in value {
-                models.insert(model.clone(), with_model_limits(usage, model));
+                let limits = self
+                    .provider_model_limits
+                    .as_ref()
+                    .and_then(|limits| limits.get(model));
+                models.insert(model.clone(), with_model_limits(model, usage, limits));
             }
             insert(object, "modelUsage", Value::Object(models));
         }
@@ -703,6 +717,12 @@ impl RunStats {
                         .collect(),
                 ),
             );
+        }
+        if let Some(report) = self.verification.as_ref().filter(|v| v.is_object()) {
+            insert(object, "verification", report.clone());
+        }
+        if let Some(report) = self.reasoning.as_ref().and_then(reasoning_parameters) {
+            insert(object, "reasoning", report);
         }
         if let Some(value) = &self.session_id {
             insert(object, "session_id", json!(value));
@@ -729,10 +749,132 @@ impl RunStats {
             && self.usage.is_none()
             && self.model_usage.is_none()
             && self.permission_denials.is_none()
+            && self.verification.is_none()
+            && self.reasoning.is_none()
             && self.session_id.is_none()
             && self.fast_mode_state.is_none()
             && self.uuid.is_none()
     }
+}
+
+/// Keep each terminal diagnostic on one line, even if a deployment name
+/// contains formatting characters. The JSON reports come from the tracker
+/// and transport's bounded, public fields.
+fn diagnostic_line(text: &str) -> String {
+    crate::error_log::redact_for_log(text).replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
+}
+
+/// Only publish the request parameter allowlist, even if a caller provides
+/// other provider metadata. An omitted effort on the wire is an explicit null.
+fn reasoning_parameters(report: &Value) -> Option<Value> {
+    let mut parameters = Map::new();
+    for key in [
+        "protocol",
+        "model",
+        "source",
+        "requested_effort",
+        "sent_effort",
+        "retry_reason",
+    ] {
+        let value = match report.get(key) {
+            Some(Value::String(text)) => Value::String(diagnostic_line(text)),
+            Some(Value::Null) => Value::Null,
+            _ => continue,
+        };
+        parameters.insert(key.into(), value);
+    }
+    for key in ["max_output_tokens", "thinking_budget_tokens"] {
+        if let Some(value) = report.get(key)
+            && (value.is_null() || value.is_u64())
+        {
+            parameters.insert(key.into(), value.clone());
+        }
+    }
+    parameters
+        .contains_key("sent_effort")
+        .then_some(Value::Object(parameters))
+}
+
+pub(crate) fn reasoning_summary(report: &Value) -> Option<String> {
+    let report = reasoning_parameters(report)?;
+    let protocol = report["protocol"].as_str()?;
+    let model = report["model"].as_str()?;
+    let source = report["source"].as_str()?;
+    let sent = report["sent_effort"].as_str().unwrap_or("server default");
+    let mut parts = vec![format!("Reasoning: {protocol} {model} · source: {source}")];
+    if let Some(requested) = report["requested_effort"].as_str() {
+        parts.push(format!("requested: {requested}"));
+    }
+    parts.push(format!("sent: {sent}"));
+    if let Some(limit) = report["max_output_tokens"].as_u64() {
+        parts.push(format!("max output: {limit}"));
+    }
+    if let Some(budget) = report.get("thinking_budget_tokens") {
+        parts.push(match budget.as_u64() {
+            Some(tokens) => format!("thinking budget: {tokens}"),
+            None => "thinking budget: not sent".into(),
+        });
+    }
+    if let Some(reason) = report["retry_reason"].as_str() {
+        parts.push(format!("retry: {reason}"));
+    }
+    Some(parts.join(" · "))
+}
+
+/// Show a short list in the terminal. The result envelope has the full scope.
+fn scope_summary(items: &Value, label: impl Fn(&Value) -> Option<String>) -> String {
+    const LIMIT: usize = 3;
+    let Some(items) = items.as_array() else {
+        return String::new();
+    };
+    let mut names: Vec<_> = items.iter().take(LIMIT).filter_map(label).collect();
+    if items.len() > LIMIT {
+        names.push(format!("+{} more", items.len() - LIMIT));
+    }
+    names.join(", ")
+}
+
+/// Render the same per-prompt status in interactive feedback and print mode.
+pub(crate) fn verification_summary(report: &Value) -> Option<String> {
+    fn revision(item: &Value) -> Option<String> {
+        Some(format!(
+            "{}@{}",
+            item["path"].as_str()?,
+            item["version"].as_u64()?
+        ))
+    }
+
+    let status = report["status"].as_str()?;
+    let reason = report["reason"].as_str()?;
+    let mut parts = vec![format!("Verification: {status} ({reason})")];
+    let denied = scope_summary(&report["denied_paths"], |path| {
+        path.as_str().map(str::to_owned)
+    });
+    if !denied.is_empty() {
+        parts.push(format!("denied: {denied}"));
+    }
+    let changes = scope_summary(&report["changes"], |change| {
+        Some(format!(
+            "{} {}",
+            revision(change)?,
+            change["status"].as_str()?
+        ))
+    });
+    if !changes.is_empty() {
+        parts.push(changes);
+    }
+    if let Some(check) = report["checks"].as_array().and_then(|checks| checks.last())
+        && let Some(command) = check["command"].as_str()
+        && let Some(outcome) = check["status"].as_str()
+    {
+        let scope = scope_summary(&check["scope"], revision);
+        let mut detail = format!("{command} {outcome}");
+        if !scope.is_empty() {
+            detail.push_str(&format!(" [{scope}]"));
+        }
+        parts.push(detail);
+    }
+    Some(diagnostic_line(&parts.join(" · ")))
 }
 
 /// Provider-neutral messages that can be serialized to the legacy NDJSON
@@ -1037,7 +1179,7 @@ impl PartialStreamState {
                     }));
                 }
             }
-            RichEvent::Reasoning(_) => {
+            RichEvent::Reasoning(_) | RichEvent::ReasoningSummary(_) => {
                 if let Some(frame) = self.message_start_frame() {
                     frames.push(frame);
                 }
@@ -1086,10 +1228,9 @@ impl PartialStreamState {
                     }
                 }
             }
-            // Legacy has no `stream_event` for a fallback: it is an
-            // `options.onStreamingFallback` callback (`api.rs:814-818`), used to
-            // discard the failed attempt's streaming tool batch, not a frame.
-            RichEvent::StreamingFallback => {}
+            // A non-streaming retry has no partial frames of its own. Discard
+            // any pending boundaries from the abandoned stream.
+            RichEvent::StreamingFallback => self.reset(),
             // Terminal envelopes: the `message_start` a content-free turn never
             // flushed is still owed before the message/failure line.
             RichEvent::Complete(_) | RichEvent::Error(_) => {
@@ -1147,7 +1288,7 @@ pub struct OutputWriter {
     /// The mutex is locked per `write` call, never held across a turn: the
     /// print loop's sink re-enters `RemoteIo`, and a long-held guard would
     /// deadlock against the same thread's control-request reads.
-    sink: Option<std::sync::Mutex<Box<dyn Write>>>,
+    sink: Option<std::sync::Mutex<Box<dyn Write + Send>>>,
     /// Per-turn bookkeeping for the `--include-partial-messages` frame family.
     /// See [`PartialStreamState`]: the provider layer normalizes raw stream
     /// events into [`RichEvent`], so the frame *boundaries* legacy forwards
@@ -1158,51 +1299,35 @@ pub struct OutputWriter {
     /// shares one writer across the run) and this is per-stream state, not
     /// configuration. Nothing here is observed across threads: [`Self`] is
     /// already `!Sync` through its `Box<dyn Write>` sink.
-    partial: RefCell<PartialStreamState>,
+    partial: std::sync::Mutex<PartialStreamState>,
     /// Per-turn bookkeeping for the assistant frame's API-message payload.
     ///
-    /// Legacy builds the streamed assistant message at `content_block_stop`
-    /// from the `message_start` skeleton, so the frame it forwards carries the
-    /// message_start `usage` and a `null` `stop_reason`; the final values are
-    /// only written back afterwards (`src/services/api/claude.ts:2367-2386`),
-    /// after the frame has already been yielded. Rust emits the turn once it is
-    /// complete, so the writer records what the stream revealed first and uses
-    /// it when [`Self::assistant_api_message`] is built.
-    ///
-    /// `RefCell` for the same reason as [`Self::partial`]: every writer method
-    /// takes `&self` and this is per-stream state, not configuration.
-    turn_frame: RefCell<TurnFrameState>,
+    /// The assistant frame is built after validation. Keep the stream's latest
+    /// usage in case the completed turn omits it, independently of whether the
+    /// caller also requested partial frames.
+    turn_frame: std::sync::Mutex<TurnFrameState>,
 }
 
-/// The `message_start` facts legacy's assistant frame was built from.
+/// Facts scoped to one attempt at producing the assistant frame.
 #[derive(Default)]
 struct TurnFrameState {
-    /// A streamed attempt started, so the frame is the message_start skeleton.
+    /// Streamed assistant frames retain the legacy `null` stop reason.
     streamed: bool,
-    /// The first `usage` the attempt reported (Anthropic's `message_start`).
-    message_start_usage: Option<Value>,
+    latest_usage: Option<Value>,
 }
 
 impl TurnFrameState {
     /// Fold one forwarded provider event into this attempt's frame state.
     fn observe(&mut self, event: &RichEvent) {
         match event {
-            // One per provider attempt (`api.rs:4499-4501`).
             RichEvent::Start => {
                 self.streamed = true;
-                self.message_start_usage = None;
+                self.latest_usage = None;
             }
-            // The stream failed and the retry is non-streaming: legacy's
-            // fallback yields a message built from the complete response, so
-            // the final turn values are the right source again.
-            RichEvent::StreamingFallback => {
-                self.streamed = false;
-                self.message_start_usage = None;
-            }
-            // `message_start.message.usage` arrives before any content; the
-            // later `message_delta` usage must not replace it for this frame.
-            RichEvent::Usage(usage) if self.streamed && self.message_start_usage.is_none() => {
-                self.message_start_usage = Some(usage.clone());
+            RichEvent::StreamingFallback => *self = Self::default(),
+            // The decoder already folds message_delta into message_start.
+            RichEvent::Usage(usage) if self.streamed && !usage.is_null() => {
+                self.latest_usage = Some(usage.clone());
             }
             _ => {}
         }
@@ -1211,13 +1336,13 @@ impl TurnFrameState {
     /// The `(usage, stop_reason)` pair the assistant API message reports, and
     /// reset for the next turn.
     fn take(&mut self, turn: &ProviderTurn) -> (Option<Value>, Option<String>) {
-        let values = if self.streamed {
-            (self.message_start_usage.take(), None)
+        let attempt = std::mem::take(self);
+        if attempt.streamed {
+            let usage = turn.usage.as_ref().filter(|value| !value.is_null());
+            (usage.cloned().or(attempt.latest_usage), None)
         } else {
             (turn.usage.clone(), turn.stop_reason.clone())
-        };
-        *self = Self::default();
-        values
+        }
     }
 }
 
@@ -1225,7 +1350,7 @@ impl TurnFrameState {
 /// [`OutputWriter`] sink. See [`OutputWriter::output_handle`].
 pub enum OutputHandle<'a> {
     Stdout(io::StdoutLock<'static>),
-    Sink(&'a std::sync::Mutex<Box<dyn Write>>),
+    Sink(&'a std::sync::Mutex<Box<dyn Write + Send>>),
 }
 
 impl Write for OutputHandle<'_> {
@@ -1234,7 +1359,7 @@ impl Write for OutputHandle<'_> {
             OutputHandle::Stdout(lock) => lock.write(buffer),
             OutputHandle::Sink(mutex) => mutex
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .write(buffer),
         }
     }
@@ -1244,7 +1369,7 @@ impl Write for OutputHandle<'_> {
             OutputHandle::Stdout(lock) => lock.flush(),
             OutputHandle::Sink(mutex) => mutex
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .flush(),
         }
     }
@@ -1581,6 +1706,8 @@ impl<'a, W: Write> OutputTransaction<'a, W> {
                 self.output_error = Some(format!("{error:#}"));
                 return anyhow::anyhow!("{root:#}; text failure line write failed: {error:#}");
             }
+            self.writer
+                .write_text_diagnostics(&self.stats, &mut io::stderr());
         } else if let Err(error) =
             self.writer
                 .write_failure_with_stats(&rendered, &self.stats, self.out)
@@ -1610,8 +1737,8 @@ impl OutputWriter {
             stats: RunStats::default(),
             run_started: None,
             sink: None,
-            partial: RefCell::new(PartialStreamState::default()),
-            turn_frame: RefCell::new(TurnFrameState::default()),
+            partial: std::sync::Mutex::new(PartialStreamState::default()),
+            turn_frame: std::sync::Mutex::new(TurnFrameState::default()),
         }
     }
 
@@ -1625,13 +1752,13 @@ impl OutputWriter {
     /// socket — would corrupt the local stream and could not be undone by a
     /// caller.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    pub fn with_sink(mut self, sink: Box<dyn Write>) -> Self {
+    pub fn with_sink(mut self, sink: Box<dyn Write + Send>) -> Self {
         self.install_sink(sink);
         self
     }
 
     /// [`Self::with_sink`] for a writer that is already borrowed.
-    pub fn install_sink(&mut self, sink: Box<dyn Write>) {
+    pub fn install_sink(&mut self, sink: Box<dyn Write + Send>) {
         self.sink = Some(std::sync::Mutex::new(sink));
     }
 
@@ -1711,12 +1838,16 @@ impl OutputWriter {
         if self.format != OutputFormat::StreamJson {
             bail!("rich event output requires --output-format stream-json");
         }
-        // Recorded regardless of `--include-partial-messages`: the assistant
-        // frame carries the message_start skeleton either way, and legacy
-        // forwards it with or without the partial family.
-        self.turn_frame.borrow_mut().observe(event);
+        // Assistant metadata is needed even without partial messages.
+        self.turn_frame
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(event);
         let boundary: Vec<Value> = if self.include_partial {
-            self.partial.borrow_mut().pre_frames(event)
+            self.partial
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pre_frames(event)
         } else {
             Vec::new()
         };
@@ -1728,7 +1859,8 @@ impl OutputWriter {
                 &json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}),
                 &metadata, out,
             ),
-            RichEvent::Reasoning(text) if self.include_partial => self.write_stream_frame(
+            RichEvent::Reasoning(text) | RichEvent::ReasoningSummary(text)
+                if self.include_partial => self.write_stream_frame(
                 &json!({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": text}}),
                 &metadata, out,
             ),
@@ -1761,6 +1893,7 @@ impl OutputWriter {
             | RichEvent::StreamingFallback
             | RichEvent::Text(_)
             | RichEvent::Reasoning(_)
+            | RichEvent::ReasoningSummary(_)
             | RichEvent::ToolUseDelta { .. } => Ok(()),
         }
     }
@@ -1777,7 +1910,7 @@ impl OutputWriter {
     /// inherit it.
     fn write_message_stop(&self, metadata: OutputMetadata, out: &mut impl Write) -> Result<()> {
         let closing = if self.include_partial {
-            let mut state = self.partial.borrow_mut();
+            let mut state = self.partial.lock().unwrap_or_else(|p| p.into_inner());
             let closing = state.stop_seen;
             state.reset();
             closing
@@ -1847,23 +1980,23 @@ impl OutputWriter {
     /// `message_id` is the `id`; the resolved `model` comes from the turn's
     /// [`OutputMetadata`] because `ProviderTurn` does not carry it.
     ///
-    /// A streamed attempt reports the `message_start` usage and `null`
-    /// stop_reason for this frame; a non-streaming or fallback turn reports its
-    /// final values. See [`TurnFrameState`].
+    /// Prefer the completed turn's usage. Streamed frames retain the legacy
+    /// `null` stop reason, and non-streaming retries use the response's reason.
     fn assistant_api_message(
         &self,
         turn: &ProviderTurn,
         content: &[Value],
         model: Option<&str>,
     ) -> Value {
-        let (usage, stop_reason) = self.turn_frame.borrow_mut().take(turn);
+        let (usage, stop_reason) = self
+            .turn_frame
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(turn);
         let mut message = Map::new();
         message.insert(
             "id".into(),
-            turn.message_id
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
+            turn.message_id.clone().map_or(Value::Null, Value::String),
         );
         message.insert("type".into(), json!("message"));
         message.insert("role".into(), json!("assistant"));
@@ -1871,7 +2004,7 @@ impl OutputWriter {
         message.insert("content".into(), Value::Array(content.to_vec()));
         message.insert(
             "stop_reason".into(),
-            stop_reason.map(Value::String).unwrap_or(Value::Null),
+            stop_reason.map_or(Value::Null, Value::String),
         );
         message.insert("stop_sequence".into(), Value::Null);
         message.insert("usage".into(), usage.unwrap_or(Value::Null));
@@ -2106,8 +2239,17 @@ impl OutputWriter {
             if merged.model_usage.is_none() {
                 merged.model_usage = base.model_usage;
             }
+            if merged.provider_model_limits.is_none() {
+                merged.provider_model_limits = base.provider_model_limits;
+            }
             if merged.permission_denials.is_none() {
                 merged.permission_denials = base.permission_denials;
+            }
+            if merged.verification.is_none() {
+                merged.verification = base.verification;
+            }
+            if merged.reasoning.is_none() {
+                merged.reasoning = base.reasoning;
             }
             if merged.session_id.is_none() {
                 merged.session_id = base.session_id;
@@ -2122,10 +2264,10 @@ impl OutputWriter {
         // Legacy measures `duration_ms` when the envelope is built
         // (`Date.now() - startTime`), so a writer holding the run clock derives
         // it at write time and the caller never has to remember to.
-        if merged.duration_ms.is_none() {
-            if let Some(started) = self.run_started {
-                merged.duration_ms = Some(started.elapsed().as_millis() as u64);
-            }
+        if merged.duration_ms.is_none()
+            && let Some(started) = self.run_started
+        {
+            merged.duration_ms = Some(started.elapsed().as_millis() as u64);
         }
         if merged.uuid.is_none() {
             merged.uuid = Some(crate::api::new_uuid());
@@ -2309,6 +2451,25 @@ impl OutputWriter {
         self.write_result_to_with_stats(answer, &RunStats::default(), out)
     }
 
+    /// Print mode reserves stdout for the answer, including --json-schema.
+    /// A closed diagnostics pipe must preserve the original exit status.
+    fn write_text_diagnostics(&self, stats: &RunStats, err: &mut impl Write) {
+        if self.text_renderer.is_some() {
+            return;
+        }
+        let verification = stats
+            .verification
+            .as_ref()
+            .or(self.stats.verification.as_ref());
+        let reasoning = stats.reasoning.as_ref().or(self.stats.reasoning.as_ref());
+        if let Some(line) = verification.and_then(verification_summary) {
+            let _ = writeln!(err, "{line}");
+        }
+        if let Some(line) = reasoning.and_then(reasoning_summary) {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+
     fn write_result_to_with_stats(
         &self,
         answer: &str,
@@ -2316,25 +2477,33 @@ impl OutputWriter {
         out: &mut impl Write,
     ) -> Result<()> {
         match self.format {
-            OutputFormat::Text => {
-                // Validate before writing even a single byte; text may not
-                // report a successful answer when structured output was invalid.
-                let _ = self.validated_structured(answer)?;
-                if self.schema.is_none()
-                    && let Some(render) = self.text_renderer
-                {
-                    render(answer, out)?;
-                    return Ok(());
-                }
-                out.write_all(answer.as_bytes())?;
-                if !answer.ends_with('\n') {
-                    out.write_all(b"\n")?;
-                }
-            }
+            OutputFormat::Text => self.write_text_result(answer, stats, out, &mut io::stderr()),
             OutputFormat::Json | OutputFormat::StreamJson => {
-                write_ndjson(out, &self.result_envelope(answer, stats)?)?;
+                write_ndjson(out, &self.result_envelope(answer, stats)?)
             }
         }
+    }
+
+    fn write_text_result(
+        &self,
+        answer: &str,
+        stats: &RunStats,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<()> {
+        // Validate before writing either the answer or diagnostics.
+        let _ = self.validated_structured(answer)?;
+        if self.schema.is_none()
+            && let Some(render) = self.text_renderer
+        {
+            render(answer, out)?;
+            return Ok(());
+        }
+        out.write_all(answer.as_bytes())?;
+        if !answer.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+        self.write_text_diagnostics(stats, err);
         Ok(())
     }
 
@@ -2868,7 +3037,11 @@ fn legacy_user_content(content: &[Value]) -> Vec<Value> {
 /// [`crate::compact::model_max_output_tokens`] are the port's transcriptions of
 /// the two legacy lookups, so an override (`[1m]`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`)
 /// is honoured. Key position is preserved because the key already exists.
-fn with_model_limits(usage: &Value, model: &str) -> Value {
+fn with_model_limits(
+    model: &str,
+    usage: &Value,
+    limits: Option<&(Option<u64>, Option<u64>)>,
+) -> Value {
     let mut usage = usage.clone();
     let Some(object) = usage.as_object_mut() else {
         return usage;
@@ -2877,18 +3050,377 @@ fn with_model_limits(usage: &Value, model: &str) -> Value {
         value.is_none_or(|value| value.as_u64().is_none_or(|number| number == 0))
     };
     if missing_or_zero(object.get("contextWindow")) {
-        object.insert(
-            "contextWindow".into(),
-            json!(crate::compact::model_context_window(model)),
-        );
+        // No dispatch observation means this caller-provided usage entry has
+        // no deployment-scoped limit to apply. Preserve the historical
+        // model-catalog fallback for that case. An observed tuple with a
+        // missing value is different: it represents unknown or conflicting
+        // deployment data and must not be guessed from the model name alone.
+        let context_window = match limits {
+            Some((context_window, _)) => *context_window,
+            None => crate::compact::model_context_window(model)
+                .and_then(|value| u64::try_from(value).ok()),
+        };
+        if let Some(context_window) = context_window {
+            object.insert("contextWindow".into(), json!(context_window));
+        }
     }
     if missing_or_zero(object.get("maxOutputTokens")) {
-        object.insert(
-            "maxOutputTokens".into(),
-            json!(crate::compact::model_max_output_tokens(model)),
-        );
+        let max_output_tokens = match limits {
+            Some((_, max_output_tokens)) => *max_output_tokens,
+            None => u64::try_from(crate::compact::model_max_output_tokens(model)).ok(),
+        };
+        if let Some(max_output_tokens) = max_output_tokens {
+            object.insert("maxOutputTokens".into(), json!(max_output_tokens));
+        }
     }
     usage
+}
+
+#[cfg(test)]
+mod result_diagnostics_tests {
+    use super::*;
+
+    fn writer(format: OutputFormat) -> OutputWriter {
+        let (mut options, _) =
+            crate::cli_args::parse_with_explicit(&["codeness".into(), "-p".into()]).unwrap();
+        options.output_format = format;
+        OutputWriter::new(&options)
+    }
+
+    fn stream_frames(events: &[RichEvent], usage: Option<Value>, partial: bool) -> Vec<Value> {
+        let mut writer = writer(OutputFormat::StreamJson);
+        writer.verbose = true;
+        writer.include_partial = partial;
+        let mut out = Vec::new();
+        let mut tx = OutputTransaction::new(&writer, &mut out);
+        for event in events {
+            tx.emit_event(event, OutputMetadata::default()).unwrap();
+        }
+        let turn = ProviderTurn {
+            content: vec![ContentBlock::Text("done".into())],
+            tool_calls: vec![],
+            usage,
+            stop_reason: Some("end_turn".into()),
+            status: TurnStatus::Completed,
+            message_id: Some("final".into()),
+        };
+        tx.emit_turn(&turn, OutputMetadata::default()).unwrap();
+        serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn stream_json_fallback_discards_usage_and_pending_stop_from_failed_attempt() {
+        let events = [
+            RichEvent::Start,
+            RichEvent::Usage(json!({"input_tokens":12,"output_tokens":1})),
+            RichEvent::FirstToken,
+            RichEvent::Text("interrupted".into()),
+            RichEvent::StopReason("max_tokens".into()),
+            RichEvent::StreamingFallback,
+        ];
+        let usage = json!({"input_tokens":210,"output_tokens":8});
+        for partial in [false, true] {
+            let frames = stream_frames(&events, Some(usage.clone()), partial);
+            let assistant = frames.last().unwrap();
+            assert_eq!(assistant["type"], "assistant");
+            let message = &assistant["message"];
+            assert_eq!(message["content"][0]["text"], "done");
+            assert_eq!(message["usage"], usage);
+            assert_eq!(message["stop_reason"], "end_turn");
+        }
+        let frames = stream_frames(&events, None, false);
+        assert_eq!(frames[0]["message"]["usage"], Value::Null);
+    }
+
+    #[test]
+    fn stream_json_assistant_prefers_final_usage_and_preserves_partial_updates() {
+        let initial = json!({"input_tokens":12,"output_tokens":1});
+        let latest = json!({"input_tokens":12,"output_tokens":5});
+        let completed = json!({"input_tokens":12,"output_tokens":8});
+        let events = [
+            RichEvent::Start,
+            RichEvent::Usage(initial.clone()),
+            RichEvent::FirstToken,
+            RichEvent::Text("done".into()),
+            RichEvent::Usage(latest.clone()),
+        ];
+        let frames = stream_frames(&events, Some(completed.clone()), true);
+        assert_eq!(frames[0]["event"]["type"], "message_start");
+        assert_eq!(frames[0]["event"]["message"]["usage"], initial);
+        assert_eq!(frames[3]["event"]["type"], "message_delta");
+        assert_eq!(frames[3]["event"]["usage"], latest);
+        let message = &frames.last().unwrap()["message"];
+        assert_eq!(message["usage"], completed);
+        assert_eq!(message["stop_reason"], Value::Null);
+
+        let frames = stream_frames(&events, None, false);
+        assert_eq!(frames[0]["message"]["usage"], latest);
+    }
+
+    fn reports() -> RunStats {
+        RunStats {
+            verification: Some(json!({
+                "status": "pending", "reason": "partial",
+                "changes": [
+                    {"path": "add.py", "version": 1, "status": "passed"},
+                    {"path": "new.py", "version": 2, "status": "pending"}
+                ],
+                "checks": [{
+                    "kind": "test", "command": "python check.py", "status": "passed",
+                    "reason": "checks_passed", "exit_code": 0,
+                    "scope": [{"path": "add.py", "version": 1}]
+                }]
+            })),
+            reasoning: Some(json!({
+                "protocol": "openai", "model": "fixture", "source": "cli",
+                "requested_effort": "max", "sent_effort": "high", "max_output_tokens": 4096,
+                "thinking_budget_tokens": null, "retry_reason": "invalid_value"
+            })),
+            ..RunStats::default()
+        }
+    }
+
+    #[test]
+    fn absent_reports_are_omitted_and_reports_alone_are_nonempty() {
+        let mut stats = RunStats::default();
+        assert!(stats.is_empty());
+        let mut envelope = json!({});
+        stats.merge_into(&mut envelope);
+        assert_eq!(envelope, json!({}));
+        stats.verification = reports().verification;
+        assert!(!stats.is_empty());
+        stats.verification = None;
+        stats.reasoning = reports().reasoning;
+        assert!(!stats.is_empty());
+    }
+
+    #[test]
+    fn json_blocked_edit_preserves_transport_success_and_structured_answer() {
+        let mut writer = writer(OutputFormat::Json).with_run_stats(reports());
+        writer.schema = Some(r#"{"type":"object"}"#.into());
+        let stats = RunStats {
+            verification: Some(json!({"status":"blocked", "reason":"permission_denied",
+                "denied_paths":["add.py"], "changes":[], "checks":[]})),
+            permission_denials: Some(vec![PermissionDenial {
+                tool_name: "Edit".into(),
+                tool_use_id: "edit1".into(),
+                tool_input: json!({}),
+            }]),
+            ..RunStats::default()
+        };
+        let mut out = Vec::new();
+        writer
+            .write_final_result_with_stats(r#"{"answer":1}"#, &stats, &mut out)
+            .unwrap();
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["subtype"], "success");
+        assert_eq!(result["is_error"], false);
+        assert_eq!(result["permission_denials"][0]["tool_use_id"], "edit1");
+        assert_eq!(result["verification"], stats.verification.unwrap());
+        assert_eq!(result["reasoning"], reports().reasoning.unwrap());
+        assert_eq!(result["structured_output"], json!({"answer": 1}));
+        assert_eq!(
+            verification_summary(&result["verification"]).unwrap(),
+            "Verification: blocked (permission_denied) · denied: add.py"
+        );
+    }
+
+    #[test]
+    fn verbose_json_and_stream_json_attach_reports_only_to_final_result() {
+        for format in [OutputFormat::Json, OutputFormat::StreamJson] {
+            let mut writer = writer(format);
+            writer.verbose = true;
+            let mut out = Vec::new();
+            let mut tx = OutputTransaction::with_stats(&writer, &mut out, reports());
+            let turn = ProviderTurn {
+                content: vec![ContentBlock::Text("done".into())],
+                tool_calls: vec![],
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                status: TurnStatus::Completed,
+                message_id: Some("turn1".into()),
+            };
+            tx.emit_turn(&turn, OutputMetadata::default()).unwrap();
+            tx.finish_success(&turn).unwrap();
+            let frames: Vec<Value> = if format == OutputFormat::Json {
+                serde_json::from_slice(&out).unwrap()
+            } else {
+                serde_json::Deserializer::from_slice(&out)
+                    .into_iter()
+                    .collect::<serde_json::Result<_>>()
+                    .unwrap()
+            };
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0]["type"], "assistant");
+            assert!(frames[0].get("verification").is_none());
+            assert!(frames[0].get("reasoning").is_none());
+            assert_eq!(frames[1]["type"], "result");
+            assert_eq!(frames[1]["verification"], reports().verification.unwrap());
+            assert_eq!(frames[1]["reasoning"], reports().reasoning.unwrap());
+        }
+    }
+
+    #[test]
+    fn stream_json_failure_keeps_reports_and_error_subtype() {
+        let writer = writer(OutputFormat::StreamJson);
+        let mut out = Vec::new();
+        writer
+            .write_failure_with_stats("Reached max turns (2)", &reports(), &mut out)
+            .unwrap();
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["subtype"], "error_max_turns");
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["verification"], reports().verification.unwrap());
+        assert_eq!(result["reasoning"], reports().reasoning.unwrap());
+    }
+
+    #[test]
+    fn text_uses_stderr_for_the_current_revision_and_wire_values() {
+        let writer = writer(OutputFormat::Text);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        writer
+            .write_text_result("done", &reports(), &mut out, &mut err)
+            .unwrap();
+        assert_eq!(out, b"done\n");
+        let lines = String::from_utf8(err).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        assert!(lines.starts_with("Verification: pending (partial) · add.py@1 passed, new.py@2 pending · python check.py passed [add.py@1]\n"));
+        assert!(
+            lines.contains("Reasoning: openai fixture · source: cli · requested: max · sent: high")
+        );
+        assert!(
+            lines.contains("max output: 4096 · thinking budget: not sent · retry: invalid_value")
+        );
+    }
+
+    #[test]
+    fn server_default_and_sensitive_fields_are_handled_in_both_formats() {
+        let mut stats = reports();
+        stats.reasoning = Some(json!({
+            "protocol": "openai-responses", "model": "fixture\n\u{1b}[31mBearer private-token",
+            "source": "provider_default", "requested_effort": null, "sent_effort": null,
+            "thinking_budget_tokens": null, "max_output_tokens": 8192,
+            "retry_reason": {"message":"private body"}, "prompt": "private prompt",
+            "reasoning_content": "private reasoning", "headers": {"x-key":"private key"}
+        }));
+        let mut envelope = json!({});
+        stats.merge_into(&mut envelope);
+        assert_eq!(envelope["reasoning"].get("sent_effort"), Some(&Value::Null));
+        let line = reasoning_summary(stats.reasoning.as_ref().unwrap()).unwrap();
+        assert!(line.contains("sent: server default"));
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\u{1b}'));
+        assert!(!line.contains("private"));
+        assert!(!envelope.to_string().contains("private"));
+    }
+}
+
+#[cfg(test)]
+mod model_usage_limit_consensus_tests {
+    use super::*;
+
+    const MODEL: &str = "vendor/same-model";
+
+    fn model_usage() -> Map<String, Value> {
+        Map::from_iter([(
+            MODEL.to_owned(),
+            json!({
+                "inputTokens": 11,
+                "outputTokens": 7,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.25,
+                "contextWindow": 0,
+                "maxOutputTokens": 0
+            }),
+        )])
+    }
+
+    fn stats_with_limits(limits: Option<(Option<u64>, Option<u64>)>) -> RunStats {
+        RunStats {
+            model_usage: Some(model_usage()),
+            provider_model_limits: Some(
+                limits
+                    .into_iter()
+                    .map(|limits| (MODEL.to_owned(), limits))
+                    .collect(),
+            ),
+            ..RunStats::default()
+        }
+    }
+
+    fn envelope(stats: RunStats) -> Value {
+        let mut result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "done"
+        });
+        stats.merge_into(&mut result);
+        result
+    }
+
+    #[test]
+    fn result_envelope_emits_matching_gateway_limits_without_internal_fields() {
+        let result = envelope(stats_with_limits(Some((Some(65_536), Some(16_384)))));
+        let model = &result["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 65_536);
+        assert_eq!(model["maxOutputTokens"], 16_384);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(result.as_object().unwrap().len(), 5);
+        assert!(!result.to_string().contains("provider_model_limits"));
+        assert!(!result.to_string().contains("deployment_origin"));
+    }
+
+    #[test]
+    fn result_envelope_omits_explicitly_unknown_gateway_limits() {
+        let unknown = envelope(stats_with_limits(Some((None, None))));
+        let model = &unknown["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 0);
+        assert_eq!(model["maxOutputTokens"], 0);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(model.as_object().unwrap().len(), 8);
+        assert_eq!(unknown.as_object().unwrap().len(), 5);
+        assert!(!unknown.to_string().contains("provider_model_limits"));
+        assert!(!unknown.to_string().contains("deployment_origin"));
+    }
+
+    #[test]
+    fn no_observed_deployment_uses_legacy_model_only_fallback() {
+        // Some(empty map) is produced when a caller supplies modelUsage but
+        // the current process has not dispatched a provider request. That is
+        // lack of an observation, so keep the historical model-only lookup.
+        let result = envelope(stats_with_limits(None));
+        let model = &result["modelUsage"][MODEL];
+        let expected_context = crate::compact::model_context_window(MODEL)
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0);
+        let expected_output =
+            u64::try_from(crate::compact::model_max_output_tokens(MODEL)).unwrap_or(0);
+        assert_eq!(model["contextWindow"], expected_context);
+        assert_eq!(model["maxOutputTokens"], expected_output);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+    }
+
+    #[test]
+    fn partial_observation_does_not_fill_unknown_field_from_model_name() {
+        let result = envelope(stats_with_limits(Some((Some(98_765), None))));
+        let model = &result["modelUsage"][MODEL];
+        assert_eq!(model["contextWindow"], 98_765);
+        assert_eq!(model["maxOutputTokens"], 0);
+        assert_eq!(model["inputTokens"], 11);
+        assert_eq!(model["outputTokens"], 7);
+        assert_eq!(result.as_object().unwrap().len(), 5);
+        assert!(!result.to_string().contains("provider_model_limits"));
+        assert!(!result.to_string().contains("deployment_origin"));
+    }
 }
 
 fn add_metadata(value: &mut Value, metadata: &OutputMetadata) {
@@ -2929,7 +3461,12 @@ pub fn sdk_compat_tool_name(name: &str) -> &str {
 /// "CODENESS_API_KEY"`). Validating against the schema instead of the behavior
 /// would make every real run bail, so the builder validates the set the source
 /// code can produce. A value outside it is still a bug worth failing closed on.
-const API_KEY_SOURCES: [&str; 4] = ["CODENESS_API_KEY", "apiKeyHelper", "/login managed key", "none"];
+const API_KEY_SOURCES: [&str; 4] = [
+    "CODENESS_API_KEY",
+    "apiKeyHelper",
+    "/login managed key",
+    "none",
+];
 
 /// `FastModeStateSchema` (`coreSchemas.ts:1883-1889`).
 const FAST_MODE_STATES: [&str; 3] = ["off", "cooldown", "on"];
@@ -2953,13 +3490,6 @@ pub const HEADLESS_BUILTIN_COMMANDS: [&str; 10] = [
     "security-review",
     "insights",
 ];
-
-/// Resolve the system/init discovery fields against the live environment.
-/// Skill roots deliberately come from `skills::skill_roots`, not from a
-/// fixture-specific list, so a fixture HOME cannot manufacture omissions.
-pub fn system_init_discovery(project: &Path) -> SystemInitDiscovery {
-    system_init_discovery_with_disabled_commands(project, crate::skills::skills_disabled())
-}
 
 /// Resolve system/init discovery with the session's explicit command setting.
 /// The caller supplies the parsed option rather than relying on process state,
@@ -3023,54 +3553,6 @@ fn bounded_error_entry(error: &str) -> String {
     }
     format!("{}{ERROR_TRUNCATION_SUFFIX}", &error[..end])
 }
-
-
-                                                                                 
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// Assemble the legacy `system/init` payload, key-for-key and in
 /// `SDKSystemMessageSchema`'s required set. This is a pure formatter over
@@ -3283,10 +3765,10 @@ fn validate_user_content_block(block: &Value) -> Result<()> {
 fn reject_external_refs(value: &Value) -> Result<()> {
     match value {
         Value::Object(object) => {
-            if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-                if !reference.starts_with('#') {
-                    bail!("external JSON Schema references are unavailable: {reference}");
-                }
+            if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+                && !reference.starts_with('#')
+            {
+                bail!("external JSON Schema references are unavailable: {reference}");
             }
             for nested in object.values() {
                 reject_external_refs(nested)?;
@@ -3434,3223 +3916,3 @@ mod system_init_skill_command_tests {
         );
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

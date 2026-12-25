@@ -16,7 +16,6 @@ mod background_tasks;
 mod bash_prompt;
 mod bash_security;
 
-                         
 pub(crate) mod bash_semantics;
 pub(crate) mod shell_mutations;
 
@@ -31,6 +30,7 @@ pub(crate) mod shell_mutations;
 #[allow(dead_code)]
 // PARK: port of shouldUseSandbox.ts; registered for type-checking, never advertised in definitions()
 mod bash_sandbox_gate;
+mod call_scheduling;
 mod config_tool;
 // r120-orphans: the five `bun:bundle`-gated tools, each present as a file but
 // never declared, so they compiled into nothing. Every gate is measured off in
@@ -109,12 +109,13 @@ mod powershell_common_parameters;
 mod powershell_destructive_warning;
 pub(crate) mod powershell_mode_validation;
 pub(crate) mod powershell_path_validation;
+#[cfg(test)]
+mod powershell_readonly_corpus;
 pub(crate) mod powershell_readonly_validation;
 mod powershell_security;
 mod powershell_shared_commands;
 pub(crate) mod progress;
 
-                    
 mod readonly_validation;
 // Registered (type-checked by the main crate) but intentionally NOT added to
 // definitions(): gated by the AGENT_TRIGGERS_REMOTE bun:bundle feature() flag,
@@ -144,14 +145,13 @@ mod worktree_session;
 // layer (tool names, schemas and the structured outputs of each tool). Some of
 // them are only consumed by other domains, so silence the unused-import lint
 // rather than trimming the documented surface.
-pub(crate) use agent_tool::{set_agent_tool_roster, try_child_instruction_block};
 #[allow(unused_imports)]
 pub use agent_tool::{
     AGENT_TOOL_DESCRIPTION, AGENT_TOOL_NAME, AgentRefusal, AgentRun, AgentRunContext, RunnerHandle,
     SWARM_FIELDS, agent_prompt_description, agent_prompt_roster, agent_tool_definition,
-    agent_tool_definition_for, build_request_with_instructions, child_instruction_block,
-    run_agent_tool, swarms_enabled_from_env,
+    agent_tool_definition_for, run_agent_tool, swarms_enabled_from_env,
 };
+pub(crate) use agent_tool::{set_agent_tool_roster, try_child_instruction_block};
 #[allow(unused_imports)]
 pub use ask_user::{
     ASK_USER_QUESTION_TOOL_CHIP_WIDTH, ASK_USER_QUESTION_TOOL_NAME, Annotation, PreviewFormat,
@@ -165,6 +165,10 @@ pub use background_tasks::{
     TerminalTaskNotification, shell_task_notification_message,
 };
 pub use bash_prompt::set_session_model;
+#[allow(unused_imports)]
+pub use call_scheduling::{
+    can_execute_on_local_fork, is_concurrency_safe, is_concurrency_safe_call, is_parallel_batchable,
+};
 #[allow(unused_imports)]
 pub use config_tool::{CONFIG_TOOL_NAME, ConfigStore, ConfigValidator};
 #[allow(unused_imports)]
@@ -199,6 +203,7 @@ pub use web_fetch::{
 };
 #[allow(unused_imports)]
 pub use web_search::{BingBackend, SearchBackend, SearchHit, WEB_SEARCH_TOOL_NAME};
+pub(crate) use workspace::MAX_EDIT_FILE_BYTES;
 #[allow(unused_imports)]
 pub use workspace::Workspace;
 #[allow(unused_imports)]
@@ -261,8 +266,8 @@ use std::{
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
-    /// Function-calling APIs can use a concise description supplied by the tool itself.
-    /// MCP and other externally supplied definitions use their original description.
+    /// Optional concise model instructions. Keep the full description in the
+    /// registry for local search and the MCP server's tools/list response.
     pub(crate) function_description: Option<std::borrow::Cow<'static, str>>,
     pub input_schema: Value,
     pub defer_loading: bool,
@@ -300,6 +305,28 @@ impl ToolDefinition {
     ) -> Self {
         self.function_description = Some(description.into());
         self
+    }
+
+    /// Project only the text that will be sent. Cloning both descriptions first
+    /// would copy several large prompts on every turn and compaction retry.
+    pub(crate) fn for_request(&self, defer_loading: bool) -> Self {
+        let description = self
+            .function_description
+            .as_deref()
+            .filter(|brief| {
+                !crate::mcp::is_mcp_tool_name(&self.name)
+                    && brief.len() < self.description.len()
+                    && !brief.trim().is_empty()
+            })
+            .unwrap_or(&self.description);
+        Self {
+            name: self.name.clone(),
+            description: description.to_owned(),
+            function_description: None,
+            input_schema: self.input_schema.clone(),
+            defer_loading,
+            search_hint: self.search_hint.clone(),
+        }
     }
 
     /// Provider adapters can encode this stable definition for their wire format.
@@ -645,45 +672,6 @@ fn flatten_blocks_to_text(blocks: &[Value]) -> String {
     text
 }
 
-/// Tools the batch dispatcher may actually run on worker threads.
-///
-/// This is narrower than [`is_concurrency_safe`]: `AskUserQuestion`,
-/// `EnterPlanMode` and `ExitPlanMode` are declared concurrency-safe by the
-/// legacy tools, but they mutate session state (plan mode, answer collection),
-/// so running them on a fork would silently discard that mutation. They break a
-/// parallel group and execute sequentially in model order instead.
-///
-/// The same reasoning excludes everything added for the task/team/worktree
-/// waves, even where legacy marks the tool `isConcurrencySafe()`:
-///
-/// * `TaskCreate`/`TaskUpdate` allocate ids and rewrite files under a lock whose
-///   safety depends on the caller ordering them, and `TaskUpdate` also reads
-///   back the whole list for the verification nudge.
-/// * `TeamCreate`/`TeamDelete` rebind the session's task list and team context.
-/// * `Config` writes the settings file and reports the value it read first.
-/// * `SendMessage`/`TaskStop` mutate the shared mailbox/registry, and a fork's
-///   child handle could not be reaped by the owner.
-/// * `EnterWorktree`/`ExitWorktree` move the workspace root.
-///
-/// `TaskGet`, `TaskList` and `Config` (read-only, i.e. no `value`) *are* pure
-/// reads of on-disk state, but they read through the same `TaskStore`/
-/// `ConfigStore` handles the writes use, so they stay sequential too: a batch
-/// that mixes one of them with a write must not see the write half-applied.
-pub fn is_parallel_batchable(name: &str) -> bool {
-    matches!(name, "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch")
-}
-
-/// Whether an allowed call can be executed on a private `LocalTools` worker
-/// fork. This is deliberately narrower than [`is_concurrency_safe_call`]: a
-/// tool can overlap in the streaming scheduler while still requiring the owner
-/// `ToolRegistry` for dispatch (for example ToolSearch and MCP resource reads).
-/// `input` is the final post-hook input so a permission-affecting hook rewrite
-/// cannot reuse the safety classification of the original model call.
-pub fn can_execute_on_local_fork(name: &str, input: &Value, allowed: bool) -> bool {
-    let name = canonical_tool_name(name);
-    allowed && is_parallel_batchable(name) && is_concurrency_safe_call(name, input)
-}
-
 /// Tools the legacy tools report as read-only (`isReadOnly()`), extended with
 /// the migrated wave's share: the task-list readers, a `Config` GET, and
 /// `TaskOutput`/`SendMessage`'s plain-text send.
@@ -841,68 +829,115 @@ fn powershell_read_only_auto_allow_with_parsed(
     ast_read_only || powershell_readonly_validation::is_simple_read_only_command(command)
 }
 
-/// `isConcurrencySafe()` for each built-in tool: these may run in parallel with
-/// one another inside a single assistant turn.
-///
-/// `buildTool` defaults this to `false` (`src/Tool.ts`), so only the tools that
-/// declare `isConcurrencySafe() { return true }` — or derive it from
-/// `isReadOnly`, like `TaskOutput` — belong here. `TeamCreate`, `TeamDelete`,
-/// `SendMessage`, `EnterWorktree` and `ExitWorktree` do not declare it, so they
-/// stay out even though they touch only on-disk state.
-///
-/// Whether the batch dispatcher may actually fork them is the narrower
-/// [`is_parallel_batchable`] question.
-///
-/// `Agent` declares it (`AgentTool.tsx:1273-1275`): several subagents may run in
-/// one turn. It is *not* in [`is_parallel_batchable`], because a run mutates
-/// this executor (the background-task registry, the roster memo) and a fork's
-/// child handle could not be reaped by the owner.
-pub fn is_concurrency_safe(name: &str) -> bool {
-    let name = canonical_tool_name(name);
-    matches!(
-        name,
-        "Read"
-            | "Glob"
-            | "Grep"
-            | "WebFetch"
-            | "WebSearch"
-            | "AskUserQuestion"
-            | "EnterPlanMode"
-            | "ExitPlanMode"
-            | "TaskCreate"
-            | "TaskGet"
-            | "TaskList"
-            | "TaskUpdate"
-            | "TaskStop"
-            | "TaskOutput"
-            | "Config"
-            | AGENT_TOOL_NAME
-            | lsp_tool::LSP_TOOL_NAME
-            | tool_search::TOOL_SEARCH_TOOL_NAME
-            | synthetic_output::SYNTHETIC_OUTPUT_TOOL_NAME
-            | "CronList"
-            | remote_trigger::REMOTE_TRIGGER_TOOL_NAME
-            | crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME
-            | crate::mcp::READ_MCP_RESOURCE_TOOL_NAME
-    )
-}
+#[cfg(test)]
+mod powershell_readonly_corpus_tests {
+    use super::powershell_ast::{
+        derive_security_flags, get_all_command_names, get_all_redirections, get_file_redirections,
+        is_single_command,
+    };
+    use super::powershell_readonly_corpus::{PLATFORM_WINDOWS, PS_CASES, USER_TYPE_IS_ANT};
+    use super::powershell_readonly_validation::{has_sync_security_concerns, is_read_only_command};
+    use super::{
+        PsParsed, powershell_command_is_safe, powershell_read_only_auto_allow_with_parsed,
+    };
+    use serde_json::{Value, from_str, to_value};
 
-/// Input-aware concurrency safety for the streaming executor's scheduling:
-/// the legacy declaration ([`is_concurrency_safe`]) minus the mutating
-/// task-list writers this port keeps sequential (they allocate ids and
-/// rewrite shared on-disk state under caller-ordered locks, and a
-/// read-back must never observe a half-applied write), and minus a
-/// `Config` write (`value` present). This widens *scheduling* overlap
-/// (Agent fan-out, LSP, ToolSearch, task/MCP reads) without touching
-/// fork-execution safety, which stays gated by [`is_parallel_batchable`].
-pub fn is_concurrency_safe_call(name: &str, input: &Value) -> bool {
-    if !is_concurrency_safe(name) {
-        return false;
-    }
-    match canonical_tool_name(name) {
-        "TaskCreate" | "TaskUpdate" | "TaskStop" => false,
-        "Config" => input.get("value").is_none(),
-        _ => true,
+    #[test]
+    fn captured_powershell_cases_replay_production_classifiers() {
+        for case in PS_CASES {
+            let parsed: PsParsed = from_str(case.parsed_json).unwrap_or_else(|error| {
+                panic!("{}: captured parsed AST is invalid: {error}", case.command)
+            });
+            let expected_flags: Value = from_str(case.flags_json).expect("valid flags fixture");
+            assert_eq!(
+                to_value(derive_security_flags(&parsed)).expect("serializable flags"),
+                expected_flags,
+                "{}: security flags",
+                case.command
+            );
+
+            let expected_names: Value = from_str(case.names_json).expect("valid names fixture");
+            assert_eq!(
+                to_value(get_all_command_names(&parsed)).expect("serializable names"),
+                expected_names,
+                "{}: command names",
+                case.command
+            );
+
+            let expected_file_redirections: Value =
+                from_str(case.file_redirects_json).expect("valid redirections fixture");
+            // The capture stores each redirection as [operator, target, isMerging].
+            let actual_file_redirections: Vec<_> = get_file_redirections(&parsed)
+                .into_iter()
+                .map(|redirection| {
+                    (
+                        redirection.operator.as_str(),
+                        redirection.target.as_str(),
+                        redirection.is_merging,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                to_value(actual_file_redirections).expect("serializable redirections"),
+                expected_file_redirections,
+                "{}: file redirections",
+                case.command
+            );
+            assert_eq!(
+                get_all_redirections(&parsed).len(),
+                case.redirect_count,
+                "{}: redirection count",
+                case.command
+            );
+            assert_eq!(
+                is_single_command(&parsed),
+                case.single,
+                "{}: single-command result",
+                case.command
+            );
+
+            let actual_read_only = is_read_only_command(
+                case.command,
+                Some(&parsed),
+                PLATFORM_WINDOWS,
+                USER_TYPE_IS_ANT,
+            );
+            assert_eq!(
+                actual_read_only, case.read_only,
+                "{}: read-only result",
+                case.command
+            );
+
+            let expected_security: Value =
+                from_str(case.security_json).expect("valid security fixture");
+            let actual_security = powershell_command_is_safe(case.command, &parsed);
+            assert_eq!(
+                to_value(&actual_security).expect("serializable security result"),
+                expected_security,
+                "{}: security result",
+                case.command
+            );
+            let expected_auto_allow = !has_sync_security_concerns(case.command)
+                && ((actual_read_only
+                    && actual_security.behavior
+                        == super::powershell_security::PsSecurityBehavior::Passthrough
+                    && !parsed.has_using_statements.unwrap_or(false)
+                    && !parsed.has_script_requirements.unwrap_or(false))
+                    || super::powershell_readonly_validation::is_simple_read_only_command(
+                        case.command,
+                    ));
+            assert_eq!(
+                powershell_read_only_auto_allow_with_parsed(
+                    case.command,
+                    Some(&parsed),
+                    PLATFORM_WINDOWS,
+                    USER_TYPE_IS_ANT,
+                ),
+                expected_auto_allow,
+                "{}: composed read-only auto-allow",
+                case.command
+            );
+        }
     }
 }
 
@@ -940,8 +975,7 @@ impl BashRuntime {
             platform_windows: cfg!(windows),
             user_type_is_ant: std::env::var("USER_TYPE").is_ok_and(|value| value == "ant"),
             homedir: crate::config::home_dir()
-                .map(|home| home.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|home| home.to_string_lossy().into_owned()),
             sandboxing_enabled: false,
         }
     }
@@ -1319,10 +1353,8 @@ pub fn definitions_with_swarms_and_tool_search(
         // [`agent_tool::AGENT_TOOL_DESCRIPTION`] the advertised text was 18 bytes where
         // legacy sends 5599 for a five-agent roster — the same
         // getter-vs-prompt defect lane r62-toolface fixed at five other sites.
-        // Byte-equality with the legacy capture is pinned by
-        // `tests/agent_description_fixture.rs`, against a golden captured WITH a roster
-        // (the shared `tool_descriptions_legacy.txt` `Agent` row was captured with an
-        // empty one and is not a valid oracle for this text).
+        // The historical wire fixture referenced by earlier comments is not present in
+        // this checkout, so byte equality is not currently enforced by a repository test.
         agent_tool::session_tool_definition(swarms_enabled),
         ToolDefinition::new(
             "Read",
@@ -1332,10 +1364,9 @@ pub fn definitions_with_swarms_and_tool_search(
             // file under the workspace", 37 bytes against legacy's 1680 — was a
             // hand-written abbreviation with no decision behind it, so the binary
             // UNDER-CLAIMED to the model: none of the image / PDF / notebook /
-            // screenshot bullets reached it. `READ_DESCRIPTION` is the verbatim
-            // capture (proven byte-equal by
-            // `tests/tool_description_fixture.rs`, which compares the wire text,
-            // not this constant).
+            // screenshot bullets reached it. `READ_DESCRIPTION` is the runtime text
+            // supplied to the tool schema. The historical fixture referenced by earlier
+            // comments is not present in this checkout, so byte equality is not enforced.
             file_tools::READ_DESCRIPTION,
             json!({
                 "type": "object",
@@ -1423,7 +1454,7 @@ pub fn definitions_with_swarms_and_tool_search(
                     "context":{"description":"Number of lines to show before and after each match (rg -C). Requires output_mode: \"content\", ignored otherwise.","type":"number"},
                     "-n":{"description":"Show line numbers in output (rg -n). Requires output_mode: \"content\", ignored otherwise. Defaults to true.","type":"boolean"},
                     "-i":{"description":"Case insensitive search (rg -i)","type":"boolean"},
-                    "type":{"description":"File type to search (rg --type). Common types: js, py, rust, go, java, etc. More efficient than include for standard file types.","type":"string"},
+                    "type":{"description":"File type to search (rg --type). Common types: js, py, rust, go, java, etc. Selects ripgrep's standard file-type filters.","type":"string"},
                     "head_limit":{"description":"Limit output to first N lines/entries, equivalent to \"| head -N\". Works across all output modes: content (limits output lines), files_with_matches (limits file paths), count (limits count entries). Defaults to 250 when unspecified. Pass 0 for unlimited (use sparingly — large result sets waste context).","type":"number"},
                     "offset":{"description":"Skip first N lines/entries before applying head_limit, equivalent to \"| tail -n +N | head -N\". Works across all output modes. Defaults to 0.","type":"number"},
                     "multiline":{"description":"Enable multiline mode where . matches newlines and patterns can span lines (rg -U --multiline-dotall). Default: false.","type":"boolean"}
@@ -1515,8 +1546,110 @@ pub fn definitions_with_swarms_and_tool_search(
         if definition.search_hint.is_none() {
             definition.search_hint = tool_search_hint(&definition.name).map(str::to_owned);
         }
+        if definition.function_description.is_none() {
+            definition.function_description =
+                builtin_function_description(&definition.name).map(Into::into);
+        }
     }
     definitions
+}
+
+/// Attach static summaries while constructing built-ins, before external tools
+/// are merged. A custom tool with the same name keeps its own instructions.
+/// Tools with session-specific text supply their own summary at construction.
+fn builtin_function_description(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Read" => concat!(
+            "Read a file by absolute path, including images, screenshots, PDFs and Jupyter notebooks. ",
+            "Text has 1-based line numbers and defaults to 2000 lines. Use offset and limit for large ",
+            "files. For PDFs over 10 pages, supply pages (at most 20 per call)."
+        ),
+        "Edit" => concat!(
+            "Read the file first, then replace exact text. Match indentation excluding Read's line ",
+            "number and tab prefix. Include enough context to match once or set replace_all. ",
+            "Prefer editing existing files. Add emojis only when requested."
+        ),
+        "Write" => concat!(
+            "Create a file or overwrite it entirely. Read existing files first and prefer Edit for ",
+            "partial changes. Create documentation or include emojis only when explicitly requested."
+        ),
+        "Glob" => "Find file paths by glob pattern, sorted by modification time.",
+        "Grep" => concat!(
+            "Search file contents with ripgrep regexes. Use this instead of shell grep or rg. ",
+            "Escape literal braces. Results default to matching file paths. Use content for lines, ",
+            "count for totals and multiline for cross-line patterns."
+        ),
+        "PowerShell" => concat!(
+            "Run a noninteractive Windows PowerShell 5.1 command. The working directory persists, ",
+            "variables and functions do not. Use dedicated file and search tools. Check the parent ",
+            "before creating files, quote paths and specify UTF-8 for output. Use if ($?) for ",
+            "dependent commands. Avoid &&, ||, ternary, ?? and native stderr redirection. ",
+            "Use run_in_background for long operations. Diagnose failures before retrying. ",
+            "Prefer new commits, avoid destructive Git commands and preserve hooks and signing ",
+            "unless the user explicitly authorizes an exception."
+        ),
+        NOTEBOOK_EDIT_TOOL_NAME => concat!(
+            "Replace or delete a Jupyter notebook cell by cell_id. To insert, supply cell_type ",
+            "and optionally the preceding cell_id. Omit cell_id to insert at the start."
+        ),
+        WEB_FETCH_TOOL_NAME => concat!(
+            "Fetch a public URL and extract information using the prompt. Prefer an available MCP ",
+            "fetcher, especially for private or authenticated pages, and gh for GitHub. HTTP upgrades ",
+            "to HTTPS. Cross-host redirects require a separate request. Large results may be summarized."
+        ),
+        TASK_OUTPUT_TOOL_NAME => concat!(
+            "Retrieve a background task's status and output by task_id. Prefer Read on its output ",
+            "file when available. Set block=false for an immediate status check."
+        ),
+        TASK_CREATE_TOOL_NAME => concat!(
+            "Track multi-step work, plan steps or explicitly requested tasks. Skip trivial requests. ",
+            "Check TaskList for duplicates. Use an imperative subject, actionable description and ",
+            "present-continuous activeForm. New tasks are pending and unassigned. Use TaskUpdate ",
+            "for ownership, dependencies and status."
+        ),
+        TASK_GET_TOOL_NAME => {
+            "Retrieve task details and dependencies by ID. Resolve blockers before starting work."
+        }
+        TASK_UPDATE_TOOL_NAME => concat!(
+            "Read the current task with TaskGet before updating fields, dependencies or ownership. ",
+            "Mark work in_progress when starting and completed only when fully done. Keep unfinished ",
+            "work open and record blockers. The deleted status permanently removes the task."
+        ),
+        TASK_LIST_TOOL_NAME => concat!(
+            "List task IDs, subjects, statuses, owners and open dependencies. After completing work, ",
+            "look for pending unassigned tasks with no blockers, preferring the lowest ID. Claim ",
+            "with TaskUpdate and use TaskGet for details."
+        ),
+        ENTER_WORKTREE_TOOL_NAME => concat!(
+            "Only when the user explicitly requests a worktree, create or resume an isolated Git ",
+            "worktree and switch this session into it. Requires a Git repository or configured ",
+            "worktree hooks and no active worktree. Use ExitWorktree to leave."
+        ),
+        EXIT_WORKTREE_TOOL_NAME => concat!(
+            "Only when the user requests it, leave this session's EnterWorktree and restore the ",
+            "original directory. Use keep to preserve the worktree and branch. remove deletes both. ",
+            "If changes or unique commits block removal, obtain explicit user confirmation before ",
+            "retrying with discard_changes=true."
+        ),
+        TEAM_CREATE_TOOL_NAME => concat!(
+            "Create a team and shared task list for requested collaboration or complex parallel ",
+            "work. Spawn named teammates with Agent and team_name. Match their tools to the task, ",
+            "reserving implementation for agents with write access. Assign unblocked tasks by name ",
+            "with TaskUpdate, communicate via SendMessage and report blockers to the team lead. ",
+            "Idle teammates can receive messages and notify you automatically."
+        ),
+        TEAM_DELETE_TOOL_NAME => concat!(
+            "Remove the current team, shared task list and session bindings when work is complete. ",
+            "Gracefully shut down all teammates first."
+        ),
+        SEND_MESSAGE_TOOL_NAME => concat!(
+            "Message a teammate by name. Only broadcast when everyone needs the message. Ordinary ",
+            "output is private and incoming messages arrive automatically. Use TaskUpdate for status. ",
+            "Reply to shutdown or plan approval requests with the matching response type, request_id ",
+            "and approve flag. Approving shutdown ends your process. Request shutdown only when asked."
+        ),
+        _ => return None,
+    })
 }
 
 /// The legacy `searchHint` values (`src/Tool.ts:378`), keyed by the advertised
@@ -2692,7 +2825,7 @@ pub fn definitions_advertised_for_gated_with_tool_search(
     // `wire_parity` digest pins in this file were captured without it.
     // Evidence and the 20-row position of the key:
     // `.loop/inschema-probe/tools-list.json`.
-    for definition in definitions.iter_mut() {
+    for definition in &mut definitions {
         let name = definition.name.clone();
         let body = std::mem::replace(&mut definition.input_schema, Value::Null);
         definition.input_schema = with_legacy_wire_schema(&name, body);
@@ -3312,14 +3445,18 @@ pub struct LocalTools {
     background_spawner: Option<Arc<dyn crate::api::subagent_runner::BackgroundAgentSpawner>>,
     /// The roster `Agent` resolves `subagent_type` against, i.e.
     /// `appState.agentDefinitions.activeAgents`. `None` loads the default
-    /// sources on first use.
-    agent_roster: Option<Vec<crate::agents::AgentDefinition>>,
+    /// sources on first use. Forks share this snapshot, including the system
+    /// prompts, until the executor installs a new roster.
+    agent_roster: Option<Arc<[crate::agents::AgentDefinition]>>,
     /// `allowedHttpHookUrls`-style session facts the Agent guards need: the
     /// session's own team (legacy `appState.teamContext.teamName`, mirrored by
     /// `team_context`), plus the `Agent(x,y)` cap and `Agent(type)` deny rules
     /// from the permission context.
     agent_allowed_types: Option<Vec<String>>,
     agent_denied_types: Vec<String>,
+    /// Keep CLI provenance for refusal messages when settings also deny types.
+    agent_cli_denied_types: Vec<String>,
+    agent_prompt_current: bool,
     /// Tool names removed from a child's pool by inherited CLI deny rules.
     agent_denied_tool_names: Vec<String>,
     /// Enforce that inherited deny list as pool absence inside a child agent.
@@ -3327,7 +3464,7 @@ pub struct LocalTools {
     /// The session's tool names (built-ins + MCP) for the Agent tool's
     /// `tools:`/`requiredMcpServers` resolution. `None` falls back to
     /// [`definitions`], which under-reports MCP tools.
-    advertised_tools: Option<Vec<String>>,
+    advertised_tools: Option<Arc<[String]>>,
     /// `isInForkChild()` — a fork child must not fork again.
     agent_fork_worker: bool,
     /// `isAgentSwarmsEnabled()` for this session: an ant build, or the
@@ -3381,16 +3518,6 @@ impl LocalTools {
     ) -> Result<Self> {
         Self::build(root, additional, config_home, web)
     }
-
-    
-
-
-
-
-
-
-
-     
 
     fn build(
         root: &Path,
@@ -3446,6 +3573,8 @@ impl LocalTools {
             agent_roster: None,
             agent_allowed_types: None,
             agent_denied_types: Vec::new(),
+            agent_cli_denied_types: Vec::new(),
+            agent_prompt_current: false,
             agent_denied_tool_names: Vec::new(),
             subagent_enforce_tool_pool: false,
             advertised_tools: None,
@@ -3606,7 +3735,7 @@ impl LocalTools {
     pub fn team_context(&self) -> TeamContext {
         self.team_context
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -3790,7 +3919,14 @@ impl LocalTools {
     /// `appState.agentDefinitions.activeAgents`). Left unset, the tool loads the
     /// default setting sources once and caches them here.
     pub fn set_agent_roster(&mut self, roster: Vec<crate::agents::AgentDefinition>) {
-        self.agent_roster = Some(roster);
+        self.invalidate_agent_prompt();
+        self.agent_roster = Some(roster.into());
+    }
+
+    fn dispatch_roster(&mut self) -> Arc<[crate::agents::AgentDefinition]> {
+        self.agent_roster
+            .get_or_insert_with(|| agent_tool::default_roster().into())
+            .clone()
     }
 
     /// The `agentType` of every active agent, in the roster's own order.
@@ -3846,7 +3982,8 @@ impl LocalTools {
     /// definitions, which under-reports MCP servers; the registry in `main.rs`
     /// has the complete list and should inject it.
     pub fn set_advertised_tools(&mut self, names: Vec<String>) {
-        self.advertised_tools = Some(names);
+        self.invalidate_agent_prompt();
+        self.advertised_tools = Some(names.into());
     }
 
     /// Assemble the advertised set from legacy's two pools
@@ -3859,6 +3996,7 @@ impl LocalTools {
         assembled: Vec<ToolDefinition>,
         coordinator_mode: bool,
     ) {
+        self.invalidate_agent_prompt();
         self.advertised_tools = Some(
             merge_and_filter_tools(initial, assembled, coordinator_mode)
                 .into_iter()
@@ -3872,7 +4010,55 @@ impl LocalTools {
     /// `permissions.ts:325-341`).
     pub fn set_agent_type_rules(&mut self, allowed: Option<Vec<String>>, denied: Vec<String>) {
         self.agent_allowed_types = allowed;
+        self.invalidate_agent_prompt();
+        self.agent_cli_denied_types = denied.clone();
         self.agent_denied_types = denied;
+    }
+
+    /// A skill can restore the original definitions independently of the
+    /// executor's tool names. Rebuild Agent on the next request in that case.
+    pub(crate) fn invalidate_agent_prompt(&mut self) {
+        self.agent_prompt_current = false;
+    }
+
+    /// Share the live tool pool and merged policy between Agent's description
+    /// and dispatch. Include deferred tools before ToolSearch hides schemas.
+    pub(crate) fn refresh_agent_tools(
+        &mut self,
+        definitions: &mut [ToolDefinition],
+        permissions: &crate::permissions::Permissions,
+    ) {
+        let denied = permissions.denied_agent_types();
+        let names = definitions
+            .iter()
+            .filter(|tool| !permissions.is_blanket_denied(&tool.name))
+            .map(|tool| &tool.name);
+        if self.agent_prompt_current
+            && self.agent_denied_types == denied
+            && self
+                .advertised_tools
+                .as_deref()
+                .is_some_and(|previous| previous.iter().eq(names.clone()))
+        {
+            return;
+        }
+        let names: Vec<_> = names.cloned().collect();
+        self.agent_denied_types = denied;
+        if let Some(roster) = self.agent_roster.as_deref()
+            && let Some(agent) = definitions
+                .iter_mut()
+                .find(|tool| tool.name == AGENT_TOOL_NAME)
+        {
+            let visible = agent_prompt_roster(
+                roster,
+                &agent_tool::mcp_servers_with_tools(&names),
+                self.agent_allowed_types.as_deref(),
+                &self.agent_denied_types,
+            );
+            set_agent_tool_roster(agent, &visible);
+        }
+        self.advertised_tools = Some(names.into());
+        self.agent_prompt_current = true;
     }
 
     /// Filter the child agent's available pool by inherited `--disallowed-tools`.
@@ -3935,9 +4121,9 @@ impl LocalTools {
         self.agent_hooks = Some(hooks);
     }
 
-    fn advertised_tool_names(&self) -> Vec<String> {
+    fn advertised_tool_names(&self) -> Arc<[String]> {
         match &self.advertised_tools {
-            Some(names) => names.clone(),
+            Some(names) => Arc::clone(names),
             // The fallback is legacy's merge with an empty `initialTools`
             // pool: dedupe and partition-sort are no-ops on the built-in
             // table, while the ordering matches what the Agent prompt sees
@@ -3957,15 +4143,11 @@ impl LocalTools {
         call: &ToolCall,
         cancel: Option<&crate::api::CancellationToken>,
     ) -> Result<String> {
-        let roster = match &self.agent_roster {
-            Some(roster) => roster.clone(),
-            None => {
-                let loaded = agent_tool::default_roster();
-                self.agent_roster = Some(loaded.clone());
-                loaded
-            }
-        };
+        let roster = self.dispatch_roster();
         let advertised = self.advertised_tool_names();
+        let requested_type = call.input["subagent_type"]
+            .as_str()
+            .unwrap_or("general-purpose");
         let context = agent_tool::AgentRunContext {
             tool_use_id: Some(call.id.clone()),
             // `resolveTeamName`'s `appState.teamContext?.teamName` fallback.
@@ -3978,7 +4160,10 @@ impl LocalTools {
             fork_worker: self.agent_fork_worker,
             allowed_agent_types: self.agent_allowed_types.clone(),
             denied_agent_types: self.agent_denied_types.clone(),
-            denied_agent_rule_source: (!self.agent_denied_types.is_empty())
+            denied_agent_rule_source: self
+                .agent_cli_denied_types
+                .iter()
+                .any(|name| name == requested_type)
                 .then(|| "cliArg".to_owned()),
             mcp_servers_with_tools: agent_tool::mcp_servers_with_tools(&advertised),
             available_tool_names: advertised
@@ -4229,8 +4414,7 @@ impl LocalTools {
                 // exit code only if a mapper ever hands back empty text.
                 let stderr = if run.content.trim().is_empty() {
                     run.exit_code
-                        .map(|code| format!("Exit code {code}"))
-                        .unwrap_or_default()
+                        .map_or_default(|code| format!("Exit code {code}"))
                 } else {
                     run.content
                 };
@@ -4322,7 +4506,7 @@ impl LocalTools {
         }
         let mut fork = self.clone();
         fork.workspace.set_cwd_updates_enabled(false);
-        let result = fork.execute_with_cancel(call, || cancelled());
+        let result = fork.execute_with_cancel(call, cancelled);
         (result, fork)
     }
 
@@ -4439,6 +4623,7 @@ impl LocalTools {
                 };
                 let context = skill::SkillForkContext {
                     runner,
+                    cancel: api_cancel,
                     definitions: self.agent_roster.as_deref(),
                     available_tools: &advertised,
                     cwd: self.workspace.root().to_path_buf(),
@@ -4611,18 +4796,12 @@ impl LocalTools {
                     });
                 Ok(message)
             }
-            lsp_tool::LSP_TOOL_NAME => {
-                let root = self.workspace.root().to_path_buf();
-                match self.lsp_pool.as_ref() {
-                    Some(shared) => {
-                        let mut pool = shared
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        lsp_tool::execute_from_process(Some(&mut *pool), &call.input, &root)
-                    }
-                    None => lsp_tool::execute_from_process(None, &call.input, &root),
-                }
-            }
+            lsp_tool::LSP_TOOL_NAME => lsp_tool::execute_shared(
+                self.lsp_pool.as_deref(),
+                &call.input,
+                self.workspace.root(),
+                cancelled,
+            ),
             // `ToolSearchTool.call` (`ToolSearchTool.ts:328-434`): the search
             // runs over this session's own advertised pool. The host layers
             // (`main.rs`, `subagent_runner.rs`) intercept the call first to
@@ -4755,13 +4934,13 @@ impl LocalTools {
         // worked, which is what hid the gap.
         local_definitions.extend(cron::advertised_definitions());
         let mut pool: Vec<tool_search::SearchableTool> = Vec::new();
-        for name in self.advertised_tool_names() {
+        for name in self.advertised_tool_names().iter() {
             if name == tool_search::TOOL_SEARCH_TOOL_NAME {
                 continue;
             }
             let definition = local_definitions
                 .iter()
-                .find(|definition| definition.name == name);
+                .find(|definition| definition.name == *name);
             let deferred = match definition {
                 Some(definition) => definition.defer_loading,
                 None => name.starts_with("mcp__"),
@@ -4836,6 +5015,12 @@ impl LocalTools {
         &mut self.skills
     }
 
+    /// Rebuild workspace-derived Skill discovery roots after a successful
+    /// workspace-root switch while retaining explicit and plugin roots.
+    pub fn refresh_skill_roots_for_workspace(&mut self) {
+        self.skills.rebuild_for_workspace(self.workspace.root());
+    }
+
     /// The most recent skill invocation, so the caller can inject the expanded
     /// prompt into the conversation.
     pub fn last_skill_invocation(&self) -> Option<&SkillInvocation> {
@@ -4874,7 +5059,7 @@ impl LocalTools {
     }
 
     /// Stop every running language server through the protocol and clear the
-    /// pool, bounding each `shutdown` handshake.
+    /// pool within one deadline, including time waiting for the pool lock.
     ///
     /// Legacy runs `shutdownLspServerManager()` from its cleanup registry
     /// (`src/entrypoints/init.ts:189`) and shuts the old manager down
@@ -4886,10 +5071,7 @@ impl LocalTools {
         let Some(shared) = self.lsp_pool.as_ref() else {
             return Ok(());
         };
-        let mut pool = shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.shutdown_with_deadline(Some(deadline))
+        lsp_tool::shutdown_shared(shared, deadline)
     }
 
     pub fn is_lsp_connected(&self) -> bool {
@@ -4941,13 +5123,6 @@ fn default_config_home() -> Result<PathBuf> {
     }
 }
 
-
-
-
-
-
- 
-
 /// r119-7 orphan-registration audit (measured triage; see .lane/REPORT.md).
 ///
 /// These tables record, per orphaned module, the legacy consumer status that
@@ -4959,10 +5134,9 @@ fn default_config_home() -> Result<PathBuf> {
 ///   `permissions.ts:1098,1193`, `BashPermissionRequest.tsx:276`. Class (b)
 ///   legacy-gated park: now registered in `mod`, deliberately NOT in
 ///   `definitions()`; wiring the `useSandbox` call sites is a follow-up lane.
-/// * `powershell_readonly_corpus.rs` — actually registered, via a `#[path]`
-///   self-registration in `powershell_ast.rs:1535` (test-only differential
-///   corpus). Class (c) wire candidate with an existing #[path] wire; the
-///   canonical `tools/mod.rs` home is documented there, not this round.
+/// * `powershell_readonly_corpus.rs` — included as a test-only sibling module
+///   below. Its 145 captured cases replay the production AST-derived flags,
+///   read-only classifier, security validators, and composed auto-allow gate.
 /// * `brief_tool`, `discover_skills`, `send_user_file`, `sleep_tool`,
 ///   `tungsten` — measured again in r120-orphans: the files DO exist now (they
 ///   were delivered after 15b557d) and each is registered as a park at the top
@@ -4976,7 +5150,7 @@ pub mod orphan_audit {
     /// no non-marker caller, by classification.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const LEGACY_GATED_PARK: &[&str] = &["bash_sandbox_gate"];
-    /// Registered via `#[path]` elsewhere; recorded, not re-registered.
+    /// Included as a test-only sibling module below.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const WIRED_VIA_PATH: &[&str] = &["powershell_readonly_corpus"];
     /// No file in the tree at all; gated off in legacy (`src/tools.ts`).
@@ -4990,5778 +5164,399 @@ pub mod orphan_audit {
     ];
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod local_tools_snapshot_tests {
+    use super::LocalTools;
+    use std::sync::Arc;
+
+    #[test]
+    fn agent_denied_default_preserves_custom_text() {
+        let mut roster = crate::agents::built_in_agents_for(crate::agents::BuiltinAgentGates::all());
+        roster.truncate(1);
+        let quote = "Reviewer. If omitted, the general-purpose agent is used.";
+        roster[0].agent_type = "reviewer".into();
+        roster[0].when_to_use = quote.into();
+        let detailed = super::agent_tool::agent_prompt_description_for(&roster, false);
+        assert!(detailed.contains(quote));
+        let default_hint = "If omitted, the general-purpose agent is used.";
+        assert_eq!(detailed.matches(default_hint).count(), 1);
+        let mut tool = super::agent_tool_definition_for("", false);
+        super::agent_tool::set_agent_tool_roster(&mut tool, &roster);
+        let brief = tool.function_description.as_deref().unwrap();
+        assert!(brief.contains(quote));
+        assert!(brief.contains("Specify subagent_type"));
+    }
+
+    #[test]
+    fn agent_roster_restores_custom_default_after_mcp_or_policy_changes() {
+        use crate::permissions::Permissions;
+        use crate::tools::{ToolDefinition, agent_tool_definition_for};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut local = LocalTools::new_with_config_home(root.path(), &[], root.path()).unwrap();
+        let mut roster = crate::agents::built_in_agents_for(crate::agents::BuiltinAgentGates::all());
+        let mut default = roster[0].clone();
+        default.agent_type = "general-purpose".into();
+        default.source = crate::agents::AgentSource::Flag;
+        default.when_to_use = "Custom default".into();
+        default.required_mcp_servers = vec!["fixture".into()];
+        roster.push(default);
+        local.set_agent_roster(crate::agents::active_agents(&roster));
+        let agent = agent_tool_definition_for("", false);
+        let mut tools = vec![agent.clone()];
+        let base = Permissions::default();
+        let blocked = Permissions::with_tool_filters(None::<[&str; 0]>, ["Task(general-purpose)"]);
+        let check = |local: &mut LocalTools, tools: &mut [ToolDefinition], policy: &Permissions, visible: bool| {
+            local.refresh_agent_tools(tools, policy);
+            let text = tools[0].function_description.as_deref().unwrap();
+            assert!(text.contains("- Plan:"));
+            assert_eq!(text.contains("- general-purpose: Custom default"), visible);
+            assert_eq!(text.matches("- general-purpose:").count(), usize::from(visible));
+            assert_eq!(text.contains("selects general-purpose."), visible);
+            assert_eq!(tools[0].description.contains("If omitted, the general-purpose agent is used."), visible);
+        };
+        check(&mut local, &mut tools, &base, false);
+        let mcp = ToolDefinition::new("mcp__fixture__read", "read", serde_json::json!({}));
+        tools.push(mcp.clone());
+        check(&mut local, &mut tools, &base, true);
+        check(&mut local, &mut tools, &blocked, false);
+        check(&mut local, &mut tools, &base, true);
+        tools.pop();
+        check(&mut local, &mut tools, &base, false);
+        tools.push(mcp);
+        check(&mut local, &mut tools, &base, true);
+        tools[0] = agent;
+        local.invalidate_agent_prompt();
+        check(&mut local, &mut tools, &base, true);
+        roster.last_mut().unwrap().when_to_use = "Updated default".into();
+        local.set_agent_roster(crate::agents::active_agents(&roster));
+        local.refresh_agent_tools(&mut tools, &base);
+        let text = tools[0].function_description.as_deref().unwrap();
+        assert!(text.contains("- general-purpose: Updated default"));
+        assert!(!text.contains("Custom default"));
+    }
+
+    #[test]
+    fn agent_roster_tracks_effective_denials_and_live_mcp_tools() {
+        use crate::permissions::{PermissionRuleBehavior, PermissionRuleSource, Permissions};
+        use crate::tools::{ToolDefinition, agent_tool_definition_for};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut local = LocalTools::new_with_config_home(root.path(), &[], root.path()).unwrap();
+        let mut roster = crate::agents::built_in_agents_for(crate::agents::BuiltinAgentGates::all());
+        let mut custom = roster[0].clone();
+        custom.agent_type = "reviewer".into();
+        custom.when_to_use = "Check changes".into();
+        custom.required_mcp_servers = vec!["Docs".into()];
+        roster.push(custom);
+        local.set_agent_roster(roster);
+        local.set_agent_type_rules(None, vec!["Explore".into()]);
+        let mut tools = vec![agent_tool_definition_for("", false)];
+        let mut policy = Permissions::with_tool_filters(None::<[&str; 0]>, ["Task(Explore)"])
+            .with_settings_sources([(
+                PermissionRuleSource::UserSettings,
+                serde_json::json!({"permissions": {
+                    "deny": ["Agent(Plan)"], "allow": ["Agent(Explore)"],
+                    "ask": ["Agent(reviewer)"]
+                }}),
+            )]);
+        let check = |local: &mut LocalTools,
+                     tools: &mut [ToolDefinition],
+                     policy: &Permissions,
+                     docs: bool,
+                     plan: bool| {
+            local.refresh_agent_tools(tools, policy);
+            let text = tools[0].function_description.as_deref().unwrap();
+            assert!(!text.contains("- Explore:"));
+            assert_eq!(text.contains("- Plan:"), plan);
+            assert_eq!(text.contains("- reviewer: Check changes"), docs);
+            assert_eq!(local.agent_denied_types.iter().any(|name| name == "Plan"), !plan);
+            assert!(local.agent_denied_types.iter().any(|name| name == "Explore"));
+        };
+        check(&mut local, &mut tools, &policy, false, false);
+        tools.push(ToolDefinition::new(
+            "mcp__docs__read",
+            "read",
+            serde_json::json!({}),
+        ));
+        check(&mut local, &mut tools, &policy, true, false);
+        let snapshot = local.advertised_tool_names();
+        tools[1].description = "updated without a name change".into();
+        check(&mut local, &mut tools, &policy, true, false);
+        assert!(Arc::ptr_eq(&snapshot, &local.advertised_tool_names()));
+        assert_eq!(tools[1].description, "updated without a name change");
+        let restricted = policy.with_settings_sources([(
+            PermissionRuleSource::Session,
+            serde_json::json!({"permissions": {"deny": ["mcp__docs__read"]}}),
+        )]);
+        check(&mut local, &mut tools, &restricted, false, false);
+        policy.remove_source_rules(
+            PermissionRuleSource::UserSettings,
+            PermissionRuleBehavior::Deny,
+            None,
+        );
+        check(&mut local, &mut tools, &policy, true, true);
+        tools.pop();
+        check(&mut local, &mut tools, &policy, false, true);
+        let denied_default = Permissions::with_tool_filters(
+            None::<[&str; 0]>,
+            ["Agent(general-purpose)"],
+        );
+        local.refresh_agent_tools(&mut tools, &denied_default);
+        let text = tools[0].function_description.as_deref().unwrap();
+        assert!(text.contains("Specify subagent_type"));
+        assert!(!text.contains("selects general-purpose"));
+    }
+
+    #[test]
+    fn fork_shares_agent_and_tool_snapshots_until_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = LocalTools::new_with_config_home(root.path(), &[], root.path()).unwrap();
+        local.set_agent_roster(crate::agents::built_in_agents());
+        local.set_advertised_tools(vec!["Read".into(), "mcp__docs__find".into()]);
+        let mut fork = local.fork();
+
+        assert!(Arc::ptr_eq(
+            &local.dispatch_roster(),
+            &fork.dispatch_roster()
+        ));
+        assert!(Arc::ptr_eq(
+            &local.advertised_tool_names(),
+            &fork.advertised_tool_names()
+        ));
+
+        local.set_agent_roster(Vec::new());
+        local.set_advertised_tools(vec!["Write".into()]);
+        assert!(local.dispatch_roster().is_empty());
+        assert_eq!(&*local.advertised_tool_names(), &["Write"]);
+        assert!(!fork.agent_type_names().is_empty());
+        assert_eq!(&*fork.advertised_tool_names(), &["Read", "mcp__docs__find"]);
+    }
+}
+
+#[cfg(test)]
+mod schema_description_inventory_tests {
+    use super::{
+        TOOL_OUTPUT_SCHEMAS, ToolDefinition, definitions_advertised_for_gated_with_tool_search,
+        output_schema_for,
+    };
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+
+    #[derive(Debug)]
+    struct DescriptionRow {
+        profile: &'static str,
+        tool: String,
+        pointer: String,
+        value_kind: &'static str,
+        value_preview: String,
+        bytes: usize,
+        sha256: String,
+    }
+
+    fn pointer_part(part: &str) -> String {
+        part.replace('~', "~0").replace('/', "~1")
+    }
+
+    fn push_description(
+        rows: &mut Vec<DescriptionRow>,
+        profile: &'static str,
+        tool: &str,
+        pointer: &str,
+        text: &str,
+    ) {
+        assert!(
+            !text.trim().is_empty(),
+            "empty description at {tool}{pointer}"
+        );
+        rows.push(DescriptionRow {
+            profile,
+            tool: tool.to_owned(),
+            pointer: pointer.to_owned(),
+            value_kind: "string",
+            value_preview: text.to_owned(),
+            bytes: text.len(),
+            sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+        });
+    }
+
+    fn json_value_kind(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    fn collect_descriptions(
+        value: &Value,
+        pointer: &str,
+        rows: &mut Vec<DescriptionRow>,
+        profile: &'static str,
+        tool: &str,
+    ) {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    let child_pointer = format!("{pointer}/{}", pointer_part(key));
+                    if key == "description" {
+                        if let Some(text) = child.as_str() {
+                            push_description(rows, profile, tool, &child_pointer, text);
+                        } else {
+                            // Preserve non-text description values as counterexamples instead
+                            // of silently dropping them from the inventory.
+                            let serialized = child.to_string();
+                            rows.push(DescriptionRow {
+                                profile,
+                                tool: tool.to_owned(),
+                                pointer: child_pointer.clone(),
+                                value_kind: json_value_kind(child),
+                                value_preview: serialized.clone(),
+                                bytes: serialized.len(),
+                                sha256: format!("{:x}", Sha256::digest(serialized.as_bytes())),
+                            });
+                        }
+                    }
+                    collect_descriptions(child, &child_pointer, rows, profile, tool);
+                }
+            }
+            Value::Array(array) => {
+                for (index, child) in array.iter().enumerate() {
+                    collect_descriptions(child, &format!("{pointer}/{index}"), rows, profile, tool);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_provider_descriptions(
+        profile: &'static str,
+        definitions: Vec<ToolDefinition>,
+        rows: &mut Vec<DescriptionRow>,
+    ) {
+        for definition in definitions {
+            let effective_description = definition
+                .function_description
+                .as_deref()
+                .unwrap_or(&definition.description);
+            push_description(
+                rows,
+                profile,
+                &definition.name,
+                "/description",
+                effective_description,
+            );
+            collect_descriptions(
+                &definition.input_schema,
+                "/input_schema",
+                rows,
+                profile,
+                &definition.name,
+            );
+        }
+    }
+
+    fn collect_mcp_output_descriptions(rows: &mut Vec<DescriptionRow>) {
+        for (tool, raw_schema) in TOOL_OUTPUT_SCHEMAS {
+            let schema = output_schema_for(tool).expect("registered MCP output schema parses");
+            let parsed: Value = serde_json::from_str(raw_schema).expect("schema string is JSON");
+            assert_eq!(schema, parsed);
+            collect_descriptions(&schema, "/output_schema", rows, "mcp-output", tool);
+        }
+    }
+
+    #[test]
+    fn builtin_request_descriptions_preserve_preview_format_and_worktree_consent() {
+        use super::{PreviewFormat, ask_user, definitions};
+
+        for format in [
+            PreviewFormat::None,
+            PreviewFormat::Markdown,
+            PreviewFormat::Html,
+        ] {
+            let text = ask_user::definition_for(format)
+                .for_request(false)
+                .description;
+            assert_eq!(text.contains("Markdown"), format == PreviewFormat::Markdown);
+            assert_eq!(text.contains("HTML"), format == PreviewFormat::Html);
+            assert_eq!(
+                text.contains("single-select"),
+                format != PreviewFormat::None
+            );
+        }
+        let registry = definitions();
+        let description = |name: &str| {
+            registry
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .for_request(false)
+                .description
+        };
+        assert!(description("EnterWorktree").contains("explicitly requests a worktree"));
+        let exit = description("ExitWorktree");
+        assert!(exit.contains("explicit user confirmation"));
+        assert!(exit.contains("discard_changes=true"));
+    }
+
+    #[test]
+    fn advertised_tool_schema_descriptions_have_stable_inventory_keys() {
+        let mut rows = Vec::new();
+        collect_provider_descriptions(
+            "baseline",
+            definitions_advertised_for_gated_with_tool_search(
+                false, false, None, false, false, false,
+            ),
+            &mut rows,
+        );
+        collect_provider_descriptions(
+            "all-gates-enabled",
+            definitions_advertised_for_gated_with_tool_search(
+                true,
+                true,
+                Some("true".to_owned()),
+                true,
+                true,
+                true,
+            ),
+            &mut rows,
+        );
+        collect_mcp_output_descriptions(&mut rows);
+
+        let keys: HashSet<(&str, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.profile, row.tool.as_str(), row.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            keys.len(),
+            rows.len(),
+            "description inventory keys must be unique"
+        );
+        assert!(
+            rows.len() > 100,
+            "expected broad provider/MCP schema prose coverage"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.bytes > 0 && row.sha256.len() == 64)
+        );
+        let non_text: Vec<_> = rows
+            .iter()
+            .filter(|row| row.value_kind != "string")
+            .collect();
+        println!("non-string schema description counterexamples: {non_text:?}");
+        assert!(non_text.iter().all(|row| !row.value_preview.is_empty()));
+        assert!(rows.iter().any(|row| {
+            row.profile == "baseline" && row.tool == "Bash" && row.pointer == "/description"
+        }));
+        assert!(rows.iter().any(|row| {
+            row.profile == "mcp-output"
+                && row.tool == "AskUserQuestion"
+                && row.pointer.starts_with("/output_schema/")
+        }));
+    }
+}

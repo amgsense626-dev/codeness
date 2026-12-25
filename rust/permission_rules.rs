@@ -122,6 +122,34 @@ impl CompiledRegexCache {
     }
 }
 
+#[cfg(test)]
+mod compiled_regex_cache_tests {
+    use super::{CompiledRegexCache, REGEX_CACHE_CAPACITY, compile_regex};
+
+    #[test]
+    fn cache_retains_compile_failures_and_evicts_the_least_recently_used_key() {
+        let mut cache = CompiledRegexCache::new();
+        let invalid = compile_regex("(");
+        assert!(invalid.is_none());
+
+        cache.put("invalid".to_owned(), invalid);
+        assert!(matches!(cache.get("invalid"), Some(None)));
+        assert!(matches!(cache.get("missing"), None));
+
+        for index in 0..REGEX_CACHE_CAPACITY {
+            cache.put(format!("pattern-{index}"), None);
+        }
+
+        assert!(matches!(cache.get("pattern-0"), Some(None)));
+        cache.put("pattern-over-capacity".to_owned(), None);
+
+        assert_eq!(cache.entries.len(), REGEX_CACHE_CAPACITY);
+        assert_eq!(cache.ages.len(), REGEX_CACHE_CAPACITY);
+        assert!(matches!(cache.get("pattern-0"), Some(None)));
+        assert!(matches!(cache.get("pattern-1"), None));
+    }
+}
+
 static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
     std::sync::OnceLock::new();
 
@@ -129,10 +157,11 @@ fn compile_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
     regex::Regex::new(source).ok().map(std::sync::Arc::new)
 }
 
-/// Return the compiled form of `source`, compiling at most once per source (and
-/// caching failures as non-matches). A poisoned lock is recovered rather than
-/// propagated: a panic elsewhere must not turn every later rule into a
-/// non-match.
+/// Return the compiled form of `source` from the bounded cache, compiling on a
+/// cache miss and caching failures as non-matches. Concurrent misses for the
+/// same source may compile independently before a value is stored. A poisoned
+/// lock is recovered rather than propagated: a panic elsewhere must not turn
+/// every later rule into a non-match.
 pub(crate) fn cached_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
     let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(CompiledRegexCache::new()));
     let mut guard = match cache.lock() {
@@ -169,18 +198,29 @@ pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bo
     const STAR: &str = "\u{0}ESCAPED_STAR\u{0}";
     const BACKSLASH: &str = "\u{0}ESCAPED_BACKSLASH\u{0}";
 
+    // Keep placeholders out of the input so literal user text can never be
+    // rewritten when escaped tokens are restored below.
+    let mut star_placeholder = STAR.to_owned();
+    while pattern.contains(&star_placeholder) {
+        star_placeholder.push('#');
+    }
+    let mut backslash_placeholder = BACKSLASH.to_owned();
+    while pattern.contains(&backslash_placeholder) {
+        backslash_placeholder.push('#');
+    }
+
     let mut processed = String::new();
     let mut chars = pattern.trim().chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.peek() {
                 Some('*') => {
-                    processed.push_str(STAR);
+                    processed.push_str(&star_placeholder);
                     chars.next();
                     continue;
                 }
                 Some('\\') => {
-                    processed.push_str(BACKSLASH);
+                    processed.push_str(&backslash_placeholder);
                     chars.next();
                     continue;
                 }
@@ -202,7 +242,9 @@ pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bo
             escaped.push(ch);
         }
     }
-    let mut regex_pattern = escaped.replace(STAR, "\\*").replace(BACKSLASH, "\\\\");
+    let mut regex_pattern = escaped
+        .replace(&star_placeholder, "\\*")
+        .replace(&backslash_placeholder, "\\\\");
     if regex_pattern.ends_with(" .*") && unescaped_stars == 1 {
         regex_pattern.truncate(regex_pattern.len() - 3);
         regex_pattern.push_str("( .*)?");
@@ -212,6 +254,146 @@ pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bo
     let source = format!("{flags}^{regex_pattern}$");
     // The pattern is fully escaped, so a compile error is unreachable; a rule
     // that cannot compile must not match rather than grant. The cache makes the
-    // normal path compile once per rule rather than once per tool call.
+    // normal sequential path reuse a compiled expression rather than compiling
+    // once per tool call. Concurrent misses may compile independently.
     cached_regex(&source).is_some_and(|regex| regex.is_match(command))
+}
+
+#[cfg(test)]
+mod parsing_tests {
+    use super::{
+        ShellPermissionRule, has_wildcards, match_wildcard_pattern, parse_permission_rule,
+        permission_rule_extract_prefix,
+    };
+
+    #[test]
+    fn wildcard_detection_tracks_backslash_parity_and_prefix_syntax() {
+        for backslash_count in 0..=8 {
+            let pattern = format!("{}*", "\\".repeat(backslash_count));
+            assert_eq!(
+                has_wildcards(&pattern),
+                backslash_count % 2 == 0,
+                "unexpected wildcard classification for {backslash_count} backslashes",
+            );
+        }
+
+        assert!(!has_wildcards("git:*"));
+        assert!(!has_wildcards(":*"));
+        assert!(has_wildcards("git:*tail"));
+    }
+
+    #[test]
+    fn prefix_extraction_requires_a_nonempty_suffix_prefix() {
+        assert_eq!(permission_rule_extract_prefix("git:*"), Some("git"));
+        assert_eq!(permission_rule_extract_prefix(":*"), None);
+        assert_eq!(permission_rule_extract_prefix("git *"), None);
+        assert_eq!(permission_rule_extract_prefix("git:*tail"), None);
+    }
+
+    #[test]
+    fn parser_prefers_legacy_prefix_then_unescaped_wildcard_then_exact() {
+        assert_eq!(
+            parse_permission_rule("git:*"),
+            ShellPermissionRule::Prefix("git")
+        );
+        assert_eq!(
+            parse_permission_rule("git:*tail"),
+            ShellPermissionRule::Wildcard("git:*tail")
+        );
+        assert_eq!(
+            parse_permission_rule("git\\*"),
+            ShellPermissionRule::Exact("git\\*")
+        );
+        assert_eq!(
+            parse_permission_rule("git"),
+            ShellPermissionRule::Exact("git")
+        );
+    }
+
+    #[test]
+    fn wildcard_matching_is_escaped_full_string_dotall_and_optional_prefix_space() {
+        let cases = [
+            ("foo*", "foobar", false, true),
+            ("foo*", "xfoobar", false, false),
+            ("foo*bar", "foo\nbar", false, true),
+            (r"foo\*bar", "foo*bar", false, true),
+            (r"foo\*bar", "fooxbar", false, false),
+            (r"foo\\bar", "foo\\bar", false, true),
+            ("file[1].txt", "file[1].txt", false, true),
+            ("file[1].txt", "file1.txt", false, false),
+            ("git *", "git", false, true),
+            ("git *", "git status", false, true),
+            ("git *", "gitstatus", false, false),
+            ("a b  *", "a b", false, false),
+            ("  Tool*  ", "tool-run", true, true),
+            ("  Tool*  ", "tool-run", false, false),
+        ];
+
+        for (pattern, command, case_insensitive, expected) in cases {
+            assert_eq!(
+                match_wildcard_pattern(pattern, command, case_insensitive),
+                expected,
+                "pattern {pattern:?}, command {command:?}, case-insensitive {case_insensitive}",
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_literal_patterns_match_deterministic_generated_strings() {
+        const ALPHABET: &[char] = &['a', 'Z', '7', '*', '\\', '.', '[', ']', '?', '$', 'é', '雪'];
+        let mut state = 0x7A31_9D4B_u64;
+
+        for case in 0..512 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let length = (state as usize) % 17;
+            let mut literal = String::with_capacity(length);
+            for _ in 0..length {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                literal.push(ALPHABET[(state as usize) % ALPHABET.len()]);
+            }
+
+            let mut pattern = String::with_capacity(literal.len());
+            for character in literal.chars() {
+                if matches!(character, '*' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(character);
+            }
+
+            assert!(!super::has_wildcards(&pattern), "case {case}: {pattern:?}");
+            assert!(
+                match_wildcard_pattern(&pattern, &literal, false),
+                "escaped literal failed to match case {case}: pattern {pattern:?}, literal {literal:?}",
+            );
+            assert!(
+                !match_wildcard_pattern(&pattern, &format!("prefix{literal}"), false),
+                "pattern must be full-string anchored in case {case}: {pattern:?}",
+            );
+            assert!(
+                !match_wildcard_pattern(&pattern, &format!("{literal}suffix"), false),
+                "pattern must be full-string anchored in case {case}: {pattern:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn literal_text_matching_placeholder_names_is_not_rewritten() {
+        let star_sentinel = "\0ESCAPED_STAR\0";
+        let pattern = format!("a*{star_sentinel}");
+        assert!(match_wildcard_pattern(
+            &pattern,
+            &format!("aX{star_sentinel}"),
+            false,
+        ));
+        assert!(!match_wildcard_pattern(&pattern, "aX*", false));
+
+        let backslash_sentinel = "\0ESCAPED_BACKSLASH\0";
+        let pattern = format!("a*{backslash_sentinel}");
+        assert!(match_wildcard_pattern(
+            &pattern,
+            &format!("aX{backslash_sentinel}"),
+            false,
+        ));
+        assert!(!match_wildcard_pattern(&pattern, "aX\\", false));
+    }
 }

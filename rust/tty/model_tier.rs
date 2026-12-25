@@ -9,6 +9,7 @@ pub(crate) fn picker_catalog(
     let provider = mapping.and_then(|v| v.get("providerId")?.as_str());
     let default = ModelPickerOption {
         model: None,
+        is_literal_model: false,
         provider_id: None,
         label: "Default".into(),
         description: "Clear this tier mapping (inherits the main model unless mapped elsewhere)."
@@ -27,6 +28,7 @@ pub(crate) fn picker_catalog(
     {
         catalog.options.push(ModelPickerOption {
             model: catalog.initial.clone(),
+            is_literal_model: false,
             provider_id: catalog.initial_provider_id.clone(),
             label: model.unwrap_or("Default").to_owned(),
             description: "Current tier mapping".into(),
@@ -91,143 +93,99 @@ impl ModelTierState {
             style::Modifier,
             text::{Line, Span},
         };
-        let (subtle, highlight, selected) = picker_styles(theme);
-        let mut lines = vec![
-            Line::default(),
-            Line::from(Span::styled(
-                "─".repeat(usize::from(width.max(1))),
-                theme.style("permission").unwrap_or_else(|| {
-                    ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)
-                }),
-            )),
-            Line::from(Span::styled(
-                "  Model Selection".to_owned(),
-                highlight.add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "  Configure global Fast / Balance / Quality model mappings for Agent tasks."
-                    .to_owned(),
-                subtle,
-            )),
-            Line::default(),
-            Line::from(Span::styled(
-                "  Current model and mappings".to_owned(),
-                highlight,
-            )),
-            Line::from(Span::styled(format!("  {}", self.summary), subtle)),
-            Line::default(),
-        ];
-        let rows = [
-            (
-                "Fast Model",
-                format!("Fast tier → {}", self.mapping("Fast")),
-            ),
-            (
-                "Balance Model",
-                format!("Balance tier → {}", self.mapping("Balance")),
-            ),
-            (
-                "Quality Model",
-                format!("Quality tier → {}", self.mapping("Quality")),
-            ),
-            ("Done", "Close model selection.".to_owned()),
-        ];
-        let index_width = rows.len().to_string().len() + 2;
-        let label_width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
-        for (index, (label, description)) in rows.into_iter().enumerate() {
-            let marker = if self.focus == index { "❯" } else { " " };
+        let width = width.max(1);
+        let (subtle, _highlight, selected) = picker_styles(theme);
+        let inset = usize::from(width >= 16);
+        let labels = ["Fast", "Balance", "Quality", "Done"];
+        let mut lines = vec![Line::from(vec![
+            Span::raw(" ".repeat(inset)),
+            Span::styled("Model tiers", selected.add_modifier(Modifier::BOLD)),
+        ])];
+        let subtitle = "Choose a default model for each task tier.";
+        if Span::raw(subtitle).width() + inset <= usize::from(width) {
             lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(marker.to_owned(), selected),
-                Span::raw(" "),
-                Span::styled(
-                    format!("{:<width$}", format!("{}.", index + 1), width = index_width),
-                    subtle,
-                ),
-                Span::styled(
-                    format!("{label:<label_width$}"),
-                    if self.focus == index {
-                        selected
-                    } else {
-                        ratatui::style::Style::default()
-                    },
-                ),
-                Span::raw("  "),
-                Span::styled(description, subtle),
+                Span::raw(" ".repeat(inset)),
+                Span::styled(subtitle, subtle),
             ]));
         }
-        lines.push(Line::from(Span::styled(
-            "  Enter to select · Esc to cancel",
-            subtle.add_modifier(Modifier::ITALIC),
-        )));
+        let index_width = 1;
+        let label_width = 7;
+        let value_width = usize::from(width)
+            .saturating_sub(inset + 1 + 1 + index_width + 1 + label_width + 2)
+            .max(1);
+        for (index, label) in labels.iter().enumerate() {
+            let focused = self.focus == index;
+            let marker = if focused { "›" } else { " " };
+            let value = match index {
+                0 => self.mapping("Fast"),
+                1 => self.mapping("Balance"),
+                2 => self.mapping("Quality"),
+                _ => "Close model tiers",
+            };
+            let label_style = if focused {
+                selected.add_modifier(Modifier::BOLD)
+            } else {
+                ratatui::style::Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(inset)),
+                Span::styled(marker, selected),
+                Span::raw(" "),
+                Span::styled(format!("{}.", index + 1), subtle),
+                Span::raw(" "),
+                Span::styled(format!("{label:<label_width$}"), label_style),
+                Span::raw("  "),
+                Span::styled(super::truncate_to_width(value, value_width), subtle),
+            ]));
+        }
+        let footer = if width <= 40 {
+            "Enter choose · Esc close"
+        } else {
+            "↑/↓ move · Enter choose · Esc close"
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(inset)),
+            Span::styled(
+                super::truncate_to_width(footer, usize::from(width).saturating_sub(inset)),
+                subtle,
+            ),
+        ]));
         picker_frame(lines, width)
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod model_tier_render_tests {
+    use super::ModelTierState;
+    use crate::tty::theme::Theme;
+    use ratatui::layout::Position;
+
+    fn rows(rendered: &crate::tty::ui::Rendered) -> Vec<String> {
+        (0..rendered.buffer.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                for x in 0..rendered.buffer.area.width {
+                    if let Some(cell) = rendered.buffer.cell(Position::new(x, y)) {
+                        row.push_str(cell.symbol());
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tier_picker_stays_bounded_at_common_terminal_widths() {
+        let picker =
+            ModelTierState::new("Fast model-a · Balance model-b · Quality model-c".to_owned());
+        let theme = Theme::default();
+        for width in [30, 40, 80, 120] {
+            let rendered = picker.render(width, &theme);
+            let text = rows(&rendered).join("\n");
+            assert_eq!(rendered.buffer.area.width, width);
+            for label in ["Fast", "Balance", "Quality", "Done"] {
+                assert!(text.contains(label));
+            }
+        }
+    }
+}

@@ -22,7 +22,7 @@
 //!
 //! * `limit: 0` and `offset: 0` mean "no limit": neither is a paging request,
 //!   so the whole candidate set is read and sorted by its real mtimes
-//!   (`read_all_and_sort`) instead of taking the stat-then-batch path.
+//!   (`read_all_and_sort`) instead of taking the stat-then-page path.
 //! * `offset` alone still forces the stat pass: the walk has to skip rows
 //!   before reading past them.
 //! * Filtering happens *after* reading, not during discovery: a sidechain
@@ -40,6 +40,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -115,18 +116,14 @@ pub struct Candidate {
     pub mtime: u64,
     /// Project path used as the `cwd` fallback when the file has no `cwd`.
     pub project_path: Option<String>,
-    /// Resolved, case-normalized path used as the stable tie-break when two
-    /// copies of a session share an mtime.
-    pub normalized_path: String,
 }
-
-/// Legacy `READ_BATCH_SIZE` (`src/utils/listSessionsImpl.ts:224`): candidates
-/// are read in batches of 32 while walking the sorted list.
-const READ_BATCH_SIZE: usize = 32;
 
 /// `getWorktreePathsPortable`'s `execFile` timeout
 /// (`src/utils/getWorktreePathsPortable.ts:16`).
 const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// Node's execFile default maxBuffer for the legacy worktree probe.
+const WORKTREE_GIT_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Legacy `listSessionsImpl(options)` (`src/utils/listSessionsImpl.ts:439-454`).
 ///
@@ -165,9 +162,9 @@ pub fn list_sessions_in_home(
     };
 
     if !do_stat {
-        return read_all_and_sort(&candidates);
+        return read_all_and_sort(candidates);
     }
-    apply_sort_and_limit(candidates, options.limit, offset)
+    apply_sort_and_limit(candidates, options.limit, offset, read_candidate)
 }
 
 // ---------------------------------------------------------------------------
@@ -274,29 +271,30 @@ pub fn list_candidates(
     };
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = file_name.strip_suffix(".jsonl") else {
+        let file_name = entry.file_name();
+        let Some(stem) = file_name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".jsonl"))
+        else {
             continue;
         };
-        if !is_legacy_uuid(stem) {
+        if !is_legacy_uuid(stem) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let file_path = entry.path();
         let mtime = if do_stat {
-            let Ok(metadata) = fs::metadata(&file_path) else {
+            let Ok(metadata) = entry.metadata() else {
                 continue;
             };
             stat_millis(metadata.modified()).unwrap_or(0)
         } else {
             0
         };
-        let normalized_path = normalized_path_key(&file_path);
         candidates.push(Candidate {
             session_id: stem.to_owned(),
             file_path,
             mtime,
             project_path: project_path.map(ToOwned::to_owned),
-            normalized_path,
         });
     }
     candidates
@@ -331,88 +329,74 @@ fn compare_desc(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
         .mtime
         .cmp(&left.mtime)
         .then_with(|| right.session_id.cmp(&left.session_id))
-        .then_with(|| right.normalized_path.cmp(&left.normalized_path))
+        .then_with(|| {
+            normalized_path_key(&right.file_path).cmp(&normalized_path_key(&left.file_path))
+        })
 }
 
 /// Legacy `applySortAndLimit` (`src/utils/listSessionsImpl.ts:235-271`).
 ///
-/// Candidates are sorted before anything is read, then read in batches until
-/// `limit` survivors have been collected. Dedupe is post-filter on purpose: a
-/// session whose newest-mtime copy is unreadable must not disappear in favour
-/// of an older readable copy, so the walk keeps the first *readable* copy it
-/// meets in mtime order.
+/// Stop synchronous reads as soon as a page is full. Only a readable copy
+/// claims an id, including when it falls within the skipped prefix.
 fn apply_sort_and_limit(
     mut candidates: Vec<Candidate>,
     limit: Option<usize>,
     offset: usize,
+    mut read: impl FnMut(&Candidate) -> Option<SessionInfo>,
 ) -> Vec<SessionInfo> {
     candidates.sort_by(compare_desc);
 
     // `limit: 0` means "no limit" (legacy `:244`).
     let want = limit.filter(|limit| *limit > 0).unwrap_or(usize::MAX);
-    let mut sessions: Vec<SessionInfo> = Vec::new();
-    let mut skipped = 0usize;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut index = 0usize;
-    while index < candidates.len() && sessions.len() < want {
-        let batch_end = (index + READ_BATCH_SIZE).min(candidates.len());
-        let results: Vec<Option<SessionInfo>> = candidates[index..batch_end]
-            .iter()
-            .map(read_candidate)
-            .collect();
-        for result in results {
-            // Legacy's inner loop checks the limit before advancing `i`, so a
-            // batch that fills the last slot stops walking where it stopped.
-            if sessions.len() >= want {
-                break;
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            if seen.contains(&candidate.session_id) {
+                return None;
             }
-            index += 1;
-            let Some(info) = result else {
-                continue;
-            };
-            if !seen.insert(info.session_id.clone()) {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            sessions.push(info);
-        }
-    }
-    sessions
+            let info = read(&candidate)?;
+            seen.insert(candidate.session_id);
+            Some(info)
+        })
+        .skip(offset)
+        .take(want)
+        .collect()
 }
 
 /// Legacy `readAllAndSort` (`src/utils/listSessionsImpl.ts:278-299`): the
 /// no-paging path. Every candidate is read, deduped by session id on the real
 /// mtimes from the file window, then sorted newest first.
-fn read_all_and_sort(candidates: &[Candidate]) -> Vec<SessionInfo> {
-    let mut by_id: HashMap<String, SessionInfo> = HashMap::new();
-    for info in candidates.iter().filter_map(read_candidate) {
-        match by_id.entry(info.session_id.clone()) {
-            Entry::Occupied(mut existing) => {
-                let better = info.last_modified > existing.get().last_modified
-                    || (info.last_modified == existing.get().last_modified
+fn read_all_and_sort(candidates: impl IntoIterator<Item = Candidate>) -> Vec<SessionInfo> {
+    let mut sessions: Vec<SessionInfo> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for candidate in candidates {
+        let Some(info) = read_candidate(&candidate) else {
+            continue;
+        };
+        match by_id.entry(candidate.session_id) {
+            Entry::Occupied(existing) => {
+                let current = &mut sessions[*existing.get()];
+                let better = info.last_modified > current.last_modified
+                    || (info.last_modified == current.last_modified
                         && normalized_path_key(&info.file_path)
-                            > normalized_path_key(&existing.get().file_path));
+                            > normalized_path_key(&current.file_path));
                 if better {
-                    existing.insert(info);
+                    *current = info;
                 }
             }
             Entry::Vacant(entry) => {
-                entry.insert(info);
+                entry.insert(sessions.len());
+                sessions.push(info);
             }
         }
     }
-    let mut sessions: Vec<SessionInfo> = by_id.into_values().collect();
-    sessions.sort_by(|left, right| {
+    // IDs are unique at this point, so there can be no ties to stabilize.
+    sessions.sort_unstable_by(|left, right| {
         right
             .last_modified
             .cmp(&left.last_modified)
             .then_with(|| right.session_id.cmp(&left.session_id))
-            .then_with(|| {
-                normalized_path_key(&right.file_path).cmp(&normalized_path_key(&left.file_path))
-            })
     });
     sessions
 }
@@ -490,12 +474,23 @@ fn parse_worktree_listing(stdout: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Reject the entire listing on a read error or overflow. A partial final
+/// worktree path could otherwise select a different project.
+fn read_worktree_output(pipe: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let count = pipe
+        .take(WORKTREE_GIT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (count as u64 <= WORKTREE_GIT_MAX_BYTES).then_some(bytes)
+}
+
 /// Run `git <args>` in `cwd` and return stdout when it exits successfully
 /// inside `timeout`.
 ///
 /// The pipe is drained on a helper thread so a large worktree listing cannot
-/// fill the pipe buffer and deadlock the child that this thread is waiting on;
-/// on timeout the child is killed before the reader is joined. `stderr` is
+/// fill the pipe buffer and deadlock the child that this thread is waiting on.
+/// On timeout the child is killed and reaped. `stderr` is
 /// discarded because legacy ignores it (`getWorktreePathsPortable` only reads
 /// `stdout`).
 fn git_stdout_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Option<String> {
@@ -507,14 +502,16 @@ fn git_stdout_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Opti
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut pipe = child.stdout.take()?;
+    let pipe = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::Read as _;
-        let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        let _ = sender.send(buffer);
+    let reader = std::thread::Builder::new().spawn(move || {
+        let _ = sender.send(read_worktree_output(pipe));
     });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -539,7 +536,7 @@ fn git_stdout_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Opti
     // the drain thread reports through a channel and is abandoned on timeout.
     // Killing the direct child above is best-effort; the caller still returns.
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let bytes = receiver.recv_timeout(remaining).ok()?;
+    let bytes = receiver.recv_timeout(remaining).ok()??;
     if !status.success() {
         return None;
     }
@@ -698,720 +695,73 @@ fn gather_all_candidates(config_home: &Path, do_stat: bool) -> Vec<Candidate> {
     all
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_session(home: &Path, project: &str, n: usize, body: &str) -> PathBuf {
+        let dir = legacy_projects_dir(home).join(project);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("00000000-0000-4000-8000-{n:012x}.jsonl"));
+        fs::write(&path, body).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn page_reads_stop_after_the_first_unique_readable_survivors() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for n in 1..=65 {
+            write_session(home, "a", n, r#"{"type":"user","content":"prompt"}"#);
+        }
+        let winner = write_session(home, "b", 65, r#"{"customTitle":"winner"}"#);
+        let broken = write_session(home, "c", 65, "{truncated");
+        let sidechain = write_session(home, "a", 64, r#"{"isSidechain":true,"summary":"skip"}"#);
+        let full = list_sessions_in_home(home, &ListSessionsOptions::default());
+        assert_eq!(full.len(), 64);
+        assert_eq!(full[0].file_path, winner);
+        let mut reads = Vec::new();
+        let page =
+            apply_sort_and_limit(gather_all_candidates(home, true), Some(1), 1, |candidate| {
+                reads.push(candidate.file_path.clone());
+                read_candidate(candidate)
+            });
+        assert_eq!(page, full[1..2]);
+        assert_eq!(
+            reads,
+            [broken, winner, sidechain, full[1].file_path.clone()]
+        );
+
+        let options = ListSessionsOptions {
+            limit: Some(0),
+            offset: Some(33),
+            ..ListSessionsOptions::default()
+        };
+        assert_eq!(list_sessions_in_home(home, &options), full[33..]);
+    }
+
+    #[test]
+    fn candidate_discovery_skips_uuid_named_directories_before_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::create_dir(dir.join("00000000-0000-4000-8000-000000000001.jsonl")).unwrap();
+        for do_stat in [false, true] {
+            assert!(list_candidates(dir, do_stat, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn worktree_output_accepts_the_bound_and_stops_at_the_first_extra_byte() {
+        let exact = std::io::repeat(b'x').take(WORKTREE_GIT_MAX_BYTES);
+        assert_eq!(
+            read_worktree_output(exact).unwrap().len() as u64,
+            WORKTREE_GIT_MAX_BYTES
+        );
+        let mut large = std::io::repeat(b'x').take(WORKTREE_GIT_MAX_BYTES + 2);
+        assert!(read_worktree_output(&mut large).is_none());
+        assert_eq!(large.limit(), 1);
+    }
+}

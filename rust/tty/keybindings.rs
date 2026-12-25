@@ -1,4 +1,4 @@
-﻿use std::collections::HashSet;
+use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
@@ -1711,8 +1711,135 @@ pub fn load_keybindings_from_disk(
     customization_enabled: bool,
     platform: DisplayPlatform,
 ) -> LoadedKeybindings {
-    let contents = keybindings_path().and_then(|path| std::fs::read_to_string(path).ok());
+    let contents = keybindings_path().and_then(|path| read_keybindings_file(&path).ok().flatten());
     load_keybindings(contents.as_deref(), customization_enabled, platform)
+}
+
+/// Maximum size of the user-maintained keybindings document. This is much
+/// larger than normal keybinding files while bounding accidental or hostile
+/// files in both startup and hot-reload paths.
+pub(crate) const MAX_KEYBINDINGS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read keybindings through one opened handle so a replacement or growth after
+/// metadata inspection cannot turn this configuration read into an unbounded
+/// allocation. Missing files retain the legacy defaults-without-warning path.
+pub(crate) fn read_keybindings_file(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::ErrorKind;
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "keybindings.json is not a regular file",
+        ));
+    }
+    let bytes = read_keybindings_bytes(&mut file, metadata.len(), MAX_KEYBINDINGS_FILE_BYTES)?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "keybindings.json is not UTF-8"))
+}
+
+fn read_keybindings_bytes(
+    reader: &mut impl std::io::Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read as _};
+
+    if metadata_len > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "keybindings.json exceeds its 1 MiB size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "keybindings.json exceeds its 1 MiB size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_keybindings_read_tests {
+    use super::{MAX_KEYBINDINGS_FILE_BYTES, read_keybindings_bytes, read_keybindings_file};
+    use std::io::{self, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let exact = vec![b'x'; 4];
+        assert_eq!(
+            read_keybindings_bytes(&mut exact.as_slice(), 4, 4).unwrap(),
+            exact
+        );
+        let over = vec![b'x'; 5];
+        assert!(read_keybindings_bytes(&mut over.as_slice(), 5, 4).is_err());
+    }
+
+    #[test]
+    fn reader_checks_metadata_and_stops_growth_at_cap_plus_one() {
+        let mut oversized = GrowingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        assert!(read_keybindings_bytes(&mut oversized, 5, 4).is_err());
+        assert_eq!(oversized.bytes_read, 0);
+
+        let mut growing = GrowingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        assert!(read_keybindings_bytes(&mut growing, 1, 4).is_err());
+        assert_eq!(growing.bytes_read, 5);
+    }
+
+    #[test]
+    fn file_reader_preserves_missing_and_rejects_invalid_utf8() {
+        let directory = tempfile::tempdir().expect("temporary keybindings directory");
+        let path = directory.path().join("keybindings.json");
+        assert_eq!(read_keybindings_file(&path).unwrap(), None);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_keybindings_file(&path).is_err());
+    }
+
+    #[test]
+    fn file_reader_accepts_a_real_exact_limit_document_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("temporary keybindings directory");
+        let path = directory.path().join("keybindings.json");
+        std::fs::write(&path, vec![b'x'; MAX_KEYBINDINGS_FILE_BYTES as usize]).unwrap();
+        assert_eq!(
+            read_keybindings_file(&path).unwrap().unwrap().len() as u64,
+            MAX_KEYBINDINGS_FILE_BYTES
+        );
+
+        std::fs::write(&path, vec![b'x'; MAX_KEYBINDINGS_FILE_BYTES as usize + 1]).unwrap();
+        assert!(read_keybindings_file(&path).is_err());
+    }
 }
 
 /// `generateKeybindingsTemplate`: reserved (non-rebindable) keys are

@@ -1,5 +1,5 @@
 //! Glob and Grep: workspace-scoped ripgrep-backed search.
-use super::shell_tools::run_bounded;
+use super::shell_tools::run_bounded_lines;
 use super::workspace::Workspace;
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -14,16 +14,10 @@ pub(crate) const GLOB_RESULT_LIMIT: usize = 100;
 pub(crate) const GREP_RESULT_LIMIT: usize = 250;
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Legacy's `GlobTool.prompt()` output 鈥?`DESCRIPTION` verbatim
-/// (`src/tools/GlobTool/prompt.ts:3-8`, returned unchanged by `prompt()` at
-/// `GlobTool.ts:143-145` and put on the wire as the tool `description` by
-/// `src/utils/api.ts:169-176`).
-///
-/// Captured from the running legacy module rather than transcribed:
-/// `bun .tmp-r50l1-globprompt.ts` wrote it to a file and reported
-/// `{len:371, bytes:371}`, pure ASCII, no CR, no BOM, no trailing newline, five
-/// lines. The `glob_description_is_the_legacy_prompt_verbatim` test pins that
-/// length and shape.
+/// Description for the root-scoped ripgrep glob tool. The legacy prompt was
+/// captured in an earlier development probe, but that probe and a verbatim
+/// parity test are not present in this checkout. This version states the
+/// supported behavior exposed by `execute`.
 ///
 /// Line 3 鈥?"sorted by modification time" 鈥?is the reason this port comes with
 /// an executor change: legacy's `glob()` passes `--sort=modified` to ripgrep
@@ -32,7 +26,7 @@ pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// `old, new, mid`; with it `old, mid, new`. Shipping the description without
 /// the flag would have advertised a behaviour the tool does not have, which is
 /// worse than the previous one-line stub.
-pub const GLOB_DESCRIPTION: &str = r#"- Fast file pattern matching tool that works with any codebase size
+pub const GLOB_DESCRIPTION: &str = r#"- Match file paths using glob patterns
 - Supports glob patterns like "**/*.js" or "src/**/*.ts"
 - Returns matching file paths sorted by modification time
 - Use this tool when you need to find files by name patterns
@@ -164,6 +158,24 @@ fn is_sort_rejection(stderr: &str) -> bool {
     stderr.contains("sorting by last modified isn't supported")
 }
 
+/// Later ripgrep globs take priority. Keep the VCS exclusions after all
+/// caller-supplied filters, including when retrying without modification sort.
+fn append_search_scope(cmd: &mut Command, relative: &Path) {
+    const VCS_DIRS: &str = "{.git,.hg,.svn,.jj,.bzr,.sl}";
+    // Match Windows metadata names regardless of case without changing the
+    // caller's glob matching rules.
+    let exclude = if cfg!(windows) { "--iglob" } else { "-g" };
+    // Prune directory traversal and filter descendants even when the search
+    // starts inside a metadata directory. A file named .git remains a file.
+    cmd.arg(exclude).arg(format!("!{VCS_DIRS}/"));
+    cmd.arg(exclude).arg(format!("!**/{VCS_DIRS}/**"));
+    cmd.arg("--").arg(if relative.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        relative
+    });
+}
+
 /// The Glob retry: the first attempt minus the one unsupported flag.
 ///
 /// Built from the same [`crate::ripgrep::Config`] as the first attempt, so the
@@ -178,16 +190,9 @@ fn glob_retry_command(
     let mut retry = Command::new(&rg.command);
     retry.args(&rg.args);
     retry.current_dir(workspace.root()).args(["--hidden"]);
-    for excluded in [".git", ".hg", ".svn", ".jj", ".bzr", ".sl"] {
-        retry.arg("-g").arg(format!("!{excluded}/**"));
-    }
     // Same argv minus the one unsupported flag.
     retry.args(glob_rg_args_without_sort()).arg(pattern);
-    retry.arg("--").arg(if relative.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        relative
-    });
+    append_search_scope(&mut retry, relative);
     retry
 }
 
@@ -253,6 +258,39 @@ fn ensure_process_ripgrep(config: &crate::ripgrep::Config) -> Result<()> {
     )
 }
 
+/// Context rows do not correspond one-to-one with matches. Only bound plain
+/// content searches, retaining an extra match to distinguish a full last page.
+fn add_content_limits(
+    cmd: &mut Command,
+    input: &Value,
+    offset: usize,
+    max: usize,
+    allow_match_limit: bool,
+) -> Result<()> {
+    // Validate all four fields before applying the existing precedence.
+    let context = Workspace::non_negative_usize(input, "context")?;
+    let context_c = Workspace::non_negative_usize(input, "-C")?;
+    let before = Workspace::non_negative_usize(input, "-B")?;
+    let after = Workspace::non_negative_usize(input, "-A")?;
+    if let Some(context) = context.or(context_c) {
+        cmd.args(["-C", &context.to_string()]);
+    } else if before.is_some() || after.is_some() {
+        if let Some(before) = before {
+            cmd.args(["-B", &before.to_string()]);
+        }
+        if let Some(after) = after {
+            cmd.args(["-A", &after.to_string()]);
+        }
+    } else if allow_match_limit
+        && let Some(count) = offset.checked_add(max).and_then(|end| end.checked_add(1))
+    {
+        // rg limits each file separately. The global page is still sliced
+        // after capture, in path order. Unlimited pages overflow the addition.
+        cmd.args(["--max-count", &count.to_string()]);
+    }
+    Ok(())
+}
+
 /// Execute a `Glob` or `Grep` call.
 pub(crate) fn execute(
     workspace: &Workspace,
@@ -306,10 +344,6 @@ pub(crate) fn execute(
     let mut cmd = Command::new(&rg.command);
     cmd.args(&rg.args);
     cmd.current_dir(workspace.root()).args(["--hidden"]);
-    // Keep repository metadata out of search results, matching the legacy tools.
-    for excluded in [".git", ".hg", ".svn", ".jj", ".bzr", ".sl"] {
-        cmd.arg("-g").arg(format!("!{excluded}/**"));
-    }
     if name == "Glob" {
         if !path.is_dir() {
             bail!("Glob path must be a directory");
@@ -328,7 +362,8 @@ pub(crate) fn execute(
         // Applied to every Grep mode, as legacy does in one place before the
         // mode flags; `-l`/`-c` never print content so only content mode sees
         // the effect.
-        cmd.args(["--max-columns", "500"]);
+        // Offset pagination needs the same file order across invocations.
+        cmd.args(["--max-columns", "500", "--sort=path"]);
         match mode {
             OutputMode::FilesWithMatches => {
                 cmd.arg("-l");
@@ -346,26 +381,14 @@ pub(crate) fn execute(
         if Workspace::optional_bool(input, "-i")?.unwrap_or(false) {
             cmd.arg("-i");
         }
-        if Workspace::optional_bool(input, "multiline")?.unwrap_or(false) {
+        let multiline = Workspace::optional_bool(input, "multiline")?.unwrap_or(false);
+        if multiline {
             cmd.args(["-U", "--multiline-dotall"]);
         }
         if mode == OutputMode::Content {
-            // Legacy precedence (`GrepTool.ts:362-376`): `context` beats `-C`,
-            // and either beats the asymmetric pair.
-            let context = Workspace::non_negative_usize(input, "context")?;
-            let context_c = Workspace::non_negative_usize(input, "-C")?;
-            let context_before = Workspace::non_negative_usize(input, "-B")?;
-            let context_after = Workspace::non_negative_usize(input, "-A")?;
-            if let Some(context) = context.or(context_c) {
-                cmd.args(["-C", &context.to_string()]);
-            } else {
-                if let Some(before) = context_before {
-                    cmd.args(["-B", &before.to_string()]);
-                }
-                if let Some(after) = context_after {
-                    cmd.args(["-A", &after.to_string()]);
-                }
-            }
+            // A command-line limit would override a user's ripgrep config.
+            let allow_match_limit = !multiline && std::env::var_os("RIPGREP_CONFIG_PATH").is_none();
+            add_content_limits(&mut cmd, input, offset, max, allow_match_limit)?;
         }
         if let Some(file_type) = Workspace::optional_str(input, "type")? {
             if !file_type.is_empty() {
@@ -396,12 +419,8 @@ pub(crate) fn execute(
         Some(relative) => relative,
         None => path.as_path(),
     };
-    cmd.arg("--").arg(if relative.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        relative
-    });
-    let output = run_bounded(cmd, cancelled, SEARCH_TIMEOUT)?;
+    append_search_scope(&mut cmd, relative);
+    let output = run_bounded_lines(cmd, cancelled, SEARCH_TIMEOUT, offset)?;
     // rg exit 1 means no matches; 2 means invalid pattern or search failure.
     //
     // One failure is not the user's fault and not a bad pattern: the vendored
@@ -435,10 +454,11 @@ pub(crate) fn execute(
     };
     if let Some(stderr) = rejected {
         if name == "Glob" && is_sort_rejection(&stderr) {
-            output = run_bounded(
+            output = run_bounded_lines(
                 glob_retry_command(rg, workspace, pattern, relative),
                 cancelled,
                 SEARCH_TIMEOUT,
+                offset,
             )?;
             sort_degraded = true;
             crate::diagnostics::log_for_debugging(
@@ -453,46 +473,13 @@ pub(crate) fn execute(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    // Two independent kinds of truncation, rendered differently. Legacy has
-    // only the first: `applyHeadLimit` (`GrepTool.ts:110-128`) slices and
-    // reports `appliedLimit` *only when it actually truncated*, and every mode
-    // turns that into its own marker. The second is this port's 64 KiB capture
-    // cap (`STREAM_LIMIT`), which legacy answers with a `maxBuffer` error and
-    // partial lines, so it gets a note of its own rather than a fake limit.
-    let stream_truncated = output.truncated;
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| match mode {
-            // Context and match lines both start with the path, so the prefix
-            // can be dropped before the first `:`/`-` separator without
-            // splitting the line.
-            // Content lines are ripgrep's own `path:line:text`, which legacy
-            // passes through with its `./` prefix (pinned by
-            // `execute_leaves_an_under_cap_result_untouched`); only the file
-            // list below is re-rendered through `toRelativePath`.
-            OutputMode::Content => line.to_owned(),
-            // Content may contain ':'; preserve the entire match line.
-            OutputMode::FilesWithMatches | OutputMode::Count => {
-                let relative = Path::new(line)
-                    .strip_prefix(workspace.root())
-                    .unwrap_or_else(|_| Path::new(line))
-                    .display()
-                    .to_string();
-                strip_search_root_prefix(&relative).to_owned()
-            }
-        })
-        .collect();
-    // Legacy applies offset first, then head_limit (`GrepTool.ts:110-128`).
-    if offset >= lines.len() {
-        lines.clear();
-    } else {
-        lines.drain(..offset);
-    }
-    let limit_truncated = lines.len() > max;
-    if limit_truncated {
-        lines.truncate(max);
-    }
+    let (lines, more_rows) = search_page(&text, workspace.root(), mode, max);
+    // The reader has already skipped offset and kept complete rows. If the
+    // requested page fits, disclose only its row limit. Otherwise name the
+    // next offset so a caller can resume at the first omitted row.
+    let stream_truncated = output.stdout_truncated && lines.len() < max;
+    let limit_truncated = more_rows || (lines.len() == max && output.stdout_truncated);
     // Legacy's `formatLimitInfo` (`GrepTool.ts:134-142`) — `limit: N` only when
     // the slice truncated, `offset: M` whenever the caller paginated.
     let pagination = pagination_info(
@@ -578,15 +565,17 @@ pub(crate) fn execute(
     if body.is_empty() {
         body.push_str("No matches found");
     }
-    // Port-only disclosure for this port's capture cap: legacy's `rg` output is
-    // bounded by `maxBuffer` and surfaces as an error, so it has no equivalent
-    // sentence. Keeping the list silent here would present a partial list as a
-    // complete one.
     if stream_truncated {
-        body.push('\n');
-        body.push_str(
-            "(Note: ripgrep's output hit this port's capture limit, so this list may be incomplete.)",
-        );
+        if name == "Grep" {
+            let next = offset.saturating_add(lines.len());
+            body.push_str(&format!(
+                "\n(Note: ripgrep's output hit the capture limit. Continue with offset: {next}.)"
+            ));
+        } else {
+            body.push_str(
+                "\n(Note: ripgrep's output hit this port's capture limit, so this list may be incomplete.)",
+            );
+        }
     }
     // Disclose the degraded ordering instead of silently returning an
     // unspecified order under a description that promises modification-time
@@ -601,17 +590,45 @@ pub(crate) fn execute(
     Ok(body)
 }
 
+/// Borrow just the requested page. A single lookahead distinguishes an exact
+/// fit from a truncated page without formatting the rest of the capture.
+fn search_page<'a>(
+    text: &'a str,
+    root: &Path,
+    mode: OutputMode,
+    limit: usize,
+) -> (Vec<&'a str>, bool) {
+    let mut rows = text.lines();
+    let page = rows
+        .by_ref()
+        .take(limit)
+        .map(|line| match mode {
+            // Content preserves ripgrep's path prefix and context separators.
+            OutputMode::Content => line,
+            OutputMode::FilesWithMatches | OutputMode::Count => {
+                let relative = Path::new(line)
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .unwrap_or(line);
+                strip_search_root_prefix(relative)
+            }
+        })
+        .collect();
+    (page, rows.next().is_some())
+}
+
 /// `filename:count` lines as `(total matches, number of files)`
 /// (`GrepTool.ts:499-512`). `rsplit_once` keeps a Windows drive prefix intact.
-fn count_totals(lines: &[String]) -> (u64, u64) {
+fn count_totals(lines: &[&str]) -> (u64, u64) {
     let mut matches = 0;
     let mut files = 0;
-    for line in lines {
-        if let Some((_, count)) = line.rsplit_once(':') {
-            if let Ok(count) = count.parse::<u64>() {
-                matches += count;
-                files += 1;
-            }
+    for &line in lines {
+        // rg -c prints a bare count for an explicit single-file operand.
+        let count = line.rsplit_once(':').map_or(line, |(_, n)| n);
+        if let Ok(count) = count.parse::<u64>() {
+            matches += count;
+            files += 1;
         }
     }
     (matches, files)
@@ -650,1006 +667,84 @@ fn pagination_info(applied_limit: Option<usize>, applied_offset: usize) -> Strin
     parts.join(", ")
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod search_count_tests {
+    use super::{
+        Command, OutputMode, Path, add_content_limits, append_search_scope, count_totals,
+        search_page,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn search_scope_excludes_metadata_after_user_filters_and_before_the_operand() {
+        let exclude = if cfg!(windows) { "--iglob" } else { "-g" };
+        for (relative, operand) in [("", "."), ("-src", "-src")] {
+            let mut cmd = Command::new("rg");
+            cmd.args(["-g", "*.rs"]);
+            append_search_scope(&mut cmd, Path::new(relative));
+            assert!(cmd.get_args().eq([
+                "-g",
+                "*.rs",
+                exclude,
+                "!{.git,.hg,.svn,.jj,.bzr,.sl}/",
+                exclude,
+                "!**/{.git,.hg,.svn,.jj,.bzr,.sl}/**",
+                "--",
+                operand,
+            ]));
+        }
+    }
+
+    #[test]
+    fn content_match_limit_includes_offset_and_one_lookahead() {
+        for (offset, max, expected) in [(0, 250, "251"), (5957, 2, "5960")] {
+            let mut cmd = Command::new("rg");
+            add_content_limits(&mut cmd, &json!({}), offset, max, true).unwrap();
+            assert!(cmd.get_args().eq(["--max-count", expected]));
+        }
+        for (offset, max, allowed) in [(0, usize::MAX, true), (usize::MAX, 1, true), (0, 1, false)]
+        {
+            let mut cmd = Command::new("rg");
+            add_content_limits(&mut cmd, &json!({}), offset, max, allowed).unwrap();
+            assert_eq!(cmd.get_args().count(), 0);
+        }
+    }
+
+    #[test]
+    fn content_context_preserves_precedence_and_validation() {
+        let mut cmd = Command::new("rg");
+        let input = json!({"context": 1, "-C": 2, "-B": 3, "-A": 4});
+        add_content_limits(&mut cmd, &input, 0, 1, true).unwrap();
+        assert!(cmd.get_args().eq(["-C", "1"]));
+        let mut cmd = Command::new("rg");
+        let input = json!({"-B": 3, "-A": 4});
+        add_content_limits(&mut cmd, &input, 0, 1, true).unwrap();
+        assert!(cmd.get_args().eq(["-B", "3", "-A", "4"]));
+        let invalid = json!({"context": 1, "-A": null});
+        assert!(add_content_limits(&mut cmd, &invalid, 0, 1, true).is_err());
+    }
+
+    #[test]
+    fn content_page_preserves_prefixes_and_only_reports_omitted_rows() {
+        let text = "./a:1:界\r\n--\n./a-3-next\n";
+        let page = |limit| search_page(text, Path::new("."), OutputMode::Content, limit);
+        assert_eq!(page(1), (vec!["./a:1:界"], true));
+        assert_eq!(page(3), (vec!["./a:1:界", "--", "./a-3-next"], false));
+        assert_eq!(page(usize::MAX), page(3));
+    }
+
+    #[test]
+    fn count_page_normalizes_paths_and_counts_only_visible_rows() {
+        let text = "./a:2\n.\\b:3\nroot/c:4\nother/d:5";
+        let (rows, more) = search_page(text, Path::new("root"), OutputMode::Count, 3);
+        assert_eq!(rows, ["a:2", "b:3", "c:4"]);
+        assert!(more);
+        assert_eq!(count_totals(&rows), (9, 3));
+    }
+
+    #[test]
+    fn count_accepts_both_bare_and_path_prefixed_rows() {
+        assert_eq!(count_totals(&["300"]), (300, 1));
+        assert_eq!(count_totals(&[r"E:\one.txt:123", "two.txt:123"]), (246, 2));
+    }
+}

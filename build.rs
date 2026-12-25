@@ -11,15 +11,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CODENESS_SOURCE_REVISION");
     println!("cargo:rerun-if-env-changed=CODENESS_SOURCE_DIRTY");
     emit_source_metadata_rerun_triggers();
-    println!("cargo:rustc-env=CODENESS_BUILD_TARGET={}", env_value("TARGET"));
+    println!(
+        "cargo:rustc-env=CODENESS_BUILD_TARGET={}",
+        env_value("TARGET")
+    );
     println!(
         "cargo:rustc-env=CODENESS_SOURCE_REVISION={}",
         source_revision()
     );
-    println!(
-        "cargo:rustc-env=CODENESS_SOURCE_DIRTY={}",
-        source_dirty()
-    );
+    println!("cargo:rustc-env=CODENESS_SOURCE_DIRTY={}", source_dirty());
 
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os != "windows" {
@@ -45,25 +45,37 @@ fn emit_source_metadata_rerun_triggers() {
     }
 
     if let Some((git_dir, common_dir)) = git_directories(&manifest_dir, &git_entry) {
-        let watch_existing = |path: std::path::PathBuf| {
+        let head = git_dir.join("HEAD");
+        let reference_dir = common_dir.as_ref().unwrap_or(&git_dir);
+        for path in [
+            head.clone(),
+            git_dir.join("index"),
+            git_dir.join("commondir"),
+            reference_dir.join("packed-refs"),
+        ] {
             if path.is_file() {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
-        };
-        let head = git_dir.join("HEAD");
-        watch_existing(head.clone());
-        watch_existing(git_dir.join("index"));
-        watch_existing(git_dir.join("packed-refs"));
-        if let Some(common_dir) = &common_dir {
-            watch_existing(common_dir.join("packed-refs"));
         }
 
-        if let Ok(head_contents) = std::fs::read_to_string(&head) {
-            if let Some(reference) = head_contents.trim().strip_prefix("ref: ") {
-                watch_existing(git_dir.join(reference));
-                if let Some(common_dir) = &common_dir {
-                    watch_existing(common_dir.join(reference));
-                }
+        if let Ok(head_contents) = std::fs::read_to_string(&head)
+            && let Some(reference) = head_contents.trim().strip_prefix("ref: ")
+        {
+            let reference_dir = if reference.starts_with("refs/bisect/")
+                || reference.starts_with("refs/worktree/")
+                || reference.starts_with("refs/rewritten/")
+            {
+                &git_dir
+            } else {
+                reference_dir
+            };
+            // A packed reference has no loose file. Watching that missing path
+            // makes Cargo rerun this build script on every invocation. Its
+            // existing parent also detects a future loose reference.
+            let mut path = reference_dir.join(reference);
+            while !path.exists() && path.pop() {}
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
             }
         }
 
@@ -116,7 +128,11 @@ fn emit_worktree_rerun_triggers(manifest_dir: &std::path::Path) {
     }
 
     let mut directories = std::collections::BTreeSet::new();
-    for relative in output.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+    for relative in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
         let relative = std::path::PathBuf::from(String::from_utf8_lossy(relative).as_ref());
         let path = manifest_dir.join(&relative);
         if !path.is_file() {
@@ -171,10 +187,10 @@ fn valid_revision(value: &str) -> bool {
 }
 
 fn source_dirty() -> String {
-    if let Ok(value) = std::env::var("CODENESS_SOURCE_DIRTY") {
-        if matches!(value.as_str(), "true" | "false" | "unknown") {
-            return value;
-        }
+    if let Ok(value) = std::env::var("CODENESS_SOURCE_DIRTY")
+        && matches!(value.as_str(), "true" | "false" | "unknown")
+    {
+        return value;
     }
 
     let output = std::process::Command::new("git")

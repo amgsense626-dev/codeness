@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 
 
-STORAGE_ROOT = Path(r"E:\claudex")
+STORAGE_ROOT = Path(r"E:\codeness\test")
 ROOT_INPUTS = frozenset({"Cargo.toml", "Cargo.lock", "build.rs", "package.json", "rust-toolchain.toml", "LICENSE"})
 PUBLISHED_SCRIPTS = frozenset({
     "scripts/archive-source.py", "scripts/disk.ps1", "scripts/export-source.py",
@@ -30,6 +30,7 @@ ASSETS = frozenset(
 # This is a reviewed file allowlist, not a recursive copy of a dirty checkout.
 # Adding a production module requires reviewing its source/export dependencies.
 RUNTIME_RS = frozenset("""
+rust/async_host.rs
 rust/agent_diagnostics.rs
 rust/agent_execution.rs
 rust/agent_health.rs
@@ -70,6 +71,8 @@ rust/command_history/statistics.rs
 rust/command_queue.rs
 rust/command_registry.rs
 rust/commands.rs
+rust/commands_completion.rs
+rust/commands_sandbox.rs
 rust/commit_attribution.rs
 rust/compact.rs
 rust/computer_use/app_names.rs
@@ -136,6 +139,7 @@ rust/install_github_app.rs
 rust/instruction_context.rs
 rust/iteration.rs
 rust/json.rs
+rust/jsonc.rs
 rust/legacy_config.rs
 rust/legacy_sidecar.rs
 rust/lib.rs
@@ -145,6 +149,7 @@ rust/logging.rs
 rust/lsp_diagnostics.rs
 rust/main.rs
 rust/markdown_config.rs
+rust/mcp/elicitation_validation.rs
 rust/mcp/legacy.rs
 rust/mcp/mod.rs
 rust/mcp_claudeai.rs
@@ -246,6 +251,7 @@ rust/tools/bash_sandbox_gate.rs
 rust/tools/bash_security.rs
 rust/tools/bash_semantics.rs
 rust/tools/brief_tool.rs
+rust/tools/call_scheduling.rs
 rust/tools/config_tool.rs
 rust/tools/cron.rs
 rust/tools/discover_skills.rs
@@ -316,6 +322,7 @@ rust/tty/feedback_dialog.rs
 rust/tty/file_suggestions.rs
 rust/tty/global_search.rs
 rust/tty/hooks_dialog.rs
+rust/tty/hyperlinks.rs
 rust/tty/identity.rs
 rust/tty/ink.rs
 rust/tty/input_mode.rs
@@ -342,12 +349,14 @@ rust/tty/memory_dialog.rs
 rust/tty/message_selector.rs
 rust/tty/model_picker.rs
 rust/tty/model_tier.rs
+rust/tty/mouse_gate.rs
 rust/tty/multiline.rs
 rust/tty/pending_effort.rs
 rust/tty/permissions_dialog.rs
 rust/tty/plugin_manager.rs
 rust/tty/preview_display.rs
 rust/tty/preview_text.rs
+rust/tty/progress_throttle.rs
 rust/tty/prompt_editor.rs
 rust/tty/prompt_suggestion.rs
 rust/tty/provider_manager.rs
@@ -388,9 +397,11 @@ rust/tty/vim.rs
 rust/tty/wheel.rs
 rust/tty/word_breaks.rs
 rust/tty/wrap.rs
+rust/turn_preferences.rs
 rust/update_command.rs
 rust/upstream_proxy.rs
 rust/validation.rs
+rust/verification.rs
 rust/voice/capture.rs
 rust/voice/gates.rs
 rust/voice/keyterms.rs
@@ -411,7 +422,8 @@ rust/workspaces.rs
 # or README that can silently overwrite a reviewed change on the next export.
 PUBLICATION_INPUTS = frozenset({
     "README.md", ".gitignore", ".gitattributes", ".github/workflows/source.yml",
-    "docs/licensing-options.md", "docs/product-capabilities.md",
+    "CONTRIBUTING.md", "docs/licensing-options.md", "docs/product-capabilities.md",
+    "docs/developer-architecture.md",
 })
 
 

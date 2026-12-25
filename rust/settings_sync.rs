@@ -51,6 +51,7 @@
 //!   is not (no descriptor transport in this crate).
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -311,16 +312,23 @@ pub struct HttpRequest {
 /// (`classifyAxiosError`, `src/utils/errors.ts:213-237`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpOutcome {
-    Response { status: u16, body: String },
+    // Keep the raw bytes so invalid UTF-8 fails JSON parsing before any local writes.
+    Response { status: u16, body: Vec<u8> },
     Timeout,
     Connect,
     Other(String),
 }
 
+const MAX_SETTINGS_SYNC_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Real blocking HTTP. `reqwest` mirrors the sibling
 /// `remote_settings_sync`/`policy_limits` services.
 pub fn send_http(request: &HttpRequest) -> HttpOutcome {
+    use std::io::Read as _;
+
     let client = match reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(SETTINGS_SYNC_TIMEOUT_MS))
         .timeout(Duration::from_millis(SETTINGS_SYNC_TIMEOUT_MS))
         .build()
     {
@@ -340,10 +348,27 @@ pub fn send_http(request: &HttpRequest) -> HttpOutcome {
     match builder.send() {
         Ok(response) => {
             let status = response.status().as_u16();
-            match response.text() {
-                Ok(body) => HttpOutcome::Response { status, body },
-                Err(error) => HttpOutcome::Other(error.to_string()),
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_SETTINGS_SYNC_BODY_BYTES as u64)
+            {
+                return HttpOutcome::Other(format!(
+                    "settings sync response exceeds {MAX_SETTINGS_SYNC_BODY_BYTES} bytes"
+                ));
             }
+            let mut body = Vec::new();
+            if let Err(error) = response
+                .take(MAX_SETTINGS_SYNC_BODY_BYTES as u64 + 1)
+                .read_to_end(&mut body)
+            {
+                return HttpOutcome::Other(error.to_string());
+            }
+            if body.len() > MAX_SETTINGS_SYNC_BODY_BYTES {
+                return HttpOutcome::Other(format!(
+                    "settings sync response exceeds {MAX_SETTINGS_SYNC_BODY_BYTES} bytes"
+                ));
+            }
+            HttpOutcome::Response { status, body }
         }
         Err(error) if error.is_timeout() => HttpOutcome::Timeout,
         Err(error) if error.is_connect() => HttpOutcome::Connect,
@@ -375,7 +400,7 @@ pub fn fetch_once(
     });
     match outcome {
         HttpOutcome::Response { status: 404, .. } => FetchResult::Empty,
-        HttpOutcome::Response { status: 200, body } => match serde_json::from_str::<Value>(&body) {
+        HttpOutcome::Response { status: 200, body } => match serde_json::from_slice(&body) {
             Ok(value) => match parse_user_sync_data(&value) {
                 Ok(data) => FetchResult::Data(data),
                 Err(_) => FetchResult::Failed {
@@ -465,7 +490,7 @@ pub fn upload_once(
             status: 200..=299,
             body,
         } => {
-            let parsed = serde_json::from_str::<Value>(&body).ok();
+            let parsed = serde_json::from_slice::<Value>(&body).ok();
             UploadResult {
                 success: true,
                 checksum: parsed
@@ -519,16 +544,121 @@ impl SyncPaths {
 /// replaces invalid bytes; `from_utf8_lossy` matches that instead of failing
 /// the whole sync.
 pub fn try_read_file_for_sync(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > MAX_FILE_SIZE_BYTES as u64 {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_sync_file_bytes(file, metadata.len(), MAX_FILE_SIZE_BYTES)?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
-    if content.trim().is_empty() {
+    // A replacement character can take more bytes than the invalid input.
+    if exceeds_size_limit(&content) || content.trim().is_empty() {
         return None;
     }
     Some(content)
+}
+
+/// Read from the same opened file handle used for the metadata precheck. The
+/// extra byte detects replacement/growth after metadata was observed without
+/// allowing an over-limit document to be fully allocated.
+fn read_sync_file_bytes(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let max_bytes_u64 = u64::try_from(max_bytes).ok()?;
+    if metadata_len > max_bytes_u64 {
+        return None;
+    }
+    let capacity = usize::try_from(metadata_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod bounded_sync_file_read_tests {
+    use super::{MAX_FILE_SIZE_BYTES, read_sync_file_bytes, try_read_file_for_sync};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn reader_accepts_exact_limit_and_rejects_metadata_or_read_growth_over_limit() {
+        assert_eq!(
+            read_sync_file_bytes(Cursor::new(b"four"), 4, 4).unwrap(),
+            b"four"
+        );
+        assert!(read_sync_file_bytes(Cursor::new(b"large"), 5, 4).is_none());
+        assert!(read_sync_file_bytes(Cursor::new(b"large"), 4, 4).is_none());
+    }
+
+    #[test]
+    fn reader_rejects_oversized_metadata_without_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        assert!(read_sync_file_bytes(NoRead, 5, 4).is_none());
+    }
+
+    #[test]
+    fn reader_stops_after_one_growth_sentinel_byte() {
+        let mut reader = CountingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        assert!(read_sync_file_bytes(&mut reader, 1, 16).is_none());
+        assert_eq!(reader.bytes_read, 17);
+    }
+
+    #[test]
+    fn path_reader_preserves_missing_blank_and_oversized_fallbacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-settings.json");
+        assert!(try_read_file_for_sync(&missing).is_none());
+        let blank = directory.path().join("blank-settings.json");
+        std::fs::write(&blank, b" \n\t").unwrap();
+        assert!(try_read_file_for_sync(&blank).is_none());
+        let oversized = directory.path().join("oversized-settings.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_FILE_SIZE_BYTES as u64 + 1).unwrap();
+        assert!(try_read_file_for_sync(&oversized).is_none());
+        assert_eq!(
+            std::fs::metadata(&oversized).unwrap().len(),
+            MAX_FILE_SIZE_BYTES as u64 + 1
+        );
+    }
+
+    #[test]
+    fn path_reader_keeps_node_lossy_utf8_decoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lossy-settings.json");
+        std::fs::write(&path, [b'a', 0xff, b'b']).unwrap();
+        assert_eq!(try_read_file_for_sync(&path).as_deref(), Some("a\u{fffd}b"));
+    }
 }
 
 /// `buildEntriesFromLocalFiles` (`index.ts:418-459`). Project keys exist only
@@ -1004,803 +1134,79 @@ pub fn normalize_git_remote_url(url: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod sync_encoding_tests {
+    use super::*;
+    use std::fs;
+
+    fn paths(root: &Path) -> SyncPaths {
+        SyncPaths {
+            user_settings: root.join("settings.json"),
+            user_memory: root.join("CLAUDE.md"),
+            local_settings: root.join("settings.local.json"),
+            local_memory: root.join("CLAUDE.local.md"),
+        }
+    }
+
+    #[test]
+    fn malformed_utf8_download_preserves_local_entries_until_a_valid_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths(directory.path());
+        fs::write(&paths.user_memory, b"local").unwrap();
+        let request = SettingsSyncRequest {
+            access_token: Some("synthetic".into()),
+            ..SettingsSyncRequest::default()
+        };
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "userId": "test", "version": 1, "lastModified": "now", "checksum": "abc",
+            "content": {"entries": {USER_MEMORY_KEY: "remote!"}}
+        }))
+        .unwrap();
+        let index = bytes.iter().position(|byte| *byte == b'!').unwrap();
+        let download = |body: &[u8]| {
+            let send = |_: &HttpRequest| HttpOutcome::Response {
+                status: 200,
+                body: body.to_vec(),
+            };
+            download_with(
+                true,
+                0,
+                &|| fetch_once(&request, &send),
+                &|_| Duration::ZERO,
+                &|_| unreachable!(),
+                &paths,
+                None,
+            )
+        };
+
+        bytes[index] = 0xff;
+        let outcome = download(&bytes);
+        assert_eq!(fs::read(&paths.user_memory).unwrap(), b"local");
+        assert!(matches!(outcome, DownloadOutcome::FetchFailed { .. }));
+
+        bytes[index] = b'!';
+        assert!(download(&bytes).applied());
+        assert_eq!(fs::read(&paths.user_memory).unwrap(), b"remote!");
+    }
+
+    #[test]
+    fn upload_checks_the_decoded_byte_limit_per_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths(directory.path());
+        fs::write(&paths.user_settings, b"{}").unwrap();
+        let mut bytes = vec![b'x'; MAX_FILE_SIZE_BYTES - 2];
+        bytes[0] = 0xff; // One invalid byte expands to a three-byte replacement character.
+        fs::write(&paths.user_memory, &bytes).unwrap();
+        let entries = build_local_entries(&paths, None);
+        assert_eq!(entries[USER_MEMORY_KEY].len(), MAX_FILE_SIZE_BYTES);
+
+        bytes.push(b'x');
+        fs::write(&paths.user_memory, bytes).unwrap();
+        let entries = build_local_entries(&paths, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[USER_SETTINGS_KEY], "{}");
+    }
+}
+
+#[cfg(test)]
 #[path = "../tests/settings_sync_regressions.rs"]
 mod tests;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

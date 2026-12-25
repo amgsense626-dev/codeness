@@ -8,7 +8,7 @@
 //!   [`LegacyTranscript::quarantine`] instead of aborting the whole read, so a
 //!   single corrupt append cannot hide an otherwise valid conversation.
 //! * [`import`] materializes a Rust-native [`Session`] on explicit request. It
-//!   preserves the `parentUuid` chain, tool_use / tool_result / thinking
+//!   preserves the `parentUuid` chain, `tool_use` / `tool_result` / `thinking`
 //!   blocks, and every session-scoped metadata entry it understands. Anything
 //!   it cannot represent is reported in `metadata.migration_warnings`; the
 //!   source file is left byte-identical.
@@ -32,6 +32,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -364,14 +366,17 @@ impl TranscriptEntry {
             || self.kind != EntryKind::User
             || self.mirror_format().is_none()
             || self.blocks.is_empty()
-            || !self.blocks.iter().all(|block| matches!(block, TranscriptBlock::Text { .. }))
+            || !self
+                .blocks
+                .iter()
+                .all(|block| matches!(block, TranscriptBlock::Text { .. }))
         {
             bail!("invalid native JSONL mirror role metadata");
         }
         Ok("system")
     }
 
-    /// Legacy `hasVisibleUserContent`: text or media, not a bare tool_result,
+    /// Legacy `hasVisibleUserContent`: text or media, not a bare `tool_result`,
     /// and never a meta message.
     pub fn has_visible_user_content(&self) -> bool {
         if self.kind != EntryKind::User || self.is_meta {
@@ -425,7 +430,7 @@ impl TranscriptEntry {
                     None => blocks.push(ContentBlock::Reasoning(thinking.clone())),
                 },
                 TranscriptBlock::RedactedThinking { data } => {
-                    blocks.push(ContentBlock::RedactedThinking { data: data.clone() })
+                    blocks.push(ContentBlock::RedactedThinking { data: data.clone() });
                 }
                 TranscriptBlock::ToolUse { id, name, input } => {
                     blocks.push(ContentBlock::ToolUse(ToolCall {
@@ -445,6 +450,7 @@ impl TranscriptEntry {
                     let raw_block = self
                         .raw
                         .pointer("/message/content")
+                        .or_else(|| self.raw.get("content"))
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
@@ -497,10 +503,7 @@ impl TranscriptEntry {
                             .filter(|items| {
                                 native_mirror
                                     || items.iter().any(|item| {
-                                        matches!(
-                                            item["type"].as_str(),
-                                            Some("image") | Some("document")
-                                        )
+                                        matches!(item["type"].as_str(), Some("image" | "document"))
                                     })
                             })
                             .cloned();
@@ -1069,8 +1072,7 @@ pub fn strip_invalid_permission_mode(
     }
     let removed = value
         .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string());
+        .map_or_else(|| value.to_string(), str::to_owned);
     object.remove("permissionMode");
     Some(removed)
 }
@@ -1119,8 +1121,8 @@ fn parse_attribution_snapshot(entry: &TranscriptEntry) -> Option<AttributionSnap
     let string = |key: &str| {
         raw.get(key)
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
             .unwrap_or_default()
+            .to_owned()
     };
     let number = |key: &str| {
         raw.get(key)
@@ -1192,12 +1194,11 @@ pub fn attribution_snapshots_from_entries(
         let Some(snapshot) = parse_attribution_snapshot(entry) else {
             continue;
         };
-        match index.get(&snapshot.message_id) {
-            Some(&at) => snapshots[at] = snapshot,
-            None => {
-                index.insert(snapshot.message_id.clone(), snapshots.len());
-                snapshots.push(snapshot);
-            }
+        if let Some(&at) = index.get(&snapshot.message_id) {
+            snapshots[at] = snapshot;
+        } else {
+            index.insert(snapshot.message_id.clone(), snapshots.len());
+            snapshots.push(snapshot);
         }
     }
     snapshots
@@ -1384,7 +1385,7 @@ pub const TRANSCRIPT_PREVIEW_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// 50 MiB cap is checked against the stat size before the file is opened, and
 /// again against the bytes actually consumed so a file that grows under the
 /// reader cannot turn into an unbounded allocation. The resulting transcript
-/// is identical to [`parse_transcript`] over the same (lossily decoded) bytes,
+/// is identical to `parse_transcript` over the same (lossily decoded) bytes,
 /// including the leading-BOM strip, CRLF handling, duplicate-uuid quarantine
 /// and line numbering.
 pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
@@ -1681,7 +1682,7 @@ fn read_line_capped<R: BufRead>(
                 // A trailing CR may be the first half of a CRLF terminator.
                 // Keep at most that one extra byte until the next read or EOF.
                 let pending_cr = available[take - 1] == b'\r';
-                prospective_len > limit.saturating_add(if pending_cr { 1 } else { 0 })
+                prospective_len > limit.saturating_add(usize::from(pending_cr))
             };
             if exceeds_limit {
                 oversized = true;
@@ -1736,11 +1737,7 @@ pub fn read_transcript_bounded(path: &Path, max_bytes: u64) -> Result<String> {
     read_transcript_bytes_bounded(path, file, max_bytes)
 }
 
-fn read_transcript_bytes_bounded(
-    path: &Path,
-    source: impl Read,
-    max_bytes: u64,
-) -> Result<String> {
+fn read_transcript_bytes_bounded(path: &Path, source: impl Read, max_bytes: u64) -> Result<String> {
     // The extra byte distinguishes exactly-at-limit EOF from a growing file.
     // Do not trust a pre-read size for the read buffer's capacity.
     let mut bytes = Vec::new();
@@ -1835,7 +1832,7 @@ fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Result<PreBoundar
             continue;
         }
         let line = String::from_utf8_lossy(&buffer);
-        let line = line.trim_end_matches(|character| character == '\r' || character == '\n');
+        let line = line.trim_end_matches(['\r', '\n']);
         let detection_line = if metadata.source_lines == 1 {
             strip_document_bom(line)
         } else {
@@ -1930,13 +1927,13 @@ impl PostBoundaryLineSources {
                     .saturating_add(source_offset)
                     .saturating_add(1);
             }
-        } else if output_index == retained_lines {
-            if let Some(snapshot_offset) = self.last_snapshot_offset {
-                return self
-                    .source_lines_before
-                    .saturating_add(snapshot_offset)
-                    .saturating_add(1);
-            }
+        } else if output_index == retained_lines
+            && let Some(snapshot_offset) = self.last_snapshot_offset
+        {
+            return self
+                .source_lines_before
+                .saturating_add(snapshot_offset)
+                .saturating_add(1);
         }
         self.source_lines_before
             .saturating_add(output_index)
@@ -2000,7 +1997,7 @@ fn source_line_provenance_for_load(
             break;
         }
         let offset = provenance.physical_lines;
-        if offset % 8 == 0 {
+        if offset.is_multiple_of(8) {
             provenance.removed_snapshots.push(0);
         }
         provenance.physical_lines += 1;
@@ -2188,23 +2185,6 @@ pub fn read_transcript_for_load(path: &Path, file_size: u64) -> Result<Transcrip
     })
 }
 
-/// The size gate `loadTranscriptFile` applies before calling
-/// [`read_transcript_for_load`] (`src/utils/sessionStorage.ts:3582-3587`):
-/// `Some(scan)` only when the stat size is strictly greater than
-/// [`SKIP_PRECOMPACT_THRESHOLD`], `None` when legacy would `readFile` the whole
-/// transcript instead.
-///
-/// This is the seam a resume loader in `session.rs` needs: on `None` it reads
-/// the file whole and applies the later chain pre-filter; on `Some` it parses
-/// `post_boundary_buf` and scans `[0, boundary_start_offset)` for metadata. The
-/// `CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP` kill switch is deliberately not read
-/// here — legacy checks it at the call site (`:3582`) and it disables both this
-/// reader and the chain walk, so the owner of the load keeps that decision.
-pub fn read_transcript_for_load_if_large(path: &Path) -> Result<Option<TranscriptLoadScan>> {
-    read_transcript_for_load_if_large_with_bound(path)
-        .map(|scan| scan.map(|(scan, _file_bound)| scan))
-}
-
 fn read_transcript_for_load_if_large_with_bound(
     path: &Path,
 ) -> Result<Option<(TranscriptLoadScan, TranscriptFileBound)>> {
@@ -2300,34 +2280,35 @@ fn scan_chunk_lines(
             state.out.extend_from_slice(&buf[run_start..line_start]);
             last_snap = Some((line_start, line_end));
             run_start = line_end;
-        } else if let Some(at) = boundary_at {
-            if at >= line_start && at < line_end.min(line_start + BOUNDARY_SEARCH_BOUND) {
-                let line = String::from_utf8_lossy(&buf[line_start..nl]);
-                match parse_boundary_line(&line) {
-                    Some(true) => {
-                        // Preserved messages are already in the output; do not
-                        // truncate (`:640-641`).
-                        state.has_preserved_segment = true;
-                    }
-                    Some(false) => {
-                        state.out.clear();
-                        state.boundary_start_offset = state.buf_file_off + line_start as u64;
-                        state.has_preserved_segment = false;
-                        state.last_snap = None;
-                        // A seam snapshot captured earlier in this chunk is
-                        // pre-boundary and must not survive (`:643-649`).
-                        state.straddle_snap = None;
-                        last_snap = None;
-                        run_start = line_start;
-                    }
-                    None => {}
+        } else if let Some(at) = boundary_at
+            && at >= line_start
+            && at < line_end.min(line_start + BOUNDARY_SEARCH_BOUND)
+        {
+            let line = String::from_utf8_lossy(&buf[line_start..nl]);
+            match parse_boundary_line(&line) {
+                Some(true) => {
+                    // Preserved messages are already in the output; do not
+                    // truncate (`:640-641`).
+                    state.has_preserved_segment = true;
                 }
-                boundary_at = find_slice(
-                    buf,
-                    at + COMPACT_BOUNDARY_MARKER.len(),
-                    COMPACT_BOUNDARY_MARKER,
-                );
+                Some(false) => {
+                    state.out.clear();
+                    state.boundary_start_offset = state.buf_file_off + line_start as u64;
+                    state.has_preserved_segment = false;
+                    state.last_snap = None;
+                    // A seam snapshot captured earlier in this chunk is
+                    // pre-boundary and must not survive (`:643-649`).
+                    state.straddle_snap = None;
+                    last_snap = None;
+                    run_start = line_start;
+                }
+                None => {}
             }
+            boundary_at = find_slice(
+                buf,
+                at + COMPACT_BOUNDARY_MARKER.len(),
+                COMPACT_BOUNDARY_MARKER,
+            );
         }
         line_start = line_end;
         newline = find_byte(buf, line_start, b'\n');
@@ -2511,6 +2492,7 @@ impl<'a> TranscriptParser<'a> {
     }
 
     /// Feed one decoded line with no trailing line ending.
+    #[cfg(test)]
     fn push_line(&mut self, line: &str) {
         let source_line = self.source_line.saturating_add(1);
         self.push_line_at(line, source_line);
@@ -2534,15 +2516,15 @@ impl<'a> TranscriptParser<'a> {
         }
         match parse_entry(line, source_line) {
             Ok(entry) => {
-                if let Some(uuid) = &entry.uuid {
-                    if !self.seen_uuids.insert(uuid.clone()) {
-                        self.quarantine.push(QuarantinedEntry {
-                            line: source_line,
-                            reason: format!("duplicate uuid {uuid}"),
-                            raw: quarantine_prefix(line),
-                        });
-                        return;
-                    }
+                if let Some(uuid) = &entry.uuid
+                    && !self.seen_uuids.insert(uuid.clone())
+                {
+                    self.quarantine.push(QuarantinedEntry {
+                        line: source_line,
+                        reason: format!("duplicate uuid {uuid}"),
+                        raw: quarantine_prefix(line),
+                    });
+                    return;
                 }
                 absorb_metadata(&mut self.metadata, &entry);
                 self.entries.push(entry);
@@ -2648,6 +2630,7 @@ impl<'a> TranscriptParser<'a> {
 
 /// Parse transcript text already in memory. Kept separate from I/O so the
 /// quarantine rules are testable without touching the filesystem.
+#[cfg(test)]
 pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
     let mut parser = TranscriptParser::new(path);
     parser.bytes_read = contents.len() as u64;
@@ -2660,6 +2643,119 @@ pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_tool_blocks_are_preserved_as_dropped_unknown_blocks() {
+        let content = json!([
+            {"type":"tool_use", "name":"Read", "input":{}},
+            {"type":"tool_use", "id":"call-2", "name":"Read"},
+            {"type":"tool_result", "content":"orphaned result"},
+            {"type":"text", "text":"visible answer"}
+        ]);
+        let entry = parse_entry(
+            &json!({
+                "type":"assistant",
+                "uuid":"malformed-tool-blocks",
+                "message":{"content":content}
+            })
+            .to_string(),
+            1,
+        )
+        .expect("the containing transcript entry remains readable");
+
+        assert!(matches!(entry.blocks[0], TranscriptBlock::Other { .. }));
+        assert!(matches!(entry.blocks[1], TranscriptBlock::Other { .. }));
+        assert!(matches!(entry.blocks[2], TranscriptBlock::Other { .. }));
+        assert_eq!(
+            entry.blocks[0],
+            TranscriptBlock::Other {
+                block_type: "tool_use".to_owned(),
+                raw: json!({"type":"tool_use", "name":"Read", "input":{}}),
+            }
+        );
+        let (replayed, dropped) = entry.replay_blocks();
+        assert_eq!(dropped, vec!["tool_use", "tool_use", "tool_result"]);
+        assert_eq!(
+            replayed,
+            vec![ContentBlock::Text("visible answer".to_owned())]
+        );
+    }
+
+    #[test]
+    fn replay_restores_top_level_tool_result_payloads() {
+        let content = json!([
+            {"type":"tool_result","tool_use_id":"shell","content":"ok","is_error":false},
+            {"type":"tool_result","tool_use_id":"image","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
+            ]},
+            {"type":"tool_result","tool_use_id":"search","content":[
+                {"type":"tool_reference","tool_name":"Read"}
+            ]}
+        ]);
+        let entry = json!({"type":"user", "content":content});
+        let parsed = parse_entry(&entry.to_string(), 1).unwrap();
+        let (blocks, dropped) = parsed.replay_blocks();
+        assert!(dropped.is_empty());
+        let replayed: Vec<_> = blocks.iter().map(legacy_block_json).collect();
+        assert_eq!(Value::Array(replayed), content);
+    }
+
+    #[test]
+    fn unknown_entry_kinds_round_trip_deterministic_generated_strings() {
+        let edge_cases = [
+            "",
+            "other",
+            "future-type",
+            "type\0with-nul",
+            "提示🧪",
+            "type\nwith\rline",
+        ];
+        for candidate in edge_cases {
+            let kind = EntryKind::from_legacy(candidate);
+            assert_eq!(kind, EntryKind::Other(candidate.to_owned()));
+            assert_eq!(kind.as_legacy(), candidate);
+        }
+
+        let mut state = 0x6a09_e667_u32;
+        for case in 0..512 {
+            let length = case % 24;
+            let mut candidate = String::from("future-type:");
+            for _ in 0..length {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let scalar = match state % 4 {
+                    0 => u32::from(b'a' + (state % 26) as u8),
+                    1 => 0x4e00 + state % 0x4fff,
+                    2 => 0x1f300 + state % 0x6ff,
+                    _ => 0x20 + state % 0x5f,
+                };
+                candidate.push(char::from_u32(scalar).expect("generated scalar is valid"));
+            }
+
+            let kind = EntryKind::from_legacy(&candidate);
+            assert_eq!(kind, EntryKind::Other(candidate.clone()), "case {case}");
+            assert_eq!(kind.as_legacy(), candidate, "case {case}");
+        }
+    }
+
+    #[test]
+    fn append_line_repairs_a_torn_final_jsonl_record() {
+        let root = tempfile::tempdir().expect("temporary transcript root");
+        let path = root.path().join("session.jsonl");
+        let first = br#"{"type":"user","uuid":"first","message":{"content":"one"}}"#;
+        std::fs::write(&path, first).expect("write torn transcript");
+
+        let second = br#"{"type":"assistant","uuid":"second","message":{"content":"two"}}
+"#;
+        append_line(root.path(), &path, second).expect("repair and append transcript line");
+
+        let bytes = std::fs::read(&path).expect("read repaired transcript");
+        assert_eq!(bytes, [first.as_slice(), b"\n", second.as_slice()].concat());
+        let text = String::from_utf8(bytes).expect("transcript is utf8");
+        assert_eq!(text.lines().count(), 2);
+        for line in text.lines() {
+            serde_json::from_str::<Value>(line).expect("each repaired line is valid JSON");
+        }
+    }
 
     #[test]
     fn streaming_and_preview_accept_maximum_content_with_line_endings() {
@@ -3213,27 +3309,52 @@ fn parse_blocks(content: &Value) -> Vec<TranscriptBlock> {
                 blocks.push(TranscriptBlock::RedactedThinking { data });
             }
             "tool_use" => {
+                let (Some(id), Some(name), Some(input)) = (
+                    item.get("id").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                    item.get("input"),
+                ) else {
+                    blocks.push(TranscriptBlock::Other {
+                        block_type: block_type.to_owned(),
+                        raw: item.clone(),
+                    });
+                    continue;
+                };
+                if id.is_empty() || name.is_empty() || !input.is_object() {
+                    blocks.push(TranscriptBlock::Other {
+                        block_type: block_type.to_owned(),
+                        raw: item.clone(),
+                    });
+                    continue;
+                }
                 blocks.push(TranscriptBlock::ToolUse {
-                    id: item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    name: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    input: item.get("input").cloned().unwrap_or(Value::Null),
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    input: input.clone(),
                 });
             }
             "tool_result" => {
+                let (Some(tool_use_id), Some(content)) = (
+                    item.get("tool_use_id").and_then(Value::as_str),
+                    item.get("content"),
+                ) else {
+                    blocks.push(TranscriptBlock::Other {
+                        block_type: block_type.to_owned(),
+                        raw: item.clone(),
+                    });
+                    continue;
+                };
+                let valid_content = content.is_string() || content.is_array();
+                let valid_error_flag = item.get("is_error").is_none_or(Value::is_boolean);
+                if tool_use_id.is_empty() || !valid_content || !valid_error_flag {
+                    blocks.push(TranscriptBlock::Other {
+                        block_type: block_type.to_owned(),
+                        raw: item.clone(),
+                    });
+                    continue;
+                }
                 blocks.push(TranscriptBlock::ToolResult {
-                    tool_use_id: item
-                        .get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
+                    tool_use_id: tool_use_id.to_owned(),
                     is_error: item
                         .get("is_error")
                         .and_then(Value::as_bool)
@@ -3371,8 +3492,7 @@ fn resolve_removed_parent(
     let mut path: Vec<String> = Vec::new();
     let mut visited = HashSet::new();
     let mut cursor = Some(start.to_owned());
-    loop {
-        let Some(uuid) = cursor.clone() else { break };
+    while let Some(uuid) = cursor.clone() {
         if !removed.contains(&uuid) {
             break;
         }
@@ -3381,43 +3501,17 @@ fn resolve_removed_parent(
             break;
         }
         path.push(uuid.clone());
-        match deleted_parent.get(&uuid) {
-            Some(next) => cursor = next.clone(),
-            None => {
-                cursor = None;
-                break;
-            }
-        }
+        let Some(next) = deleted_parent.get(&uuid) else {
+            cursor = None;
+            break;
+        };
+        cursor.clone_from(next);
     }
     for uuid in path {
         deleted_parent.insert(uuid, cursor.clone());
     }
     cursor
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LegacyTranscript {
@@ -3531,10 +3625,10 @@ impl LegacyTranscript {
                     // Endpoints only: head → anchor, and the anchor's other
                     // children → tail. The preserved segment's internal links
                     // stay intact.
-                    if let Some(head_uuid) = segment.head_uuid.clone() {
-                        if by_uuid.contains_key(&head_uuid) {
-                            parent.insert(head_uuid, segment.anchor_uuid.clone());
-                        }
+                    if let Some(head_uuid) = segment.head_uuid.clone()
+                        && by_uuid.contains_key(&head_uuid)
+                    {
+                        parent.insert(head_uuid, segment.anchor_uuid.clone());
                     }
                     if let Some(anchor_uuid) = segment.anchor_uuid.as_deref() {
                         // Walk `live` in place. The previous form collected every
@@ -3878,10 +3972,10 @@ impl LegacyTranscript {
                 .filter(|candidate| !seen.contains(candidate))
                 .collect();
             for member in &group {
-                if let Some(uuid) = self.entries[*member].uuid.as_deref() {
-                    if let Some(results) = tool_results.get(uuid) {
-                        recovered.extend(results.iter().copied().filter(|c| !seen.contains(c)));
-                    }
+                if let Some(uuid) = self.entries[*member].uuid.as_deref()
+                    && let Some(results) = tool_results.get(uuid)
+                {
+                    recovered.extend(results.iter().copied().filter(|c| !seen.contains(c)));
                 }
             }
             if recovered.is_empty() {
@@ -3966,7 +4060,7 @@ pub(crate) fn starts_with_skippable_marker(text: &str) -> bool {
     for character in chars {
         match character {
             '>' | ' ' | '\t' => return true,
-            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => continue,
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {}
             _ => return false,
         }
     }
@@ -3995,14 +4089,13 @@ fn unescape_json_string(raw: &str) -> String {
                 '/' => Some('/'),
                 _ => None,
             };
-            match resolved {
-                Some(character) => output.push(character),
+            if let Some(resolved) = resolved {
+                output.push(resolved);
+            } else {
                 // \uXXXX needs four more hex digits; a truncated escape keeps
                 // the backslash so the caller still sees the raw bytes.
-                None => {
-                    output.push('\\');
-                    output.push(character);
-                }
+                output.push('\\');
+                output.push(character);
             }
             escaped = false;
             continue;
@@ -4098,19 +4191,17 @@ fn find_at(text: &str, needle: &str, from: usize) -> Option<usize> {
 fn slice_str(text: &str, range: std::ops::Range<usize>) -> &str {
     let end = range.end.min(text.len());
     let start = range.start.min(end);
-    match text.get(start..end) {
-        Some(found) => found,
-        // A boundary landed inside a multi-byte character (only possible when
-        // an escape pair skipped across it). Fall back to the widest valid
-        // prefix instead of panicking on a foreign transcript.
-        None => {
-            let mut shrink = end;
-            while shrink > start && !text.is_char_boundary(shrink) {
-                shrink -= 1;
-            }
-            text.get(start..shrink).unwrap_or("")
-        }
+    if let Some(found) = text.get(start..end) {
+        return found;
     }
+    // A boundary landed inside a multi-byte character (only possible when
+    // an escape pair skipped across it). Fall back to the widest valid
+    // prefix instead of panicking on a foreign transcript.
+    let mut shrink = end;
+    while shrink > start && !text.is_char_boundary(shrink) {
+        shrink -= 1;
+    }
+    text.get(start..shrink).unwrap_or("")
 }
 
 /// Like [`extract_json_string_field`] but tolerates a closing quote that never
@@ -4265,7 +4356,7 @@ pub(crate) fn extract_session_tag(tail: &str) -> Option<String> {
         .lines()
         .rev()
         .find(|line| line.starts_with("{\"type\":\"tag\""))?;
-    extract_last_json_string_field(line, "tag").filter(non_empty)
+    extract_last_json_string_field(line, "tag").filter(|value| non_empty(value))
 }
 
 /// Read exactly the first and last [`LITE_READ_BUF_SIZE`] bytes of a transcript.
@@ -4423,7 +4514,7 @@ pub fn lite_metadata_from_window(
     // `''` are falsy and the next source is tried. `non_empty` keeps that
     // behaviour instead of letting a zero-length `lastPrompt` clear the chain.
     let first_prompt = extract_last_json_string_field(tail, "lastPrompt")
-        .filter(non_empty)
+        .filter(|value| non_empty(value))
         .unwrap_or_else(|| extract_first_prompt_from_head(head, built_in_commands));
     // The title chain is joined with `??`, not `||`: an empty `customTitle` the
     // SDK wrote to *clear* a title still beats falling back to an AI title, so
@@ -4443,10 +4534,7 @@ pub fn lite_metadata_from_window(
             // `prNumber` is a JSON number, so the string scan above can miss it.
             let marker = tail.rfind("\"prNumber\":")?;
             let after = &tail[marker + "\"prNumber\":".len()..];
-            let digits: String = after
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
-                .collect();
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
             digits.parse::<i64>().ok().filter(|value| *value > 0)
         });
     LiteSessionMetadata {
@@ -4479,7 +4567,7 @@ pub(crate) fn parse_iso_timestamp_ms(value: &str) -> Option<u64> {
 
 /// JS truthiness for a scanned string: `""` is falsy, so a legacy `||` chain
 /// falls through it to the next source.
-fn non_empty(value: &String) -> bool {
+fn non_empty(value: &str) -> bool {
     !value.is_empty()
 }
 
@@ -4734,7 +4822,7 @@ fn quote_json(name: &str) -> String {
 ///   same after an ENOENT).
 /// * The line is written with `O_APPEND` in a single write, so concurrent
 ///   appenders cannot interleave partial lines on the platforms that guarantee
-///   atomic appends below PIPE_BUF and cannot corrupt each other's lines.
+///   atomic appends below `PIPE_BUF` and cannot corrupt each other's lines.
 /// * A torn final line is repaired before the append: an append-only transcript
 ///   is only parseable when every record ends with `\n`, and repairing is a
 ///   newline insert — never a rewrite of an existing byte.
@@ -4819,17 +4907,14 @@ fn validate_transcript_record_len(len: usize) -> Result<()> {
 
 fn validate_encoded_transcript_line(line: &[u8]) -> Result<()> {
     let content_len = if let Some(line) = line.strip_suffix(b"\n") {
-        line.strip_suffix(b"\r")
-            .map_or(line.len(), |line| line.len())
+        line.strip_suffix(b"\r").unwrap_or(line).len()
     } else {
         line.len()
     };
     validate_transcript_record_len(content_len)
 }
 
-/// Reject any destination outside the Rust-native root. Legacy transcripts are
-/// read-only to this build; the isolation contract says so twice (never read
-/// old credentials, never write old state) and the write path enforces it here.
+/// Confine writes to the native root and keep legacy transcripts read-only.
 fn ensure_under_native_root(native_root: &Path, path: &Path) -> Result<()> {
     // A missing destination cannot be canonicalized directly. Reject lexical
     // `..` components first, then resolve the longest existing ancestor. That
@@ -4858,7 +4943,10 @@ fn ensure_under_native_root(native_root: &Path, path: &Path) -> Result<()> {
     }
     if let Ok(legacy) = crate::session::legacy_config_home() {
         let legacy = canonicalize_allow_missing(&legacy).unwrap_or(legacy);
-        if target.starts_with(&legacy) {
+        // Both homes default to ~/.codeness. Only its native data root may
+        // overlap the legacy home. Compare the resolved root to the literal
+        // child so a junction from data to legacy projects cannot qualify.
+        if target.starts_with(&legacy) && root != legacy.join("data") {
             bail!(
                 "refusing to write into the read-only legacy store {}",
                 legacy.display()
@@ -4946,7 +5034,7 @@ pub fn discover_project(project_dir: &Path) -> Result<Vec<LegacySessionFile>> {
             created_ms: metadata
                 .as_ref()
                 .and_then(|metadata| stat_millis(metadata.created())),
-            size: metadata.map(|metadata| metadata.len()).unwrap_or(0),
+            size: metadata.map_or(0, |metadata| metadata.len()),
         });
     }
     sort_session_files(&mut files);
@@ -5020,9 +5108,8 @@ pub fn resolve_session_file_path(
     }
     for project in project_directories(projects_dir)? {
         let candidate = project.join(format!("{session_id}.jsonl"));
-        let metadata = match fs::metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
         };
         if metadata.len() == 0 {
             continue;
@@ -5046,8 +5133,9 @@ pub fn resolve_session_file_path(
 /// Schema version of the migration metadata written by [`import`] and
 /// [`convert`]. Bump this when an importer change makes a previously imported
 /// session semantically stale: a same-digest re-import then refuses instead of
-/// no-oping.
-pub const MIGRATION_VERSION: u32 = 1;
+/// no-oping. Version 2 quarantines malformed tool blocks rather than treating
+/// them as replayable calls with empty identifiers or missing payloads.
+pub const MIGRATION_VERSION: u32 = 2;
 const MAX_IMPORT_READ_ATTEMPTS: usize = 3;
 
 /// Stable digest of the source bytes an import consumed. FNV-1a keeps this
@@ -5168,6 +5256,7 @@ where
     let mut rich_history = Vec::new();
     let mut entries = Vec::new();
     let mut dropped_block_types: Vec<String> = Vec::new();
+    let mut continued_text = String::new();
 
     for index in &chain {
         let entry = &transcript.entries[*index];
@@ -5196,15 +5285,41 @@ where
                         is_meta: entry.is_meta.then_some(true),
                     });
                 }
-                // Injected context and intermediate tool activity have no matching
-                // plain conversation turn. Retain them above with their full roles.
-                if entry.mirror_format().is_some()
-                    && (entry.is_meta || entry.has_tool_use() || entry.has_tool_result()
-                        || (entry.text_content().is_empty() && entry.blocks.iter().any(|block| matches!(block, TranscriptBlock::ResponsesReasoning { .. }))))
-                {
-                    continue;
+                let mut text = entry.text_content();
+                // The native mirror keeps each continuation fragment next to
+                // its own tool call. Rebuild the flat answer at the terminal
+                // assistant row without changing the provider history above.
+                if entry.mirror_format().is_some() {
+                    if replay_role == "assistant" && entry.is_meta && entry.has_tool_use() {
+                        continued_text.push_str(&text);
+                        continue;
+                    }
+                    if replay_role == "assistant" && (entry.is_meta || entry.has_tool_use()) {
+                        // A withheld verification draft ends its own answer.
+                        continued_text.clear();
+                        continue;
+                    }
+                    if entry.is_meta || entry.has_tool_use() {
+                        continue;
+                    }
+                    if replay_role == "assistant" && !text.is_empty() {
+                        if !continued_text.is_empty() {
+                            continued_text.push_str(&text);
+                            text = std::mem::take(&mut continued_text);
+                        }
+                    } else if replay_role != "assistant" && !text.is_empty() {
+                        continued_text.clear();
+                    }
+                    if text.is_empty()
+                        && entry.blocks.iter().any(|block| {
+                            matches!(block, TranscriptBlock::ResponsesReasoning { .. })
+                        })
+                    {
+                        continue;
+                    }
+                } else {
+                    continued_text.clear();
                 }
-                let text = entry.text_content();
                 if !text.is_empty() {
                     messages.push(Message {
                         role: replay_role.to_owned(),
@@ -5238,8 +5353,9 @@ where
                     entry.uuid.as_deref().unwrap_or("(no uuid)")
                 ));
             }
-            EntryKind::Progress => {}
-            EntryKind::ContextCollapseCommit | EntryKind::ContextCollapseSnapshot => {}
+            EntryKind::Progress
+            | EntryKind::ContextCollapseCommit
+            | EntryKind::ContextCollapseSnapshot => {}
             other => {
                 warnings.push(format!(
                     "legacy entry type {} was preserved as metadata but has no Rust-native representation",
@@ -5277,7 +5393,7 @@ where
             .metadata
             .title()
             .map(ToOwned::to_owned)
-            .or_else(|| Some("migrated".to_owned())),
+            .or(Some("migrated".to_owned())),
     );
     session.id = id.to_owned();
     session.messages = messages;
@@ -5295,32 +5411,51 @@ where
         session.record_rich_provider(format);
     }
     session.transcript = entries;
-    session.metadata.cwd = transcript.metadata.cwd.clone();
+    session.metadata.cwd.clone_from(&transcript.metadata.cwd);
     // Legacy `loadFullLog` publishes `mostRecentLeaf.gitBranch` (falling back to
     // `log.gitBranch`, `sessionStorage.ts:3072`), which `/resume`'s branch
     // filter reads. The transcript records it per entry (`:2546`, `:2558`), and
     // `absorb_metadata` already keeps the latest one, so an import must carry
     // it across instead of leaving `SessionMetadata.git_branch` empty.
-    session.metadata.git_branch = transcript.metadata.git_branch.clone();
-    session.metadata.tag = transcript.metadata.tag.clone();
+    session
+        .metadata
+        .git_branch
+        .clone_from(&transcript.metadata.git_branch);
+    session.metadata.tag.clone_from(&transcript.metadata.tag);
     // Agent context `loadConversationForResume` hands back for
     // `restoreAgentFromSession` / `computeStandaloneAgentContext`
     // (`conversationRecovery.ts:468-478`, `sessionRestore.ts:175-188`, `:200-242`).
-    session.metadata.agent_name = transcript.metadata.agent_name.clone();
-    session.metadata.agent_color = transcript.metadata.agent_color.clone();
-    session.metadata.agent_setting = transcript.metadata.agent_setting.clone();
-    session.metadata.mode = transcript.metadata.mode.clone();
+    session
+        .metadata
+        .agent_name
+        .clone_from(&transcript.metadata.agent_name);
+    session
+        .metadata
+        .agent_color
+        .clone_from(&transcript.metadata.agent_color);
+    session
+        .metadata
+        .agent_setting
+        .clone_from(&transcript.metadata.agent_setting);
+    session.metadata.mode.clone_from(&transcript.metadata.mode);
     // Legacy `loadConversationForResume` hands `log.worktreeSession` to
     // `restoreWorktreeForResume` (`conversationRecovery.ts:586`,
     // `sessionRestore.ts:332`), so the import must keep the last
     // `worktree-state` entry (last wins, `sessionStorage.ts:3651`) for the
     // resume mount to apply. `Some(Value::Null)` is an explicit exit.
-    session.metadata.worktree_state = transcript.metadata.worktree_state.clone();
+    session
+        .metadata
+        .worktree_state
+        .clone_from(&transcript.metadata.worktree_state);
     session.metadata.attribution_snapshots = attribution_snapshots;
-    session.metadata.context_collapse_commits =
-        transcript.metadata.context_collapse_commits.clone();
-    session.metadata.context_collapse_snapshot =
-        transcript.metadata.context_collapse_snapshot.clone();
+    session
+        .metadata
+        .context_collapse_commits
+        .clone_from(&transcript.metadata.context_collapse_commits);
+    session
+        .metadata
+        .context_collapse_snapshot
+        .clone_from(&transcript.metadata.context_collapse_snapshot);
     session.metadata.migration_source = Some(path.to_string_lossy().into_owned());
     session.metadata.migration_version = Some(MIGRATION_VERSION);
     session.metadata.migration_source_digest = Some(source_digest);
@@ -5510,9 +5645,8 @@ pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
                 } else {
                     saw_unlinked = true;
                 }
-                let uuid = uuid
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("unlinked-{line_number}"));
+                let uuid =
+                    uuid.map_or_else(|| format!("unlinked-{line_number}"), ToOwned::to_owned);
                 if by_uuid.insert(uuid.clone(), entries.len()).is_some() {
                     bail!("legacy JSONL line {line_number} has a duplicate uuid {uuid}");
                 }
@@ -5669,10 +5803,7 @@ fn legacy_block_json(block: &ContentBlock) -> Value {
         ContentBlock::Text(text) => json!({"type": "text", "text": text}),
         ContentBlock::Image(url) => {
             if url.starts_with("data:") {
-                let (meta, data) = url
-                    .split_once(',')
-                    .map(|(meta, data)| (meta, data))
-                    .unwrap_or(("", url.as_str()));
+                let (meta, data) = url.split_once(',').unwrap_or(("", url.as_str()));
                 let media_type = meta
                     .trim_start_matches("data:")
                     .split(';')
@@ -5716,118 +5847,6 @@ fn legacy_block_json(block: &ContentBlock) -> Value {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 /// `message.content` for a rich turn, normalised to an array. Legacy stores an
 /// array whenever the turn carries more than plain text; a single text block is
 /// stored as the array too here, because the transcript reader handles both and
@@ -5845,11 +5864,11 @@ fn legacy_model_name() -> String {
 /// The rich turns a native session should persist. `rich_history` is preferred
 /// because it carries tool calls/results; a text-only `messages` track is the
 /// fallback for a session saved before `rich_history` existed.
-fn transcript_turns(session: &Session) -> Vec<RichMessage> {
+fn transcript_turns(session: &Session) -> Cow<'_, [RichMessage]> {
     if !session.rich_history.is_empty() {
-        return session.rich_history.clone();
+        return Cow::Borrowed(&session.rich_history);
     }
-    session
+    let turns = session
         .messages
         .iter()
         .map(|message| RichMessage {
@@ -5857,7 +5876,8 @@ fn transcript_turns(session: &Session) -> Vec<RichMessage> {
             content: vec![ContentBlock::Text(message.content.clone())],
             is_meta: None,
         })
-        .collect()
+        .collect();
+    Cow::Owned(turns)
 }
 
 /// The prompt text a user turn carries, if any: the first `Text` block that is
@@ -5973,6 +5993,8 @@ pub const QUEUE_AUDIT_ROTATED_FILES: usize = 2;
 /// than letting an audit write pin the session indefinitely.
 const QUEUE_AUDIT_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const QUEUE_AUDIT_LOCK_POLL: Duration = Duration::from_millis(10);
+#[cfg(not(windows))]
+const QUEUE_AUDIT_LOCK_GUARD_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QueueAuditAppend {
@@ -5981,11 +6003,52 @@ struct QueueAuditAppend {
 }
 
 fn queue_audit_lock_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "queue-audit.jsonl".to_owned());
+    let name = path.file_name().map_or_else(
+        || "queue-audit.jsonl".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     path.with_file_name(format!("{name}.lock"))
+}
+
+/// Stable Unix-only guard for queue-audit lock pathname transitions. It uses
+/// the same persistent `<lock>.guard` sidecar as `SessionFileLock`, so stale
+/// reclaim, creation, and owner cleanup all serialize on one inode.
+#[cfg(not(windows))]
+fn acquire_queue_audit_transition_guard(lock_path: &Path, timeout: Duration) -> Result<fs::File> {
+    let mut guard_name = lock_path
+        .file_name()
+        .context("queue audit lock path has no file name")?
+        .to_os_string();
+    guard_name.push(".guard");
+    let guard_path = lock_path.with_file_name(guard_name);
+    let parent = guard_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("could not create lock guard directory {}", parent.display()))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&guard_path)
+        .with_context(|| format!("could not open lock guard {}", guard_path.display()))?;
+    let start = Instant::now();
+    loop {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                bail!("timed out waiting for lock guard {}", guard_path.display())
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("could not lock queue audit transition guard");
+            }
+        }
+    }
 }
 
 /// Cross-process critical section for one queue-audit append. Rotation renames
@@ -6024,6 +6087,12 @@ impl QueueAuditLock {
         let contents = crate::session::FileLockPayload::current().encode();
         let mut reclaims = 0;
         loop {
+            // A create-new file is visible before its payload is written.
+            // Without this stable guard, a descheduled writer can look like an
+            // abandoned empty lock and be reclaimed before it records itself.
+            #[cfg(not(windows))]
+            let transition_guard =
+                acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)?;
             match crate::session::create_owned_lock_file(&lock_path) {
                 Ok(mut file) => {
                     if let Err(error) =
@@ -6048,6 +6117,8 @@ impl QueueAuditLock {
                     }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     match crate::session::handle_existing_lock(&lock_path)? {
                         crate::session::LockContention::Reclaimed => {
                             reclaims += 1;
@@ -6070,6 +6141,8 @@ impl QueueAuditLock {
                     }
                 }
                 Err(error) if crate::session::owned_lock_contention(&error) => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
                     }
@@ -6081,6 +6154,8 @@ impl QueueAuditLock {
                     thread::sleep(remaining.min(QUEUE_AUDIT_LOCK_POLL));
                 }
                 Err(error) => {
+                    #[cfg(not(windows))]
+                    drop(transition_guard);
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
                     }
@@ -6101,147 +6176,105 @@ impl QueueAuditLock {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 #[cfg(not(windows))]
 impl Drop for QueueAuditLock {
     fn drop(&mut self) {
+        // Serialize the ownership check and unlink with stale reclamation and
+        // replacement creation. A check-then-remove without this guard can
+        // unlink a fresh owner's pathname after that owner replaced our lock.
+        let Ok(_transition_guard) =
+            acquire_queue_audit_transition_guard(&self.path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+        else {
+            // Keep a reclaimable stale file rather than deleting a replacement
+            // owner after a guard-acquisition failure.
+            return;
+        };
         if self.still_held() {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
+#[cfg(all(test, not(windows)))]
+mod queue_audit_lock_transition_tests {
+    use super::{
+        QUEUE_AUDIT_LOCK_GUARD_WAIT, QueueAuditLock, acquire_queue_audit_transition_guard,
+        queue_audit_lock_path,
+    };
+    use std::{fs, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn queue_audit_creation_waits_for_the_transition_guard() {
+        let directory = tempfile::tempdir().expect("queue audit lock directory");
+        let audit_path = directory.path().join("queue-audit.jsonl");
+        let lock_path = queue_audit_lock_path(&audit_path);
+        let held = acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+            .expect("hold queue audit transition guard");
+        let worker_path = audit_path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx
+                .send(QueueAuditLock::acquire(&worker_path))
+                .unwrap();
+        });
+        started_rx
+            .recv()
+            .expect("worker entered queue audit acquire");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !lock_path.exists(),
+            "creation must not publish an unguarded empty lock"
+        );
+        drop(held);
+        let owner = result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("acquire resumes after guard release")
+            .expect("queue audit lock acquisition succeeds");
+        assert!(lock_path.is_file());
+        drop(owner);
+        worker.join().expect("join queue audit lock worker");
+    }
+
+    #[test]
+    fn queue_audit_drop_does_not_unlink_a_replacement_owner() {
+        let directory = tempfile::tempdir().expect("queue audit lock directory");
+        let audit_path = directory.path().join("queue-audit.jsonl");
+        let lock_path = queue_audit_lock_path(&audit_path);
+        let owner = QueueAuditLock::acquire(&audit_path).expect("acquire initial audit lock");
+        let held = acquire_queue_audit_transition_guard(&lock_path, QUEUE_AUDIT_LOCK_GUARD_WAIT)
+            .expect("hold queue audit transition guard");
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            drop(owner);
+        });
+        started_rx.recv().expect("drop worker started");
+        thread::sleep(Duration::from_millis(50));
+
+        fs::remove_file(&lock_path).expect("simulate stale-owner reclamation");
+        let replacement = crate::session::FileLockPayload::current().encode();
+        let mut replacement_file = crate::session::create_owned_lock_file(&lock_path)
+            .expect("create replacement owner lock");
+        crate::session::write_owned_lock_payload(&lock_path, &mut replacement_file, &replacement)
+            .expect("record replacement owner");
+        drop(held);
+        worker.join().expect("join queue audit drop worker");
+
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("replacement lock remains"),
+            replacement,
+            "old owner drop must not unlink a replacement owner's lock"
+        );
+    }
+}
+
 fn rotated_queue_audit_path(path: &Path, index: usize) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "queue-audit.jsonl".to_owned());
+    let name = path.file_name().map_or_else(
+        || "queue-audit.jsonl".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     path.with_file_name(format!("{name}.{index}"))
 }
 
@@ -6407,7 +6440,7 @@ fn append_queue_operations_bounded(
     // critical section. Without this, two processes can both observe a
     // below-limit file and then rotate/rename different generations.
     let _lock = QueueAuditLock::acquire(path)?;
-    let current_bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let current_bytes = fs::metadata(path).map_or(0, |meta| meta.len());
     let newline_repair_bytes =
         if current_bytes > 0 && path.is_file() && !tail_ends_with_newline(path)? {
             1
@@ -6829,7 +6862,9 @@ fn legacy_turn_lines(
                 .fields
                 .push(("codenessApiFormat".to_owned(), json!(format)));
             if turn.role == "system" {
-                entry.fields.push(("codenessRole".to_owned(), json!("system")));
+                entry
+                    .fields
+                    .push(("codenessRole".to_owned(), json!("system")));
             }
         }
         if let Some(branch) = git_branch {
@@ -6954,8 +6989,8 @@ fn legacy_mirror_lock_path(path: &Path) -> PathBuf {
 /// Write the user-visible legacy transcript for `session`.
 ///
 /// When the existing file still matches the bookkeeping persisted with the
-/// session, only the new turns are appended; the trailing `last-prompt` line is
-/// truncated first so the chain stays contiguous. Any mismatch (rewind,
+/// session, copy the verified prefix and append new turns in a sibling temp
+/// file, replacing the old last-prompt line. Any mismatch (rewind,
 /// compaction, external edit, failed append) falls back to an atomic full
 /// replacement (temp file in the destination directory, then `persist`), whose
 /// committed bytes are exactly the lines [`legacy_transcript_lines`] produces.
@@ -6968,6 +7003,28 @@ pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<
     Ok(write_legacy_transcript_with_outcome(config_home, session)?.path)
 }
 
+/// Hold the sibling lock until the staged rewrite is published or dropped.
+pub(crate) struct PendingLegacyMirror {
+    temporary: tempfile::NamedTempFile,
+    destination: PathBuf,
+    _lock: SessionFileLock,
+}
+
+impl PendingLegacyMirror {
+    pub(crate) fn publish(self) -> Result<()> {
+        self.temporary
+            .persist(&self.destination)
+            .map_err(|error| error.error)
+            .with_context(|| {
+                format!(
+                    "could not commit legacy transcript {}",
+                    self.destination.display()
+                )
+            })?;
+        Ok(())
+    }
+}
+
 /// Write the mirror, appending only when the complete existing file matches the
 /// bookkeeping in `session.metadata`. Rewinds, compactions, external edits and
 /// missing bookkeeping fall back to a full atomic rewrite.
@@ -6975,6 +7032,19 @@ pub fn write_legacy_transcript_with_outcome(
     config_home: &Path,
     session: &Session,
 ) -> Result<LegacyMirrorWrite> {
+    let (outcome, pending) = prepare_legacy_transcript(config_home, session, true)?;
+    pending.publish()?;
+    Ok(outcome)
+}
+
+/// First saves and rewinds stage a full rewrite. Only ordinary updates may
+/// append to an existing, verified prefix. A pending rewrite keeps its lock
+/// until the caller publishes it or cancels the save.
+pub(crate) fn prepare_legacy_transcript(
+    config_home: &Path,
+    session: &Session,
+    allow_append: bool,
+) -> Result<(LegacyMirrorWrite, PendingLegacyMirror)> {
     validate_session_id(&session.id)?;
     let cwd = session
         .metadata
@@ -6996,81 +7066,54 @@ pub fn write_legacy_transcript_with_outcome(
             parent.display()
         )
     })?;
-    let _lock = SessionFileLock::acquire_lock_file(legacy_mirror_lock_path(&path), &path)?;
+    let lock = SessionFileLock::acquire_lock_file(legacy_mirror_lock_path(&path), &path)?;
     let turns = transcript_turns(session);
     let context = legacy_transcript_context(session);
-    let previous_source = session.metadata.legacy_mirror_source_messages;
-    let previous_lines = session.metadata.legacy_mirror_lines;
-    let previous_uuid = session.metadata.legacy_mirror_last_uuid.clone();
-    let previous_sha256 = session.metadata.legacy_mirror_sha256.clone();
-    // The mirror always ends with legacy's `last-prompt` metadata line. A
-    // correct incremental append therefore has to remove that line first
-    // (`reAppendSessionMetadata`), then append the new records and a fresh
-    // prompt line. The append is only attempted when every existing byte still
-    // matches the last mirror committed with the native session; any failure
-    // falls back to a full atomic rewrite.
-    let appendable = previous_source.is_some()
-        && previous_lines.is_some_and(|count| count > 0)
-        && previous_uuid.is_some()
-        && previous_sha256.is_some()
-        && previous_source.is_some_and(|count| count < turns.len())
-        && !session_has_compact_marker(session, &turns)
-        && path.is_file()
-        && mirror_contents_match(
-            &path,
-            previous_uuid.as_deref().unwrap_or_default(),
-            previous_lines.unwrap_or(0),
-            previous_sha256.as_deref().unwrap_or_default(),
-        )
-        .unwrap_or(false);
-    if appendable {
-        match append_legacy_transcript(
-            &path,
+    let (destination, mut temporary) = crate::fs_atomic::temporary_sibling(&path)?;
+    let prefix = if allow_append {
+        stage_mirror_prefix(&path, session, &turns, temporary.as_file_mut())?
+    } else {
+        None
+    };
+    let appendable = prefix.is_some();
+    let (lines, last_uuid, retained, prefix_len, mut hasher) = if let Some(prefix) = prefix {
+        let (mut suffix, last_uuid, _) = legacy_turn_lines(
             session,
-            &turns,
+            &turns[prefix.turn_count..],
             &context,
-            previous_source.unwrap_or(0),
-            previous_lines.unwrap_or(0),
-            previous_uuid.as_deref().unwrap_or_default(),
-        ) {
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => eprintln!(
-                "codeness: could not append to the legacy session transcript {} ({error:#}); rewriting it fully",
-                path.display()
-            ),
+            Some(prefix.last_uuid),
+            prefix.last_assistant_uuid,
+            Some(prefix.timestamp_ms),
+        )?;
+        suffix.pop();
+        suffix.push(last_prompt_line(
+            session,
+            first_user_text_over_turns(&turns),
+        )?);
+        (suffix, last_uuid, prefix.lines, prefix.bytes, prefix.hasher)
+    } else {
+        // A late mismatch may have staged some rows. Discard only those
+        // temporary bytes before writing a complete, coherent generation.
+        if allow_append && temporary.stream_position()? != 0 {
+            temporary.as_file().set_len(0)?;
+            temporary.rewind()?;
         }
-    }
-    let (lines, last_uuid, _first_user_text) =
-        legacy_turn_lines(session, &turns, &context, None, None, None)?;
-    let line_count = lines.len();
-    let appended = false;
-    let mut body = String::new();
-    for line in &lines {
-        validate_transcript_record_len(line.len())?;
-        body.push_str(line);
-        body.push('\n');
-    }
-    let content_sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
-    let destination = crate::fs_atomic::persist_destination(&path).with_context(|| {
-        format!(
-            "could not resolve legacy transcript parent for {}",
-            path.display()
-        )
-    })?;
-    let temp_parent = destination
-        .parent()
-        .context("legacy transcript has no parent")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(temp_parent).with_context(|| {
-        format!(
-            "could not create a temporary file in {}",
-            temp_parent.display()
-        )
-    })?;
+        let (lines, last_uuid, _) = legacy_turn_lines(session, &turns, &context, None, None, None)?;
+        (lines, last_uuid, 0, 0, Sha256::new())
+    };
+    let final_len = prefix_len
+        .checked_add(checked_transcript_lines_len(&path, &lines)?)
+        .context("legacy transcript size overflow")?;
+    ensure_transcript_readable_size(&path, final_len)?;
     {
-        use std::io::Write as _;
-        temporary
-            .write_all(body.as_bytes())
-            .with_context(|| format!("could not write {}", temporary.path().display()))?;
+        let mut writer = std::io::BufWriter::new(&mut temporary);
+        for line in &lines {
+            writer.write_all(line.as_bytes())?;
+            writer.write_all(b"\n")?;
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        writer.flush()?;
     }
     temporary.as_file().sync_all().with_context(|| {
         format!(
@@ -7078,152 +7121,46 @@ pub fn write_legacy_transcript_with_outcome(
             path.display()
         )
     })?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| error.error)
-        .with_context(|| format!("could not commit legacy transcript {}", path.display()))?;
-    Ok(LegacyMirrorWrite {
+    let outcome = LegacyMirrorWrite {
         path,
-        line_count,
+        line_count: retained + lines.len(),
         last_uuid,
         source_messages: turns.len(),
-        content_sha256,
-        appended,
-    })
+        content_sha256: format!("{:x}", hasher.finalize()),
+        appended: appendable,
+    };
+    let pending = PendingLegacyMirror {
+        temporary,
+        destination,
+        _lock: lock,
+    };
+    Ok((outcome, pending))
 }
 
-/// Append the turns after `previous_source` to an existing mirror.
-///
-/// The file still ends with the previous `last-prompt` line, so the first step
-/// truncates that line. The caller has already verified the complete file
-/// against the persisted bookkeeping; any error here makes
-/// [`write_legacy_transcript_with_outcome`] fall back to a full rewrite.
-///
-/// The first new record's timestamp is forced above the surviving tail's
-/// ([`mirror_tail_timestamp_ms`]): a fresh append must not sort before records
-/// that are already in the file, or the resume tip search keeps the old leaf.
-#[allow(clippy::too_many_arguments)]
-fn append_legacy_transcript(
-    path: &Path,
-    session: &Session,
-    turns: &[RichMessage],
-    context: &LegacyTranscriptContext,
-    previous_source: usize,
-    previous_lines: usize,
-    parent: &str,
-) -> Result<LegacyMirrorWrite> {
-    let previous = previous_source.min(turns.len());
-    // Read the stamp of the tail we are about to keep BEFORE `truncate_trailing_last_prompt`
-    // removes the trailing metadata line: the appended records must sort after it.
-    let min_stamp_ms = mirror_tail_timestamp_ms(path);
-    let (mut new_lines, last_uuid, _first_user_text) = legacy_turn_lines(
-        session,
-        &turns[previous..],
-        context,
-        Some(parent.to_owned()),
-        Some(parent.to_owned()),
-        min_stamp_ms,
-    )?;
-    // The suffix's own prompt line is not the conversation's first prompt.
-    new_lines.pop();
-    new_lines.push(last_prompt_line(
-        session,
-        first_user_text_over_turns(turns),
-    )?);
-    let mut body = String::new();
-    for line in &new_lines {
+fn checked_transcript_lines_len(path: &Path, lines: &[String]) -> Result<u64> {
+    let mut total = 0u64;
+    for line in lines {
         validate_transcript_record_len(line.len())?;
-        body.push_str(line);
-        body.push('\n');
+        total = total
+            .checked_add(line.len() as u64)
+            .and_then(|total| total.checked_add(1))
+            .context("legacy transcript size overflow")?;
+        ensure_transcript_readable_size(path, total)?;
     }
-    // Remove the trailing prompt line so the next record chains after the last
-    // conversation line instead of leaving metadata in the middle of the file.
-    truncate_trailing_last_prompt(path)?;
-    append_mirror_line(path, body.as_bytes())?;
-    let content_sha256 = mirror_file_sha256(path)?;
-    // `previous_lines` counted the prompt line just removed.
-    let line_count = previous_lines.saturating_sub(1) + new_lines.len();
-    Ok(LegacyMirrorWrite {
-        path: path.to_path_buf(),
-        line_count,
-        last_uuid,
-        source_messages: turns.len(),
-        content_sha256,
-        appended: true,
-    })
+    Ok(total)
 }
 
-/// Truncate the final `last-prompt` metadata line from `path` and return the
-/// new length. Fails (so the caller rewrites fully) when the file is empty,
-/// cannot be opened for writing, or no longer ends with that line.
-fn truncate_trailing_last_prompt(path: &Path) -> Result<u64> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("could not open transcript {} for append", path.display()))?;
-    let len = file
-        .metadata()
-        .with_context(|| format!("could not stat transcript {}", path.display()))?
-        .len();
-    if len == 0 {
-        bail!("legacy transcript {} is empty", path.display());
-    }
-    // End of the last non-empty line, skipping a trailing CR/LF.
-    let mut end = len;
-    let mut byte = [0u8; 1];
-    while end > 0 {
-        file.seek(SeekFrom::Start(end - 1))?;
-        file.read_exact(&mut byte)?;
-        if byte[0] == b'\n' || byte[0] == b'\r' {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
+fn ensure_transcript_readable_size(path: &Path, bytes: u64) -> Result<()> {
+    if bytes > MAX_TRANSCRIPT_READ_BYTES {
         bail!(
-            "legacy transcript {} has no conversation line",
+            "legacy JSONL transcript {} would be {bytes} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not written",
             path.display()
         );
     }
-    let line_start = find_last_newline_before(&mut file, end)?.map_or(0, |position| position + 1);
-    let prefix_len = (end - line_start).min(32) as usize;
-    let mut prefix = vec![0u8; prefix_len];
-    file.seek(SeekFrom::Start(line_start))?;
-    file.read_exact(&mut prefix)?;
-    if !prefix.starts_with(b"{\"type\":\"last-prompt\"") {
-        bail!(
-            "legacy transcript {} does not end with a last-prompt line",
-            path.display()
-        );
-    }
-    file.set_len(line_start)
-        .with_context(|| format!("could not truncate transcript {}", path.display()))?;
-    Ok(line_start)
-}
-
-/// Last occurrence of `\n` before `before`, scanning backwards in chunks so a
-/// very long final line (a large prompt) is handled without a whole-file read.
-fn find_last_newline_before(file: &mut fs::File, before: u64) -> Result<Option<u64>> {
-    const CHUNK: usize = 64 * 1024;
-    let mut buffer = vec![0u8; CHUNK];
-    let mut end = before;
-    while end > 0 {
-        let start = end.saturating_sub(CHUNK as u64);
-        let read_len = (end - start) as usize;
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buffer[..read_len])?;
-        if let Some(index) = buffer[..read_len].iter().rposition(|&byte| byte == b'\n') {
-            return Ok(Some(start + index as u64));
-        }
-        end = start;
-    }
-    Ok(None)
+    Ok(())
 }
 
 fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
-    let mut first = None;
     for turn in turns {
         let has_tool_result = turn.content.iter().any(|block| {
             matches!(
@@ -7236,116 +7173,142 @@ fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
             && !is_local_command_turn(turn)
             && let Some(text) = human_prompt_text(turn)
         {
-            first.get_or_insert_with(|| text.to_owned());
+            return Some(text.to_owned());
         }
     }
-    first
+    None
 }
 
 fn session_has_compact_marker(session: &Session, turns: &[RichMessage]) -> bool {
     session
         .transcript
         .iter()
-        .any(|entry| entry.is_compact_boundary())
+        .any(TranscriptEntry::is_compact_boundary)
         || turns.iter().any(is_compact_continuation)
 }
 
-/// SHA-256 of every byte in a mirror, streamed so large transcripts do not
-/// need a second whole-file allocation.
-fn mirror_file_sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("could not read legacy transcript {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("could not read legacy transcript {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+struct MirrorPrefix {
+    turn_count: usize,
+    lines: usize,
+    bytes: u64,
+    hasher: Sha256,
+    last_uuid: String,
+    last_assistant_uuid: Option<String>,
+    timestamp_ms: i64,
 }
 
-/// Check the complete saved mirror before retaining its bytes as an append
-/// prefix. The digest covers every record regardless of file size; the line and
-/// tail checks retain the existing chain and torn-append validation.
-fn mirror_contents_match(
+/// The saved digest proves that the mirror file is intact. Resume and rewind
+/// can also change earlier turns in memory before the next save. Check both
+/// histories while staging the exact bytes, excluding the old prompt footer.
+fn stage_mirror_prefix(
     path: &Path,
-    expected_uuid: &str,
-    expected_lines: usize,
-    expected_sha256: &str,
-) -> Result<bool> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() == 0 {
-        return Ok(false);
+    session: &Session,
+    turns: &[RichMessage],
+    temporary: &mut fs::File,
+) -> std::io::Result<Option<MirrorPrefix>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MirrorRow<'a> {
+        uuid: &'a str,
+        timestamp: &'a str,
+        session_id: &'a str,
+        #[serde(rename = "type")]
+        kind: &'a str,
+        codeness_role: Option<&'a str>,
+        codeness_api_format: Option<crate::config::ApiFormat>,
+        is_meta: Option<bool>,
+        message: MirrorMessage,
     }
-    if mirror_file_sha256(path)? != expected_sha256 {
-        return Ok(false);
+    #[derive(Deserialize)]
+    struct MirrorMessage {
+        content: Value,
     }
-    if metadata.len() <= 1024 * 1024 {
-        let body = fs::read_to_string(path)?;
-        if body.lines().count() != expected_lines {
-            return Ok(false);
-        }
-    }
-    let window = metadata.len().min(64 * 1024) as usize;
-    let mut file = fs::File::open(path)?;
-    file.seek(SeekFrom::End(-(window as i64)))?;
-    let mut buffer = vec![0u8; window];
-    file.read_exact(&mut buffer)?;
-    let text = String::from_utf8_lossy(&buffer);
-    let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
-        return Ok(false);
-    };
-    if !last.starts_with("{\"type\":\"last-prompt\"") {
-        return Ok(false);
-    }
-    let found = text.lines().rev().find_map(|line| {
-        if line.starts_with("{\"parentUuid\":") {
-            extract_last_json_string_field(line, "uuid")
-        } else {
-            None
-        }
-    });
-    Ok(found.as_deref() == Some(expected_uuid))
-}
 
-/// Timestamp (ms since the epoch) of the last chain line currently in the
-/// mirror, read from the same bounded tail window [`mirror_contents_match`] uses.
-///
-/// `None` covers "no readable chain line" (empty/missing file, or a tail with no
-/// `{"parentUuid":` record) and "unparseable timestamp"; both leave
-/// [`legacy_turn_lines`] anchoring on the wall clock, which is what a full
-/// rewrite does.
-///
-/// The line format is fixed by [`TranscriptWrite::to_line`]: `parentUuid` first,
-/// then `uuid`, then `timestamp` — so the scan is the same byte prefix
-/// `mirror_contents_match` and legacy's `walkChainBeforeParse` already key on.
-fn mirror_tail_timestamp_ms(path: &Path) -> Option<i64> {
-    let metadata = fs::metadata(path).ok()?;
-    if metadata.len() == 0 {
-        return None;
+    let metadata = &session.metadata;
+    let (Some(turn_count), Some(lines), Some(last_uuid), Some(expected_digest)) = (
+        metadata.legacy_mirror_source_messages,
+        metadata.legacy_mirror_lines.and_then(|n| n.checked_sub(1)),
+        metadata.legacy_mirror_last_uuid.as_deref(),
+        metadata.legacy_mirror_sha256.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if turn_count >= turns.len() || session_has_compact_marker(session, turns) || !path.is_file() {
+        return Ok(None);
     }
-    let window = metadata.len().min(64 * 1024) as usize;
-    let mut file = fs::File::open(path).ok()?;
-    file.seek(SeekFrom::End(-(window as i64))).ok()?;
-    let mut buffer = vec![0u8; window];
-    file.read_exact(&mut buffer).ok()?;
-    let text = String::from_utf8_lossy(&buffer);
-    // The window can start mid-line, but the scan runs backwards so the true
-    // last record is reached before that partial first line is.
-    for line in text.lines().rev() {
-        if !line.starts_with("{\"parentUuid\":") {
-            continue;
-        }
-        if let Some(stamp) = extract_last_json_string_field(line, "timestamp") {
-            return parse_iso_timestamp_ms(&stamp).and_then(|ms| i64::try_from(ms).ok());
-        }
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_TRANSCRIPT_READ_BYTES {
+        return Ok(None);
     }
-    None
+    let mut reader = std::io::BufReader::new(file.take(MAX_TRANSCRIPT_READ_BYTES + 1));
+    let mut writer = std::io::BufWriter::new(temporary);
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut previous = turns[..turn_count].iter();
+    let mut last_assistant_uuid = None;
+    let mut timestamp_ms = None;
+    let mut line = Vec::new();
+    for _ in 0..lines {
+        let (outcome, _) = read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line)?;
+        if outcome != LineOutcome::Line {
+            return Ok(None);
+        }
+        if line.starts_with(b"{\"parentUuid\":") {
+            let Some(turn) = previous.next() else {
+                return Ok(None);
+            };
+            let Ok(row) = serde_json::from_slice::<MirrorRow<'_>>(&line) else {
+                return Ok(None);
+            };
+            if row.session_id != session.id
+                || row.codeness_role.unwrap_or(row.kind) != turn.role
+                || row.codeness_api_format != metadata.rich_provider
+                || row.is_meta != turn.is_meta
+                || row.message.content != legacy_message_content(turn)
+            {
+                return Ok(None);
+            }
+            if row.kind == "assistant" {
+                last_assistant_uuid = Some(row.uuid.to_owned());
+            }
+            if previous.len() == 0 {
+                if row.uuid != last_uuid {
+                    return Ok(None);
+                }
+                timestamp_ms = parse_timestamp_ms(row.timestamp);
+            }
+        } else if !line.starts_with(b"{\"type\":\"queue-operation\"") {
+            return Ok(None);
+        }
+        writer.write_all(&line)?;
+        hasher.update(&line);
+        bytes += line.len() as u64;
+    }
+    let Some(timestamp_ms) = timestamp_ms else {
+        return Ok(None);
+    };
+    let (outcome, _) = read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line)?;
+    if outcome != LineOutcome::Line
+        || !line.starts_with(b"{\"type\":\"last-prompt\"")
+        || bytes + line.len() as u64 > MAX_TRANSCRIPT_READ_BYTES
+        || !reader.fill_buf()?.is_empty()
+    {
+        return Ok(None);
+    }
+    let digest = hasher.clone().chain_update(&line).finalize();
+    if format!("{digest:x}") != expected_digest {
+        return Ok(None);
+    }
+    writer.flush()?;
+    Ok(Some(MirrorPrefix {
+        turn_count,
+        lines,
+        bytes,
+        hasher,
+        last_uuid: last_uuid.to_owned(),
+        last_assistant_uuid,
+        timestamp_ms,
+    }))
 }
 
 /// Append bytes to the legacy mirror. The public [`append_line`] deliberately
@@ -7356,6 +7319,19 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
         bail!("transcript line must end with a newline");
     }
     validate_encoded_transcript_line(line)?;
+    let current_len = fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let repair_len = if path.is_file() && !tail_ends_with_newline(path)? {
+        1u64
+    } else {
+        0
+    };
+    let final_len = current_len
+        .checked_add(repair_len)
+        .and_then(|len| len.checked_add(line.len() as u64))
+        .context("legacy transcript size overflow")?;
+    ensure_transcript_readable_size(path, final_len)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
             format!("could not create transcript directory {}", parent.display())
@@ -7382,4035 +7358,483 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod responses_reasoning_import_tests {
+    use super::*;
+    use crate::api::{
+        ResponsesReasoningItem, ResponsesReasoningSource,
+        responses_reasoning::{public_jsonl_line, validate_history},
+    };
+    use crate::provider_types::{ApiFormat, ProviderKind};
+    use reqwest::Url;
+
+    fn fixture_source() -> ResponsesReasoningSource {
+        ResponsesReasoningSource::new(
+            &Url::parse("https://responses.example.invalid/v1").expect("fixture URL"),
+            "gpt-synthetic-responses",
+        )
+        .expect("synthetic Responses source")
+    }
+
+    fn fixture_item_with_id(
+        id: &str,
+        encrypted_content: &str,
+        summary: &str,
+    ) -> ResponsesReasoningItem {
+        let mut item = ResponsesReasoningItem::received(&json!({
+            "type": "reasoning",
+            "id": id,
+            "status": "completed",
+            "encrypted_content": encrypted_content,
+            "summary": [{"type": "summary_text", "text": summary}],
+        }))
+        .expect("synthetic Responses reasoning item");
+        let source = fixture_source();
+        item.bind_received(&source)
+            .expect("bind synthetic Responses source");
+        item
+    }
+
+    fn fixture_item() -> ResponsesReasoningItem {
+        fixture_item_with_id(
+            "rs_import_fixture",
+            "opaque-import-encrypted-fixture",
+            "import summary",
+        )
+    }
+
+    fn oversized_mirror_session(cwd: &Path) -> Session {
+        let mut session = Session::new(Some("oversized synthetic mirror".to_owned()));
+        session.id = "oversized-mirror-fixture".to_owned();
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        // Each encoded record remains below the per-record 32 MiB guard, but
+        // their complete JSONL projection exceeds the 50 MiB reader budget.
+        let chunk = "x".repeat(20 * 1024 * 1024);
+        session.rich_history = vec![
+            RichMessage::user(chunk.clone()),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![ContentBlock::Text(chunk.clone())],
+                is_meta: None,
+            },
+            RichMessage::user(chunk),
+        ];
+        session
+    }
+
+    #[test]
+    fn full_mirror_over_reader_cap_does_not_replace_existing_file() {
+        let root = tempfile::tempdir().expect("isolated oversized mirror root");
+        let legacy_home = root.path().join("legacy");
+        let session = oversized_mirror_session(root.path());
+        let path = legacy_transcript_path(&legacy_home, root.path(), &session.id);
+        fs::create_dir_all(path.parent().expect("mirror parent")).unwrap();
+        fs::write(&path, b"prior mirror bytes\n").unwrap();
+
+        let error = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect_err("oversized complete mirror must be rejected");
+        assert!(error.to_string().contains("read limit"), "{error:#}");
+        assert_eq!(
+            fs::read(&path).expect("read preserved mirror"),
+            b"prior mirror bytes\n"
+        );
+    }
+
+    #[test]
+    fn append_crossing_reader_cap_leaves_existing_mirror_byte_identical() {
+        let root = tempfile::tempdir().expect("isolated append-cap root");
+        let legacy_home = root.path().join("legacy");
+        let mut session = Session::new(Some("oversized append mirror".to_owned()));
+        session.id = "oversized-append-fixture".to_owned();
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        // Build a valid existing chain just below 50 MiB with small per-record
+        // records; this allows appendability metadata to be checked normally.
+        let filler = "p".repeat(12 * 1024 * 1024);
+        session.rich_history = vec![
+            RichMessage::user(filler.clone()),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![ContentBlock::Text(filler)],
+                is_meta: None,
+            },
+        ];
+        let first = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect("initial mirror should fit under file cap");
+        assert!(!first.appended);
+        session.metadata.legacy_mirror_lines = Some(first.line_count);
+        session.metadata.legacy_mirror_last_uuid = first.last_uuid.clone();
+        session.metadata.legacy_mirror_source_messages = Some(first.source_messages);
+        session.metadata.legacy_mirror_sha256 = Some(first.content_sha256);
+        let mut bytes_before = fs::read(&first.path).expect("read initial mirror");
+        assert!((bytes_before.len() as u64) < MAX_TRANSCRIPT_READ_BYTES);
+
+        // The suffix is individually valid but pushes the whole file over the
+        // reader budget. Include it in native history and persist only the
+        // previous mirror bookkeeping so the append path is selected.
+        session
+            .rich_history
+            .push(RichMessage::user("q".repeat(28 * 1024 * 1024)));
+        session.rich_history.push(RichMessage {
+            role: "assistant".to_owned(),
+            content: vec![ContentBlock::Text("new answer".to_owned())],
+            is_meta: None,
+        });
+        let error = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect_err("append crossing the file cap must fail before truncation");
+        assert!(error.to_string().contains("read limit"), "{error:#}");
+        assert_eq!(fs::read(&first.path).unwrap(), bytes_before);
+        bytes_before.clear();
+    }
+
+    #[test]
+    fn import_retains_opaque_reasoning_payload_and_source_for_responses_replay() {
+        let root = tempfile::tempdir().expect("isolated JSONL import root");
+        let source_path = root.path().join("synthetic-responses.jsonl");
+        let session_id = "responses-import-fixture";
+        let storage = fixture_item().storage_value();
+        let source = format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-import",
+                "sessionId": session_id,
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {"role": "user", "content": [{"type": "text", "text": "synthetic prompt"}]},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-import",
+                "parentUuid": "u-import",
+                "sessionId": session_id,
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {
+                    "role": "assistant",
+                    "content": [storage, {"type": "text", "text": "synthetic answer"}],
+                },
+            }),
+        );
+        fs::write(&source_path, source.as_bytes()).expect("write synthetic JSONL source");
+        let imported = import(&source_path, Some(session_id)).expect("import synthetic JSONL");
+
+        assert_eq!(
+            imported.metadata.rich_provider,
+            Some(ApiFormat::OpenaiResponses)
+        );
+        let imported_item = match &imported.rich_history[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected imported native Responses reasoning, got {other:?}"),
+        };
+        assert_eq!(
+            imported_item
+                .replay_value()
+                .expect("imported reasoning should retain replay state")["encrypted_content"],
+            "opaque-import-encrypted-fixture"
+        );
+        imported_item
+            .check_source(&fixture_source())
+            .expect("imported reasoning should retain verified source");
+        let replayed = imported
+            .replay_history_for_provider(ApiFormat::OpenaiResponses)
+            .expect("imported OpenAI Responses history should replay");
+        assert!(matches!(
+            replayed[1].content[0],
+            ContentBlock::ResponsesReasoning(_)
+        ));
+        assert_eq!(
+            imported.transcript[1].raw["message"]["content"][0]["payload"]["item"]["encrypted_content"],
+            "opaque-import-encrypted-fixture"
+        );
+        assert_eq!(
+            fs::read(&source_path).expect("read source after import"),
+            source.as_bytes()
+        );
+    }
+
+    #[test]
+    fn import_corrupted_or_unprovenanced_responses_reasoning_fails_closed() {
+        let root = tempfile::tempdir().expect("isolated JSONL failure root");
+
+        let corrupted_path = root.path().join("corrupted-responses.jsonl");
+        let corrupted_source = format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-corrupt",
+                "sessionId": "responses-corrupt",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {"role": "user", "content": [{"type": "text", "text": "synthetic prompt"}]},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-corrupt",
+                "parentUuid": "u-corrupt",
+                "sessionId": "responses-corrupt",
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "codeness_responses_reasoning", "payload": {"item": "not-an-object"}},
+                        {"type": "text", "text": "synthetic answer"}
+                    ],
+                },
+            }),
+        );
+        fs::write(&corrupted_path, corrupted_source.as_bytes())
+            .expect("write corrupted synthetic JSONL");
+        let corrupted = import(&corrupted_path, Some("responses-corrupt"))
+            .expect("import should retain unusable reasoning sentinel");
+        let corrupted_item = match &corrupted.rich_history[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected unusable Responses reasoning sentinel, got {other:?}"),
+        };
+        assert!(corrupted_item.replay_value().is_err());
+        assert!(corrupted_item.check_source(&fixture_source()).is_err());
+        assert!(
+            validate_history(
+                &corrupted.rich_history,
+                ProviderKind::OpenAiResponses,
+                Some(&fixture_source()),
+            )
+            .is_err()
+        );
+
+        let missing_format_path = root.path().join("missing-format-responses.jsonl");
+        let missing_format_source = format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-missing-format",
+                "sessionId": "responses-missing-format",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "synthetic prompt"}]},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-missing-format",
+                "parentUuid": "u-missing-format",
+                "sessionId": "responses-missing-format",
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        fixture_item().storage_value(),
+                        {"type": "text", "text": "synthetic answer"}
+                    ],
+                },
+            }),
+        );
+        fs::write(&missing_format_path, missing_format_source.as_bytes())
+            .expect("write unprovenanced synthetic JSONL");
+        let unprovenanced = import(&missing_format_path, Some("responses-missing-format"))
+            .expect("import unprovenanced synthetic JSONL");
+        assert_eq!(unprovenanced.metadata.rich_provider, None);
+        assert!(
+            unprovenanced
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_mirror_rebuilds_only_the_current_tool_continuation() -> Result<()> {
+        use crate::tools::{ToolCall, ToolResult};
+
+        let root = tempfile::tempdir()?;
+        let mut session = Session::new(None);
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.metadata.rich_provider = Some(ApiFormat::Openai);
+        session.messages = vec![
+            Message::user("start"),
+            Message::assistant("前缀前缀尾部".into()),
+        ];
+        let assistant = |text: &str, is_meta| RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_meta,
+        };
+        session.rich_history.push(RichMessage::user("start"));
+        for (id, fragment, marked) in [
+            ("ordinary", "description", None),
+            ("draft", "withheld", Some(true)),
+            ("first", "前缀", Some(true)),
+            ("second", "前缀", Some(true)),
+        ] {
+            let mut call = assistant(fragment, marked);
+            call.content.push(ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                input: json!({}),
+            }));
+            session.rich_history.push(call);
+            session.rich_history.push(RichMessage::tool_results([
+                ToolResult::success(id, "ok"),
+            ]));
+            if id == "draft" {
+                session.rich_history.push(assistant("draft", Some(true)));
+                session.rich_history.push(RichMessage::meta_user(
+                    crate::session::VERIFICATION_REMINDER,
+                ));
+            }
+        }
+        session.rich_history.push(assistant("尾部", None));
+        let mirror = write_legacy_transcript_with_outcome(root.path(), &session)?;
+        let mut loaded = import(&mirror.path, Some(&session.id))?;
+        for _ in 0..2 {
+            loaded.prepare_for_resume();
+            assert_eq!(json!(loaded.messages), json!(session.messages));
+            assert_eq!(loaded.rich_history, session.rich_history);
+            assert!(crate::tool_pairing::is_tool_result_pairing_valid(
+                &loaded.rich_history
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_mirror_write_append_import_and_public_redaction_roundtrip() {
+        let root = tempfile::tempdir().expect("isolated mirror roundtrip root");
+        let legacy_home = root.path().join("legacy");
+        let first_item =
+            fixture_item_with_id("rs_turn_one", "opaque-turn-one-secret", "turn one summary");
+        let second_item =
+            fixture_item_with_id("rs_turn_two", "opaque-turn-two-secret", "turn two summary");
+
+        let mut session = Session::new(Some("synthetic mirror roundtrip".to_owned()));
+        session.id = "responses-mirror-roundtrip".to_owned();
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::user("first prompt"),
+            Message::assistant("first answer".to_owned()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("first prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(first_item),
+                    ContentBlock::Text("first answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        let first_write = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect("write initial Responses legacy mirror");
+        assert!(!first_write.appended);
+        session.metadata.legacy_mirror_lines = Some(first_write.line_count);
+        session.metadata.legacy_mirror_last_uuid = first_write.last_uuid.clone();
+        session.metadata.legacy_mirror_source_messages = Some(first_write.source_messages);
+        session.metadata.legacy_mirror_sha256 = Some(first_write.content_sha256.clone());
+
+        session.messages.push(Message::user("second prompt"));
+        session
+            .messages
+            .push(Message::assistant("second answer".to_owned()));
+        session
+            .rich_history
+            .push(RichMessage::user("second prompt"));
+        session.rich_history.push(RichMessage {
+            role: "assistant".to_owned(),
+            content: vec![
+                ContentBlock::ResponsesReasoning(second_item),
+                ContentBlock::Text("second answer".to_owned()),
+            ],
+            is_meta: None,
+        });
+
+        let second_write = write_legacy_transcript_with_outcome(&legacy_home, &session)
+            .expect("append second Responses turn to legacy mirror");
+        assert!(second_write.appended);
+
+        let raw_mirror = fs::read_to_string(&second_write.path).expect("read mirror file");
+        assert!(raw_mirror.contains("opaque-turn-one-secret"));
+        assert!(raw_mirror.contains("opaque-turn-two-secret"));
+        for line in raw_mirror.lines() {
+            let public_line =
+                public_jsonl_line(line.as_bytes()).expect("public projection of mirror line");
+            let public_text = String::from_utf8(public_line).expect("projected UTF-8");
+            assert!(!public_text.contains("opaque-turn-one-secret"));
+            assert!(!public_text.contains("opaque-turn-two-secret"));
+            assert!(!public_text.contains("codeness_responses_reasoning"));
+            assert!(!public_text.contains("endpoint_sha256"));
+        }
+
+        let imported = import(&second_write.path, Some(&session.id))
+            .expect("import appended Responses mirror");
+        let replayed = imported
+            .replay_history_for_provider(ApiFormat::OpenaiResponses)
+            .expect("replay imported appended Responses mirror");
+        let validated = validate_history(
+            &replayed,
+            ProviderKind::OpenAiResponses,
+            Some(&fixture_source()),
+        )
+        .expect("validate imported appended Responses reasoning");
+        assert_eq!(validated.len(), 2);
+        assert_eq!(validated[0]["id"], "rs_turn_one");
+        assert_eq!(validated[0]["encrypted_content"], "opaque-turn-one-secret");
+        assert_eq!(validated[1]["id"], "rs_turn_two");
+        assert_eq!(validated[1]["encrypted_content"], "opaque-turn-two-secret");
+    }
+
+    #[test]
+    fn import_reasoning_only_assistant_turn_stays_aligned_for_responses_replay() {
+        let root = tempfile::tempdir().expect("isolated reasoning-only import root");
+        let source_path = root.path().join("reasoning-only-responses.jsonl");
+        let session_id = "responses-reasoning-only";
+        let source = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-only",
+                "sessionId": session_id,
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {"role": "user", "content": [{"type": "text", "text": "synthetic prompt"}]},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-reasoning-only",
+                "parentUuid": "u-only",
+                "sessionId": session_id,
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {
+                    "role": "assistant",
+                    "content": [fixture_item().storage_value()],
+                },
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-final",
+                "parentUuid": "a-reasoning-only",
+                "sessionId": session_id,
+                "timestamp": "2026-01-01T00:00:02.000Z",
+                "codenessApiFormat": "openai_responses",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "synthetic final answer"}],
+                },
+            }),
+        );
+        fs::write(&source_path, source.as_bytes()).expect("write reasoning-only synthetic JSONL");
+
+        let imported =
+            import(&source_path, Some(session_id)).expect("import reasoning-only synthetic JSONL");
+        assert_eq!(imported.messages.len(), 2);
+        assert_eq!(imported.rich_history.len(), 3);
+        let replayed = imported
+            .replay_history_for_provider(ApiFormat::OpenaiResponses)
+            .expect("reasoning-only assistant turn should stay aligned for replay");
+        assert_eq!(replayed.len(), 3);
+        assert!(matches!(
+            replayed[1].content[0],
+            ContentBlock::ResponsesReasoning(_)
+        ));
+    }
+}

@@ -74,13 +74,11 @@ pub fn safe_parse_jsonc(json: &str) -> Option<Value> {
     if json.is_empty() {
         return None;
     }
-    match serde_json::from_str(&strip_trailing_commas(&strip_comments(strip_bom(json)))) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            crate::error_log::log_error(&error.to_string());
-            None
-        }
+    let value = crate::jsonc::parse_config_jsonc(json);
+    if value.is_none() && !json.is_empty() {
+        crate::error_log::log_error("invalid JSONC");
     }
+    value
 }
 
 /// `parseJSONL` (`src/utils/json.ts:182-190`): one JSON value per line,
@@ -241,8 +239,20 @@ fn string_end(input: &str, start: usize) -> usize {
 }
 
 fn line_comment_end(input: &str, start: usize) -> usize {
-    match input[start..].find('\n') {
-        Some(offset) => start + offset + 1,
+    let bytes = input.as_bytes();
+    match bytes[start..]
+        .iter()
+        .copied()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        Some(offset) => {
+            let terminator = start + offset;
+            if bytes[terminator] == b'\r' && bytes.get(terminator + 1) == Some(&b'\n') {
+                terminator + 2
+            } else {
+                terminator + 1
+            }
+        }
         None => input.len(),
     }
 }
@@ -254,255 +264,53 @@ fn block_comment_end(input: &str, start: usize) -> usize {
     }
 }
 
-/// Remove `//` and `/* */` comments outside string literals, replacing a
-/// block comment with one space so adjacent tokens stay separated.
-fn strip_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                let end = string_end(input, index);
-                output.push_str(&input[index..end]);
-                index = end;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index = line_comment_end(input, index);
-                output.push('\n');
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = block_comment_end(input, index);
-                output.push(' ');
-            }
-            _ => {
-                let character = input[index..]
-                    .chars()
-                    .next()
-                    .expect("index is a char boundary");
-                output.push(character);
-                index += character.len_utf8();
-            }
+#[cfg(test)]
+mod tests {
+    use super::{safe_parse_jsonc, stringify_js, stringify_js_pretty};
+    use serde_json::json;
+
+    #[test]
+    fn line_comments_terminate_on_lf_cr_and_crlf() {
+        for line_ending in ["\n", "\r", "\r\n"] {
+            let input = format!(r#"{{"a":1 // comment{line_ending},"b":2}}"#);
+            assert_eq!(
+                safe_parse_jsonc(&input),
+                Some(json!({"a": 1, "b": 2})),
+                "line ending bytes: {line_ending:?}"
+            );
         }
     }
-    output
-}
 
-/// Drop commas that are followed only by whitespace before `]` or `}`.
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'"' {
-            let end = string_end(input, index);
-            output.push_str(&input[index..end]);
-            index = end;
-            continue;
-        }
-        if bytes[index] == b',' {
-            let mut next = index + 1;
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
-            }
-            if next < bytes.len() && (bytes[next] == b']' || bytes[next] == b'}') {
-                index += 1;
-                continue;
-            }
-        }
-        let character = input[index..]
-            .chars()
-            .next()
-            .expect("index is a char boundary");
-        output.push(character);
-        index += character.len_utf8();
+    #[test]
+    fn stringify_js_preserves_ecmascript_number_and_property_order_rules() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"b":1,"10":2,"2":3,"01":4,"4294967294":5,"4294967295":6,"a":7}"#,
+        )
+        .expect("valid JSON fixture");
+        assert_eq!(
+            stringify_js(&value),
+            r#"{"2":3,"10":2,"4294967294":5,"b":1,"01":4,"4294967295":6,"a":7}"#
+        );
+
+        let numbers: serde_json::Value =
+            serde_json::from_str(r#"[-0.0,1e-6,1e-7,1e20,1e21,9007199254740991,9007199254740992]"#)
+                .expect("valid JSON number fixture");
+        assert_eq!(
+            stringify_js(&numbers),
+            "[0,0.000001,1e-7,100000000000000000000,1e+21,9007199254740991,9007199254740992]"
+        );
     }
-    output
+
+    #[test]
+    fn stringify_js_escapes_strings_and_pretty_output_is_deterministic() {
+        let value = json!({"line\nkey": "quote: \" slash: \\ control: \u{0001} snowman: ☃"});
+        assert_eq!(
+            stringify_js(&value),
+            r#"{"line\nkey":"quote: \" slash: \\ control: \u0001 snowman: ☃"}"#
+        );
+        assert_eq!(
+            stringify_js_pretty(&json!({"a": [1, {"b": true}]}), 2),
+            "{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ]\n}"
+        );
+    }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

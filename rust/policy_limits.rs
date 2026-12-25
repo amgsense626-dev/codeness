@@ -24,13 +24,13 @@
 //! `checkAndRefreshOAuthTokenIfNeeded()` call inside each attempt
 //! (`index.ts:304`) — that refresh belongs to the auth seam, which already
 //! refreshes reactively (`api.rs:2223`); this module assumes the bearer it is
-//! handed is current. No production consumer of `isPolicyAllowed` exists in
-//! this tree yet (`skills.rs:3688` and `tools/remote_trigger.rs:12` only name
-//! the concept in comments), so every item below carries `#[allow(dead_code)]`
-//! as the tree's honest disclosure of "ported, not wired".
+//! handed is current. The policy-cache reader has a production bridge consumer;
+//! network fetch, periodic polling and full startup integration remain unwired.
+//! Pure helpers that still lack production callsites carry `#[allow(dead_code)]`
+//! as the tree's honest disclosure of their migration status.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -59,6 +59,8 @@ pub const CLAUDE_AI_INFERENCE_SCOPE: &str = "user:inference";
 /// Legacy `OAUTH_BETA_HEADER` (`src/constants/oauth.ts:36`).
 #[allow(dead_code)]
 pub const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
+/// Maximum bytes accepted from the local policy-limits cache.
+const MAX_POLICY_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// Legacy `getOauthConfig().BASE_API_URL` default (`src/constants/oauth.ts:85`).
 #[allow(dead_code)]
 pub const DEFAULT_BASE_API_URL: &str = "https://api.anthropic.com";
@@ -331,14 +333,130 @@ pub fn cache_path(config_home: &Path) -> PathBuf {
 /// parse it (BOM included — `safeParseJSON` strips it via
 /// `parseJSONUncached`, `json.ts:33`), validate against the response schema;
 /// anything unreadable or invalid is `None` ("no cache").
-#[allow(dead_code)]
 pub fn load_cached_restrictions(path: &Path) -> Option<Restrictions> {
-    let mut content = std::fs::read_to_string(path).ok()?;
+    let bytes = read_policy_cache_file(path).ok()?;
+    let mut content = String::from_utf8(bytes).ok()?;
     if content.starts_with('\u{FEFF}') {
         content.remove(0);
     }
     let data: Value = serde_json::from_str(&content).ok()?;
     parse_response(&data).ok().map(|parsed| parsed.restrictions)
+}
+
+fn read_policy_cache_file(path: &Path) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy-limits cache is not a regular file",
+        ));
+    }
+    read_policy_cache_bytes(file, metadata.len(), MAX_POLICY_CACHE_BYTES)
+}
+
+fn read_policy_cache_bytes(
+    mut reader: impl io::Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy-limits cache exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy-limits cache grew beyond its size limit while being read",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod cache_read_bounds_tests {
+    use super::{
+        MAX_POLICY_CACHE_BYTES, is_policy_allowed, load_cached_restrictions,
+        read_policy_cache_bytes,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct GrowingReader {
+        remaining: usize,
+        read: usize,
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn policy_cache_loads_valid_exact_limit_and_rejects_oversize_without_removing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("policy-limits.json");
+        let mut exact =
+            br#"{"restrictions":{"allow_product_feedback":{"allowed":false}}}"#.to_vec();
+        exact.resize(MAX_POLICY_CACHE_BYTES as usize, b' ');
+        std::fs::write(&path, &exact).unwrap();
+        assert_eq!(
+            load_cached_restrictions(&path)
+                .unwrap()
+                .get("allow_product_feedback")
+                .map(|rule| rule.allowed),
+            Some(false)
+        );
+
+        exact.push(b' ');
+        std::fs::write(&path, &exact).unwrap();
+        assert!(load_cached_restrictions(&path).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), exact);
+
+        // A rejected cache stays a cache miss and retains the existing
+        // fail-open default, with the legacy essential-traffic exception.
+        let restrictions = load_cached_restrictions(&path);
+        assert!(is_policy_allowed(
+            restrictions.as_ref(),
+            "unknown_policy",
+            false
+        ));
+        assert!(!is_policy_allowed(
+            restrictions.as_ref(),
+            "allow_product_feedback",
+            true
+        ));
+    }
+
+    #[test]
+    fn policy_cache_reader_stops_at_cap_plus_one_after_growth() {
+        let mut reader = GrowingReader {
+            remaining: 1000,
+            read: 0,
+        };
+        assert!(read_policy_cache_bytes(&mut reader, 1, 64).is_err());
+        assert_eq!(reader.read, 65);
+    }
+
+    #[test]
+    fn policy_cache_reader_accepts_exact_bytes_and_rejects_oversized_metadata() {
+        assert_eq!(
+            read_policy_cache_bytes(Cursor::new(b"1234"), 4, 4).unwrap(),
+            b"1234"
+        );
+        assert!(read_policy_cache_bytes(Cursor::new(b"never read"), 5, 4).is_err());
+    }
 }
 
 /// Legacy `saveCachedRestrictions` (`index.ts:410-426`): pretty-printed
@@ -456,6 +574,8 @@ pub fn fetch_once(request: &FetchRequest) -> PolicyFetch {
     };
 
     let client = match reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(FETCH_TIMEOUT_MS))
         .timeout(Duration::from_millis(FETCH_TIMEOUT_MS))
         .build()
     {
@@ -497,7 +617,7 @@ pub fn fetch_once(request: &FetchRequest) -> PolicyFetch {
         // 404: "no policy limits exist or feature not enabled" — success with
         // an empty map (`index.ts:342-350`).
         404 => PolicyFetch::Restrictions(Restrictions::new()),
-        200 => match response.json::<Value>() {
+        200 => match read_policy_json_bounded(response, MAX_POLICY_LIMITS_BODY_BYTES) {
             Ok(data) => match parse_response(&data) {
                 Ok(parsed) => PolicyFetch::Restrictions(parsed.restrictions),
                 Err(_) => PolicyFetch::Failed {
@@ -506,7 +626,7 @@ pub fn fetch_once(request: &FetchRequest) -> PolicyFetch {
                 },
             },
             Err(error) => PolicyFetch::Failed {
-                error: error.to_string(),
+                error,
                 skip_retry: false,
             },
         },
@@ -523,6 +643,31 @@ pub fn fetch_once(request: &FetchRequest) -> PolicyFetch {
             skip_retry: false,
         },
     }
+}
+
+const MAX_POLICY_LIMITS_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_policy_json_bounded(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Value, String> {
+    use std::io::Read as _;
+
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 /// `classifyAxiosError`'s buckets (`src/utils/errors.ts`) over a reqwest
@@ -778,928 +923,3 @@ pub fn remote_session_denial(
         Some("Error: Remote sessions are disabled by your organization's policy.")
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

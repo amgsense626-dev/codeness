@@ -1,6 +1,5 @@
 //! Request-only conversation context from `src/context.ts` and `utils/api.ts`.
 use std::{
-    fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -133,6 +132,26 @@ impl ConversationContext {
         })
     }
 
+    /// Load request-only context against the workspace currently owned by the
+    /// session. The caller supplies the same base settings paths used at
+    /// startup so user, legacy, managed, and `--settings` sources stay stable
+    /// while `cwd` follows a successful `Workspace::switch_root`.
+    ///
+    /// `Workspace::root()` is canonicalized by the workspace constructor and
+    /// worktree switcher. Keeping that path unchanged here is important because
+    /// lazy instruction matching uses the exact same root as the file tools.
+    pub(crate) fn load_for_workspace<F: Fn() -> bool + Sync>(
+        base_paths: &SettingsPaths,
+        workspace_root: &Path,
+        add_dir: &[PathBuf],
+        bare: bool,
+        custom_system: bool,
+        cancelled: &F,
+    ) -> Result<Self> {
+        let paths = settings_paths_for_workspace(base_paths, workspace_root);
+        Self::load_at(&paths, add_dir, bare, custom_system, cancelled)
+    }
+
     pub fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
         let mut result = messages.to_vec();
         if let Some(system) = &self.system {
@@ -156,7 +175,7 @@ impl ConversationContext {
     }
 
     /// Auto-memory index content belongs to user context, not the system prompt
-    /// or persisted conversation. It never emits InstructionsLoaded.
+    /// or persisted conversation. It never emits `InstructionsLoaded`.
     pub fn add_auto_memory(&mut self, path: &Path, content: &str) {
         if content.trim().is_empty() || self.user.is_none() {
             return;
@@ -228,6 +247,19 @@ impl ConversationContext {
         }
         reorder_attachments_for_api(result, context_index)
     }
+}
+
+/// Copy the session's settings identity while changing only the active
+/// workspace path. This is shared by eager context reload callers and kept
+/// pure so a worktree transition can prepare a replacement snapshot before
+/// publishing it.
+pub(crate) fn settings_paths_for_workspace(
+    base_paths: &SettingsPaths,
+    workspace_root: &Path,
+) -> SettingsPaths {
+    let mut paths = base_paths.clone();
+    paths.cwd = workspace_root.to_path_buf();
+    paths
 }
 
 /// `reorderAttachmentsForAPI` (`src/utils/messages.ts:1481-1527`), applied to
@@ -314,7 +346,10 @@ fn user_context(memory: &str, date: &str) -> String {
 }
 
 fn external_includes_approved(paths: &SettingsPaths) -> bool {
-    let Ok(raw) = fs::read_to_string(paths.legacy_global_config_file()) else {
+    let Ok(Some(raw)) = config::read_public_config_bytes(&paths.legacy_global_config_file()) else {
+        return false;
+    };
+    let Ok(raw) = String::from_utf8(raw) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
@@ -579,685 +614,71 @@ mod request_history_tests {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod external_includes_approved_tests {
+    use super::*;
+    use std::fs::File;
+
+    fn paths(home: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(home, home, home, home)
+    }
+
+    #[test]
+    fn external_include_approval_uses_the_bounded_global_config_reader() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join(".config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "projects": {
+                    "E:/workspace": {
+                        "hasClaudeMdExternalIncludesApproved": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write approved config");
+        let settings_paths = paths(directory.path());
+        let project_key =
+            config::project_path_for_config(&settings_paths.cwd, Some(&settings_paths.cwd));
+        let mut fixture = serde_json::json!({"projects": {}});
+        fixture["projects"][project_key] = serde_json::json!({
+            "hasClaudeMdExternalIncludesApproved": true
+        });
+        std::fs::write(&config_path, fixture.to_string()).expect("write matching project key");
+        assert!(external_includes_approved(&settings_paths));
+
+        let file = File::create(&config_path).expect("reopen config as sparse file");
+        file.set_len(config::MAX_PUBLIC_CONFIG_BYTES + 1)
+            .expect("make config larger than the shared reader cap");
+        assert!(!external_includes_approved(&settings_paths));
+    }
+}
+
+#[cfg(test)]
+mod workspace_context_tests {
+    use super::*;
+
+    #[test]
+    fn settings_paths_for_workspace_preserves_session_sources() {
+        let base = SettingsPaths::from_parts(
+            r#"C:\Users\tester\.codeness"#,
+            r#"C:\Users\tester\.claude"#,
+            r#"C:\repo"#,
+            r#"C:\ProgramData\CodeNess"#,
+        );
+        let base = base.with_flag(config::FlagSettings::Json(serde_json::json!({
+            "includeGitInstructions": false
+        })));
+        let switched =
+            settings_paths_for_workspace(&base, Path::new(r#"C:\repo\.worktrees\feature"#));
+
+        assert_eq!(switched.cwd, PathBuf::from(r#"C:\repo\.worktrees\feature"#));
+        assert_eq!(switched.codeness_home, base.codeness_home);
+        assert_eq!(switched.legacy_home, base.legacy_home);
+        assert_eq!(switched.managed_dir, base.managed_dir);
+        assert_eq!(switched.flag, base.flag);
+        assert_eq!(base.cwd, PathBuf::from(r#"C:\repo"#));
+    }
+}

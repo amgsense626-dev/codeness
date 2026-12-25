@@ -1,14 +1,16 @@
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -20,24 +22,15 @@ use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
 const SESSION_MIRROR_VERSION: u32 = 1;
-
-
-
-
-
-
-
- 
-
-
-
-
- 
-
-
-
-
- 
+/// Native sessions can contain large tool and media results, but a malformed
+/// session must not make resume/list allocate an unbounded document.
+pub const MAX_NATIVE_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+/// The list projection is much smaller than a full transcript; this also caps
+/// the sidecar before serde builds its entries.
+const MAX_SESSION_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+/// Session lock payloads are tiny JSON sidecars. Bound corrupt or replaced
+/// lock files before parsing or comparing their ownership bytes.
+const MAX_SESSION_LOCK_BYTES: u64 = 64 * 1024;
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
 /// and falls back to `~/.codeness` in this build.
@@ -846,9 +839,11 @@ pub fn compact_user_summary_message(
         "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{formatted}"
     );
     if let Some(path) = transcript_path {
-        base.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            base,
             "\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: {path}"
-        ));
+        );
     }
     if recent_messages_preserved {
         base.push_str("\n\nRecent messages are preserved verbatim.");
@@ -1078,6 +1073,51 @@ pub struct Session {
     /// Entries appended by the current process remain distinct provider turns.
     #[serde(skip)]
     pub(crate) resumed_history_len: usize,
+    /// Raw bytes observed when this value was last loaded or saved by a
+    /// `SessionStore`. Keeping the revision on the value prevents a later
+    /// `load` of the same id from making an older held value appear current.
+    #[serde(skip)]
+    store_revision: SessionStoreRevision,
+}
+
+/// Each cloned value keeps an independent revision slot while sharing the
+/// immutable observed bytes. Saving one clone advances only that value's slot.
+#[derive(Default)]
+struct SessionStoreRevision(std::sync::Mutex<Option<(String, Arc<[u8]>)>>);
+
+impl std::fmt::Debug for SessionStoreRevision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionStoreRevision")
+    }
+}
+
+impl Clone for SessionStoreRevision {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        ))
+    }
+}
+
+impl SessionStoreRevision {
+    fn get(&self, id: &str) -> Option<Arc<[u8]>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(stored_id, _)| stored_id == id)
+            .map(|(_, bytes)| Arc::clone(bytes))
+    }
+
+    fn set(&self, id: &str, bytes: Vec<u8>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((id.to_owned(), bytes.into()));
+    }
 }
 
 impl Default for Session {
@@ -1098,6 +1138,7 @@ impl Default for Session {
             transcript: Vec::new(),
             session_file: None,
             resumed_history_len: 0,
+            store_revision: SessionStoreRevision::default(),
         }
     }
 }
@@ -1164,6 +1205,7 @@ impl Session {
             transcript: Vec::new(),
             session_file: None,
             resumed_history_len: 0,
+            store_revision: SessionStoreRevision::default(),
         }
     }
 
@@ -1217,7 +1259,12 @@ impl Session {
         mut request: Vec<RichMessage>,
         prior_len: usize,
     ) -> Vec<RichMessage> {
-        if request.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+        if request.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+        }) {
             return request;
         }
         let prefix = self.resumed_history_len.min(prior_len).min(request.len());
@@ -1667,10 +1714,12 @@ impl Session {
 
         let mut rich_history = aligned[..boundaries[system_count]].to_vec();
         let mut summary_message = RichMessage::user(marker);
-        summary_message.content.extend(crate::instruction_context::compaction_attachments(
-            &aligned[boundaries[system_count]..boundaries[prefix_count]],
-            &aligned[boundaries[prefix_count]..],
-        ));
+        summary_message
+            .content
+            .extend(crate::instruction_context::compaction_attachments(
+                &aligned[boundaries[system_count]..boundaries[prefix_count]],
+                &aligned[boundaries[prefix_count]..],
+            ));
         rich_history.push(summary_message);
         rich_history.extend_from_slice(&aligned[boundaries[prefix_count]..]);
 
@@ -2167,10 +2216,12 @@ impl Session {
                 messages.extend_from_slice(&self.messages[pivot..]);
                 let mut rich_history = aligned[..boundaries[system_count]].to_vec();
                 let mut summary_message = RichMessage::user(summary_text.clone());
-                summary_message.content.extend(crate::instruction_context::compaction_attachments(
-                    &aligned[boundaries[system_count]..boundaries[pivot]],
-                    &aligned[boundaries[pivot]..],
-                ));
+                summary_message
+                    .content
+                    .extend(crate::instruction_context::compaction_attachments(
+                        &aligned[boundaries[system_count]..boundaries[pivot]],
+                        &aligned[boundaries[pivot]..],
+                    ));
                 rich_history.push(summary_message);
                 rich_history.extend_from_slice(&aligned[boundaries[pivot]..]);
                 (messages, rich_history)
@@ -2182,10 +2233,12 @@ impl Session {
                 let mut summary_message = RichMessage::user(summary_text.clone());
                 // The kept prefix is older than this summarized suffix. Its
                 // snapshots must not override newer instructions in the suffix.
-                summary_message.content.extend(crate::instruction_context::compaction_attachments(
-                    &aligned[boundaries[pivot]..],
-                    &[],
-                ));
+                summary_message
+                    .content
+                    .extend(crate::instruction_context::compaction_attachments(
+                        &aligned[boundaries[pivot]..],
+                        &[],
+                    ));
                 rich_history.push(summary_message);
                 (messages, rich_history)
             }
@@ -3038,7 +3091,12 @@ pub fn summary_entry_after(boundary_uuid: Option<&str>, text: &str) -> Transcrip
 /// are retained only when every visible turn can be mapped unambiguously.
 /// Call this before sending a rich request and before persisting a text-only turn.
 pub fn reconcile_rich_history(messages: &[Message], rich: &[RichMessage]) -> Vec<RichMessage> {
-    if rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+    if rich.iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+    }) {
         return rich.to_vec();
     }
     if history_alignment_allow_trailing_internal(messages, rich).is_some() {
@@ -3063,8 +3121,16 @@ pub fn replay_history_for_provider(
     saved_provider: Option<ApiFormat>,
     requested_provider: ApiFormat,
 ) -> Result<Vec<RichMessage>> {
-    let native = rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))));
-    if native && (requested_provider != ApiFormat::OpenaiResponses || saved_provider != Some(ApiFormat::OpenaiResponses)) {
+    let native = rich.iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+    });
+    if native
+        && (requested_provider != ApiFormat::OpenaiResponses
+            || saved_provider != Some(ApiFormat::OpenaiResponses))
+    {
         bail!("native Responses reasoning requires the original Responses provider provenance");
     }
     if native && history_alignment_allow_trailing_internal(messages, rich).is_none() {
@@ -3119,159 +3185,6 @@ pub fn replay_history_for_provider(
     }
     Ok(aligned)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 /// How a resumed conversation ended, after the legacy deserialization filters.
 ///
@@ -3329,6 +3242,10 @@ pub struct ResumeDeserialization {
 /// Synthetic continuation legacy appends after a mid-turn interruption
 /// (`conversationRecovery.ts:211-217`).
 pub const RESUME_CONTINUATION: &str = "Continue from where you left off.";
+
+/// Persisted verbatim alongside the withheld assistant reply. Older native
+/// sessions tagged only the reminder, so this string is also a replay marker.
+pub(crate) const VERIFICATION_REMINDER: &str = "You edited files this turn but have not verified the edits since the last change (no test run, build, or LSP diagnostics check followed them). Before reporting completion, verify: run the relevant tests/build for the touched code, or check diagnostics. If verification is impossible here, say so explicitly in your final answer.";
 
 fn is_thinking_block(block: &ContentBlock) -> bool {
     matches!(
@@ -3396,7 +3313,11 @@ fn filter_unresolved_tool_uses(history: Vec<RichMessage>) -> Vec<RichMessage> {
             if message.role != "assistant" {
                 return true;
             }
-            if message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+            {
                 return true;
             }
             let ids: Vec<&String> = message
@@ -3419,19 +3340,33 @@ fn filter_unresolved_tool_uses(history: Vec<RichMessage>) -> Vec<RichMessage> {
 /// them later. `RichMessage` does not carry `message.id`, and every Rust-native
 /// turn is already merged, so a thinking-only assistant here has no partner to
 /// merge with and is always orphaned.
-fn filter_orphaned_thinking_only_messages(history: Vec<RichMessage>) -> Vec<RichMessage> {
-    history
-        .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            if message.role != "assistant" || message.content.is_empty() {
-                return true;
-            }
-            !message.content.iter().all(is_thinking_block)
-                || crate::query_helpers::is_anthropic_recovery_pair(message, history.get(index + 1))
-        })
-        .map(|(_, message)| message.clone())
-        .collect()
+fn filter_assistant_messages_for_resume(
+    history: &[RichMessage],
+    joined_prompts: &[usize],
+) -> Vec<RichMessage> {
+    let mut filtered: Vec<RichMessage> = Vec::with_capacity(history.len());
+    let mut joins = joined_prompts.iter().copied().peekable();
+    for (index, message) in history.iter().enumerate() {
+        if message.role == "assistant"
+            && !message.content.is_empty()
+            && message.content.iter().all(is_thinking_block)
+            && !crate::query_helpers::is_anthropic_recovery_pair(message, history.get(index + 1))
+        {
+            continue;
+        }
+        if is_blank_assistant(message) && !is_verification_exchange(history, index) {
+            continue;
+        }
+        let mut message = message.clone();
+        if joins.next_if_eq(&index).is_some()
+            && let Some(previous) = filtered.last_mut()
+        {
+            merge_user_content(previous, &mut message);
+        } else {
+            filtered.push(message);
+        }
+    }
+    filtered
 }
 
 fn merge_user_content(previous: &mut RichMessage, next: &mut RichMessage) {
@@ -3454,67 +3389,67 @@ fn merge_user_content(previous: &mut RichMessage, next: &mut RichMessage) {
     previous.content = hoist_tool_results_local(std::mem::take(&mut previous.content));
 }
 
-fn merge_adjacent_user_messages(history: Vec<RichMessage>) -> Vec<RichMessage> {
-    let mut merged: Vec<RichMessage> = Vec::with_capacity(history.len());
-    for mut message in history {
-        if message.role == "user"
-            && let Some(previous) = merged.last_mut()
-            && previous.role == "user"
-        {
-            merge_user_content(previous, &mut message);
-            continue;
-        }
-        merged.push(message);
-    }
-    merged
-}
-
-fn filter_whitespace_only_assistant_messages(
-    history: Vec<RichMessage>,
-) -> (Vec<RichMessage>, bool) {
-    let before = history.len();
-    let filtered: Vec<RichMessage> = history
-        .into_iter()
-        .filter(|message| {
-            if message.role != "assistant" || message.content.is_empty() {
-                return true;
-            }
-            !message
+fn is_blank_assistant(message: &RichMessage) -> bool {
+    message.role == "assistant"
+        && (message.content.is_empty()
+            || message
                 .content
                 .iter()
-                .all(|block| matches!(block, ContentBlock::Text(text) if text.trim().is_empty()))
-        })
-        .collect();
-    let removed = filtered.len() != before;
-    (filtered, removed)
+                .all(|block| matches!(block, ContentBlock::Text(text) if text.trim().is_empty())))
 }
 
-fn filter_whitespace_only_text_messages(messages: Vec<Message>) -> (Vec<Message>, bool) {
-    let mut removed = false;
+/// Join two prompts only when the discarded blanks are also the entire gap in
+/// rich history. A tool round in that gap belongs before the second prompt.
+/// Return the corresponding rich row indices so both filters make one decision.
+fn filter_whitespace_only_text_messages(
+    messages: &[Message],
+    history: &[RichMessage],
+) -> (Vec<Message>, Vec<usize>) {
     let mut filtered: Vec<Message> = Vec::with_capacity(messages.len());
-    for message in messages {
+    let mut joined_prompts = Vec::new();
+    let offsets =
+        std::cell::LazyCell::new(|| history_alignment_allow_trailing_internal(messages, history));
+    let mut last_visible = None;
+    for (index, message) in messages.iter().enumerate() {
         if message.role == "assistant" && message.content.trim().is_empty() {
-            removed = true;
-            continue;
+            // Remove an empty transcript row only when its projected rich row
+            // is the same inert blank. A reasoning-only Responses row can
+            // project to whitespace while still carrying native replay state.
+            let blank_rich_row = offsets.as_ref().and_then(|boundaries| {
+                let end = *boundaries.get(index + 1)?;
+                let row = end.checked_sub(1)?;
+                history.get(row).filter(|message| {
+                    is_blank_assistant(message) && !is_verification_exchange(history, row)
+                })
+            });
+            if blank_rich_row.is_some() {
+                continue;
+            }
         }
-        filtered.push(message);
-    }
-    if !removed {
-        return (filtered, false);
-    }
-    let mut merged: Vec<Message> = Vec::with_capacity(filtered.len());
-    for message in filtered {
-        if message.role == "user"
-            && let Some(previous) = merged.last_mut()
+        if let Some(before) = last_visible.replace(index)
+            && before + 1 < index
+            && message.role == "user"
+            && message.content != crate::bridge_init::INTERRUPT_MESSAGE
+            && let Some(previous) = filtered.last_mut()
             && previous.role == "user"
+            && let Some(boundaries) = offsets.as_ref()
         {
-            previous.content.push('\n');
-            previous.content.push_str(&message.content);
-            continue;
+            let left = boundaries[before + 1] - 1;
+            let right = boundaries[index + 1] - 1;
+            if [left, right].into_iter().all(|row| {
+                history[row].is_meta != Some(true)
+                    && matches!(history[row].content.as_slice(), [ContentBlock::Text(_)])
+            }) && history[left + 1..right].iter().all(is_blank_assistant)
+            {
+                joined_prompts.push(right);
+                previous.content.push('\n');
+                previous.content.push_str(&message.content);
+                continue;
+            }
         }
-        merged.push(message);
+        filtered.push(message.clone());
     }
-    (merged, true)
+    (filtered, joined_prompts)
 }
 
 fn detect_turn_interruption(history: &[RichMessage]) -> TurnInterruptionState {
@@ -3528,6 +3463,9 @@ fn detect_turn_interruption(history: &[RichMessage]) -> TurnInterruptionState {
     match last.role.as_str() {
         "assistant" => TurnInterruptionState::None,
         "user" => {
+            if rich_text(last) == crate::bridge_init::INTERRUPT_MESSAGE {
+                return TurnInterruptionState::InterruptedTurn;
+            }
             if last.is_meta == Some(true)
                 || is_compact_summary_message(last)
                 || session_jsonl::is_local_command_text(&rich_text(last))
@@ -3862,13 +3800,8 @@ pub fn deserialize_messages_for_resume(
 ) -> ResumeDeserialization {
     let mut history = resume_rich_history(messages, rich);
     history = filter_unresolved_tool_uses(history);
-    history = filter_orphaned_thinking_only_messages(history);
-    let (mut history, whitespace_removed) = filter_whitespace_only_assistant_messages(history);
-    if whitespace_removed {
-        history = merge_adjacent_user_messages(history);
-    }
-
-    let (mut messages, _) = filter_whitespace_only_text_messages(messages.to_vec());
+    let (mut messages, joined_prompts) = filter_whitespace_only_text_messages(messages, &history);
+    history = filter_assistant_messages_for_resume(&history, &joined_prompts);
     let state = detect_turn_interruption(&history);
 
     if state == TurnInterruptionState::InterruptedTurn {
@@ -3994,21 +3927,48 @@ fn is_local_command_display(message: &RichMessage) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
-/// Remove complete local-command display rows from a provider-only copy.
-/// A mixed user turn may contain a real tool result, image or instruction next
-/// to text, so the display prefix alone must never discard that turn.
-pub(crate) fn provider_history_without_local_commands(history: &[RichMessage]) -> Vec<RichMessage> {
-    history
-        .iter()
-        .filter(|message| {
-            !is_local_command_display(message)
-                || message
-                    .content
-                    .iter()
-                    .any(|block| !matches!(block, ContentBlock::Text(_)))
-        })
-        .cloned()
-        .collect()
+/// Apply the current turn's preferences to the provider copy. Earlier turns
+/// can carry CLI-generated guidance even when this turn no longer adds it.
+pub(crate) fn provider_history_for_request(
+    history: &[RichMessage],
+    skill_available: bool,
+    skip_verification: bool,
+) -> Vec<RichMessage> {
+    let mut request = Vec::with_capacity(history.len());
+    for (index, message) in history.iter().enumerate() {
+        let reminder = meta_user_text(message);
+        if skip_verification
+            && (reminder == Some(VERIFICATION_REMINDER) || is_verification_exchange(history, index))
+        {
+            continue;
+        }
+        if !skill_available
+            && reminder.is_some_and(|text| text.starts_with(SKILL_LISTING_REMINDER_PREFIX))
+        {
+            continue;
+        }
+        // A local-command display prefix must never discard mixed user turns
+        // containing a tool result, image or instruction beside the text.
+        if message
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text(_)))
+            && is_local_command_display(message)
+        {
+            continue;
+        }
+        request.push(message.clone());
+    }
+    request
+}
+
+fn meta_user_text(message: &RichMessage) -> Option<&str> {
+    match message.content.as_slice() {
+        [ContentBlock::Text(text)] if message.role == "user" && message.is_meta == Some(true) => {
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 fn contains_unreplayable_reasoning(rich: &[RichMessage]) -> bool {
@@ -4037,17 +3997,152 @@ fn history_alignment_allow_trailing_internal(
     history_alignment_inner(messages, rich, true)
 }
 
+/// A withheld answer and the CLI's verification request belong to the same
+/// tool round. Both rows are replayed, but neither owns the final text answer.
+fn is_verification_exchange(rich: &[RichMessage], index: usize) -> bool {
+    let reply = &rich[index];
+    let explicitly_meta = reply.is_meta == Some(true);
+    if reply.role != "assistant"
+        || rich.get(index + 1).and_then(meta_user_text) != Some(VERIFICATION_REMINDER)
+        || (reply.content.is_empty() && !explicitly_meta)
+        || !reply.content.iter().all(|block| {
+            matches!(
+                block,
+                ContentBlock::Text(_) | ContentBlock::ResponsesReasoning(_)
+            ) || is_thinking_block(block)
+        })
+    {
+        return false;
+    }
+    if let Some(marked) = reply.is_meta {
+        return marked;
+    }
+    // Only recover an unmarked legacy reply inside a tool round.
+    rich[..index]
+        .iter()
+        .rev()
+        .find(|row| row.is_meta != Some(true))
+        .is_some_and(|row| {
+            row.role == "user"
+                && row
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult(_)))
+        })
+}
+
 fn history_alignment_inner(
     messages: &[Message],
     rich: &[RichMessage],
     allow_trailing_internal: bool,
 ) -> Option<Vec<usize>> {
+    // Native sessions omit tool-call descriptions while legacy JSONL includes
+    // them. A resumed import can contain both projections, in that order only
+    // from a legacy prefix to a native suffix.
+    if let Some(offsets) = align_projected_turns(messages, rich, allow_trailing_internal, 0) {
+        return Some(offsets);
+    }
+    // Some older JSONL writers projected plain assistant replies marked isMeta.
+    // Try the complete legacy projection before inferring a mixed boundary.
+    if let Some(offsets) =
+        align_projected_turns(messages, rich, allow_trailing_internal, rich.len())
+    {
+        return Some(offsets);
+    }
+    let mixed = |visible_meta: bool| {
+        let mut projected = messages
+            .iter()
+            .filter(|message| message.role == "assistant" && !message.content.is_empty())
+            .count();
+        let mut descriptions = Vec::new();
+        for (index, entry) in rich.iter().enumerate() {
+            if entry.role != "assistant" {
+                continue;
+            }
+            // A withheld verification draft is an internal assistant event,
+            // even when it is empty or marked meta. Count it as a projection
+            // boundary so a legacy prefix followed by a native tool round does
+            // not make the following call description look like a visible
+            // answer. The exact reminder and role checks live in the helper.
+            if is_verification_exchange(rich, index) {
+                descriptions.push(index);
+                continue;
+            }
+            if !visible_meta && entry.is_meta == Some(true) {
+                continue;
+            }
+            if !entry
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(text) if !text.is_empty()))
+            {
+                continue;
+            }
+            if entry
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse(_)))
+            {
+                descriptions.push(index);
+            } else {
+                projected = projected.checked_sub(1)?;
+            }
+        }
+        // Ordinary assistant answers consume one text row each. The remainder
+        // uniquely fixes the number of projected descriptions, even if all
+        // descriptions and answers have identical text. Never switch projection
+        // inside a tool sequence: require a completed answer and a new prompt.
+        let &last = descriptions.get(projected.checked_sub(1)?)?;
+        let end = if let Some(&first_hidden) = descriptions.get(projected) {
+            let mut between = rich[last + 1..first_hidden].iter().filter(|entry| {
+                !is_local_command_display(entry)
+                    && (entry.is_meta != Some(true) || (visible_meta && entry.role == "assistant"))
+            });
+            between.find(|entry| {
+                entry.role == "assistant"
+                    && entry
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text(text) if !text.is_empty()))
+            })?;
+            between.find(|entry| {
+                entry.role == "user" && matches!(entry.content.first(), Some(ContentBlock::Text(_)))
+            })?;
+            first_hidden
+        } else {
+            rich.len()
+        };
+        align_projected_turns(messages, rich, allow_trailing_internal, end)
+    };
+    mixed(false).or_else(|| mixed(true))
+}
+
+fn align_projected_turns(
+    messages: &[Message],
+    rich: &[RichMessage],
+    allow_trailing_internal: bool,
+    project_assistant_before: usize,
+) -> Option<Vec<usize>> {
+    let mut mixed_tool_turn = false;
     let mut offsets = vec![0];
     let mut cursor = 0;
     let mut pending_tool_ids: Vec<&str> = Vec::new();
     for message in messages {
         let mut matched = false;
+        let mut continued_text = String::new();
         while let Some(entry) = rich.get(cursor) {
+            // Match the exchange before comparing prose: the final answer can
+            // have exactly the same text as the withheld one. A legacy import
+            // that projected both rows can still use the full projection pass.
+            if offsets.len() > 1
+                && pending_tool_ids.is_empty()
+                && cursor >= project_assistant_before
+                && is_verification_exchange(rich, cursor)
+            {
+                continued_text.clear();
+                cursor += 2;
+                continue;
+            }
             // Local command breadcrumbs/stdout have no text-track row; they are
             // transcript-only display rows, so alignment steps over them and
             // keeps them inside the next message's boundary.
@@ -4065,7 +4160,11 @@ fn history_alignment_inner(
                 .collect::<String>();
             if pending_tool_ids.is_empty()
                 && entry.role == message.role
-                && visible_text == message.content
+                && (visible_text == message.content
+                    || (entry.role == "assistant"
+                        && !continued_text.is_empty()
+                        && message.content.strip_prefix(continued_text.as_str())
+                            == Some(visible_text.as_str())))
                 && entry.content.iter().all(|block| {
                     matches!(
                         block,
@@ -4133,6 +4232,7 @@ fn history_alignment_inner(
                     matches!(block, ContentBlock::Text(text) if text.starts_with("<system-reminder>\n") && text.ends_with("\n</system-reminder>"))
                 });
             if entry.is_meta == Some(true)
+                && entry.role == "user"
                 && pending_tool_ids.is_empty()
                 && (offsets.len() > 1 || initial_reminders)
             {
@@ -4145,8 +4245,14 @@ fn history_alignment_inner(
                 && pending_tool_ids.is_empty()
                 && entry.role == "assistant"
                 && !entry.content.is_empty()
-                && (entry.content.iter().all(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
-                    || crate::query_helpers::is_anthropic_recovery_pair(entry, rich.get(cursor + 1)))
+                && (entry
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+                    || crate::query_helpers::is_anthropic_recovery_pair(
+                        entry,
+                        rich.get(cursor + 1),
+                    ))
             {
                 cursor += 1;
                 continue;
@@ -4161,6 +4267,11 @@ fn history_alignment_inner(
             {
                 cursor += 1;
                 continue;
+            }
+            let projects_text = !visible_text.is_empty()
+                && (entry.role == "user" || cursor < project_assistant_before);
+            if projects_text && (entry.role != message.role || visible_text != message.content) {
+                return None;
             }
             if offsets.len() > 1
                 && entry.role == "assistant"
@@ -4181,11 +4292,18 @@ fn history_alignment_inner(
                     )
                 })
             {
+                // Project marked continuation fragments into the one visible
+                // answer while preserving provider order around tool receipts.
+                if entry.is_meta == Some(true) && !projects_text {
+                    continued_text.push_str(&visible_text);
+                }
                 pending_tool_ids = entry
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::ToolUse(call) if !call.id.is_empty() => {
+                        ContentBlock::ToolUse(call)
+                            if !call.id.trim().is_empty() && !call.name.trim().is_empty() =>
+                        {
                             Some(call.id.as_str())
                         }
                         _ => None,
@@ -4205,20 +4323,18 @@ fn history_alignment_inner(
                     return None;
                 }
                 cursor += 1;
-            } else if entry.role == "user"
-                && !pending_tool_ids.is_empty()
-                && entry.content.iter().filter(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. })).count() == pending_tool_ids.len()
-                && entry
-                    .content
-                    .iter()
-                    .all(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. })
-                        || matches!(block, ContentBlock::InstructionAttachment { path, .. } if !path.is_empty()))
-            {
+            } else if entry.role == "user" && !pending_tool_ids.is_empty() {
                 for block in &entry.content {
                     let result_id = match block {
                         ContentBlock::ToolResult(result) => &result.id,
                         ContentBlock::ToolReferences { id, .. } => id,
-                        ContentBlock::InstructionAttachment { .. } => continue,
+                        ContentBlock::InstructionAttachment { path, .. } if !path.is_empty() => {
+                            continue;
+                        }
+                        // Result blocks and references must precede the user's prose.
+                        ContentBlock::Text(_) if projects_text && pending_tool_ids.is_empty() => {
+                            continue;
+                        }
                         _ => return None,
                     };
                     let Some(index) = pending_tool_ids.iter().position(|id| *id == result_id)
@@ -4227,12 +4343,29 @@ fn history_alignment_inner(
                     };
                     pending_tool_ids.remove(index);
                 }
+                if !pending_tool_ids.is_empty() {
+                    return None;
+                }
                 cursor += 1;
             } else {
                 return None;
             }
+            if projects_text {
+                mixed_tool_turn = true;
+                offsets.push(cursor);
+                matched = true;
+                break;
+            }
         }
         if !matched {
+            return None;
+        }
+    }
+    // A projected call can be the last visible row. Validate its result too,
+    // including global ID uniqueness, before allowing a trailing internal turn.
+    if mixed_tool_turn {
+        let end = cursor + usize::from(!pending_tool_ids.is_empty());
+        if !crate::tool_pairing::is_tool_result_pairing_valid(rich.get(..end)?) {
             return None;
         }
     }
@@ -4240,14 +4373,19 @@ fn history_alignment_inner(
         return Some(offsets);
     }
     if allow_trailing_internal
-        && rich
-            .get(cursor..)
-            .is_some_and(|rest| !rest.is_empty() && rest.iter().enumerate().all(|(index, entry)| {
-                is_internal_trailing_entry(entry)
-                    || (index > 0 && crate::query_helpers::is_anthropic_recovery_pair(
-                        &rest[index - 1], Some(entry),
-                    ))
-            }))
+        && rich.get(cursor..).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.iter().enumerate().all(|(index, entry)| {
+                    is_internal_trailing_entry(entry)
+                        || is_verification_exchange(rich, cursor + index)
+                        || (index > 0 && is_verification_exchange(rich, cursor + index - 1))
+                        || (index > 0
+                            && crate::query_helpers::is_anthropic_recovery_pair(
+                                &rest[index - 1],
+                                Some(entry),
+                            ))
+                })
+        })
     {
         return Some(offsets);
     }
@@ -4701,10 +4839,9 @@ struct IndexWriteGuard {
 
 /// One session's cached, list-relevant projection.
 ///
-/// The index is only ever a cache: each lookup validates the entry against the
-/// session file's size and mtime (and its content hash when those moved) and
-/// rebuilds the entry from a full read when they disagree.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Each lookup checks both the session bytes and the cached projection. Damage
+/// to a cached name or cwd can otherwise hide a perfectly readable session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct SessionIndexEntry {
     /// Schema version of this entry. A mismatching entry is rebuilt.
@@ -4722,6 +4859,8 @@ pub struct SessionIndexEntry {
     /// FNV-1a hash of the serialized session. Used to recognize unchanged
     /// content whose mtime alone moved.
     pub content_hash: u64,
+    /// Older entries lack this checksum and are rebuilt once on discovery.
+    pub projection_checksum: Option<u64>,
     pub name: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
@@ -4755,29 +4894,42 @@ pub struct SessionStore {
     /// user-visible transcript on every save. `None` disables the mirror (unit
     /// tests, unless they opt in through [`SessionStore::new_with_legacy_home`]).
     legacy_home: Option<PathBuf>,
-    /// Fingerprints for sessions read/written by this store instance. A second
-    /// process changing the same file is detected before an update is committed.
-    known: RefCell<std::collections::HashMap<String, Vec<u8>>>,
     /// Read failures observed by the most recent discovery operation
     /// (`latest_matching`, `list`, `search`). Kept so callers can surface
     /// corruption without changing those methods' long-standing return types.
-    read_errors: RefCell<Vec<SessionReadError>>,
+    read_errors: std::sync::Mutex<Vec<SessionReadError>>,
+    #[cfg(test)]
+    before_latest_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+#[derive(Clone)]
 pub struct SessionLocator {
-    current: SessionStore,
+    current: std::sync::Arc<SessionStore>,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionLocator {
     pub fn new(config_dir: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
-            current: SessionStore::new(config_dir)?,
+            current: std::sync::Arc::new(SessionStore::new(config_dir)?),
         })
     }
 
     pub fn create(&self, name: Option<String>) -> Result<Session> {
-        let mut session = self.current.create(name);
+        self.save_new(self.current.create(name))
+    }
+
+    /// Create a fresh destination for a caller-supplied id. A new session has
+    /// no observed revision, so save checks for conflicts under the session
+    /// lock and publishes with `persist_noclobber`.
+    pub fn create_with_id(&self, id: &str) -> Result<Session> {
+        validate_session_id(id)?;
+        let mut session = Session::new(None);
+        session.id = id.to_owned();
+        self.save_new(session)
+    }
+
+    fn save_new(&self, mut session: Session) -> Result<Session> {
         // Record the branch once, at creation, exactly like legacy's
         // `gitBranch` (`LogSelector.tsx:380-399` reads it back later).
         session.metadata.git_branch = std::env::current_dir()
@@ -4806,13 +4958,7 @@ impl SessionLocator {
         if self.current.path_for(id).exists() {
             self.load(id)
         } else {
-            let mut session = Session::new(None);
-            session.id = id.to_owned();
-            session.metadata.git_branch = std::env::current_dir()
-                .ok()
-                .and_then(|cwd| current_git_branch(&cwd));
-            self.current.save(&session)?;
-            Ok(session)
+            self.create_with_id(id)
         }
     }
 
@@ -4990,9 +5136,33 @@ impl SessionLocator {
     /// favour of the next candidate rather than being resumed. An explicit
     /// `--resume <id>` deliberately does not apply this filter.
     pub fn latest_legacy_for_cwd(&self, cwd: &Path) -> Result<Option<LegacySessionFile>> {
-        Ok(session_jsonl::first_listable_session(
+        Ok(Self::first_legacy_conversation(
             self.list_legacy_for_cwd(cwd)?,
         ))
+    }
+
+    fn first_legacy_conversation(mut files: Vec<LegacySessionFile>) -> Option<LegacySessionFile> {
+        // A startup save also mirrors a single last-prompt row. Importing it
+        // would fail before an older legacy conversation could be considered.
+        // Only probe files small enough to be that row, and parse the entire
+        // document so a real conversation ending in the same row survives.
+        const MAX_PLACEHOLDER_BYTES: u64 = 256;
+        files.retain(|file| {
+            if file.size > MAX_PLACEHOLDER_BYTES {
+                return true;
+            }
+            let Ok(bytes) =
+                read_bounded_document(&file.path, MAX_PLACEHOLDER_BYTES, "legacy mirror")
+            else {
+                return true;
+            };
+            !serde_json::from_slice::<Value>(&bytes).is_ok_and(|row| {
+                row["type"] == "last-prompt"
+                    && row["sessionId"] == file.session_id.as_str()
+                    && row["prompt"] == "No prompt"
+            })
+        });
+        session_jsonl::first_listable_session(files)
     }
 
     /// `--continue` against the legacy store: find the newest legacy transcript
@@ -5013,11 +5183,73 @@ impl SessionLocator {
 /// mirror is off unless `CODENESS_MIRROR_LEGACY_SESSION=1`: a unit test that
 /// saves a session must not write into the developer's real `~/.codeness`.
 fn default_legacy_mirror_home() -> Option<PathBuf> {
-    
-
-
-     
     legacy_config_home().ok()
+}
+
+/// A busy reader must not strand a copy of session data under a temporary
+/// name. On Windows reserve DELETE access at creation, so these files can
+/// only be opened by a reader that allows cleanup and rename.
+fn new_session_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ_WRITE_DELETE: u32 = 0xc001_0000;
+        const FILE_SHARE_DELETE: u32 = 4;
+        tempfile::Builder::new().make_in(parent, |path| {
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .access_mode(GENERIC_READ_WRITE_DELETE)
+                .share_mode(FILE_SHARE_DELETE)
+                .open(path)
+        })
+    }
+    #[cfg(not(windows))]
+    tempfile::NamedTempFile::new_in(parent)
+}
+
+/// Rewinds also require an exclusive Windows handle before staging worktree
+/// changes. Every update verifies the exact revision just before publication.
+fn check_session_destination(path: &Path, previous: Option<&[u8]>, rewind: bool) -> Result<()> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    if rewind {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("could not recheck session {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || (rewind && metadata.permissions().readonly())
+        || fs::symlink_metadata(path)?.is_symlink()
+    {
+        bail!("could not replace protected session {}", path.display());
+    }
+    if let Some(previous) = previous {
+        let mut buffer = [0u8; 8192];
+        for chunk in previous.chunks(buffer.len()) {
+            let bytes = &mut buffer[..chunk.len()];
+            file.read_exact(bytes)
+                .with_context(|| format!("could not recheck session {}", path.display()))?;
+            if bytes != chunk {
+                bail!("session changed on disk during save: {}", path.display());
+            }
+        }
+        if file.read(&mut buffer[..1])? != 0 {
+            bail!("session changed on disk during save: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -5041,8 +5273,9 @@ impl SessionStore {
         Ok(Self {
             root,
             legacy_home,
-            known: RefCell::new(std::collections::HashMap::new()),
-            read_errors: RefCell::new(Vec::new()),
+            read_errors: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            before_latest_read: std::sync::Mutex::new(None),
         })
     }
 
@@ -5058,22 +5291,25 @@ impl SessionStore {
     pub fn load(&self, id: &str) -> Result<Session> {
         let (mut session, contents) = self.read_session(id)?;
         Self::reconcile_loaded_history(&mut session);
-        self.known.borrow_mut().insert(id.to_owned(), contents);
+        session.store_revision.set(id, contents);
         Ok(session)
     }
 
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
-        
-                                                                    
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
-        let contents = fs::read_to_string(&path)
-            .with_context(|| format!("could not read Rust session {}", path.display()))?;
+        let contents = read_bounded_document(&path, MAX_NATIVE_SESSION_BYTES, "Rust session")?;
+        let session = Self::parse_session(id, &path, &contents)?;
+        Ok((session, contents))
+    }
+
+    fn parse_session(id: &str, path: &Path, contents: &[u8]) -> Result<Session> {
+        let contents = std::str::from_utf8(contents)
+            .with_context(|| format!("Rust session {} is not valid UTF-8", path.display()))?;
         // A UTF-8 BOM (PowerShell-edited session file) is stripped before
         // parsing, as config reads do; the raw bytes (BOM included) are
-        // still what the `known` fingerprint stores, so the stale-write
-        // check in `save` is unchanged.
-        let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        // still what the per-value revision stores for the stale-write check.
+        let stripped = contents.strip_prefix('\u{feff}').unwrap_or(contents);
         let session: Session = serde_json::from_str(stripped).with_context(|| {
             format!(
                 "invalid Rust session {}; migration was not attempted",
@@ -5086,7 +5322,7 @@ impl SessionStore {
         if session.id != id {
             bail!("session file {} contains a different id", path.display());
         }
-        Ok((session, contents.into_bytes()))
+        Ok(session)
     }
 
     /// The already-saved session when `incoming` is a repeat import of the same
@@ -5112,9 +5348,7 @@ impl SessionStore {
         }
         // Mirror `load`: the returned session is usable for a later save.
         Self::reconcile_loaded_history(&mut existing);
-        self.known
-            .borrow_mut()
-            .insert(existing.id.clone(), contents);
+        existing.store_revision.set(&existing.id, contents);
         Ok(Some(existing))
     }
 
@@ -5136,11 +5370,11 @@ impl SessionStore {
         self.latest_matching(None)
     }
 
-    /// Exact cwd ownership prevents a newer session in a sibling project from
-    /// becoming this project's --continue target. Legacy no-cwd records require
-    /// explicit resume. A recorded worktree is not inferred here either: the
-    /// explicit resume mount applies [`Session::restore_worktree_for_resume`]
-    /// after the session is loaded.
+    /// Find the latest conversation, skipping startup records that have no
+    /// history yet. Exact cwd ownership prevents a newer session in a sibling
+    /// project from becoming this project's --continue target. Legacy no-cwd
+    /// records require explicit resume. The explicit resume mount applies
+    /// [`Session::restore_worktree_for_resume`] after loading the session.
     pub fn latest_for_cwd(&self, cwd: &Path) -> Result<Option<Session>> {
         self.latest_matching(Some(cwd))
     }
@@ -5169,29 +5403,51 @@ impl SessionStore {
                 .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
                 .then_with(|| right.id.cmp(&left.id))
         });
+        let mut latest: Option<Session> = None;
         for candidate in candidates {
-            // `refresh_index` already validated every file, but a concurrent
-            // writer can replace this one between the scan and the selection.
-            // Re-stat and repair just this entry rather than trusting a stamp
-            // that may now name a different body.
-            let candidate_id = candidate.id.clone();
-            let candidate = match self.refresh_candidate(&candidate) {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    errors.push(SessionReadError::new(
-                        &candidate_id,
-                        &self.path_for(&candidate_id),
-                        &error,
-                    ));
-                    continue;
-                }
-            };
-            match self.read_session(&candidate.id) {
+            #[cfg(test)]
+            if let Some(before_read) = self
+                .before_latest_read
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                before_read();
+            }
+            match self.read_latest_candidate(&candidate) {
                 Ok((mut session, contents)) => {
-                    Self::reconcile_loaded_history(&mut session);
-                    self.known.borrow_mut().insert(session.id.clone(), contents);
-                    self.record_read_errors(errors.clone());
-                    return Ok(Some(session));
+                    if let Some(directory) = cwd {
+                        if !session.metadata.cwd.as_deref().is_some_and(|stored| {
+                            same_working_directory(Path::new(stored), directory)
+                        }) {
+                            continue;
+                        }
+                        // Startup saves a placeholder before the first turn. Check
+                        // the loaded body because it can change after the scan.
+                        // Local commands and interrupted tools can be rich-only.
+                        if session.messages.is_empty()
+                            && session.rich_history.is_empty()
+                            && session.transcript_messages().next().is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    let is_newer = latest.as_ref().is_none_or(|previous| {
+                        session
+                            .updated_at
+                            .cmp(&previous.updated_at)
+                            .then_with(|| {
+                                normalized_session_cwd(&session)
+                                    .cmp(&normalized_session_cwd(previous))
+                            })
+                            .then_with(|| session.id.cmp(&previous.id))
+                            .is_gt()
+                    });
+                    if is_newer {
+                        Self::reconcile_loaded_history(&mut session);
+                        session.store_revision.set(&session.id, contents);
+                        latest = Some(session);
+                    }
                 }
                 Err(error) => errors.push(SessionReadError::new(
                     &candidate.id,
@@ -5201,6 +5457,9 @@ impl SessionStore {
             }
         }
         self.record_read_errors(errors.clone());
+        if latest.is_some() {
+            return Ok(latest);
+        }
         if cwd.is_none()
             && let Some(error) = errors.last()
         {
@@ -5211,6 +5470,29 @@ impl SessionStore {
     }
 
     pub fn save(&self, session: &Session) -> Result<()> {
+        self.save_with_max_bytes(session, MAX_NATIVE_SESSION_BYTES)
+    }
+
+    fn save_with_max_bytes(&self, session: &Session, max_bytes: u64) -> Result<()> {
+        let commit = self.prepare_save(session, max_bytes, false)?;
+        commit()
+    }
+
+    /// Validate and stage the proposed session before changing any working file.
+    /// The returned commit holds the session lock until publication or cancellation.
+    pub(crate) fn prepare_rewind<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> Result<impl FnOnce() -> Result<()> + 'a> {
+        self.prepare_save(session, MAX_NATIVE_SESSION_BYTES, true)
+    }
+
+    fn prepare_save<'a>(
+        &'a self,
+        session: &'a Session,
+        max_bytes: u64,
+        rewind: bool,
+    ) -> Result<impl FnOnce() -> Result<()> + 'a> {
         validate_session_id(&session.id)?;
         if !self.root.exists() {
             fs::create_dir_all(&self.root).with_context(|| {
@@ -5218,7 +5500,7 @@ impl SessionStore {
             })?;
         }
         let path = self.path_for(&session.id);
-        let _lock = SessionFileLock::acquire(&path)?;
+        let lock = SessionFileLock::acquire(&path)?;
         match fs::symlink_metadata(&path) {
             Ok(_) => self.ensure_regular_session_file(&path)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -5226,15 +5508,21 @@ impl SessionStore {
                 return Err(error).with_context(|| format!("could not stat {}", path.display()));
             }
         }
-        let existing = match fs::read(&path) {
+        let existing = match read_bounded_document(&path, max_bytes, "Rust session") {
             Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|inner| inner.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("could not read {}", path.display()));
             }
         };
-        if let Some(previous) = self.known.borrow().get(&session.id) {
-            if existing.as_deref() != Some(previous.as_slice()) {
+        if let Some(previous) = session.store_revision.get(&session.id) {
+            if existing.as_deref() != Some(previous.as_ref()) {
                 bail!(
                     "session {} changed on disk since last load/save; reload before updating",
                     session.id
@@ -5245,6 +5533,9 @@ impl SessionStore {
                 "session {} already exists; load before updating",
                 session.id
             );
+        }
+        if rewind && existing.is_some() {
+            check_session_destination(&path, None, true)?;
         }
         let mut consistent = session.clone();
         if !contains_unreplayable_reasoning(&consistent.rich_history) {
@@ -5258,23 +5549,31 @@ impl SessionStore {
         // the first save, so it does not yet carry the mirror bookkeeping that
         // the previous save persisted. The on-disk file is authoritative for
         // what the mirror currently contains.
-        if let Some((lines, last_uuid, source_messages, sha256)) =
-            existing.as_deref().and_then(Self::persisted_mirror_state)
-        {
-            consistent.metadata.legacy_mirror_lines = lines;
-            consistent.metadata.legacy_mirror_last_uuid = last_uuid;
-            consistent.metadata.legacy_mirror_source_messages = source_messages;
-            consistent.metadata.legacy_mirror_sha256 = sha256;
+        if let Some(saved) = existing.as_deref().and_then(Self::persisted_mirror_state) {
+            consistent.metadata.legacy_mirror_lines = saved.legacy_mirror_lines;
+            consistent.metadata.legacy_mirror_last_uuid = saved.legacy_mirror_last_uuid;
+            consistent.metadata.legacy_mirror_source_messages = saved.legacy_mirror_source_messages;
+            consistent.metadata.legacy_mirror_sha256 = saved.legacy_mirror_sha256;
         }
-        // The mirror is written before the session JSON is committed so the
-        // bookkeeping recorded in the JSON describes bytes that actually exist.
-        // If the JSON commit then fails, the next save sees a tail mismatch and
-        // rewrites the mirror from scratch instead of appending duplicates.
+        // A mirrored legacy transcript is a side effect, so reject an already
+        // oversized native snapshot before touching it. Mirror bookkeeping adds
+        // only fixed-size counters, UUIDs and a digest; leave a small reserve so
+        // the final checked encoding still fits after those fields are filled.
+        if self.legacy_home.is_some() && consistent.metadata.migration_source.is_none() {
+            let preflight_limit = max_bytes.saturating_sub(4096);
+            count_session_bytes(&consistent, preflight_limit)?;
+        }
+        // Lock order: native session, mirror and (for rewind) file history.
+        // A fork or rewind must stage a complete snapshot. Publishing even a
+        // partial mirror early would allow resuming a failed native commit.
+        let mut pending_mirror = None;
         if consistent.metadata.migration_source.is_none()
             && let Some(home) = &self.legacy_home
         {
-            match session_jsonl::write_legacy_transcript_with_outcome(home, &consistent) {
-                Ok(outcome) => {
+            let allow_append = !rewind && existing.is_some();
+            match session_jsonl::prepare_legacy_transcript(home, &consistent, allow_append) {
+                Ok((outcome, pending)) => {
+                    pending_mirror = Some(pending);
                     consistent.metadata.legacy_mirror_version = Some(SESSION_MIRROR_VERSION);
                     consistent.metadata.legacy_mirror_lines = Some(outcome.line_count);
                     consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
@@ -5310,8 +5609,8 @@ impl SessionStore {
         let parent = destination
             .parent()
             .with_context(|| format!("session file {} has no parent directory", path.display()))?;
-        let bytes = serde_json::to_vec_pretty(&consistent).context("could not encode session")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+        let bytes = serialize_session_bounded(&consistent, max_bytes)?;
+        let mut temporary = new_session_temp(parent).with_context(|| {
             format!("could not create a temporary file in {}", parent.display())
         })?;
         // Carry the destination's mode across the commit, exactly as
@@ -5342,19 +5641,40 @@ impl SessionStore {
         temporary.as_file().sync_all().with_context(|| {
             format!("could not flush session replacement for {}", path.display())
         })?;
-        temporary
-            .persist(&destination)
-            .map_err(|error| error.error)
-            .with_context(|| format!("could not commit session {}", path.display()))?;
-        if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
-            // The index is a cache; a failed update must never fail a save.
-            eprintln!(
-                "codeness: could not update the session index after saving {}: {error:#}",
-                consistent.id
-            );
-        }
-        self.known.borrow_mut().insert(session.id.clone(), bytes);
-        Ok(())
+        Ok(move || {
+            let _lock = lock;
+            if let Some(previous) = &existing {
+                // External editors can change the file while the mirror is staged.
+                check_session_destination(&destination, Some(previous), rewind)?;
+            }
+            let published = if existing.is_none() {
+                temporary.persist_noclobber(&destination)
+            } else {
+                temporary.persist(&destination)
+            };
+            published
+                .map_err(|error| error.error)
+                .with_context(|| format!("could not commit session {}", path.display()))?;
+            // All remaining maintenance is best effort. A committed native session
+            // is authoritative for both the mirror and the index.
+            if let Some(pending) = pending_mirror
+                && let Err(error) = pending.publish()
+            {
+                eprintln!(
+                    "codeness: could not publish the legacy session transcript for {}: {error:#}",
+                    consistent.id
+                );
+            }
+            if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
+                // The index is a cache; a failed update must never fail a save.
+                eprintln!(
+                    "codeness: could not update the session index after saving {}: {error:#}",
+                    consistent.id
+                );
+            }
+            session.store_revision.set(&session.id, bytes);
+            Ok(())
+        })
     }
 
     pub(crate) fn visit_for_stats(&self, mut visit: impl FnMut(Session)) -> Result<()> {
@@ -5416,7 +5736,7 @@ impl SessionStore {
                         continue;
                     }
                     Self::reconcile_loaded_history(&mut session);
-                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    session.store_revision.set(&session.id, contents);
                     sessions.push(session);
                 }
                 Err(error) => errors.push(SessionReadError::new(
@@ -5439,11 +5759,17 @@ impl SessionStore {
 
     /// Read failures from the most recent `latest`/`list`/`search` call.
     pub fn last_read_errors(&self) -> Vec<SessionReadError> {
-        self.read_errors.borrow().clone()
+        self.read_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn record_read_errors(&self, errors: Vec<SessionReadError>) {
-        *self.read_errors.borrow_mut() = errors;
+        *self
+            .read_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = errors;
     }
 
     pub(crate) fn index_path(&self) -> PathBuf {
@@ -5483,9 +5809,9 @@ impl SessionStore {
 
     /// Load the index, then validate every session file it claims to describe.
     ///
-    /// An entry whose size+mtime differs from the file is rebuilt from that
-    /// *one* session's bytes; its content hash decides whether the projection
-    /// can be kept with a new stamp or must be re-derived. A corrupt or
+    /// Every file's content hash decides whether the projection can be kept
+    /// with a new stamp or must be re-derived. Size and mtime alone cannot
+    /// detect an editor that preserves both. A corrupt or
     /// version-mismatched index starts empty and is rebuilt in the same pass.
     /// Deleted files are pruned. The repaired map is written back when
     /// anything changed.
@@ -5506,16 +5832,18 @@ impl SessionStore {
                 entries: Vec::new(),
             };
         }
+        let row_count = index.entries.len();
         let mut map: HashMap<String, SessionIndexEntry> = index
             .entries
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
             .collect();
+        changed |= row_count != map.len();
         let mut errors = Vec::new();
         let mut seen = HashSet::new();
         for (id, path) in self.session_files()? {
             seen.insert(id.clone());
-            let (size, mtime_ms, mtime_ns) = match file_stamp(&path) {
+            let (size, modified_millis, modified_nanos) = match file_stamp(&path) {
                 Ok(stamp) => stamp,
                 Err(error) => {
                     map.remove(&id);
@@ -5528,22 +5856,22 @@ impl SessionStore {
                     continue;
                 }
             };
-            match map.remove(&id) {
-                Some(entry) if entry.stamp_matches(size, mtime_ms, mtime_ns) => {
-                    // Warm hit: no body read at all.
+            let previous = map.remove(&id);
+            match self.rebuild_index_entry(
+                &id,
+                size,
+                modified_millis,
+                modified_nanos,
+                previous.clone(),
+            ) {
+                Ok(entry) => {
+                    changed |= previous.as_ref() != Some(&entry);
                     map.insert(id, entry);
                 }
-                previous => match self.rebuild_index_entry(&id, size, mtime_ms, mtime_ns, previous)
-                {
-                    Ok(entry) => {
-                        map.insert(id, entry);
-                        changed = true;
-                    }
-                    Err(error) => {
-                        changed = true;
-                        errors.push(SessionReadError::new(&id, &path, &error));
-                    }
-                },
+                Err(error) => {
+                    changed = true;
+                    errors.push(SessionReadError::new(&id, &path, &error));
+                }
             }
         }
         let before = map.len();
@@ -5561,7 +5889,7 @@ impl SessionStore {
         Ok((map, errors))
     }
 
-    /// Rebuild one entry from a single full read.
+    /// Refresh one entry, hashing unchanged bodies without deserializing them.
     ///
     /// A prior entry with the same content hash only needs its stamp refreshed;
     /// that path is what keeps an atomic rewrite that preserved the bytes from
@@ -5570,56 +5898,82 @@ impl SessionStore {
         &self,
         id: &str,
         file_size: u64,
-        file_mtime_ms: u64,
-        file_mtime_ns: u64,
+        modified_millis: u64,
+        modified_nanos: u64,
         previous: Option<SessionIndexEntry>,
     ) -> Result<SessionIndexEntry> {
-        let (mut session, contents) = self.read_session(id)?;
-        Self::reconcile_loaded_history(&mut session);
+        let path = self.resolve_path(id)?;
+        self.ensure_regular_session_file(&path)?;
+        let contents = read_bounded_document(&path, MAX_NATIVE_SESSION_BYTES, "Rust session")?;
         let hash = content_fingerprint(&contents);
-        if let Some(mut entry) = previous {
-            if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
+        if let Some(mut entry) = previous
+            && entry.version == SESSION_INDEX_VERSION
+            && entry.content_hash == hash
+            && entry.refresh_projection_checksum()
+        {
+            if (entry.file_size, entry.file_mtime_ms, entry.file_mtime_ns)
+                != (file_size, modified_millis, modified_nanos)
+            {
                 entry.file_size = file_size;
-                entry.file_mtime_ms = file_mtime_ms;
-                entry.file_mtime_ns = file_mtime_ns;
-                return Ok(entry);
+                entry.file_mtime_ms = modified_millis;
+                entry.file_mtime_ns = modified_nanos;
+                entry.refresh_projection_checksum();
             }
+            return Ok(entry);
         }
+        // Reuse the fingerprinted bytes on a cache miss. Reopening the path
+        // could read a different revision and retain two full documents.
+        let mut session = Self::parse_session(id, &path, &contents)?;
+        drop(contents);
+        Self::reconcile_loaded_history(&mut session);
         Ok(SessionIndexEntry::from_session(
             id,
             &session,
             file_size,
-            file_mtime_ms,
-            file_mtime_ns,
+            modified_millis,
+            modified_nanos,
             hash,
         ))
     }
 
-    /// Re-validate one already-selected candidate immediately before use.
-    ///
-    /// `refresh_index` normally makes this a cheap stat, but a concurrent
-    /// process can commit the file between the scan and the selection. On that
-    /// mismatch only this session is read and its index entry repaired; a
-    /// repair failure is returned so the caller can skip it and record the
-    /// error rather than returning a stale projection.
-    fn refresh_candidate(&self, entry: &SessionIndexEntry) -> Result<SessionIndexEntry> {
+    /// A writer can replace a candidate after the index scan, even with the
+    /// same stamp. On a cache hit the recheck also supplies the loaded body
+    /// and the exact revision used for stale-write detection.
+    fn read_latest_candidate(&self, entry: &SessionIndexEntry) -> Result<(Session, Vec<u8>)> {
         // Resolve through the id validator: a hand-edited index must not get a
         // stat of a path outside the session root.
         let path = self.resolve_path(&entry.id)?;
-        let (size, mtime_ms, mtime_ns) = file_stamp(&path)
+        let (size, modified_millis, modified_nanos) = file_stamp(&path)
             .with_context(|| format!("could not stat Rust session {}", path.display()))?;
-        if entry.stamp_matches(size, mtime_ms, mtime_ns) {
-            return Ok(entry.clone());
+        let (mut session, contents) = self.read_session(&entry.id)?;
+        let hash = content_fingerprint(&contents);
+        if hash == entry.content_hash
+            && (size, modified_millis, modified_nanos)
+                == (entry.file_size, entry.file_mtime_ms, entry.file_mtime_ns)
+        {
+            return Ok((session, contents));
         }
-        let repaired =
-            self.rebuild_index_entry(&entry.id, size, mtime_ms, mtime_ns, Some(entry.clone()))?;
+
+        drop(contents);
+        Self::reconcile_loaded_history(&mut session);
+        let repaired = SessionIndexEntry::from_session(
+            &entry.id,
+            &session,
+            size,
+            modified_millis,
+            modified_nanos,
+            hash,
+        );
+        drop(session);
         if let Err(error) = self.store_index_entry(&repaired) {
             eprintln!(
                 "codeness: could not repair the session index entry for {}: {error:#}",
                 entry.id
             );
         }
-        Ok(repaired)
+        // Repair can wait for the index lock. Observe any replacement that
+        // happened while waiting before ranking this candidate.
+        self.read_session(&entry.id)
     }
 
     fn load_index(&self) -> (SessionIndex, bool) {
@@ -5627,7 +5981,11 @@ impl SessionStore {
             version: SESSION_INDEX_VERSION,
             entries: Vec::new(),
         };
-        let Ok(bytes) = fs::read(self.index_path()) else {
+        let Ok(bytes) = read_bounded_document(
+            &self.index_path(),
+            MAX_SESSION_INDEX_BYTES,
+            "Rust session index",
+        ) else {
             return (empty(), false);
         };
         match serde_json::from_slice::<SessionIndex>(&bytes) {
@@ -5662,13 +6020,21 @@ impl SessionStore {
     }
 
     fn write_index_locked(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        self.write_index_locked_with_max_bytes(map, MAX_SESSION_INDEX_BYTES)
+    }
+
+    fn write_index_locked_with_max_bytes(
+        &self,
+        map: &HashMap<String, SessionIndexEntry>,
+        max_bytes: u64,
+    ) -> Result<()> {
         let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
         entries.sort_by(|left, right| left.id.cmp(&right.id));
         let index = SessionIndex {
             version: SESSION_INDEX_VERSION,
             entries,
         };
-        let bytes = serde_json::to_vec_pretty(&index)?;
+        let bytes = serialize_json_bounded(&index, max_bytes, "Rust session index")?;
         let target = self.index_path();
         let destination = crate::fs_atomic::persist_destination(&target).with_context(|| {
             format!(
@@ -5728,13 +6094,13 @@ impl SessionStore {
     /// written. A size mismatch means the commit did not fully land; the index
     /// is left untouched and the next `list` rebuilds from disk.
     fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
-        let (size, mtime_ms, mtime_ns) = self.committed_session_stamp(path, bytes)?;
+        let (size, modified_millis, modified_nanos) = self.committed_session_stamp(path, bytes)?;
         let entry = SessionIndexEntry::from_session(
             &session.id,
             session,
             size,
-            mtime_ms,
-            mtime_ns,
+            modified_millis,
+            modified_nanos,
             content_fingerprint(bytes),
         );
         self.store_index_entry(&entry)
@@ -5742,7 +6108,7 @@ impl SessionStore {
 
     fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64, u64)> {
         self.ensure_regular_session_file(path)?;
-        let (size, mtime_ms, mtime_ns) =
+        let (size, modified_millis, modified_nanos) =
             file_stamp(path).with_context(|| format!("could not stat {}", path.display()))?;
         if size != bytes.len() as u64 {
             bail!(
@@ -5752,7 +6118,7 @@ impl SessionStore {
                 bytes.len()
             );
         }
-        Ok((size, mtime_ms, mtime_ns))
+        Ok((size, modified_millis, modified_nanos))
     }
 
     fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
@@ -5776,38 +6142,21 @@ impl SessionStore {
 
     /// Mirror bookkeeping from an existing session JSON. The caller may not
     /// have reloaded since the previous save, so the file is authoritative.
-    fn persisted_mirror_state(
-        bytes: &[u8],
-    ) -> Option<(Option<usize>, Option<String>, Option<usize>, Option<String>)> {
-        let value: Value = serde_json::from_slice(bytes).ok()?;
-        let metadata = value.get("metadata")?;
+    fn persisted_mirror_state(bytes: &[u8]) -> Option<SessionMetadata> {
+        // Skip the potentially large message histories and transcript while
+        // reading the mirror counters from the last committed snapshot.
+        #[derive(Deserialize)]
+        struct SavedMetadata {
+            metadata: SessionMetadata,
+        }
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let SavedMetadata { metadata } = serde_json::from_slice(bytes).ok()?;
         // A previous writer flattened tool results and unsigned reasoning.
         // Rebuild that mirror once from the native rich history before appending.
-        if metadata
-            .get("legacy_mirror_version")
-            .and_then(Value::as_u64)
-            != Some(u64::from(SESSION_MIRROR_VERSION))
-        {
-            return Some((None, None, None, None));
+        if metadata.legacy_mirror_version != Some(SESSION_MIRROR_VERSION) {
+            return Some(SessionMetadata::default());
         }
-        Some((
-            metadata
-                .get("legacy_mirror_lines")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize),
-            metadata
-                .get("legacy_mirror_last_uuid")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            metadata
-                .get("legacy_mirror_source_messages")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize),
-            metadata
-                .get("legacy_mirror_sha256")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        ))
+        Some(metadata)
     }
 
     pub(crate) fn path_for(&self, id: &str) -> PathBuf {
@@ -6214,6 +6563,11 @@ pub(crate) const UNIDENTIFIED_LOCK_GRACE_SECS: u64 = 10;
 /// How long to wait for a lock held by a *live* foreign writer before giving
 /// up. Unchanged from the pre-reclaim implementation.
 const SESSION_LOCK_BUDGET: Duration = Duration::from_secs(2);
+/// A stable, persistent sidecar lock serializes Unix lock-file transitions.
+/// It is intentionally never unlinked: removing it would let waiters lock
+/// different inode generations and both believe they own the guard.
+#[cfg(not(windows))]
+const SESSION_LOCK_GUARD_WAIT: Duration = Duration::from_secs(2);
 
 /// How many times one acquisition may reclaim a stale lock before it gives up.
 /// A reclaim is progress, so it is deliberately not gated on elapsed time; the
@@ -6271,284 +6625,161 @@ pub(crate) fn owned_lock_contention(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 303))
 }
 
+/// Acquire a stable Unix-only guard around `SessionFileLock` pathname
+/// transitions and shared stale-reclaim operations. The persistent sibling
+/// guard coordinates code paths that call this helper; older binaries and
+/// other direct lock-file creators do not take it, so this is not cross-version
+/// or cross-implementation synchronization.
+#[cfg(not(windows))]
+fn acquire_session_lock_transition_guard(locked: &Path) -> Result<fs::File> {
+    acquire_session_lock_transition_guard_within(locked, SESSION_LOCK_GUARD_WAIT)
+}
+
+#[cfg(not(windows))]
+fn acquire_session_lock_transition_guard_within(
+    locked: &Path,
+    timeout: Duration,
+) -> Result<fs::File> {
+    let mut guard_name = locked
+        .file_name()
+        .context("lock path has no file name")?
+        .to_os_string();
+    guard_name.push(".guard");
+    let guard_path = locked.with_file_name(guard_name);
+    let parent = guard_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("could not create lock guard directory {}", parent.display()))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&guard_path)
+        .with_context(|| format!("could not open lock guard {}", guard_path.display()))?;
+    let start = Instant::now();
+    loop {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                bail!("timed out waiting for lock guard {}", guard_path.display())
+            }
+            Err(error) => {
+                return Err(error).context("could not lock session lock transition guard");
+            }
+        }
+    }
+}
+
+fn read_session_lock_payload(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SESSION_LOCK_BYTES {
+        return None;
+    }
+    read_session_lock_payload_from_reader(file, metadata.len(), MAX_SESSION_LOCK_BYTES)
+}
+
+fn read_session_lock_payload_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> Option<String> {
+    if initial_len > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(initial_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod session_lock_read_bounds_tests {
+    use super::{
+        MAX_SESSION_LOCK_BYTES, read_session_lock_payload, read_session_lock_payload_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn session_lock_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().expect("session lock directory");
+        let path = directory.path().join("session.json.lock");
+        std::fs::write(&path, vec![b'x'; MAX_SESSION_LOCK_BYTES as usize])
+            .expect("write exact-limit lock file");
+        let exact = read_session_lock_payload(&path).expect("exact-limit payload is readable");
+        assert_eq!(exact.len() as u64, MAX_SESSION_LOCK_BYTES);
+
+        let file = std::fs::File::create(&path).expect("recreate over-limit lock file");
+        file.set_len(MAX_SESSION_LOCK_BYTES + 1)
+            .expect("expand lock file past the limit");
+        assert!(read_session_lock_payload(&path).is_none());
+    }
+
+    #[test]
+    fn session_lock_reader_stops_at_cap_plus_one_when_metadata_was_stale() {
+        let mut reader = CountingReader {
+            remaining: 1_000,
+            bytes_read: 0,
+        };
+        assert!(read_session_lock_payload_from_reader(&mut reader, 1, 64).is_none());
+        assert_eq!(reader.bytes_read, 65);
+    }
+
+    #[test]
+    fn session_lock_reader_rejects_oversized_initial_metadata_without_reading() {
+        let mut reader = Cursor::new(b"do not read");
+        assert!(read_session_lock_payload_from_reader(&mut reader, 65, 64).is_none());
+        assert_eq!(reader.position(), 0);
+    }
+}
+
 pub(crate) fn write_owned_lock_payload(
-    path: &Path,
+    _path: &Path,
     file: &mut fs::File,
     contents: &str,
 ) -> std::io::Result<()> {
-    
-                                                                                            
-    #[cfg(not(test))]
-    let _ = path;
     file.write_all(contents.as_bytes())
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
+    // Windows retained owner handles prevent unlinking a live lock. On Unix,
+    // identity-payload checks followed by remove_file have an unavoidable
+    // pathname race unless creation and every reclaim share a stable guard.
+    #[cfg(not(windows))]
+    let _transition_guard = acquire_session_lock_transition_guard(locked)?;
+    handle_existing_lock_under_guard(locked)
+}
+
+/// Caller holds the stable Unix transition guard, or is on Windows where the
+/// owner handle's DELETE sharing rules serialize pathname replacement.
+fn handle_existing_lock_under_guard(locked: &Path) -> Result<LockContention> {
     // A legacy `proper-lockfile` lock is a *directory* named `<target>.lock`
     // (`node_modules/proper-lockfile/lib/lockfile.js:26-29`, and see the
     // module note in `SessionFileLock` below). On Windows `create_new` against
@@ -6561,7 +6792,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     if let Some(error) = legacy_directory_lock_error(locked) {
         return Err(error);
     }
-    let contents = fs::read_to_string(locked).ok();
+    let contents = read_session_lock_payload(locked);
     let holder = FileLockPayload::parse(contents.as_deref());
     if !file_lock_is_stale(
         &holder,
@@ -6574,11 +6805,10 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     }
     // Re-read before removing: a concurrent owner that won the create_new race
     // must not have its fresh lock deleted (`lifecycle.rs:1015-1020`).
-    if fs::read_to_string(locked).ok() != contents {
+    if read_session_lock_payload(locked) != contents {
         return Ok(LockContention::Held);
     }
-    
-                                                                                         
+
     match fs::remove_file(locked) {
         Ok(()) => Ok(LockContention::Reclaimed),
         Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
@@ -6591,7 +6821,8 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 }
 
 /// Lock creation is atomic across CLI processes; the guard removes only the
-/// lock it created.
+/// lock it created. Unix transitions also hold a persistent `.guard` sidecar;
+/// Windows uses retained handles with delete-on-close sharing restrictions.
 ///
 /// A lock whose holder died — the crashed-lane case this store kept hitting —
 /// is now reclaimed rather than left for an operator to delete, using the same
@@ -6652,11 +6883,24 @@ impl SessionFileLock {
         // role `RegistryLock`'s fixed 100 iterations play (`lifecycle.rs:988`).
         let mut reclaims = 0;
         loop {
+            // Serialize Unix pathname transitions. In particular, keep the
+            // guard over create_new + payload write, and over stale proof +
+            // unlink. Windows retains its kernel-backed delete-on-close path.
+            #[cfg(not(windows))]
+            let _transition_guard = acquire_session_lock_transition_guard(&lock)?;
             match create_owned_lock_file(&lock) {
                 Ok(mut file) => {
-                    write_owned_lock_payload(&lock, &mut file, &bytes).with_context(|| {
-                        format!("could not record the lock holder in {}", lock.display())
-                    })?;
+                    if let Err(error) = write_owned_lock_payload(&lock, &mut file, &bytes) {
+                        #[cfg(not(windows))]
+                        {
+                            // The held transition guard ensures this is still
+                            // our incomplete file, not a replacement owner.
+                            let _ = fs::remove_file(&lock);
+                        }
+                        return Err(error).with_context(|| {
+                            format!("could not record the lock holder in {}", lock.display())
+                        });
+                    }
                     // The holder's identity is what makes a later reclaim
                     // decidable, so it must reach the disk before the write
                     // critical section depends on it.
@@ -6671,7 +6915,15 @@ impl SessionFileLock {
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match handle_existing_lock(&lock)? {
+                    #[cfg(windows)]
+                    let contention = handle_existing_lock(&lock)?;
+                    #[cfg(not(windows))]
+                    let contention = handle_existing_lock_under_guard(&lock)?;
+                    // A live owner must be able to acquire the guard in Drop
+                    // while this contender sleeps for its payload to change.
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
+                    match contention {
                         LockContention::Reclaimed => {
                             reclaims += 1;
                             if reclaims > MAX_LOCK_RECLAIM_ATTEMPTS {
@@ -6697,6 +6949,8 @@ impl SessionFileLock {
                     }
                 }
                 Err(error) if owned_lock_contention(&error) => {
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
                     if start.elapsed() >= budget {
                         return Err(error).with_context(|| {
                             format!("{} is locked by another writer", target.display())
@@ -6709,6 +6963,8 @@ impl SessionFileLock {
                     );
                 }
                 Err(error) => {
+                    #[cfg(not(windows))]
+                    drop(_transition_guard);
                     if let Some(legacy) = legacy_directory_lock_error(&lock) {
                         return Err(legacy);
                     }
@@ -6723,12 +6979,123 @@ impl SessionFileLock {
 #[cfg(not(windows))]
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
+        let Ok(_transition_guard) = acquire_session_lock_transition_guard(&self.path) else {
+            // Leave a reclaimable stale file rather than risk unlinking a
+            // replacement owner after a guard-acquisition failure.
+            return;
+        };
         // Only unlink the exact lock this guard created. If the file was
         // reclaimed and re-created while we held it, that replacement belongs
         // to another writer and removing it would grant a third writer entry.
-        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents) {
+        if read_session_lock_payload(&self.path).is_some_and(|current| current == self.contents) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_session_lock_transition_guard_tests {
+    use super::{
+        FileLockPayload, LockContention, acquire_session_lock_transition_guard,
+        acquire_session_lock_transition_guard_within, handle_existing_lock,
+    };
+    use std::{
+        fs,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn stale_reclaim_waits_for_guard_and_rechecks_the_replacement_owner() {
+        let directory = tempfile::tempdir().expect("lock transition directory");
+        let lock_path = directory.path().join("session.json.lock");
+        // A bare, unowned PID is provably stale and exercises the reclaim path.
+        fs::write(&lock_path, u32::MAX.to_string()).expect("write stale lock");
+        let transition = acquire_session_lock_transition_guard(&lock_path)
+            .expect("acquire the transition guard");
+
+        let worker_path = lock_path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(handle_existing_lock(&worker_path)).unwrap();
+        });
+        started_rx.recv().expect("worker entered reclaim");
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            assert!(
+                result_rx.try_recv().is_err(),
+                "reclaimer must wait while another owner holds the transition guard"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Replace the stale contents while still holding the guard. Once the
+        // waiter enters, it must make its stale decision against these fresh
+        // bytes and leave the new owner's lock untouched.
+        let fresh = FileLockPayload::current().encode();
+        fs::write(&lock_path, &fresh).expect("publish replacement owner");
+        drop(transition);
+        assert!(matches!(
+            result_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("reclaimer completes after guard release")
+                .expect("reclaimer does not fail"),
+            LockContention::Held
+        ));
+        worker.join().expect("join reclaimer");
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), fresh);
+    }
+
+    #[test]
+    fn transition_guard_times_out_without_unlinking_its_persistent_sidecar() {
+        let directory = tempfile::tempdir().expect("lock transition directory");
+        let lock_path = directory.path().join("session.json.lock");
+        let held =
+            acquire_session_lock_transition_guard(&lock_path).expect("acquire transition guard");
+        let mut guard_name = lock_path.file_name().unwrap().to_os_string();
+        guard_name.push(".guard");
+        let guard_path = lock_path.with_file_name(guard_name);
+        assert!(guard_path.is_file());
+        assert!(
+            acquire_session_lock_transition_guard_within(&lock_path, Duration::from_millis(20))
+                .is_err()
+        );
+        drop(held);
+        assert!(guard_path.is_file(), "guard sidecar must never be unlinked");
+        drop(
+            acquire_session_lock_transition_guard_within(&lock_path, Duration::from_secs(1))
+                .expect("persistent sidecar can be locked again"),
+        );
+        assert!(guard_path.is_file());
+    }
+
+    #[test]
+    fn new_session_lock_creation_releases_transition_guard_after_payload_is_recorded() {
+        let directory = tempfile::tempdir().expect("session lock directory");
+        let target = directory.path().join("session.json");
+        let owner =
+            super::SessionFileLock::acquire_lock_file(target.with_extension("json.lock"), &target)
+                .expect("acquire session lock");
+        let mut guard_name = target
+            .with_extension("json.lock")
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        guard_name.push(".guard");
+        let guard_path = target
+            .with_extension("json.lock")
+            .with_file_name(guard_name);
+        assert!(guard_path.is_file());
+        drop(owner);
+        assert!(guard_path.is_file(), "persistent transition guard remains");
+        let lock_path = target.with_extension("json.lock");
+        assert!(
+            !lock_path.exists(),
+            "owner drop removes only its own pathname lock"
+        );
     }
 }
 
@@ -6744,721 +7111,6 @@ fn unix_seconds() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionSummary {
@@ -7514,30 +7166,34 @@ impl From<SessionIndexEntry> for SessionSummary {
 }
 
 impl SessionIndexEntry {
-    /// Whether this cached projection still describes the session file. A
-    /// mismatching entry (or one from another index schema) is rebuilt from a
-    /// single full read of that file.
-    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64, file_mtime_ns: u64) -> bool {
-        self.version == SESSION_INDEX_VERSION
-            && self.file_size == file_size
-            && self.file_mtime_ms == file_mtime_ms
-            && self.file_mtime_ns == file_mtime_ns
+    /// Return whether the old checksum matched, then keep the new checksum.
+    /// This detects accidental cache damage. A compiler changing the default
+    /// hash algorithm simply causes a cache miss after an upgrade.
+    fn refresh_projection_checksum(&mut self) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let previous = self.projection_checksum.take();
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        self.projection_checksum = Some(hasher.finish());
+        self.projection_checksum == previous
     }
 
     fn from_session(
         id: &str,
         session: &Session,
         file_size: u64,
-        file_mtime_ms: u64,
-        file_mtime_ns: u64,
+        file_modified_millis: u64,
+        file_modified_nanos: u64,
         content_hash: u64,
     ) -> Self {
-        Self {
+        let mut entry = Self {
             version: SESSION_INDEX_VERSION,
             id: id.to_owned(),
+            projection_checksum: None,
             file_size,
-            file_mtime_ms,
-            file_mtime_ns,
+            file_mtime_ms: file_modified_millis,
+            file_mtime_ns: file_modified_nanos,
             content_hash,
             name: session.name.clone(),
             created_at: session.created_at,
@@ -7557,7 +7213,9 @@ impl SessionIndexEntry {
                 .transcript
                 .iter()
                 .any(|entry| entry.is_compact_boundary()),
-        }
+        };
+        entry.refresh_projection_checksum();
+        entry
     }
 }
 
@@ -7568,6 +7226,129 @@ fn content_fingerprint(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+thread_local! {
+    static SESSION_DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Read a session document with both a stat precheck and an actual-byte cap.
+/// Opening first keeps the size check attached to the file handle we read, and
+/// the sentinel byte catches growth after metadata was sampled.
+pub(crate) fn read_bounded_document(path: &Path, max_bytes: u64, kind: &str) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read {kind} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not stat {kind} {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{kind} {} is not a regular file", path.display());
+    }
+    if metadata.len() > max_bytes {
+        bail!(
+            "{kind} {} is {} bytes, above the {max_bytes}-byte read limit; it was not read",
+            path.display(),
+            metadata.len()
+        );
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {kind} {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "{kind} {} grew past the {max_bytes}-byte read limit; reading stopped",
+            path.display()
+        );
+    }
+    #[cfg(test)]
+    if kind == "Rust session" {
+        SESSION_DOCUMENT_READS.set(SESSION_DOCUMENT_READS.get() + 1);
+    }
+    Ok(bytes)
+}
+
+/// Count a session's encoded size without building a whole encoded buffer.
+/// Used before writing a legacy mirror, whose metadata is filled by that write.
+fn count_session_bytes(session: &Session, max_bytes: u64) -> Result<u64> {
+    struct BoundedCounter {
+        written: u64,
+        limit: u64,
+    }
+
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let next = self.written.saturating_add(buffer.len() as u64);
+            if next > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded session exceeds the configured size limit",
+                ));
+            }
+            self.written = next;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter {
+        written: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer_pretty(&mut counter, session)
+        .context("encoded session exceeds the native-session size limit")?;
+    Ok(counter.written)
+}
+
+/// Serialize a session without allowing the encoded document to exceed the
+/// same bound enforced by every native-session reader. The bounded writer
+/// refuses the first byte beyond the limit, so a caller cannot save a session
+/// that its own resume path will later reject.
+fn serialize_session_bounded(session: &Session, max_bytes: u64) -> Result<Vec<u8>> {
+    serialize_json_bounded(session, max_bytes, "native session")
+}
+
+/// Serialize JSON while enforcing a byte cap during encoding, before any
+/// destination file is opened or replaced. This keeps sidecar writers aligned
+/// with the limits enforced by their corresponding readers.
+fn serialize_json_bounded<T: Serialize>(value: &T, max_bytes: u64, kind: &str) -> Result<Vec<u8>> {
+    struct BoundedVec {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl std::io::Write for BoundedVec {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let remaining = self.limit.saturating_sub(self.bytes.len());
+            if buffer.len() > remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded session exceeds the configured size limit",
+                ));
+            }
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut output = BoundedVec {
+        bytes: Vec::with_capacity(limit.min(64 * 1024)),
+        limit,
+    };
+    serde_json::to_writer_pretty(&mut output, value).with_context(|| {
+        format!("could not encode {kind} within the {max_bytes}-byte size limit")
+    })?;
+    Ok(output.bytes)
 }
 
 fn file_stamp(path: &Path) -> std::io::Result<(u64, u64, u64)> {
@@ -7819,6891 +7600,1573 @@ fn new_session_id() -> String {
     crate::api::new_uuid()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod mixed_tool_history_tests {
+    use super::*;
+
+    fn mixed_history() -> Vec<RichMessage> {
+        mixed_history_for("read", "search")
+    }
+
+    fn mixed_history_for(read: &str, search: &str) -> Vec<RichMessage> {
+        use crate::tools::{ToolCall, ToolResult};
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            })
+        };
+        vec![
+            RichMessage::user("start"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Text("same".into()),
+                    call(read, "Read"),
+                    call(search, "ToolSearch"),
+                ],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![
+                    ContentBlock::ToolReferences {
+                        id: search.into(),
+                        names: vec!["Read".into(), "Edit".into()],
+                    },
+                    ContentBlock::ToolResult(ToolResult::success(read, "ok")),
+                    ContentBlock::Text("sa".into()),
+                    ContentBlock::Text("me".into()),
+                ],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("same".into())],
+                is_meta: None,
+            },
+        ]
+    }
+
+    fn verification_round(marked: Option<bool>) -> Vec<RichMessage> {
+        use crate::tools::{ToolCall, ToolResult};
+        let call = |id: &str, name: &str| RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            })],
+            is_meta: None,
+        };
+        let reply = RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("done".into())],
+            is_meta: marked,
+        };
+        vec![
+            RichMessage::user("fix"),
+            call("edit", "Edit"),
+            RichMessage::tool_results([ToolResult::success("edit", "changed")]),
+            reply.clone(),
+            RichMessage::meta_user(VERIFICATION_REMINDER),
+            call("check", "Bash"),
+            RichMessage::tool_results([ToolResult::success("check", "CN_CHECK_PASSED")]),
+            RichMessage {
+                is_meta: None,
+                ..reply
+            },
+        ]
+    }
+
+    #[test]
+    fn request_preferences_hide_stale_guidance_without_losing_the_tool_round() {
+        let listing = RichMessage::meta_user(format!(
+            "{SKILL_LISTING_REMINDER_PREFIX}:\n\nexample\n</system-reminder>"
+        ));
+        for marked in [Some(true), None] {
+            let mut round = verification_round(marked);
+            round.push(RichMessage::user("continue"));
+            let mut history = round.clone();
+            history.insert(1, listing.clone());
+            assert_eq!(provider_history_for_request(&history, false, false), round);
+
+            // Only the withheld draft and its reminder are synthetic. Keep
+            // both call/result pairs and the final, identically worded reply.
+            round.drain(3..5);
+            assert_eq!(provider_history_for_request(&history, false, true), round);
+            round.insert(1, listing.clone());
+            assert_eq!(provider_history_for_request(&history, true, true), round);
+            assert_eq!(provider_history_for_request(&history, true, false), history);
+        }
+    }
+
+    #[test]
+    fn request_preferences_preserve_quoted_guidance_and_mixed_blocks() {
+        use crate::tools::ToolResult;
+        let listing = format!("{SKILL_LISTING_REMINDER_PREFIX}:\n\nexample\n</system-reminder>");
+        let mut mixed = RichMessage::meta_user(&listing);
+        let result = ToolResult::success("read", "result");
+        mixed.content.push(ContentBlock::ToolResult(result));
+        let expected = vec![
+            RichMessage::user(&listing),
+            RichMessage::user(VERIFICATION_REMINDER),
+            RichMessage::meta_user("custom instructions"),
+            mixed,
+        ];
+        let mut history = expected.clone();
+        history.push(RichMessage::meta_user(VERIFICATION_REMINDER));
+        history.push(RichMessage::meta_user("<local-command-stdout>local"));
+        assert_eq!(
+            provider_history_for_request(&history, false, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn legacy_descriptions_can_precede_native_verification_drafts() {
+        let messages = [
+            Message::user("start"),
+            Message::assistant("same".into()),
+            Message::user("same"),
+            Message::assistant("same".into()),
+            Message::user("fix"),
+            Message::assistant("done".into()),
+        ];
+        for (legacy_meta, native_description) in [(None, false), (Some(true), true)] {
+            let mut rich = mixed_history();
+            rich[3].is_meta = legacy_meta;
+            let mut next = verification_round(Some(true));
+            if native_description {
+                next[1].content.insert(0, ContentBlock::Text("edit".into()));
+            }
+            rich.extend(next);
+            assert_eq!(
+                history_alignment(&messages, &rich),
+                Some(vec![0, 1, 2, 3, 4, 5, 12])
+            );
+            assert_eq!(reconcile_rich_history(&messages, &rich), rich);
+        }
+    }
+
+    fn check_blank_resume(meta: Option<bool>, extra_prompt: bool) {
+        let mut messages = vec![
+            Message::user("First user"),
+            Message::assistant("   ".into()),
+            Message::user("Second user"),
+            Message::assistant("ok".into()),
+            Message::user("fix"),
+        ];
+        let mut rich = reconcile_rich_history(&messages, &[]);
+        rich[1].is_meta = meta;
+        let mut tools = verification_round(Some(true));
+        tools.drain(3..5);
+        if extra_prompt {
+            messages.push(Message::user("Human new instruction"));
+            tools.insert(3, RichMessage::user("Human new instruction"));
+        }
+        messages.push(Message::assistant("done".into()));
+        rich.extend_from_slice(&tools[1..]);
+        let resumed = deserialize_messages_for_resume(&messages, &rich);
+        messages.splice(..3, [Message::user("First user\nSecond user")]);
+        assert_eq!(json!(resumed.messages), json!(messages));
+        assert_eq!(
+            rich_text(&resumed.rich_history[0]),
+            "First user\nSecond user"
+        );
+        assert_eq!(resumed.rich_history[1], rich[3]);
+        assert_eq!(&resumed.rich_history[2..], tools.as_slice());
+        assert!(history_alignment(&resumed.messages, &resumed.rich_history).is_some());
+        let again = deserialize_messages_for_resume(&resumed.messages, &resumed.rich_history);
+        assert_eq!(json!(again.messages), json!(messages));
+        assert_eq!(again.rich_history, resumed.rich_history);
+    }
+
+    #[test]
+    fn resume_blank_meta() {
+        check_blank_resume(Some(true), false);
+    }
+
+    #[test]
+    fn resume_blank_ordinary_then_prompt() {
+        check_blank_resume(None, true);
+    }
+
+    #[test]
+    fn resume_blank_meta_then_prompt() {
+        check_blank_resume(Some(true), true);
+    }
+
+    #[test]
+    fn resume_blank_after_tool_preserves_prompt_and_both_tool_rounds() -> Result<()> {
+        let prompt = "Human new instruction";
+        for (blank, meta) in [("   ", None), ("", None), ("\t", Some(true))] {
+            let mut session = Session::new(None);
+            session.metadata.rich_provider = Some(ApiFormat::Openai);
+            session.messages = vec![
+                Message::user("fix"),
+                Message::assistant(blank.into()),
+                Message::user(prompt),
+                Message::assistant("done".into()),
+            ];
+            session.rich_history = verification_round(meta);
+            session.rich_history[3].content = vec![ContentBlock::Text(blank.into())];
+            session.rich_history[4] = RichMessage::user(prompt);
+            let mut expected = session.rich_history.clone();
+            expected.remove(3);
+            for _ in 0..2 {
+                assert_eq!(session.prepare_for_resume(), TurnInterruptionState::None);
+                assert_eq!(session.rich_history, expected);
+                assert_eq!(
+                    history_alignment(&session.messages, &session.rich_history),
+                    Some(vec![0, 1, 4, 7])
+                );
+                assert_eq!(
+                    session.replay_history_for_provider(ApiFormat::Openai)?,
+                    expected
+                );
+                assert!(crate::tool_pairing::is_tool_result_pairing_valid(
+                    &session.rich_history
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_blank_after_tool_reoffers_only_the_unanswered_prompt() {
+        let prompt = "Human new instruction";
+        let mut session = Session::new(None);
+        session.messages = vec![
+            Message::user("fix"),
+            Message::assistant("   ".into()),
+            Message::user(prompt),
+        ];
+        let rich = verification_round(None);
+        session.rich_history = rich[..4].to_vec();
+        session.rich_history[3].content = vec![ContentBlock::Text("   ".into())];
+        session.rich_history.push(RichMessage::user(prompt));
+        let state = session.prepare_for_resume();
+        let offer = session
+            .take_interrupted_prompt(state)
+            .expect("unanswered prompt");
+        assert_eq!(offer.content, prompt);
+        assert_eq!(offer.index, 1);
+        assert_eq!(session.rich_history, rich[..3]);
+        assert_eq!(json!(session.messages), json!([Message::user("fix")]));
+    }
+
+    #[test]
+    fn empty_unmarked_assistant_after_settled_tools_is_removed_on_both_tracks() {
+        use crate::tools::{ToolCall, ToolResult};
+
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            })
+        };
+        let messages = vec![
+            Message::user("First request"),
+            Message::assistant(String::new()),
+            Message::user("Human new instruction"),
+            Message::assistant("done".into()),
+        ];
+        let rich = vec![
+            RichMessage::user("First request"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![call("call-edit", "Edit")],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("call-edit", "CN_CHANGED")]),
+            RichMessage {
+                role: "assistant".into(),
+                content: Vec::new(),
+                is_meta: None,
+            },
+            RichMessage::user("Human new instruction"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![call("call-check", "Bash")],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("call-check", "CN_CHECK_PASSED")]),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("done".into())],
+                is_meta: None,
+            },
+        ];
+
+        assert!(history_alignment_allow_trailing_internal(&messages, &rich).is_some());
+        let resumed = deserialize_messages_for_resume(&messages, &rich);
+        assert_eq!(
+            json!(resumed.messages),
+            json!([
+                Message::user("First request"),
+                Message::user("Human new instruction"),
+                Message::assistant("done".into()),
+            ])
+        );
+        assert_eq!(resumed.rich_history.len(), rich.len() - 1);
+        assert!(
+            resumed
+                .rich_history
+                .iter()
+                .all(|message| { message.role != "assistant" || !message.content.is_empty() })
+        );
+        assert!(history_alignment(&resumed.messages, &resumed.rich_history).is_some());
+        assert!(crate::tool_pairing::is_tool_result_pairing_valid(
+            &resumed.rich_history
+        ));
+        let result_ids: Vec<_> = resumed
+            .rich_history
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(result_ids, ["call-edit", "call-check"]);
+
+        let again = deserialize_messages_for_resume(&resumed.messages, &resumed.rich_history);
+        assert_eq!(json!(again.messages), json!(resumed.messages));
+        assert_eq!(again.rich_history, resumed.rich_history);
+    }
+
+    #[test]
+    fn native_reasoning_with_blank_text_remains_aligned_on_resume() {
+        use crate::tools::{ToolCall, ToolResult};
+
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            })
+        };
+        let messages = vec![
+            Message::user("First request"),
+            Message::assistant("  ".into()),
+            Message::user("Human new instruction"),
+            Message::assistant("done".into()),
+        ];
+        let item = responses_reasoning_persistence_tests::fixture_item();
+        let rich = vec![
+            RichMessage::user("First request"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![call("call-edit", "Edit")],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("call-edit", "CN_CHANGED")]),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Text("  ".into()),
+                    ContentBlock::ResponsesReasoning(item.clone()),
+                ],
+                is_meta: None,
+            },
+            RichMessage::user("Human new instruction"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![call("call-check", "Bash")],
+                is_meta: None,
+            },
+            RichMessage::tool_results([ToolResult::success("call-check", "CN_CHECK_PASSED")]),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("done".into())],
+                is_meta: None,
+            },
+        ];
+        assert!(history_alignment_allow_trailing_internal(&messages, &rich).is_some());
+        let mut session = Session::new(None);
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = messages;
+        session.rich_history = rich;
+        let mut result_ids = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(session.prepare_for_resume(), TurnInterruptionState::None);
+            assert!(history_alignment(&session.messages, &session.rich_history).is_some());
+            assert!(crate::tool_pairing::is_tool_result_pairing_valid(
+                &session.rich_history
+            ));
+            result_ids = session
+                .rich_history
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult(result) => Some(result.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let reasoning = session
+                .rich_history
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::ResponsesReasoning(item) => Some(item),
+                    _ => None,
+                })
+                .expect("native Responses reasoning should remain present");
+            assert_eq!(reasoning, &item);
+            assert_eq!(
+                session
+                    .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                    .expect("same Responses route should replay"),
+                session.rich_history
+            );
+            assert!(
+                session
+                    .replay_history_for_provider(ApiFormat::Openai)
+                    .is_err()
+            );
+        }
+        assert_eq!(result_ids, ["call-edit", "call-check"]);
+    }
+
+    #[test]
+    fn empty_verification_drafts_preserve_the_tool_round_on_resume() {
+        let messages = [Message::user("fix"), Message::assistant("done".into())];
+        for content in [
+            vec![],
+            vec![ContentBlock::Text(String::new())],
+            vec![ContentBlock::Text("   ".into())],
+        ] {
+            let mut rich = verification_round(Some(true));
+            rich[3].content = content;
+            assert_eq!(reconcile_rich_history(&messages, &rich), rich);
+            let resumed = deserialize_messages_for_resume(&messages, &rich);
+            assert_eq!(resumed.rich_history, rich);
+            assert_eq!(
+                history_alignment(&resumed.messages, &resumed.rich_history),
+                Some(vec![0, 1, 8])
+            );
+        }
+    }
+
+    #[test]
+    fn verification_exchange_owns_no_answer_even_when_both_replies_are_identical() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SessionStore::new_with_legacy_home(root.path(), None)?;
+        for marked in [Some(true), None] {
+            let mut session = store.create(None);
+            session.messages = vec![Message::user("fix"), Message::assistant("done".into())];
+            session.metadata.rich_provider = Some(ApiFormat::Openai);
+            let rich = verification_round(marked);
+            session.rich_history = rich.clone();
+            assert_eq!(
+                history_alignment(&session.messages, &rich),
+                Some(vec![0, 1, 8])
+            );
+            store.save(&session)?;
+            let mut loaded = store.load(&session.id)?;
+            loaded.prepare_for_resume();
+            assert_eq!(loaded.replay_history_for_provider(ApiFormat::Openai)?, rich);
+            assert!(
+                loaded
+                    .replay_history_for_provider(ApiFormat::Anthropic)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_verification_preserves_completed_tools_once() {
+        for marked in [Some(true), None] {
+            let rich = verification_round(marked);
+            let resumed = deserialize_messages_for_resume(&[Message::user("fix")], &rich[..7]);
+            assert_eq!(
+                resumed.turn_interruption,
+                TurnInterruptionState::InterruptedTurn
+            );
+            assert_eq!(resumed.rich_history[..7], rich[..7]);
+            let again = deserialize_messages_for_resume(&resumed.messages, &resumed.rich_history);
+            assert_eq!(again.rich_history, resumed.rich_history);
+            assert!(history_alignment(&again.messages, &again.rich_history).is_some());
+        }
+    }
+
+    #[test]
+    fn latest_for_cwd_preserves_an_interrupted_tool_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SessionStore::new_with_legacy_home(root.path(), None)?;
+        let mut session = store.create(None);
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("fix"));
+        session.rich_history = verification_round(None)[..3].to_vec();
+        store.save(&session)?;
+
+        let mut loaded = store.latest_for_cwd(root.path())?.expect("tool turn");
+        assert_eq!(loaded.rich_history, session.rich_history);
+        assert_eq!(
+            loaded.prepare_for_resume(),
+            TurnInterruptionState::InterruptedTurn
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verification_alignment_requires_an_exact_meta_reminder_and_paired_tools() {
+        let messages = [Message::user("fix"), Message::assistant("done".into())];
+        for marked in [Some(true), None] {
+            let mut rich = verification_round(marked);
+            rich[3].content = vec![ContentBlock::Text("changed".into())];
+            assert!(history_alignment(&messages, &rich).is_some());
+            rich[4] = RichMessage::user(VERIFICATION_REMINDER);
+            assert!(history_alignment(&messages, &rich).is_none());
+            rich[4] = RichMessage::meta_user("a different request");
+            assert!(history_alignment(&messages, &rich).is_none());
+            rich[4] = RichMessage::meta_user(VERIFICATION_REMINDER);
+            rich.remove(2);
+            assert!(history_alignment(&messages, &rich).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_prose_survives_legacy_and_native_mirrors_and_two_saves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SessionStore::new_with_legacy_home(root.path(), None)?;
+        let mut source = store.create(None);
+        source.rich_history = mixed_history();
+        for (id, format) in [("legacy", None), ("mirror", Some(ApiFormat::Anthropic))] {
+            source.metadata.rich_provider = format;
+            let path = root.path().join(format!("{id}.jsonl"));
+            fs::write(
+                &path,
+                session_jsonl::legacy_transcript_lines(&source)?.join("\n"),
+            )?;
+            let mut session = session_jsonl::import(&path, Some(id))?;
+            let mut expected = vec![Message::user("start")];
+            if format.is_none() {
+                expected.push(Message::assistant("same".into()));
+            }
+            expected.push(Message::user("same"));
+            expected.push(Message::assistant("same".into()));
+            for _ in 0..2 {
+                store.save(&session)?;
+                session = store.load(id)?;
+                session.prepare_for_resume();
+                assert_eq!(json!(session.messages), json!(expected));
+                assert_eq!(session.rich_history, source.rich_history);
+                assert_eq!(
+                    session.replay_history_for_provider(ApiFormat::Anthropic)?,
+                    source.rich_history
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visible_meta_answer_survives_an_import_followed_by_native_tool_calls() {
+        let mut rich = mixed_history();
+        rich[3].is_meta = Some(true);
+        let mut messages = vec![
+            Message::user("start"),
+            Message::assistant("same".into()),
+            Message::user("same"),
+            Message::assistant("same".into()),
+        ];
+        rich.extend(mixed_history_for("read-2", "search-2"));
+        messages.extend_from_within(..);
+        assert_eq!(history_alignment(&messages, &rich), Some((0..=8).collect()));
+        rich.extend(mixed_history_for("read-3", "search-3"));
+        assert!(crate::tool_pairing::is_tool_result_pairing_valid(&rich));
+        messages.extend([
+            Message::user("start"),
+            Message::user("same"),
+            Message::assistant("same".into()),
+        ]);
+        assert_eq!(
+            history_alignment(&messages, &rich),
+            Some(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12])
+        );
+        rich[10].content.remove(0);
+        assert!(!crate::tool_pairing::is_tool_result_pairing_valid(&rich));
+        assert!(history_alignment(&messages, &rich).is_none());
+    }
+
+    #[test]
+    fn resumed_legacy_calls_can_precede_native_calls_with_hidden_descriptions() {
+        use crate::tools::{ToolCall, ToolResult};
+        let mut rich = mixed_history();
+        let mut messages = vec![
+            Message::user("start"),
+            Message::assistant("same".into()),
+            Message::user("same"),
+            Message::assistant("same".into()),
+        ];
+        for id in ["live-1", "live-2"] {
+            messages.push(Message::user("again"));
+            messages.push(Message::assistant("same".into()));
+            rich.push(RichMessage::user("again"));
+            rich.push(RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Text("same".into()),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: id.into(),
+                        name: "Read".into(),
+                        input: json!({}),
+                    }),
+                ],
+                is_meta: None,
+            });
+            rich.push(RichMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::ToolResult(ToolResult::success(id, "ok"))],
+                is_meta: None,
+            });
+            rich.push(rich[3].clone());
+        }
+        assert_eq!(
+            history_alignment(&messages, &rich),
+            Some(vec![0, 1, 2, 3, 4, 5, 8, 9, 12])
+        );
+        messages[1] = Message::assistant("stale".into());
+        assert!(history_alignment(&messages, &rich).is_none());
+        messages[1] = Message::assistant("same".into());
+        // An identical description hidden inside the same group is ambiguous.
+        messages.drain(3..5);
+        rich.drain(3..5);
+        assert!(history_alignment(&messages, &rich).is_none());
+    }
+
+    #[test]
+    fn mixed_prose_requires_exact_boundaries_and_paired_results() {
+        let mut messages = vec![
+            Message::user("start"),
+            Message::assistant("same".into()),
+            Message::user("same"),
+            Message::assistant("same".into()),
+        ];
+        let rich = mixed_history();
+        assert_eq!(
+            history_alignment(&messages, &rich),
+            Some(vec![0, 1, 2, 3, 4])
+        );
+        let mut duplicate = rich.clone();
+        duplicate[2].content[0] = rich[2].content[1].clone();
+        assert!(history_alignment(&messages, &duplicate).is_none());
+        let mut missing = rich.clone();
+        missing[2].content.remove(0);
+        assert!(history_alignment(&messages, &missing).is_none());
+        let mut misplaced = rich.clone();
+        misplaced[2].content.swap(1, 2);
+        assert!(history_alignment(&messages, &misplaced).is_none());
+        messages[2].role = "assistant".into();
+        assert!(history_alignment(&messages, &rich).is_none());
+        messages[2] = Message::user("sa");
+        assert!(history_alignment(&messages, &rich).is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_store_revision_tests {
+    use super::*;
+
+    #[test]
+    fn create_with_id_refuses_an_occupied_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let locator = SessionLocator {
+            current: Arc::new(SessionStore::new_with_legacy_home(root.path(), None)?),
+        };
+        let mut original = locator.create_with_id("teleport-target")?;
+        original.messages.push(Message::user("keep this"));
+        locator.save(&original)?;
+        let path = locator.store().resolve_path(&original.id)?;
+        let bytes = fs::read(&path)?;
+        assert!(locator.create_with_id(&original.id).is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        assert_eq!(locator.new_or_load(&original.id)?.messages.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_fallback_skips_the_empty_startup_mirror() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut older = Session::new(None);
+        older.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        older.messages.push(Message::user("hello"));
+        session_jsonl::write_legacy_transcript(root.path(), &older)?;
+        let mut empty = Session::new(None);
+        empty.metadata.cwd = older.metadata.cwd.clone();
+        let path = session_jsonl::write_legacy_transcript(root.path(), &empty)?;
+        let mut files = SessionLocator::list_legacy_in_project(path.parent().unwrap())?;
+        files.sort_by_key(|file| file.session_id != empty.id);
+        assert_eq!(files.len(), 2);
+        let selected = SessionLocator::first_legacy_conversation(files).expect("older log");
+        assert_eq!(selected.session_id, older.id);
+        Ok(())
+    }
+
+    #[test]
+    fn index_rebuild_reads_each_session_once_and_fingerprints_the_original_bytes() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let mut session = store.create(None);
+        let path = store.path_for(&session.id);
+        for title in ["new", "edited"] {
+            session.name = Some(title.to_owned());
+            let mut bytes = b"\xef\xbb\xbf".to_vec();
+            serde_json::to_writer(&mut bytes, &session).expect("encode session");
+            // Cross multiple read buffers without inflating the index projection.
+            bytes.resize(1024 * 1024, b' ');
+            fs::write(&path, &bytes).expect("write external session");
+
+            SESSION_DOCUMENT_READS.set(0);
+            let listed = store.list().expect("refresh session projection");
+            assert_eq!(SESSION_DOCUMENT_READS.get(), 1, "{title}");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].name, session.name);
+            let (index, valid) = store.load_index();
+            assert!(valid);
+            assert_eq!(index.entries[0].content_hash, content_fingerprint(&bytes));
+            let loaded = store.load(&session.id).expect("resume the same session");
+            assert_eq!(loaded.name, session.name);
+            assert_eq!(
+                loaded.store_revision.get(&session.id).as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn native_session_load_rejects_an_oversized_file_before_reading_it() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded".to_owned()));
+        store.save(&session).expect("save initial session");
+
+        let path = store.path_for(&session.id);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open session for sparse expansion");
+        file.set_len(MAX_NATIVE_SESSION_BYTES + 1)
+            .expect("expand session past its read limit");
+
+        let error = store
+            .load(&session.id)
+            .expect_err("oversized native session must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("above the 268435456-byte read limit"),
+            "unexpected size error: {error:#}"
+        );
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("session remains untouched")
+                .len(),
+            MAX_NATIVE_SESSION_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn wrong_cached_fields_do_not_hide_sessions_or_change_project_selection() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+        let cwd = root.path().join("alpha");
+        let mut session = store.create(Some("true title".to_owned()));
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.messages.push(Message::user("hello"));
+        store.save(&session).expect("save session");
+        let original = fs::read(store.path_for(&session.id)).expect("session bytes");
+        let path = store.index_path();
+        let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // The session bytes and their recorded content hash still agree.
+        let entry = &mut index["entries"][0];
+        entry["name"] = json!("stale title");
+        entry["cwd"] = json!(root.path().join("beta"));
+        entry["updated_at"] = json!(0);
+        let damaged = serde_json::to_vec(&index).unwrap();
+
+        fs::write(&path, &damaged).unwrap();
+        let listed = store.list().unwrap();
+        assert_eq!(listed[0].name, session.name);
+        assert_eq!(listed[0].working_directory, session.metadata.cwd);
+        assert_eq!(listed[0].updated_at, session.updated_at);
+        let (repaired, valid) = store.load_index();
+        assert!(valid);
+        assert_eq!(repaired.entries[0].name, session.name);
+
+        fs::write(&path, &damaged).unwrap();
+        let matches = store.search("true title").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, session.id);
+
+        fs::write(&path, &damaged).unwrap();
+        let latest = store.latest_for_cwd(&cwd).unwrap().expect("latest session");
+        assert_eq!(latest.id, session.id);
+        assert_eq!(fs::read(store.path_for(&session.id)).unwrap(), original);
+    }
+
+    #[test]
+    fn refresh_repairs_duplicate_rows_and_upgrades_older_projections() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+        let session = store.create(Some("original title".to_owned()));
+        store.save(&session).expect("save session");
+        let path = store.index_path();
+        let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rows = index["entries"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.load_index().0.entries.len(), 1);
+
+        let row = &mut index["entries"][0];
+        row.as_object_mut().unwrap().remove("projection_checksum");
+        row["name"] = Value::Null;
+        index["entries"].as_array_mut().unwrap().truncate(1);
+        fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert_eq!(store.list().unwrap()[0].name, session.name);
+        assert_eq!(store.load_index().0.entries[0].name, session.name);
+    }
+
+    #[test]
+    fn oversized_native_index_is_ignored_without_reading_or_rewriting_it() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let path = store.index_path();
+        let file = fs::File::create(&path).expect("create sparse session index");
+        file.set_len(MAX_SESSION_INDEX_BYTES + 1)
+            .expect("expand index past its read limit");
+
+        let (index, valid) = store.load_index();
+        assert!(
+            !valid,
+            "oversized index must be treated as an invalid cache"
+        );
+        assert!(index.entries.is_empty());
+        assert_eq!(
+            fs::metadata(&path).expect("index remains untouched").len(),
+            MAX_SESSION_INDEX_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn oversized_index_encoding_is_refused_without_replacing_the_existing_index() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let original = HashMap::new();
+        let _guard = store.lock_index().expect("session index lock");
+        store
+            .write_index_locked_with_max_bytes(&original, 1024)
+            .expect("persist small baseline index");
+        let path = store.index_path();
+        let baseline = fs::read(&path).expect("read baseline index");
+
+        let mut oversized = HashMap::new();
+        oversized.insert(
+            "oversized".to_owned(),
+            SessionIndexEntry {
+                id: "oversized".to_owned(),
+                name: Some("x".repeat(4096)),
+                ..SessionIndexEntry::default()
+            },
+        );
+        let error = store
+            .write_index_locked_with_max_bytes(&oversized, 1024)
+            .expect_err("oversized index must be rejected before commit");
+        assert!(format!("{error:#}").contains("size limit"), "{error:#}");
+        assert_eq!(
+            fs::read(&path).expect("existing index remains intact"),
+            baseline
+        );
+    }
+
+    #[test]
+    fn save_rejects_oversized_serialized_session_without_replacing_existing_file() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded-save".to_owned()));
+        store.save(&session).expect("save initial session");
+        let mut updated = store.load(&session.id).expect("load existing revision");
+        updated.name = Some("x".repeat(8 * 1024));
+
+        let path = store.path_for(&session.id);
+        let original = fs::read(&path).expect("read original session bytes");
+        let error = store
+            .save_with_max_bytes(&updated, 4 * 1024)
+            .expect_err("oversized encoded session must be refused");
+        assert!(
+            error.to_string().contains("size limit"),
+            "unexpected oversized save error: {error:#}"
+        );
+        assert_eq!(fs::read(&path).expect("existing file remains"), original);
+    }
+
+    #[test]
+    fn save_refuses_an_oversized_external_replacement_before_stale_compare() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let session = store.create(Some("bounded-existing".to_owned()));
+        store.save(&session).expect("save initial session");
+        let mut loaded = store.load(&session.id).expect("load session revision");
+        loaded.name = Some("updated".to_owned());
+
+        let path = store.path_for(&session.id);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open session for sparse expansion");
+        file.set_len(MAX_NATIVE_SESSION_BYTES + 1)
+            .expect("grow external replacement past the session cap");
+        let error = store
+            .save(&loaded)
+            .expect_err("oversized external replacement must not be read");
+        assert!(format!("{error:#}").contains("read limit"), "{error:#}");
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("external file remains untouched")
+                .len(),
+            MAX_NATIVE_SESSION_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn unchanged_size_and_mtime_still_refresh_session_projection() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let mut session = store.create(Some("original-A".to_owned()));
+        session.updated_at = 1000;
+        store.save(&session).expect("save initial session");
+        assert_eq!(store.list().expect("warm projection")[0].updated_at, 1000);
+
+        let path = store.path_for(&session.id);
+        let original_stamp = file_stamp(&path).expect("initial file stamp");
+        let original_modified = fs::metadata(&path)
+            .expect("initial metadata")
+            .modified()
+            .expect("initial modification time");
+        let original = fs::read_to_string(&path).expect("initial session bytes");
+        let replacement = original
+            .replace("original-A", "modified-B")
+            .replace("\"updated_at\": 1000", "\"updated_at\": 9000");
+        assert_ne!(replacement, original);
+        assert_eq!(replacement.len(), original.len());
+        fs::write(&path, replacement).expect("external same-size rewrite");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open rewritten session")
+            .set_times(fs::FileTimes::new().set_modified(original_modified))
+            .expect("restore the exact modification time");
+        assert_eq!(file_stamp(&path).expect("rewritten stamp"), original_stamp);
+
+        let listed = store.list().expect("refresh rewritten projection");
+        assert_eq!(listed[0].name.as_deref(), Some("modified-B"));
+        assert_eq!(listed[0].updated_at, 9000);
+        assert_eq!(
+            store.search("modified-B").expect("search new name").len(),
+            1
+        );
+        assert!(
+            store
+                .search("original-A")
+                .expect("search old name")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rereading_a_new_revision_does_not_authorize_an_older_held_session() {
+        for discovery in ["load", "search", "latest"] {
+            let root = tempfile::tempdir().expect("isolated session store");
+            let store = SessionStore::new_with_legacy_home(root.path(), None).expect("first store");
+            let other =
+                SessionStore::new_with_legacy_home(root.path(), None).expect("second store");
+            let session = store.create(Some("initial".to_owned()));
+            store.save(&session).expect("save initial revision");
+            let mut stale = store.load(&session.id).expect("hold initial revision");
+            let mut remote = other
+                .load(&session.id)
+                .expect("second store loads revision");
+            remote.name = Some("remote".to_owned());
+            other.save(&remote).expect("second store commits revision");
+            let committed = fs::read(store.path_for(&session.id)).expect("new committed bytes");
+
+            match discovery {
+                "load" => assert_eq!(store.load(&session.id).expect("reload").name, remote.name),
+                "search" => assert_eq!(store.search("remote").expect("search").len(), 1),
+                "latest" => assert_eq!(
+                    store.latest().expect("latest").expect("session").name,
+                    remote.name
+                ),
+                _ => unreachable!(),
+            }
+            stale.name = Some("stale overwrite".to_owned());
+            let error = store
+                .save(&stale)
+                .expect_err("held revision must remain stale");
+            assert!(
+                error.to_string().contains("changed on disk"),
+                "{discovery}: {error:#}"
+            );
+            assert_eq!(
+                fs::read(store.path_for(&session.id)).expect("retained revision"),
+                committed
+            );
+
+            let mut current = store
+                .load(&session.id)
+                .expect("explicitly reload before editing");
+            current.name = Some("current".to_owned());
+            store.save(&current).expect("save reloaded revision");
+            current.name = Some("second save".to_owned());
+            store
+                .save(&current)
+                .expect("same value can save repeatedly");
+        }
+    }
+
+    #[test]
+    fn cloned_session_revisions_advance_independently_and_new_ids_start_empty() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("session store");
+        let mut session = store.create(Some("initial".to_owned()));
+        store.save(&session).expect("save initial revision");
+        let mut stale = session.clone();
+        let original_revision = session.store_revision.get(&session.id).expect("revision");
+        let cloned_revision = stale.store_revision.get(&stale.id).expect("clone revision");
+        assert!(Arc::ptr_eq(&original_revision, &cloned_revision));
+        session.name = Some("new revision".to_owned());
+        store.save(&session).expect("save original value");
+        assert!(Arc::ptr_eq(
+            &original_revision,
+            &stale
+                .store_revision
+                .get(&stale.id)
+                .expect("unchanged clone revision")
+        ));
+        assert!(!Arc::ptr_eq(
+            &original_revision,
+            &session
+                .store_revision
+                .get(&session.id)
+                .expect("advanced revision")
+        ));
+        stale.name = Some("old clone".to_owned());
+        assert!(
+            store.save(&stale).is_err(),
+            "saving one value must not advance its clone"
+        );
+
+        stale.id = "forked-session-revision".to_owned();
+        store
+            .save(&stale)
+            .expect("a forked id has no prior destination revision");
+        stale.name = Some("fork updated".to_owned());
+        store.save(&stale).expect("save forked revision again");
+        assert_eq!(store.load(&stale.id).expect("load fork").name, stale.name);
+    }
+
+    #[test]
+    fn latest_for_cwd_skips_placeholders_but_keeps_command_only_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SessionStore::new_with_legacy_home(root.path(), None)?;
+        let mut empty = store.create(None);
+        empty.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        empty.updated_at = 100;
+        store.save(&empty)?;
+        assert!(store.latest_for_cwd(root.path())?.is_none());
+        assert_eq!(store.load(&empty.id)?.id, empty.id);
+
+        let mut command = store.create(None);
+        command.metadata.cwd = empty.metadata.cwd.clone();
+        command.updated_at = 80;
+        command
+            .rich_history
+            .push(RichMessage::user("<command-name>/help</command-name>"));
+        store.save(&command)?;
+
+        SESSION_DOCUMENT_READS.set(0);
+        let latest = store.latest_for_cwd(root.path())?.expect("command session");
+        assert_eq!(
+            SESSION_DOCUMENT_READS.get(),
+            4,
+            "one scan and one load per file"
+        );
+        assert_eq!(latest.id, command.id);
+        assert_eq!(latest.rich_history, command.rich_history);
+        assert_eq!(
+            latest.store_revision.get(&latest.id),
+            command.store_revision.get(&command.id)
+        );
+        assert!(store.last_read_errors().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn latest_rechecks_loaded_directory_and_orders_loaded_timestamps() {
+        for changed_field in ["cwd", "updated_at", "history"] {
+            let root = tempfile::tempdir().expect("isolated session store");
+            let cwd = root.path().join("alpha");
+            let other_cwd = root.path().join("beta");
+            fs::create_dir_all(&cwd).expect("create original project");
+            fs::create_dir_all(&other_cwd).expect("create other project");
+            let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+            let writer = SessionStore::new_with_legacy_home(root.path(), None).expect("writer");
+            let mut candidate = store.create(Some("initial newest".to_owned()));
+            candidate.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+            candidate.messages.push(Message::user("newer"));
+            candidate.updated_at = 100;
+            store.save(&candidate).expect("save candidate");
+            let mut fallback = store.create(Some("correct fallback".to_owned()));
+            fallback.metadata.cwd = candidate.metadata.cwd.clone();
+            fallback.messages.push(Message::user("older"));
+            fallback.updated_at = 80;
+            store.save(&fallback).expect("save fallback");
+            let mut changed = writer
+                .load(&candidate.id)
+                .expect("load candidate for update");
+            if changed_field == "cwd" {
+                changed.metadata.cwd = Some(other_cwd.to_string_lossy().into_owned());
+            } else if changed_field == "history" {
+                changed.messages.clear();
+                changed.rich_history.clear();
+            } else {
+                changed.updated_at = 70;
+            }
+            *store
+                .before_latest_read
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(move || {
+                writer
+                    .save(&changed)
+                    .expect("commit between selection and read");
+            }));
+
+            let actual = store
+                .latest_for_cwd(&cwd)
+                .expect("find latest for original directory")
+                .expect("fallback remains available");
+            assert_eq!(actual.id, fallback.id, "{changed_field}");
+            assert_eq!(
+                actual.metadata.cwd, fallback.metadata.cwd,
+                "{changed_field}"
+            );
+            assert_eq!(actual.updated_at, fallback.updated_at, "{changed_field}");
+        }
+    }
+
+    #[test]
+    fn mirror_rebuilds_changed_history_before_appending() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("mirror");
+        let store = SessionStore::new_with_legacy_home(root.path(), Some(home.clone()))?;
+        let mut original = store.create(None);
+        original.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        original.messages = vec![
+            Message::user("start"),
+            Message::assistant("discarded".into()),
+        ];
+        store.save(&original)?;
+
+        let mut resumed = store.load(&original.id)?;
+        resumed.rewind_to(1)?;
+        resumed.messages.extend([
+            Message::assistant("replacement".into()),
+            Message::user("more"),
+            Message::assistant("done".into()),
+        ]);
+        store.save(&resumed)?;
+
+        let path = session_jsonl::legacy_transcript_path(&home, root.path(), &original.id);
+        let imported = session_jsonl::import(&path, Some(&original.id))?;
+        let native = store.load(&original.id)?;
+        assert_eq!(json!(native.messages), json!(resumed.messages));
+        assert_eq!(imported.rich_history, native.rich_history);
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_preserves_the_chain_when_the_prompt_exceeds_a_tail_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("mirror");
+        let store = SessionStore::new_with_legacy_home(root.path(), Some(home.clone()))?;
+        let mut session = store.create(None);
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user(&"x".repeat(70 * 1024)));
+        store.save(&session)?;
+        let first_uuid = store.load(&session.id)?.metadata.legacy_mirror_last_uuid;
+        assert!(first_uuid.is_some());
+
+        session.messages.push(Message::assistant("answer".into()));
+        store.save(&session)?;
+        let path = session_jsonl::legacy_transcript_path(&home, root.path(), &session.id);
+        let mirror = session_jsonl::read_transcript(&path)?;
+        let turns = mirror
+            .entries
+            .iter()
+            .filter(|entry| entry.kind.is_transcript_message())
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].uuid, first_uuid);
+        assert_eq!(turns[1].parent_uuid, first_uuid);
+        assert!(turns[1].timestamp > turns[0].timestamp);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_save_detects_an_external_edit_during_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("mirror");
+        let store = SessionStore::new_with_legacy_home(root.path(), Some(home.clone()))?;
+        let mut session = store.create(Some("before".into()));
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("hello"));
+        store.save(&session)?;
+        let path = store.path_for(&session.id);
+        let mirror = session_jsonl::legacy_transcript_path(&home, root.path(), &session.id);
+        let original = fs::read_to_string(&path)?;
+        let transcript = fs::read(&mirror)?;
+        let external = original.replace("before", "edited");
+        assert_ne!(external, original);
+        assert_eq!(external.len(), original.len());
+
+        session.messages.push(Message::assistant("answer".into()));
+        let commit = store.prepare_save(&session, MAX_NATIVE_SESSION_BYTES, false)?;
+        fs::write(&path, &external)?;
+        let result = commit();
+        assert_eq!(fs::read_to_string(&path)?, external);
+        assert!(result.unwrap_err().to_string().contains("changed on disk"));
+        assert_eq!(fs::read(&mirror)?, transcript);
+
+        fs::write(&path, original)?;
+        store.save(&session)?;
+        assert_eq!(store.load(&session.id)?.messages.len(), 2);
+        assert_ne!(fs::read(&mirror)?, transcript);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_rewind_rechecks_the_session_before_commit_and_leaves_the_mirror_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            SessionStore::new_with_legacy_home(root.path(), Some(root.path().join("mirror")))
+                .unwrap();
+        let mut session = store.create(Some("before".to_owned()));
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.messages = vec![Message::user("first"), Message::user("second")];
+        store.save(&session).unwrap();
+        let path = store.path_for(&session.id);
+        let mirror = session_jsonl::legacy_transcript_path(
+            &root.path().join("mirror"),
+            root.path(),
+            &session.id,
+        );
+        let previous = fs::read(&path).unwrap();
+        let transcript = fs::read(&mirror).unwrap();
+        session.rewind_to(1).unwrap();
+        let commit = store.prepare_rewind(&session).unwrap();
+        assert_eq!(fs::read(&mirror).unwrap(), transcript);
+        let external = String::from_utf8(previous.clone())
+            .unwrap()
+            .replace("before", "edited");
+        assert_ne!(external.as_bytes(), previous);
+        assert_eq!(external.len(), previous.len());
+        fs::write(&path, &external).unwrap();
+        assert!(
+            commit()
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+        assert_eq!(fs::read(&path).unwrap(), external.as_bytes());
+        assert_eq!(fs::read(&mirror).unwrap(), transcript);
+        assert!(store.prepare_rewind(&session).is_err());
+        fs::write(&path, &previous).unwrap();
+        store.prepare_rewind(&session).unwrap()().unwrap();
+        assert_eq!(store.load(&session.id).unwrap().messages.len(), 1);
+        assert_ne!(fs::read(&mirror).unwrap(), transcript);
+        store.save(&session).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rewind_rejects_early_and_late_session_locks_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for share in [1, 7] {
+            let root = tempfile::tempdir().unwrap();
+            let store = SessionStore::new_with_legacy_home(root.path(), None).unwrap();
+            let mut session = store.create(None);
+            session.messages = vec![Message::user("first"), Message::user("second")];
+            store.save(&session).unwrap();
+            let path = store.path_for(&session.id);
+            let previous = fs::read(&path).unwrap();
+            let lock = || {
+                fs::File::options()
+                    .read(true)
+                    .share_mode(share)
+                    .open(&path)
+                    .unwrap()
+            };
+            session.rewind_to(1).unwrap();
+            let guard = lock();
+            assert!(store.prepare_rewind(&session).is_err());
+            drop(guard);
+            let commit = store.prepare_rewind(&session).unwrap();
+            let guard = lock();
+            assert!(commit().is_err());
+            drop(guard);
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            store.prepare_rewind(&session).unwrap()().unwrap();
+            assert_eq!(store.load(&session.id).unwrap().messages.len(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_save_preserves_the_observed_revision_for_retry() {
+        let root = tempfile::tempdir().expect("isolated session store");
+        let store = SessionStore::new_with_legacy_home(root.path(), None).expect("store");
+        let mut session = store.create(Some("initial".to_owned()));
+        store.save(&session).expect("save initial revision");
+        let previous = session.store_revision.get(&session.id).expect("revision");
+        let path = store.path_for(&session.id);
+        let held = path.with_extension("held");
+        fs::rename(&path, &held).expect("hold original session file");
+        fs::create_dir(&path).expect("block destination with a directory");
+        session.name = Some("retry succeeds".to_owned());
+        assert!(store.save(&session).is_err());
+        assert!(Arc::ptr_eq(
+            &previous,
+            &session
+                .store_revision
+                .get(&session.id)
+                .expect("retained revision")
+        ));
+        fs::remove_dir(&path).expect("remove destination obstruction");
+        fs::rename(&held, &path).expect("restore original destination");
+        store.save(&session).expect("retry with unchanged baseline");
+        assert_eq!(
+            store.load(&session.id).expect("load updated session").name,
+            session.name
+        );
+    }
+}
+
+#[cfg(test)]
+mod responses_reasoning_persistence_tests {
+    use super::*;
+    use crate::api::{
+        ResponsesReasoningItem, ResponsesReasoningSource, responses_reasoning::public_jsonl_line,
+    };
+    use reqwest::Url;
+
+    fn fixture_source() -> ResponsesReasoningSource {
+        ResponsesReasoningSource::new(
+            &Url::parse("https://responses.example.invalid/v1").expect("fixture URL"),
+            "gpt-synthetic-responses",
+        )
+        .expect("synthetic Responses source")
+    }
+
+    pub(super) fn fixture_item() -> ResponsesReasoningItem {
+        let mut item = ResponsesReasoningItem::received(&json!({
+            "type": "reasoning",
+            "id": "rs_session_fixture",
+            "status": "completed",
+            "encrypted_content": "opaque-session-encrypted-fixture",
+            "summary": [{"type": "summary_text", "text": "session summary"}],
+        }))
+        .expect("synthetic Responses reasoning item");
+        let source = fixture_source();
+        item.bind_received(&source)
+            .expect("bind synthetic Responses source");
+        item
+    }
+
+    #[test]
+    fn native_responses_reasoning_save_load_preserves_encrypted_item_and_source() {
+        let root = tempfile::tempdir().expect("isolated native session root");
+        let legacy_home = root.path().join("legacy");
+        let store = SessionStore::new_with_legacy_home(
+            root.path().join("native"),
+            Some(legacy_home.clone()),
+        )
+        .expect("native session store");
+        let source = fixture_source();
+        let item = fixture_item();
+        let mut session = Session::new(Some("synthetic Responses session".to_owned()));
+        session.id = "responses-save-load".to_owned();
+        session.created_at = 1;
+        session.updated_at = 1;
+        session.metadata.cwd = Some(root.path().to_string_lossy().into_owned());
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::user("synthetic prompt"),
+            Message::assistant("synthetic answer".to_owned()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(item.clone()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        store
+            .save(&session)
+            .expect("save synthetic Responses session");
+        let loaded = store
+            .load("responses-save-load")
+            .expect("load synthetic Responses session");
+        let loaded_item = match &loaded.rich_history[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected native Responses reasoning, got {other:?}"),
+        };
+
+        assert_eq!(loaded_item, &item);
+        assert_eq!(
+            loaded_item
+                .replay_value()
+                .expect("loaded item should retain opaque replay state")["encrypted_content"],
+            "opaque-session-encrypted-fixture"
+        );
+        loaded_item
+            .check_source(&source)
+            .expect("loaded item should retain its verified source");
+
+        let replayed = loaded
+            .replay_history_for_provider(ApiFormat::OpenaiResponses)
+            .expect("matching OpenAI Responses replay");
+        let replayed_item = match &replayed[1].content[0] {
+            ContentBlock::ResponsesReasoning(item) => item,
+            other => panic!("expected replayable native Responses reasoning, got {other:?}"),
+        };
+        assert_eq!(
+            replayed_item
+                .replay_value()
+                .expect("matching replay should retain opaque state")["id"],
+            "rs_session_fixture"
+        );
+
+        let mirror_path =
+            session_jsonl::legacy_transcript_path(&legacy_home, root.path(), &session.id);
+        let mirror_contents =
+            fs::read_to_string(&mirror_path).expect("saved session should write legacy mirror");
+        assert!(mirror_contents.contains("opaque-session-encrypted-fixture"));
+        for line in mirror_contents.lines() {
+            let public_line =
+                public_jsonl_line(line.as_bytes()).expect("public projection for mirror line");
+            let public_text = String::from_utf8(public_line).expect("projected line UTF-8");
+            assert!(!public_text.contains("opaque-session-encrypted-fixture"));
+            assert!(!public_text.contains("codeness_responses_reasoning"));
+            assert!(!public_text.contains("endpoint_sha256"));
+        }
+    }
+
+    #[test]
+    fn native_responses_reasoning_replay_rejects_incompatible_provider_provenance_or_divergence() {
+        let source = fixture_source();
+        let mut session = Session::new(None);
+        session.id = "responses-provider-guard".to_owned();
+        session.metadata.rich_provider = Some(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::user("synthetic prompt"),
+            Message::assistant("synthetic answer".to_owned()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(fixture_item()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        source
+            .check_item_for_test(&session.rich_history[1])
+            .expect("fixture source should match fixture item");
+        assert!(
+            session
+                .replay_history_for_provider(ApiFormat::Openai)
+                .is_err()
+        );
+        assert!(
+            session
+                .replay_history_for_provider(ApiFormat::Anthropic)
+                .is_err()
+        );
+
+        let mut missing_provenance = session.clone();
+        missing_provenance.metadata.rich_provider = None;
+        assert!(
+            missing_provenance
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+
+        let mut diverged = session.clone();
+        diverged
+            .messages
+            .push(Message::user("unaligned text-only turn"));
+        assert!(
+            diverged
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_responses_reasoning_resume_wire_history_preserves_opaque_blocks() {
+        let item = fixture_item();
+        let mut session = Session::new(None);
+        session.id = "responses-resume-wire".to_owned();
+        session.resumed_history_len = 2;
+        let request = vec![
+            RichMessage::user("synthetic prompt"),
+            RichMessage {
+                role: "assistant".to_owned(),
+                content: vec![
+                    ContentBlock::ResponsesReasoning(item.clone()),
+                    ContentBlock::Text("synthetic answer".to_owned()),
+                ],
+                is_meta: None,
+            },
+        ];
+
+        let wire = session.resume_wire_history(request.clone(), 2);
+        assert_eq!(wire.len(), request.len());
+        assert_eq!(wire[1].role, "assistant");
+        match &wire[1].content[0] {
+            ContentBlock::ResponsesReasoning(wire_item) => assert_eq!(wire_item, &item),
+            other => panic!("expected preserved native Responses reasoning, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&wire).expect("serialize wire history"),
+            serde_json::to_value(&request).expect("serialize request history")
+        );
+    }
+
+    trait ResponsesSourceTestExt {
+        fn check_item_for_test(&self, message: &RichMessage) -> Result<()>;
+    }
+
+    impl ResponsesSourceTestExt for ResponsesReasoningSource {
+        fn check_item_for_test(&self, message: &RichMessage) -> Result<()> {
+            match &message.content[0] {
+                ContentBlock::ResponsesReasoning(item) => item.check_source(self),
+                _ => bail!("fixture message did not contain native Responses reasoning"),
+            }
+        }
+    }
+}

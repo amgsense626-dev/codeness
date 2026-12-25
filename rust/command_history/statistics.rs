@@ -1,4 +1,4 @@
-﻿//! Command execution statistics and analytics.
+//! Command execution statistics and analytics.
 
 use serde::{Deserialize, Serialize};
 
@@ -59,49 +59,3 @@ pub fn get_top_commands(stats: Vec<CommandStats>, limit: usize) -> Vec<CommandSt
     sorted.truncate(limit);
     sorted
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

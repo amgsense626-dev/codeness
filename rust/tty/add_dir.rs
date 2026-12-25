@@ -95,22 +95,3 @@ impl AddDirState {
         picker_frame(lines, width)
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

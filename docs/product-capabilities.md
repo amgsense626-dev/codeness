@@ -37,7 +37,7 @@ cargo +1.98.0 check --locked --all-features --lib --bins
 
 随后原样执行 workflow 的 `Smoke-test the built source binary` step；ZIP 由 `scripts/archive-source.py` 对已验证导出树生成并回读。复现记录应保存完整源码 SHA、工作树状态、target 和二进制 SHA-256，不能只记录包版本。
 
-同一提交的 quality run `20261213-161811-150` 还对专用 `rust/perf/cli-baseline/Cargo.toml` 的 debug/release 二进制，在 `--version`、`--build-info`、`--help` 三个工作负载各记录 5 次预热和 31 个正式样本。该入口不执行根 `build.rs`，编译身份由外部提供；结果只覆盖本机 CLI 整进程 fast-path 基线，不替代标准根包 release 验收，也不构成真实 provider 或 TUI 验收。开发树中的 `rust/perf/README.md` 给出复现命令。
+同一提交的 quality run `20261213-161811-150` 还对专用 `rust/perf/cli-baseline/Cargo.toml` 的 debug/release 二进制，在 `--version`、`--build-info`、`--help` 三个工作负载各记录 5 次预热和 31 个正式样本。该入口不执行根 `build.rs`，编译身份由外部提供；结果只覆盖本机 CLI 整进程 fast-path 基线，不替代标准根包 release 验收，也不构成真实 provider 或 TUI 验收。
 
 ## 能力矩阵（`266bb8f` 证据快照）
 
@@ -52,7 +52,7 @@ cargo +1.98.0 check --locked --all-features --lib --bins
 | source-only 在线更新拒绝边界 | `stable` | 该提交二进制的 `update`、`--update`、`--upgrade` 均以退出码 1 拒绝且不写配置；在线更新能力本身为 `unsupported`。 |
 | 交互式 TUI、ConPTY 与终端输入恢复 | `experimental` | 有实现和专项测试材料；`266bb8f` source 快照只覆盖非交互 CLI smoke，未做完整交互终端或 ConPTY 验收。 |
 | `-p` 的 text / JSON / stream-json 会话 | `experimental` | 帮助和参数入口存在；该快照未调用真实模型完成端到端会话。 |
-| `--strict-automation` / `CODENESS_STRICT_AUTOMATION` | `experimental` | 开发树有策略与合成进程回归，覆盖 workspace trust、项目及插件 hooks、MCP、headers helper、LSP、子进程环境、命令可调用性和 ConPTY；实际执行数、失败数和跳过原因以对应提交的 runner `summary.json` 为准。上述 source 快照不包含统一 runner 的通过结果；其他扩展来源与真实部署仍需对应验收。 |
+| `--strict-automation` / `CODENESS_STRICT_AUTOMATION` | `experimental` | 策略与扩展来源的目标环境验收结果以对应提交的 runner `summary.json` 为依据。 |
 | 文件读取、检索、编辑与 PowerShell/Bash 工具 | `experimental` | 生产实现存在，仍受权限、工作区信任、外部 `rg`/Bash 和模型工具调用能力影响；该快照未做完整代理任务验收。 |
 | Anthropic Messages、OpenAI Chat Completions、OpenAI Responses | `experimental` | 三种协议入口已接通；该快照未对真实或模拟服务执行提供商兼容矩阵。其他源码适配器同样不能据此承诺稳定。 |
 | 会话继续、恢复、压缩、项目规则、技能与 hooks | `experimental` | 入口存在；需要当前提交的持久化、恢复和扩展副作用验证。 |
@@ -81,7 +81,6 @@ cargo +1.98.0 check --locked --all-features --lib --bins
 | 模块或叶子能力 | 状态 | 边界 |
 | --- | --- | --- |
 | `swarm` 队友编排与队友轮次循环 | `unwired` | 主模块会编译它，但生产主循环和工具路径没有完成接线；不等于所有子代理功能都未接线。 |
-| 独立 `ccr_client` 适配器 | `unwired` | 没有生产构造方；其他明确实现的 bridge/CCR 路径需分别评估。 |
 | 启动时 `telemetry` / Perfetto 初始化 | `unwired` | 没有启动调用和安装结果消费者；这一结论不替代对其他诊断或分析路径的审查。 |
 | `remote_settings_sync` 远端抓取与写入 | `unwired` | 本地缓存读取与远端 fetch 是不同路径，不能因缓存读取存在而宣称同步已接通。 |
 | Async token-count response 限制叶子 | `unwired` | 独立响应测试存在，但生产模块没有声明或调用；保留开发候选和独立叶测试，当次发现及通过数量以开发树测试输出或 runner `summary.json` 为准，不纳入生产 source payload，也不证明计数主路径已采用该叶子。 |
@@ -89,14 +88,9 @@ cargo +1.98.0 check --locked --all-features --lib --bins
 
 ## 验证入口与升级规则
 
-在完整开发 checkout 中，`tests/test_product_metadata.py` 提供两类检查：
+开发树的统一回归入口为 `tests/run-regressions.ps1`。`tests/test_build_metadata.py` 直接编译和执行 `build.rs`，检查 loose/packed Git 引用、detached HEAD 和 linked worktree 的构建身份与重建触发路径。真实 CLI smoke 由 source workflow 的 `Smoke-test the built source binary` step 执行。
 
-- 默认检查元数据、文档合同，并在有 `rustc` 时直接编译和执行 `build.rs`，覆盖显式 source revision、无 Git archive、linked worktree、脏树与 target 注入。
-- 设置 `CODENESS_TEST_BINARY` 后运行真实 CLI smoke。需要精确提交验收时，同时设置 `CODENESS_EXPECTED_SOURCE_REVISION`、`CODENESS_EXPECTED_SOURCE_DIRTY` 和 `CODENESS_EXPECTED_TARGET`。
-
-source archive 按发布边界不包含 `tests/`，因此上述 Python 文件是开发树入口。归档收件人应直接运行已构建二进制的 `--version`、`--build-info`、`--help`、`install` 和更新拒绝路径，并按随附 manifest 与审查记录核对文件和提交；GitHub source workflow 会在隔离 staging 中自动执行这些 CLI smoke。
-
-严格自动化的策略和真实进程回归同样属于开发树，由统一 runner 在构建当前提交的二进制后执行；测试数、失败数和跳过原因以该次运行的 `summary.json` 为准。插件进程测试覆盖 stdio/远程 MCP、headers helper、LSP 和 SessionStart hook 的信任门，并验证 trusted 与默认兼容模式能够执行这些合成扩展；另有 print／初始 prompt 的内建命令可调用性与兼容路由对照。
+source archive 按发布边界不包含 `tests/`，因此构建元数据测试属于开发树。归档收件人应直接运行已构建二进制的 `--version`、`--build-info`、`--help`、`install` 和更新拒绝路径，并按随附 manifest 与审查记录核对文件和提交；GitHub source workflow 会在隔离 staging 中自动执行这些 CLI smoke。
 
 完整 TUI、提供商、权限、会话和扩展行为仍需独立开发树中的对应回归。源码发布树关闭 Rust 测试目标，不能把零测试成功或本文件的矩阵当作全产品回归证明。
 

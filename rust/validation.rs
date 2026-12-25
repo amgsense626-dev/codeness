@@ -348,16 +348,86 @@ pub fn validate(options: &Options) -> Result<(), ValidationError> {
     if options.continue_session && options.resume.is_some() {
         return Err(invalid("--continue and --resume cannot be combined"));
     }
-    if options.session_id.is_some()
-        && (options.resume.is_some() || options.continue_session)
-        && !options.fork_session
-    {
+    let local_resume = options.resume.is_some() || options.continue_session;
+    // Teleport replaces the open transcript. Even a fork would mix local
+    // session metadata with remote history. A fresh --session-id is a destination.
+    if options.teleport.is_some() && local_resume {
+        return Err(invalid(
+            "--teleport cannot be combined with --resume or --continue",
+        ));
+    }
+    if options.session_id.is_some() && local_resume && !options.fork_session {
         return Err(invalid(
             "--session-id with --resume or --continue requires --fork-session",
         ));
     }
     validate_system_prompt_files(options)?;
     validate_settings_source(options.settings.as_deref())
+}
+
+#[cfg(test)]
+mod session_source_tests {
+    use super::{Options, ValidationError, validate};
+
+    const DESTINATION: &str = "40000000-0000-4000-8000-000000000001";
+
+    fn validate_args(args: &[&str]) -> Result<(), ValidationError> {
+        let argv = std::iter::once("codeness").chain(args.iter().copied());
+        validate(&Options::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn teleport_rejects_local_history_even_when_forking() {
+        let cases: &[&[&str]] = &[
+            &["--teleport", "remote-id", "--resume", "local-id"],
+            &["-r", "--teleport=remote-id"],
+            &["--teleport", "remote-id", "-c"],
+            &["--continue", "--teleport", "--fork-session"],
+            &[
+                "--teleport=remote-id",
+                "--resume=local-id",
+                "--fork-session",
+                "--session-id",
+                DESTINATION,
+            ],
+        ];
+        for args in cases {
+            assert_eq!(
+                validate_args(args),
+                Err(ValidationError::plain(
+                    "--teleport cannot be combined with --resume or --continue"
+                )),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_history_source_allows_a_fresh_destination() {
+        let cases: &[&[&str]] = &[
+            &["--teleport", "remote-id"],
+            &["--teleport", "remote-id", "--session-id", DESTINATION],
+            &["--teleport", "remote-id", "--fork-session"],
+            &["--resume", "local-id"],
+            &["-c"],
+            &[
+                "-r",
+                "local-id",
+                "--fork-session",
+                "--session-id",
+                DESTINATION,
+            ],
+        ];
+        for args in cases {
+            assert_eq!(validate_args(args), Ok(()), "{args:?}");
+        }
+        assert_eq!(
+            validate_args(&["-c", "--session-id", DESTINATION]),
+            Err(ValidationError::plain(
+                "--session-id with --resume or --continue requires --fork-session"
+            ))
+        );
+    }
 }
 
 /// A service command (`mcp`, `plugin`, `auth`, `agents`, `doctor`, `update`, …)
@@ -557,6 +627,39 @@ pub fn eager_setting_sources_error(argv: &[String]) -> Option<String> {
         .map(|message| format!("Error processing --setting-sources: {message}"))
 }
 
+#[cfg(test)]
+mod eager_setting_sources_tests {
+    use super::eager_setting_sources_error;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn first_setting_sources_occurrence_is_parsed_before_later_cli_flags() {
+        let invalid_option_value = concat!(
+            "Error processing --setting-sources: Invalid setting source: --version. ",
+            "Valid options are: user, project, local",
+        );
+        assert_eq!(
+            eager_setting_sources_error(&argv(&["codeness", "--setting-sources", "--version",])),
+            Some(invalid_option_value.to_owned()),
+        );
+        assert_eq!(
+            eager_setting_sources_error(&argv(&[
+                "codeness",
+                "--setting-sources=user",
+                "--setting-sources=bogus",
+            ])),
+            None,
+        );
+        assert_eq!(
+            eager_setting_sources_error(&argv(&["codeness", "--setting-sources=user,project",])),
+            None,
+        );
+    }
+}
+
 fn validate_settings_source(value: Option<&str>) -> Result<(), ValidationError> {
     let Some(value) = value else { return Ok(()) };
     // Legacy `if (settingsFile)` (`src/main.tsx:505`) ignores an empty
@@ -587,580 +690,3 @@ fn validate_settings_source(value: Option<&str>) -> Result<(), ValidationError> 
         Ok(())
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

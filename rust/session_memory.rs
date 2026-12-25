@@ -27,7 +27,7 @@
 //!   (25 stripped code points; probe `.tmp-probe/session-memory/`).
 //!   [`js_trim`] is the JS-faithful one and is the only trim this module uses.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 // ===========================================================================
@@ -61,6 +61,14 @@ pub const SESSION_MEMORY_CONFIG_SUBDIR: &str = "session-memory";
 pub const CONFIG_FILE_SUBDIR: &str = "config";
 pub const TEMPLATE_FILE_NAME: &str = "template.md";
 pub const PROMPT_FILE_NAME: &str = "prompt.md";
+
+/// Bound operator-provided session-memory templates and prompts before
+/// allocating their contents. These files are small Markdown documents; a
+/// multi-megabyte file is almost certainly an accidental or hostile input.
+pub const MAX_SESSION_MEMORY_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+/// Bound the per-session summary read while retaining ample room for the
+/// legacy 12k-token memory budget and UTF-8 replacement expansion.
+pub const MAX_SESSION_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// sessionMemory.ts `manuallyExtractSessionMemory` verbatim error text
 pub const NO_MESSAGES_TO_SUMMARIZE_ERROR: &str = "No messages to summarize";
@@ -793,10 +801,52 @@ pub fn load_session_memory_prompt(config_home: &Path) -> String {
 }
 
 fn load_config_file_or(path: &Path, default: &dyn Fn() -> String) -> String {
-    match std::fs::read(path) {
+    match read_bounded_session_memory_file(path, MAX_SESSION_MEMORY_CONFIG_BYTES) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => default(),
     }
+}
+
+/// Read one session-memory document through one open handle. The caller can
+/// choose the budget for config templates versus the per-session summary.
+/// Reading one byte past the cap makes growth after metadata inspection an
+/// explicit error instead of an unbounded allocation.
+fn read_bounded_session_memory_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "session-memory path is not a regular file",
+        ));
+    }
+    read_bounded_session_memory_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_bounded_session_memory_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "session-memory document exceeds its size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len.min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "session-memory document exceeds its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 // ===========================================================================
@@ -1145,11 +1195,12 @@ pub fn setup_session_memory_file(
             Err(e) => return Err(e),
         }
     }
-    let current_memory = match std::fs::read(memory_path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if is_fs_inaccessible(e.kind()) => String::new(),
-        Err(e) => return Err(e),
-    };
+    let current_memory =
+        match read_bounded_session_memory_file(memory_path, MAX_SESSION_MEMORY_BYTES) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if is_fs_inaccessible(e.kind()) => String::new(),
+            Err(e) => return Err(e),
+        };
     Ok(SessionMemoryFileSetup {
         memory_path: memory_path.to_path_buf(),
         current_memory,
@@ -1527,7 +1578,7 @@ pub fn read_session_memory_content(
     session_id: &str,
 ) -> std::io::Result<Option<String>> {
     let path = session_memory_path(project_dir, session_id);
-    match std::fs::read(&path) {
+    match read_bounded_session_memory_file(&path, MAX_SESSION_MEMORY_BYTES) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(error) if is_fs_inaccessible(error.kind()) => Ok(None),
         Err(error) => Err(error),
@@ -1538,1152 +1589,72 @@ pub fn read_session_memory_content(
 // Tests
 // ===========================================================================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::{
+        MAX_SESSION_MEMORY_CONFIG_BYTES, read_bounded_session_memory_file,
+        read_bounded_session_memory_from_reader,
+    };
+    use std::io::{self, Read};
+
+    struct CountingReader {
+        data: Vec<u8>,
+        position: usize,
+        reads: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let remaining = self.data.len().saturating_sub(self.position);
+            let count = remaining.min(output.len());
+            output[..count].copy_from_slice(&self.data[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn bounded_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.md");
+        std::fs::write(&path, vec![b'x'; MAX_SESSION_MEMORY_CONFIG_BYTES as usize]).unwrap();
+        assert_eq!(
+            read_bounded_session_memory_file(&path, MAX_SESSION_MEMORY_CONFIG_BYTES)
+                .unwrap()
+                .len() as u64,
+            MAX_SESSION_MEMORY_CONFIG_BYTES
+        );
+        std::fs::write(
+            &path,
+            vec![b'x'; MAX_SESSION_MEMORY_CONFIG_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(read_bounded_session_memory_file(&path, MAX_SESSION_MEMORY_CONFIG_BYTES).is_err());
+    }
+
+    #[test]
+    fn bounded_reader_stops_at_cap_plus_one_when_metadata_was_stale() {
+        let max = 32u64;
+        let mut reader = CountingReader {
+            data: vec![b'x'; max as usize + 9],
+            position: 0,
+            reads: 0,
+        };
+        assert!(read_bounded_session_memory_from_reader(&mut reader, max, max).is_err());
+        assert_eq!(reader.position, max as usize + 1);
+        assert!(reader.reads > 0);
+    }
+
+    #[test]
+    fn oversized_metadata_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            data: vec![b'x'; 64],
+            position: 0,
+            reads: 0,
+        };
+        assert!(read_bounded_session_memory_from_reader(&mut reader, 33, 32).is_err());
+        assert_eq!(reader.position, 0);
+        assert_eq!(reader.reads, 0);
+    }
+}

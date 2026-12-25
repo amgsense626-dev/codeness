@@ -93,6 +93,10 @@ use serde_json::Value;
 pub const STATS_CACHE_VERSION: u64 = 3;
 /// `STATS_CACHE_FILENAME` (`src/utils/statsCache.ts:16`).
 pub const STATS_CACHE_FILENAME: &str = "stats-cache.json";
+/// The persisted stats cache is a local aggregate, not a transcript. Keep an
+/// ample budget for long-lived histories while preventing a corrupt or
+/// replaced cache from causing an unbounded startup allocation.
+const MAX_STATS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// `MAX_JSONL_READ_BYTES` (`src/utils/json.ts:192`). Above this legacy reads
 /// the last 100 MiB and drops the first partial line.
 const MAX_JSONL_READ_BYTES: u64 = 100 * 1024 * 1024;
@@ -423,148 +427,249 @@ pub fn process_session_files(
     options: &ProcessOptions,
     clock: &dyn StatsClock,
 ) -> ProcessedStats {
-    let mut session_files = session_files.to_vec();
-    session_files.sort();
-    let mut daily_activity: BTreeMap<String, DailyActivity> = BTreeMap::new();
-    let mut daily_model_tokens: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    let mut session_stats = Vec::new();
-    let mut hour_counts: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut total_messages = 0u64;
-    let mut total_speculation_time_saved_ms = 0u64;
-    let mut model_usage: BTreeMap<String, ModelUsage> = BTreeMap::new();
+    let mut scan = SessionScan {
+        from: options.from_date.as_deref(),
+        through: options.to_date.as_deref(),
+        ..SessionScan::default()
+    };
+    scan.read_files(session_files, clock);
+    scan.history.finish()
+}
 
-    for session_file in &session_files {
-        // `stats.ts:143-160`: with a lower bound, skip files whose mtime date
-        // is already before it. A failed stat falls through to the full read,
-        // and the canonical date filter below still applies.
-        if let Some(from_date) = options.from_date.as_deref()
-            && let Ok(metadata) = fs::metadata(session_file)
-            && let Ok(modified) = metadata.modified()
-        {
-            let modified = DateTime::<Utc>::from(modified);
-            if to_date_string(&modified).as_str() < from_date {
-                continue;
+/// Sessions belong to the UTC day of their first message, including continuations
+/// after midnight. Keep the live and historical contributions separate so the
+/// legacy merge still resolves duration ties and last-session dates the same way.
+#[derive(Default)]
+struct SessionScan<'a> {
+    from: Option<&'a str>,
+    through: Option<&'a str>,
+    today: Option<&'a str>,
+    cached_through: Option<&'a str>,
+    cached_days: BTreeMap<&'a str, &'a DailyActivity>,
+    cached_longest: Option<&'a SessionStats>,
+    recheck_history: bool,
+    appended: StatsBucket,
+    covered: StatsBucket,
+    history: StatsBucket,
+    live: StatsBucket,
+}
+
+impl SessionScan<'_> {
+    fn bucket(&mut self, date: &str) -> Option<&mut StatsBucket> {
+        if self.from.is_some_and(|from| date < from) || self.through.is_some_and(|end| date > end) {
+            return None;
+        }
+        if self.today == Some(date) {
+            Some(&mut self.live)
+        } else if self.cached_through.is_some_and(|end| date <= end) {
+            Some(&mut self.covered)
+        } else {
+            Some(&mut self.history)
+        }
+    }
+
+    fn read_files(&mut self, files: &[PathBuf], clock: &dyn StatsClock) {
+        let mut files: Vec<_> = files.iter().collect();
+        files.sort_unstable();
+        let mut deferred = Vec::new();
+        for file in files {
+            if (self.from.is_some() || self.cached_through.is_some())
+                && let Ok(modified) = fs::metadata(file).and_then(|metadata| metadata.modified())
+            {
+                let date = to_date_string(&DateTime::<Utc>::from(modified));
+                if self.from.is_some_and(|from| date.as_str() < from) {
+                    continue;
+                }
+                if self.cached_through.is_some_and(|end| date.as_str() <= end) {
+                    deferred.push(file);
+                    continue;
+                }
+            }
+            self.read_file(file, clock);
+        }
+        // A continuation can expose other changes to the cached days. Include
+        // deferred files before comparing the visible totals with the cache.
+        if self.recheck_history {
+            for file in deferred {
+                self.read_file(file, clock);
             }
         }
+    }
 
+    fn read_file(&mut self, session_file: &Path, clock: &dyn StatsClock) {
         let Ok(entries) = read_jsonl_entries(session_file) else {
-            continue;
+            return;
         };
-
-        let session_id = session_file
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut messages: Vec<&Value> = Vec::new();
+        let is_subagent_file = session_file
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "subagents");
+        let mut main_messages = Vec::new();
+        let mut speculation = Vec::new();
         for entry in &entries {
             if is_transcript_entry(entry) {
-                messages.push(entry);
+                if is_subagent_file || !is_sidechain(entry) {
+                    main_messages.push(entry);
+                }
             } else if entry.get("type").and_then(Value::as_str) == Some("speculation-accept") {
-                total_speculation_time_saved_ms = total_speculation_time_saved_ms
-                    .saturating_add(json_u64(entry.get("timeSavedMs")));
+                speculation.push(entry);
             }
         }
 
-        if messages.is_empty() {
-            continue;
+        let first_text = main_messages
+            .first()
+            .and_then(|entry| entry.get("timestamp"))
+            .and_then(Value::as_str);
+        let first_timestamp = first_text.and_then(parse_legacy_timestamp);
+        // Accepts can live in standalone files. Use their own event date and
+        // fall back to the session date for older, undated records.
+        for event in speculation {
+            let date = event
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(parse_legacy_timestamp)
+                .or(first_timestamp)
+                .map(|timestamp| to_date_string(&timestamp));
+            let bucket = match date {
+                Some(date) => self.bucket(&date),
+                None if self.from.is_none() && self.through.is_none() => Some(&mut self.history),
+                None => None,
+            };
+            if let Some(bucket) = bucket {
+                let saved = &mut bucket.stats.total_speculation_time_saved_ms;
+                *saved = saved.saturating_add(json_u64(event.get("timeSavedMs")));
+            }
         }
 
-        // `sessionFile.includes(`${sep}subagents${sep}`)`: a path component,
-        // so this matches both `/` and `\` hosts.
-        let is_subagent_file = session_file
-            .components()
-            .any(|component| component.as_os_str() == std::ffi::OsStr::new("subagents"));
-
-        // Subagent transcripts mark every message as sidechain; they still
-        // contribute tokens/tool calls but are not sessions.
-        let main_messages: Vec<&Value> = if is_subagent_file {
-            messages
-        } else {
-            messages
-                .into_iter()
-                .filter(|message| !is_sidechain(message))
-                .collect()
+        let Some(first_timestamp) = first_timestamp else {
+            return;
         };
-        if main_messages.is_empty() {
-            continue;
-        }
-
-        let first_message = main_messages[0];
-        let last_message = main_messages[main_messages.len() - 1];
-        let Some(first_timestamp) = first_message
-            .get("timestamp")
+        let Some(last_timestamp) = main_messages
+            .last()
+            .and_then(|entry| entry.get("timestamp"))
             .and_then(Value::as_str)
             .and_then(parse_legacy_timestamp)
         else {
-            continue;
+            return;
         };
-        let Some(last_timestamp) = last_message
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_legacy_timestamp)
-        else {
-            continue;
-        };
-        let first_timestamp_text = first_message
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-
         let date_key = to_date_string(&first_timestamp);
-
-        if options
-            .from_date
-            .as_deref()
-            .is_some_and(|from_date| date_key.as_str() < from_date)
+        if let Some(end) = self.cached_through
+            && date_key.as_str() <= end
         {
-            continue;
-        }
-        if options
-            .to_date
-            .as_deref()
-            .is_some_and(|to_date| to_date < date_key.as_str())
-        {
-            continue;
-        }
-
-        let mut activity =
-            daily_activity
-                .get(&date_key)
-                .cloned()
-                .unwrap_or_else(|| DailyActivity {
-                    date: date_key.clone(),
-                    message_count: 0,
-                    session_count: 0,
-                    tool_call_count: 0,
+            self.recheck_history |= to_date_string(&last_timestamp).as_str() > end;
+            if !is_subagent_file {
+                let offset = self.cached_days.get(date_key.as_str()).map_or(0, |day| {
+                    cached_prefix_len(day, self.cached_longest, first_timestamp, &main_messages)
                 });
-
+                if offset < main_messages.len() {
+                    self.recheck_history = true;
+                    self.appended.record_messages(
+                        date_key.clone(),
+                        &main_messages[offset..],
+                        false,
+                    );
+                    // A missing start day proves that the start hour is new too.
+                    if offset == 0 {
+                        self.appended
+                            .record_hour(clock.local_hour(&first_timestamp));
+                    }
+                }
+            }
+        }
+        let Some(bucket) = self.bucket(&date_key) else {
+            return;
+        };
+        let activity = bucket.record_messages(date_key, &main_messages, is_subagent_file);
         if !is_subagent_file {
-            let duration = last_timestamp
-                .signed_duration_since(first_timestamp)
-                .num_milliseconds();
-            session_stats.push(SessionStats {
-                session_id: session_id.clone(),
-                duration,
-                message_count: main_messages.len() as u64,
-                timestamp: first_timestamp_text,
-            });
-            total_messages = total_messages.saturating_add(main_messages.len() as u64);
             activity.session_count = activity.session_count.saturating_add(1);
-            activity.message_count = activity
-                .message_count
-                .saturating_add(main_messages.len() as u64);
-            let hour = hour_counts
-                .entry(clock.local_hour(&first_timestamp))
-                .or_default();
-            *hour = hour.saturating_add(1);
+            let message_count = main_messages.len() as u64;
+            bucket.stats.session_stats.push(SessionStats {
+                session_id: session_file
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                duration: last_timestamp
+                    .signed_duration_since(first_timestamp)
+                    .num_milliseconds(),
+                message_count,
+                timestamp: first_text.unwrap_or_default().to_owned(),
+            });
+            bucket.record_hour(clock.local_hour(&first_timestamp));
         }
+    }
+}
 
-        if !is_subagent_file || daily_activity.contains_key(&date_key) {
-            daily_activity.insert(date_key.clone(), activity);
+// v1-v3 store no per-file offsets. Every other main session accounts for
+// at least one message. Reserve the longest session's full count if it
+// started at another time that day. Neither the file stem nor the start
+// time uniquely identifies a project, so never assign its offset by name.
+fn cached_prefix_len(
+    day: &DailyActivity,
+    longest: Option<&SessionStats>,
+    start: DateTime<Utc>,
+    messages: &[&Value],
+) -> usize {
+    let mut reserved = day.session_count.saturating_sub(1);
+    if let Some(other) = longest
+        && parse_legacy_timestamp(&other.timestamp)
+            .is_some_and(|time| time != start && time.date_naive() == start.date_naive())
+    {
+        reserved = reserved.saturating_add(other.message_count.saturating_sub(1));
+    }
+    let limit = day.message_count.saturating_sub(reserved).max(1);
+    let limit = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .min(messages.len());
+    let Some(longest) = longest else {
+        return limit;
+    };
+    // A cached prefix cannot have ended after the old maximum duration.
+    let last_possible = messages[..limit].iter().rposition(|message| {
+        message
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_legacy_timestamp)
+            .is_none_or(|time| {
+                time.signed_duration_since(start).num_milliseconds() <= longest.duration
+            })
+    });
+    last_possible.map_or(1, |index| index + 1)
+}
+
+#[derive(Default)]
+struct StatsBucket {
+    daily_activity: BTreeMap<String, DailyActivity>,
+    daily_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
+    stats: ProcessedStats,
+}
+
+impl StatsBucket {
+    fn record_hour(&mut self, hour: u32) {
+        let count = self.stats.hour_counts.entry(hour).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    fn record_messages(
+        &mut self,
+        date_key: String,
+        main_messages: &[&Value],
+        is_subagent_file: bool,
+    ) -> &mut DailyActivity {
+        // Hold tools even when an agent sorts before its parent. Only days
+        // containing a main session become activity rows in finish().
+        let activity = self
+            .daily_activity
+            .entry(date_key.clone())
+            .or_insert_with(|| DailyActivity {
+                date: date_key,
+                ..DailyActivity::default()
+            });
+        if !is_subagent_file {
+            let count = main_messages.len() as u64;
+            self.stats.total_messages = self.stats.total_messages.saturating_add(count);
+            activity.message_count = activity.message_count.saturating_add(count);
         }
-
-        for message in &main_messages {
+        for message in main_messages {
             if message.get("type").and_then(Value::as_str) != Some("assistant") {
                 continue;
             }
@@ -574,9 +679,7 @@ pub fn process_session_files(
                 .and_then(Value::as_array)
             {
                 for block in content {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use")
-                        && let Some(activity) = daily_activity.get_mut(&date_key)
-                    {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                         activity.tool_call_count = activity.tool_call_count.saturating_add(1);
                     }
                 }
@@ -596,7 +699,7 @@ pub fn process_session_files(
 
             let input_tokens = json_u64(usage.get("input_tokens"));
             let output_tokens = json_u64(usage.get("output_tokens"));
-            let model_entry = model_usage.entry(model.to_owned()).or_default();
+            let model_entry = self.stats.model_usage.entry(model.to_owned()).or_default();
             model_entry.input_tokens = model_entry.input_tokens.saturating_add(input_tokens);
             model_entry.output_tokens = model_entry.output_tokens.saturating_add(output_tokens);
             model_entry.cache_read_input_tokens = model_entry
@@ -608,33 +711,93 @@ pub fn process_session_files(
 
             let total_tokens = input_tokens.saturating_add(output_tokens);
             if total_tokens > 0 {
-                let day_tokens = daily_model_tokens.entry(date_key.clone()).or_default();
+                let day_tokens = self
+                    .daily_model_tokens
+                    .entry(activity.date.clone())
+                    .or_default();
                 let entry = day_tokens.entry(model.to_owned()).or_default();
                 *entry = entry.saturating_add(total_tokens);
             }
         }
+        activity
     }
 
-    let mut daily_activity: Vec<DailyActivity> = daily_activity.into_values().collect();
-    daily_activity.sort_by(|left, right| left.date.cmp(&right.date));
-    let mut daily_model_tokens: Vec<DailyModelTokens> = daily_model_tokens
-        .into_iter()
-        .map(|(date, tokens_by_model)| DailyModelTokens {
-            date,
-            tokens_by_model,
-        })
-        .collect();
-    daily_model_tokens.sort_by(|left, right| left.date.cmp(&right.date));
+    // The visible transcripts and the cache (plus proven suffixes) overlap.
+    // Each is a lower bound. Keep the larger value per metric so archived
+    // days and subagents with only cache-read or creation tokens survive.
+    fn reconcile(mut self, mut cache: PersistedStatsCache) -> PersistedStatsCache {
+        for old in cache.daily_activity {
+            let day = self.daily_activity.entry(old.date.clone()).or_default();
+            day.date = old.date;
+            day.session_count = day.session_count.max(old.session_count);
+            day.message_count = day.message_count.max(old.message_count);
+            day.tool_call_count = day.tool_call_count.max(old.tool_call_count);
+        }
+        for old in cache.daily_model_tokens {
+            let day = self.daily_model_tokens.entry(old.date).or_default();
+            for (model, count) in old.tokens_by_model {
+                let tokens = day.entry(model).or_default();
+                *tokens = (*tokens).max(count);
+            }
+        }
+        let visible = self.finish();
+        cache.daily_activity = visible.daily_activity;
+        cache.daily_model_tokens = visible.daily_model_tokens;
+        let mut sessions = 0u64;
+        let mut messages = 0u64;
+        for day in &cache.daily_activity {
+            sessions = sessions.saturating_add(day.session_count);
+            messages = messages.saturating_add(day.message_count);
+        }
+        cache.total_sessions = cache.total_sessions.max(sessions);
+        cache.total_messages = cache.total_messages.max(messages);
+        cache.total_speculation_time_saved_ms = cache
+            .total_speculation_time_saved_ms
+            .max(visible.total_speculation_time_saved_ms);
+        cache.longest_session =
+            pick_longest_session(cache.longest_session.as_ref(), &visible.session_stats);
+        for session in visible.session_stats {
+            if cache
+                .first_session_date
+                .as_ref()
+                .is_none_or(|first| session.timestamp < *first)
+            {
+                cache.first_session_date = Some(session.timestamp);
+            }
+        }
+        for (hour, count) in visible.hour_counts {
+            let existing = cache.hour_counts.entry(hour).or_default();
+            *existing = (*existing).max(count);
+        }
+        for (model, usage) in visible.model_usage {
+            let old = cache.model_usage.entry(model).or_default();
+            old.input_tokens = old.input_tokens.max(usage.input_tokens);
+            old.output_tokens = old.output_tokens.max(usage.output_tokens);
+            old.cache_read_input_tokens = old
+                .cache_read_input_tokens
+                .max(usage.cache_read_input_tokens);
+            old.cache_creation_input_tokens = old
+                .cache_creation_input_tokens
+                .max(usage.cache_creation_input_tokens);
+        }
+        cache
+    }
 
-    ProcessedStats {
-        daily_activity,
-        daily_model_tokens,
-        model_usage,
-        session_stats,
-        hour_counts,
-        total_messages,
-        total_speculation_time_saved_ms,
-        shot_distribution: None,
+    fn finish(mut self) -> ProcessedStats {
+        self.stats.daily_activity = self
+            .daily_activity
+            .into_values()
+            .filter(|day| day.session_count != 0 || day.message_count != 0)
+            .collect();
+        self.stats.daily_model_tokens = self
+            .daily_model_tokens
+            .into_iter()
+            .map(|(date, tokens_by_model)| DailyModelTokens {
+                date,
+                tokens_by_model,
+            })
+            .collect();
+        self.stats
     }
 }
 
@@ -709,16 +872,6 @@ pub fn calculate_streaks(daily_activity: &[DailyActivity], clock: &dyn StatsCloc
     }
 }
 
-/// `getNextDay` (`src/utils/stats.ts:847-851`).
-fn next_day(date: &str) -> Option<String> {
-    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    Some(
-        date.checked_add_days(Days::new(1))?
-            .format("%Y-%m-%d")
-            .to_string(),
-    )
-}
-
 fn previous_day(date: &str) -> Option<String> {
     let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     Some(
@@ -735,13 +888,129 @@ fn previous_day(date: &str) -> Option<String> {
 /// by `migrateStatsCache` (`:107-141`); the legacy migration write is not
 /// performed because the legacy home is read-only for this port.
 pub fn load_stats_cache(path: &Path) -> PersistedStatsCache {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = read_stats_cache_text(path, MAX_STATS_CACHE_BYTES) else {
         return empty_stats_cache();
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
         return empty_stats_cache();
     };
     cache_from_value(&parsed)
+}
+
+/// Read the cache from one opened regular-file handle. Metadata is only an
+/// early rejection: reading one extra byte catches growth after the check.
+fn read_stats_cache_text(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache is not a regular file",
+        ));
+    }
+    read_stats_cache_text_from_reader(file, metadata.len(), max_bytes)
+}
+
+fn read_stats_cache_text_from_reader(
+    mut reader: impl Read,
+    metadata_len: u64,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    if metadata_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata_len).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stats cache grew past its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod stats_cache_read_bounds_tests {
+    use super::{
+        empty_stats_cache, load_stats_cache, read_stats_cache_text,
+        read_stats_cache_text_from_reader,
+    };
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(output.len());
+            output[..count].fill(b' ');
+            self.remaining -= count;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn stats_cache_reader_accepts_exact_limit_and_rejects_over_limit() {
+        assert_eq!(
+            read_stats_cache_text_from_reader(Cursor::new(b"1234"), 4, 4).unwrap(),
+            "1234"
+        );
+        assert!(read_stats_cache_text_from_reader(Cursor::new(b"12345"), 4, 4).is_err());
+        assert!(read_stats_cache_text_from_reader(Cursor::new(b"12345"), 5, 4).is_err());
+    }
+
+    #[test]
+    fn stats_cache_reader_stops_at_limit_plus_one_after_growth() {
+        let mut reader = CountingReader {
+            remaining: 1_000,
+            consumed: 0,
+        };
+        assert!(read_stats_cache_text_from_reader(&mut reader, 1, 32).is_err());
+        assert_eq!(reader.consumed, 33);
+    }
+
+    #[test]
+    fn oversized_stats_cache_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        assert!(read_stats_cache_text_from_reader(NoRead, 5, 4).is_err());
+    }
+
+    #[test]
+    fn stats_cache_path_reader_uses_one_handle_and_rejects_sparse_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stats-cache.json");
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(read_stats_cache_text(&path, 4).unwrap(), "1234");
+        let sparse = std::fs::File::create(&path).unwrap();
+        sparse.set_len(5).unwrap();
+        assert!(read_stats_cache_text(&path, 4).is_err());
+    }
+
+    #[test]
+    fn missing_and_invalid_stats_cache_keep_empty_cache_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.json");
+        assert_eq!(load_stats_cache(&missing), empty_stats_cache());
+        let invalid = directory.path().join("invalid.json");
+        std::fs::write(&invalid, b"not-json").unwrap();
+        assert_eq!(load_stats_cache(&invalid), empty_stats_cache());
+    }
 }
 
 fn cache_from_value(parsed: &Value) -> PersistedStatsCache {
@@ -1250,62 +1519,69 @@ fn aggregate_session_files(
     }
 
     let cache = load_stats_cache(cache_path);
+    let today = clock.today_date();
     let yesterday = clock.yesterday_date();
-    let mut result = cache.clone();
-
-    let mut process_full_history = || {
-        let historical = process_session_files(
-            session_files,
-            &ProcessOptions {
-                from_date: None,
-                to_date: Some(yesterday.clone()),
-            },
-            clock,
-        );
-        if !historical.session_stats.is_empty() || !historical.daily_activity.is_empty() {
-            result = merge_cache_with_new_stats(&cache, &historical, &yesterday);
-        }
+    let cached_through = cache_watermark(&cache, &today, &yesterday);
+    let mut scan = SessionScan {
+        cached_through,
+        cached_days: cache
+            .daily_activity
+            .iter()
+            .map(|day| (day.date.as_str(), day))
+            .collect(),
+        cached_longest: cache.longest_session.as_ref(),
+        through: Some(&today),
+        today: Some(&today),
+        ..SessionScan::default()
     };
+    scan.read_files(session_files, clock);
 
-    match cache.last_computed_date.as_deref() {
-        None => process_full_history(),
-        Some(last_computed_date) if last_computed_date < yesterday.as_str() => {
-            match next_day(last_computed_date) {
-                Some(next_day) => {
-                    let new_stats = process_session_files(
-                        session_files,
-                        &ProcessOptions {
-                            from_date: Some(next_day),
-                            to_date: Some(yesterday.clone()),
-                        },
-                        clock,
-                    );
-                    if !new_stats.session_stats.is_empty() || !new_stats.daily_activity.is_empty() {
-                        result = merge_cache_with_new_stats(&cache, &new_stats, &yesterday);
-                    } else {
-                        // Legacy updates `lastComputedDate` and saves; no
-                        // `ClaudeCodeStats` field observes that write.
-                        result.last_computed_date = Some(yesterday);
-                    }
-                }
-                // Malformed `lastComputedDate`: legacy's `getNextDay` would
-                // throw. Recompute all history rather than fail `/stats`.
-                None => process_full_history(),
-            }
-        }
-        Some(_) => {}
+    let live = scan.live.finish();
+    let history = scan.history.finish();
+    let base = if scan.recheck_history {
+        // Suffixes carry no SessionStats. Reconcile the session counts by
+        // start day so a continuation counts only once.
+        let extra = scan.appended.finish();
+        let mut base = merge_cache_with_new_stats(&cache, &extra, &yesterday);
+        base.total_messages = base.total_messages.saturating_add(extra.total_messages);
+        scan.covered.reconcile(base)
+    } else if cached_through.is_some() {
+        cache
+    } else {
+        empty_stats_cache()
+    };
+    let historical = if history == ProcessedStats::default() {
+        base
+    } else {
+        merge_cache_with_new_stats(&base, &history, &yesterday)
+    };
+    cache_to_stats(&historical, Some(&live), clock)
+}
+
+/// The historical prefix must be disjoint from both the live day and all
+/// updates. Missing or inconsistent boundaries require a clean rebuild.
+fn cache_watermark<'a>(
+    cache: &'a PersistedStatsCache,
+    today: &str,
+    yesterday: &str,
+) -> Option<&'a str> {
+    fn valid_date(date: &str) -> bool {
+        date.len() == 10
+            && NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .is_ok_and(|parsed| parsed.to_string() == date)
     }
 
-    let today = clock.today_date();
-    let today_stats = process_session_files(
-        session_files,
-        &ProcessOptions {
-            from_date: Some(today.clone()),
-            to_date: Some(today),
-        },
-        clock,
-    );
-    cache_to_stats(&result, Some(&today_stats), clock)
+    let end = cache.last_computed_date.as_deref()?;
+    if !valid_date(end) || end >= today || end > yesterday {
+        return None;
+    }
+    cache
+        .daily_activity
+        .iter()
+        .map(|day| day.date.as_str())
+        .chain(cache.daily_model_tokens.iter().map(|day| day.date.as_str()))
+        .all(|date| valid_date(date) && date <= end)
+        .then_some(end)
 }
 
 /// `StatsDateRange` (`src/utils/stats.ts:712`).
@@ -1410,1123 +1686,260 @@ pub(crate) fn get_all_session_files(projects_dir: &Path) -> Vec<PathBuf> {
     session_files
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod aggregation_tests {
+    use super::*;
+
+    struct FixedClock;
+    const TODAY: &str = "2026-12-22";
+    const YESTERDAY: &str = "2026-12-21";
+    const USER: &str = r#"{"type":"user","timestamp":"2026-12-21T23:59:50Z"}"#;
+    const REPLY: &str = r#"{"type":"assistant","timestamp":"2026-12-22T00:00:10Z","message":{"model":"sample","usage":{"input_tokens":5,"output_tokens":2},"content":[{"type":"tool_use"}]}}"#;
+
+    impl StatsClock for FixedClock {
+        fn today_date(&self) -> String {
+            TODAY.into()
+        }
+        fn yesterday_date(&self) -> String {
+            YESTERDAY.into()
+        }
+        fn streak_anchor_date(&self) -> String {
+            TODAY.into()
+        }
+        fn range_start_date(&self, days_back: u32) -> String {
+            let today = NaiveDate::parse_from_str(TODAY, "%Y-%m-%d").unwrap();
+            (today - Days::new(u64::from(days_back - 1))).to_string()
+        }
+        fn local_hour(&self, timestamp: &DateTime<Utc>) -> u32 {
+            timestamp.hour()
+        }
+    }
+
+    fn write(path: &Path, records: &str, day: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, records).unwrap();
+        let modified = parse_legacy_timestamp(day).unwrap().into();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    fn cache_for(projects: &Path) -> PersistedStatsCache {
+        let stats = process_session_files(
+            &get_all_session_files(projects),
+            &ProcessOptions::default(),
+            &FixedClock,
+        );
+        merge_cache_with_new_stats(&empty_stats_cache(), &stats, YESTERDAY)
+    }
+
+    #[test]
+    fn cross_day_append_matches_cold_history_and_does_not_mutate_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let path = projects.join("p/x.jsonl");
+        let cache_path = root.path().join(STATS_CACHE_FILENAME);
+        write(
+            &projects.join("p/older.jsonl"),
+            &USER.replace(YESTERDAY, "2026-12-20"),
+            "2026-12-20",
+        );
+        write(&path, USER, YESTERDAY);
+        let prefix = cache_for(&projects);
+        write(&path, &format!("{USER}\n{REPLY}"), TODAY);
+        let cold = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+        assert_eq!((cold.total_sessions, cold.total_messages), (2, 3));
+        assert_eq!(cold.longest_session.as_ref().unwrap().duration, 20_000);
+        assert_eq!(cold.daily_model_tokens[0].date, YESTERDAY);
+        assert_eq!(cold.daily_model_tokens[0].tokens_by_model["sample"], 7);
+        // A v3 writer can also have processed the continuation already.
+        for cache in [prefix, cache_for(&projects)] {
+            let original = serde_json::to_vec(&cache).unwrap();
+            fs::write(&cache_path, &original).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    aggregate_claude_code_stats(&projects, &cache_path, &FixedClock),
+                    cold
+                );
+            }
+            assert_eq!(fs::read(&cache_path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn archived_history_survives_a_continuation_on_the_same_or_another_start_day() {
+        for day in ["2026-12-20", YESTERDAY] {
+            let root = tempfile::tempdir().unwrap();
+            let projects = root.path().join("projects");
+            let path = projects.join("p/x.jsonl");
+            let archived = projects.join("p/archived.jsonl");
+            let cache_path = root.path().join(STATS_CACHE_FILENAME);
+            let early = USER.replace(YESTERDAY, day).replace("23:59:50", "00:00:09");
+            let reply = REPLY.replace(TODAY, day).replace("00:00:10", "00:30:00");
+            write(&archived, &format!("{early}\n{reply}"), day);
+            let archived_only = cache_for(&projects);
+            write(&path, USER, YESTERDAY);
+            write(
+                &projects.join("p/other.jsonl"),
+                &USER.replace("23:59:50", "10:00:00"),
+                YESTERDAY,
+            );
+            let prefix = cache_for(&projects);
+            // The file was touched after the watermark, even if the appended
+            // reply carries an earlier timestamp. The other session needs at
+            // least one cached message, leaving only the user message for x.
+            let reply = if day == YESTERDAY {
+                REPLY.to_owned()
+            } else {
+                REPLY
+                    .replace(TODAY, YESTERDAY)
+                    .replace("00:00:10", "23:59:59")
+            };
+            write(&path, &format!("{USER}\n{reply}"), TODAY);
+            let complete = cache_for(&projects);
+            let expected = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+            assert_eq!((expected.total_sessions, expected.total_messages), (3, 5));
+            fs::rename(&archived, root.path().join("archived.jsonl")).unwrap();
+            let mut caches = vec![prefix, complete];
+            if day != YESTERDAY {
+                caches.push(archived_only);
+            }
+            for cache in caches {
+                let bytes = serde_json::to_vec(&cache).unwrap();
+                fs::write(&cache_path, &bytes).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(
+                        aggregate_claude_code_stats(&projects, &cache_path, &FixedClock),
+                        expected
+                    );
+                }
+                assert_eq!(fs::read(&cache_path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn archived_subagent_and_identical_project_stems_do_not_recount_cached_replies() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let cache_path = root.path().join(STATS_CACHE_FILENAME);
+        let agent = projects.join("p/x/subagents/agent-read.jsonl");
+        write(
+            &agent,
+            r#"{"type":"assistant","timestamp":"2026-12-21T17:00:00Z","message":{"model":"sample","usage":{"cache_read_input_tokens":9000,"cache_creation_input_tokens":40}}}"#,
+            YESTERDAY,
+        );
+        write(
+            &projects.join("p/x.jsonl"),
+            &format!("{USER}\n{}", REPLY.replace("00:00:10", "03:00:00")),
+            TODAY,
+        );
+        write(
+            &projects.join("q/x.jsonl"),
+            &format!("{USER}\n{REPLY}\n{}", REPLY.replace("00:00:10", "01:00:00")),
+            TODAY,
+        );
+        let complete = cache_for(&projects);
+        let expected = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+        assert_eq!(expected.model_usage["sample"].cache_read_input_tokens, 9000);
+        assert_eq!((expected.total_sessions, expected.total_messages), (2, 5));
+        fs::rename(&agent, root.path().join("agent-read.jsonl")).unwrap();
+        fs::write(&cache_path, serde_json::to_vec(&complete).unwrap()).unwrap();
+        assert_eq!(
+            aggregate_claude_code_stats(&projects, &cache_path, &FixedClock),
+            expected
+        );
+    }
+
+    #[test]
+    fn missing_invalid_or_overlapping_watermark_requires_a_clean_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let cache_path = root.path().join(STATS_CACHE_FILENAME);
+        write(&projects.join("p/history.jsonl"), USER, YESTERDAY);
+        write(&projects.join("p/live.jsonl"), REPLY, TODAY);
+        let cold = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+        let mut cache = cache_for(&projects);
+        for end in [
+            None,
+            Some("invalid"),
+            Some("2026-11-60"),
+            Some(YESTERDAY),
+            Some(TODAY),
+            Some("2026-12-23"),
+        ] {
+            cache.last_computed_date = end.map(str::to_owned);
+            fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+            assert_eq!(
+                aggregate_claude_code_stats(&projects, &cache_path, &FixedClock),
+                cold,
+                "{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_before_main_contributes_tools_and_orphan_contributes_only_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let cache = root.path().join(STATS_CACHE_FILENAME);
+        let agent = projects.join("p/x/subagents/agent-a.jsonl");
+        let sidechain = REPLY.replacen('{', r#"{"isSidechain":true,"#, 1);
+        write(&agent, &sidechain, TODAY);
+        let orphan = aggregate_claude_code_stats(&projects, &cache, &FixedClock);
+        assert_eq!(
+            (
+                orphan.total_sessions,
+                orphan.total_messages,
+                orphan.active_days
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(orphan.daily_model_tokens[0].tokens_by_model["sample"], 7);
+
+        let parent = projects.join("p/x.jsonl");
+        assert!(agent < parent);
+        write(&parent, &format!("{REPLY}\n{sidechain}"), TODAY);
+        let both = aggregate_claude_code_stats(&projects, &cache, &FixedClock);
+        assert_eq!((both.total_sessions, both.total_messages), (1, 1));
+        assert_eq!(both.daily_activity[0].tool_call_count, 2);
+        assert_eq!(both.daily_model_tokens[0].tokens_by_model["sample"], 14);
+    }
+
+    #[test]
+    fn standalone_accepts_respect_dates_and_valid_historical_totals() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let cache_path = root.path().join(STATS_CACHE_FILENAME);
+        let events = projects.join("p/events.jsonl");
+        write(
+            &events,
+            r#"{"type":"speculation-accept","timestamp":"2026-12-21T22:00:00Z","timeSavedMs":10}
+{"type":"speculation-accept","timestamp":"2026-12-22T01:00:00Z","timeSavedMs":20}"#,
+            TODAY,
+        );
+        let historical = process_session_files(
+            &[events],
+            &ProcessOptions {
+                from_date: None,
+                to_date: Some(YESTERDAY.into()),
+            },
+            &FixedClock,
+        );
+        assert_eq!(historical.total_speculation_time_saved_ms, 10);
+        let cold = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+        assert_eq!(cold.total_speculation_time_saved_ms, 30);
+        let mut cache = merge_cache_with_new_stats(&empty_stats_cache(), &historical, YESTERDAY);
+        cache.total_sessions = 5;
+        for version in 1..=STATS_CACHE_VERSION {
+            cache.version = version;
+            fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+            let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock);
+            assert_eq!(stats.total_sessions, 5);
+            assert_eq!(stats.total_speculation_time_saved_ms, 30);
+        }
+    }
+}

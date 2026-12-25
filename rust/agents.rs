@@ -43,6 +43,7 @@ use crate::{
 };
 
 const MAX_AGENT_BYTES: u64 = 64 * 1024;
+const MAX_AGENT_PROMPT_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_AGENT_DEPTH: usize = 2;
 /// Maximum bytes read from one instruction or memory file (CLAUDE.md, a rule,
 /// or an `@include`). The metadata check rejects a known-oversized file before
@@ -135,6 +136,47 @@ pub const EXIT_WORKTREE_TOOL_NAME: &str = "ExitWorktree";
 /// `tools.ts` diff look like a missing entry.
 #[allow(dead_code)]
 pub const WORKFLOW_TOOL_NAME: &str = "workflow";
+
+/// Execution capability enforced by the subagent runner. This is independent
+/// of permission mode so `BypassPermissions` and hook grants cannot broaden it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentAccessMode {
+    #[default]
+    Standard,
+    ReadOnly,
+}
+
+impl SubagentAccessMode {
+    /// Combine persisted and current capabilities without allowing either
+    /// source to broaden the other.
+    pub const fn most_restrictive(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ReadOnly, _) | (_, Self::ReadOnly) => Self::ReadOnly,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Safe default for pre-capability sidecars. Explore and Plan were
+    /// historically read-only built-ins, so keep that restriction even though
+    /// old metadata did not record the source identity.
+    pub fn legacy_resume_default(agent_type: Option<&str>) -> Self {
+        match agent_type {
+            Some("Explore" | "Plan") => Self::ReadOnly,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Tools that do not perform writes, process execution, or external MCP
+    /// calls. Keep this deliberately narrow until other tools expose a typed
+    /// read-only capability of their own.
+    pub fn allows_tool(self, name: &str) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::ReadOnly => matches!(name, FILE_READ_TOOL_NAME | GLOB_TOOL_NAME | GREP_TOOL_NAME),
+        }
+    }
+}
 
 /// Tools no subagent may use, from `src/constants/tools.ts`.
 pub const ALL_AGENT_DISALLOWED_TOOLS: &[&str] = &[
@@ -351,6 +393,9 @@ pub struct AgentDefinition {
     /// ([`register_agent_frontmatter_hooks`]). Never set for a
     /// [`AgentSource::Plugin`] definition: see [`parse_agent_markdown`].
     pub hooks: Option<Value>,
+    /// Non-overridable execution capability assigned by trusted built-in
+    /// constructors. User-authored agent metadata cannot set this field.
+    pub access_mode: SubagentAccessMode,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -381,6 +426,7 @@ impl AgentDefinition {
             filename: None,
             base_dir: Some("built-in".to_owned()),
             hooks: None,
+            access_mode: SubagentAccessMode::Standard,
         }
     }
 
@@ -941,6 +987,7 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
             .collect(),
         );
         explore.omit_claude_md = true;
+        explore.access_mode = SubagentAccessMode::ReadOnly;
         agents.push(explore);
 
         let mut plan = AgentDefinition::new(
@@ -961,6 +1008,7 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
             .collect(),
         );
         plan.omit_claude_md = true;
+        plan.access_mode = SubagentAccessMode::ReadOnly;
         agents.push(plan);
     }
 
@@ -1440,14 +1488,7 @@ fn markdown_agent_field_names(text: &str) -> Vec<String> {
 /// }
 /// ```
 pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
-    let size = fs::metadata(path)
-        .with_context(|| format!("could not stat {}", path.display()))?
-        .len();
-    if size > MAX_AGENT_BYTES {
-        bail!("agent definition exceeds 64 KiB: {}", path.display());
-    }
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("agent definition must be UTF-8 text: {}", path.display()))?;
+    let text = read_agent_markdown(path)?;
     let (fields, body) = split_frontmatter(&text)
         .with_context(|| format!("agent definition has no frontmatter: {}", path.display()))?;
     let agent_type = fields
@@ -1577,6 +1618,137 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
             .collect::<Vec<_>>(),
     );
     Ok(agent)
+}
+
+/// Read an agent definition through one opened handle. The `take(limit + 1)`
+/// read catches replacement or growth after metadata inspection without first
+/// allocating the larger document.
+fn read_agent_markdown(path: &Path) -> Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not open agent definition {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("could not stat {}", path.display()))?
+        .len();
+    read_agent_markdown_from_reader(file, size, path)
+}
+
+fn read_agent_markdown_from_reader(mut file: impl Read, size: u64, path: &Path) -> Result<String> {
+    if size > MAX_AGENT_BYTES {
+        bail!("agent definition exceeds 64 KiB: {}", path.display());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(MAX_AGENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read agent definition {}", path.display()))?;
+    if bytes.len() as u64 > MAX_AGENT_BYTES {
+        bail!("agent definition exceeds 64 KiB: {}", path.display());
+    }
+    String::from_utf8(bytes)
+        .with_context(|| format!("agent definition must be UTF-8 text: {}", path.display()))
+}
+
+fn read_agent_prompt_file(path: &Path) -> Result<String> {
+    let file =
+        fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("could not read {}", path.display()))?
+        .len();
+    read_agent_prompt_file_from_reader(file, size, path)
+}
+
+fn read_agent_prompt_file_from_reader(
+    mut file: impl Read,
+    size: u64,
+    path: &Path,
+) -> Result<String> {
+    if size > MAX_AGENT_PROMPT_FILE_BYTES {
+        bail!("agent prompt file exceeds 1 MiB: {}", path.display());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(MAX_AGENT_PROMPT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_AGENT_PROMPT_FILE_BYTES {
+        bail!("agent prompt file exceeds 1 MiB: {}", path.display());
+    }
+    String::from_utf8(bytes)
+        .with_context(|| format!("agent prompt file must be UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod bounded_agent_markdown_tests {
+    use super::{MAX_AGENT_BYTES, read_agent_markdown_from_reader};
+    use std::io::Cursor;
+    use std::path::Path;
+
+    #[test]
+    fn agent_markdown_reader_accepts_exact_limit_and_rejects_growth_at_limit_plus_one() {
+        let exact = vec![b'x'; MAX_AGENT_BYTES as usize];
+        let text = read_agent_markdown_from_reader(
+            Cursor::new(exact),
+            MAX_AGENT_BYTES,
+            Path::new("agent.md"),
+        )
+        .expect("exactly-at-limit agent document should be accepted");
+        assert_eq!(text.len() as u64, MAX_AGENT_BYTES);
+
+        let grown = vec![b'x'; MAX_AGENT_BYTES as usize + 16];
+        let error = read_agent_markdown_from_reader(
+            Cursor::new(grown),
+            MAX_AGENT_BYTES,
+            Path::new("agent.md"),
+        )
+        .expect_err("growth after metadata must be rejected");
+        assert!(error.to_string().contains("exceeds 64 KiB"));
+    }
+
+    #[test]
+    fn oversized_agent_metadata_is_rejected_before_reading() {
+        struct NoRead;
+        impl std::io::Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                panic!("oversized metadata must reject before reading");
+            }
+        }
+        let error =
+            read_agent_markdown_from_reader(NoRead, MAX_AGENT_BYTES + 1, Path::new("agent.md"))
+                .expect_err("oversized metadata should reject");
+        assert!(error.to_string().contains("exceeds 64 KiB"));
+    }
+}
+
+#[cfg(test)]
+mod bounded_agent_prompt_file_tests {
+    use super::{MAX_AGENT_PROMPT_FILE_BYTES, read_agent_prompt_file_from_reader};
+    use std::io::Cursor;
+    use std::path::Path;
+
+    #[test]
+    fn prompt_file_reader_accepts_exact_limit_and_rejects_growth() {
+        let exact = vec![b'x'; MAX_AGENT_PROMPT_FILE_BYTES as usize];
+        assert_eq!(
+            read_agent_prompt_file_from_reader(
+                Cursor::new(exact),
+                MAX_AGENT_PROMPT_FILE_BYTES,
+                Path::new("prompt.txt")
+            )
+            .unwrap()
+            .len() as u64,
+            MAX_AGENT_PROMPT_FILE_BYTES
+        );
+
+        let error = read_agent_prompt_file_from_reader(
+            Cursor::new(vec![b'x'; MAX_AGENT_PROMPT_FILE_BYTES as usize + 1]),
+            MAX_AGENT_PROMPT_FILE_BYTES,
+            Path::new("prompt.txt"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"));
+    }
 }
 
 /// Parse an agent definition from JSON format.
@@ -1926,7 +2098,7 @@ fn walk_reported(
         match parse_agent_markdown(root, source) {
             Ok(agent) => agents.push(agent),
             Err(error) => {
-                let text = fs::read_to_string(root).unwrap_or_default();
+                let text = read_agent_markdown(root).unwrap_or_default();
                 if text.contains("name:") {
                     failures.push((root.to_path_buf(), error.to_string()));
                 }
@@ -1961,7 +2133,7 @@ fn walk_reported(
             Err(error) => {
                 // Only report files that look like an agent attempt, so
                 // co-located reference docs are skipped silently.
-                let text = fs::read_to_string(&path).unwrap_or_default();
+                let text = read_agent_markdown(&path).unwrap_or_default();
                 if text.contains("name:") {
                     failures.push((path, error.to_string()));
                 }
@@ -2740,6 +2912,7 @@ pub fn resolve_agent_tools(
         .collect();
     let allowed: Vec<String> = filtered
         .into_iter()
+        .filter(|tool| definition.access_mode.allows_tool(tool))
         .filter(|tool| !disallowed.contains(tool))
         .collect();
 
@@ -3142,6 +3315,9 @@ pub struct SubagentRequest {
     /// registers, used by the TUI per-agent progress registry.
     pub parent_tool_use_id: Option<String>,
     pub agent_type: String,
+    /// Trusted capability copied from the resolved definition. The runner
+    /// checks it again after hooks and independently of permission policy.
+    pub access_mode: SubagentAccessMode,
     pub system_prompt: String,
     /// Eager load ownership; never infer this from prompt text or file count.
     pub initial_instructions: SubagentInitialInstructions,
@@ -3246,7 +3422,13 @@ pub struct SubagentOutcome {
 /// domain, so this module hands the fully assembled request to a runner.
 pub trait SubagentRunner {
     /// The actual model and reasoning controls on the parent request that may spawn a child.
-    fn set_parent_turn(&self, _model: String, _options: &crate::api::RichOptions) {}
+    fn set_parent_turn(
+        &self,
+        _model: String,
+        _options: &crate::api::RichOptions,
+        _effort_source: &'static str,
+    ) {
+    }
 
     /// Opt in only when the run's host owns the authoritative eager load,
     /// including the parent's settings chain. External runners keep the legacy
@@ -3285,6 +3467,24 @@ pub trait SubagentRunner {
     ) -> Result<SubagentOutcome> {
         let _ = granted_tools;
         self.run(request)
+    }
+
+    /// Run one forked child with its `allowed-tools` grants while observing
+    /// cancellation from the parent tool turn.
+    ///
+    /// Runners with an in-flight cancellation mechanism should override this
+    /// method. The default still honors cancellation before and after runners
+    /// that only implement the synchronous grant boundary.
+    fn run_with_grants_and_cancel(
+        &self,
+        request: &SubagentRequest,
+        granted_tools: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<SubagentOutcome> {
+        cancel.check()?;
+        let outcome = self.run_with_grants(request, granted_tools)?;
+        cancel.check()?;
+        Ok(outcome)
     }
 }
 
@@ -3383,6 +3583,7 @@ pub fn build_subagent_request(
         session_id: options.parent_session_id.clone(),
         parent_tool_use_id: options.parent_tool_use_id.clone(),
         agent_type: definition.agent_type.clone(),
+        access_mode: definition.access_mode,
         system_prompt: definition.effective_system_prompt(),
         initial_instructions: if definition.omit_claude_md {
             SubagentInitialInstructions::Omit
@@ -3930,7 +4131,8 @@ fn prepare_subagent_instructions(
     {
         return;
     }
-    let Ok(instructions) = crate::tools::try_child_instruction_block(definition, &request.cwd) else {
+    let Ok(instructions) = crate::tools::try_child_instruction_block(definition, &request.cwd)
+    else {
         // Preserve Load: a later authoritative host must retry/report failure,
         // not treat a suppressed compatibility error as a successful empty load.
         return;
@@ -4331,6 +4533,32 @@ pub fn run_forked_subagent(
     runner: &dyn SubagentRunner,
     hooks: Option<&crate::hooks::ProcessHooks>,
 ) -> Result<ForkedSubagentOutcome> {
+    run_forked_subagent_with_cancel(
+        definition,
+        description,
+        prompt,
+        model,
+        granted_tools,
+        options,
+        runner,
+        hooks,
+        None,
+    )
+}
+
+/// Like [`run_forked_subagent`], while linking the child run to the current
+/// parent's tool-turn cancellation source.
+pub fn run_forked_subagent_with_cancel(
+    definition: &AgentDefinition,
+    description: &str,
+    prompt: &str,
+    model: Option<String>,
+    granted_tools: &[String],
+    options: &SubagentRunOptions,
+    runner: &dyn SubagentRunner,
+    hooks: Option<&crate::hooks::ProcessHooks>,
+    cancel: Option<&CancellationToken>,
+) -> Result<ForkedSubagentOutcome> {
     // `prepareForkedCommandContext` (`forkedAgent.ts:191-232`): the caller has
     // already expanded `getPromptForCommand`, so the content arrives whole; the
     // helper still owns the agent lookup, the `allowed-tools` parse and the
@@ -4367,8 +4595,15 @@ pub fn run_forked_subagent(
         isolation: None,
         cwd: None,
     };
-    let (agent_id, base_request) =
-        start_subagent(&definition, &input, options, runner, hooks, next_agent_id(), None)?;
+    let (agent_id, base_request) = start_subagent(
+        &definition,
+        &input,
+        options,
+        runner,
+        hooks,
+        next_agent_id(),
+        None,
+    )?;
     if base_request.is_async {
         bail!("forked skill execution must be synchronous");
     }
@@ -4426,6 +4661,7 @@ pub fn run_forked_subagent(
         base_request,
         granted_tools: prepared.allowed_tools,
         runner,
+        cancel,
     })?;
 
     stop_subagent(
@@ -5156,6 +5392,7 @@ pub struct ForkedAgentParams<'a> {
     pub base_request: SubagentRequest,
     pub granted_tools: Vec<String>,
     pub runner: &'a dyn SubagentRunner,
+    pub cancel: Option<&'a CancellationToken>,
 }
 
 /// `ForkedAgentResult` (`forkedAgent.ts:115-120`). `messages` is the initial
@@ -5240,10 +5477,18 @@ pub fn run_forked_agent(params: &ForkedAgentParams<'_>) -> Result<ForkedAgentRes
     request.is_async = false;
     request.background = false;
 
-    let outcome = match params
-        .runner
-        .run_with_grants(&request, &params.granted_tools)
-    {
+    let outcome = match params.cancel.map_or_else(
+        || {
+            params
+                .runner
+                .run_with_grants(&request, &params.granted_tools)
+        },
+        |cancel| {
+            params
+                .runner
+                .run_with_grants_and_cancel(&request, &params.granted_tools, cancel)
+        },
+    ) {
         Ok(outcome) => outcome,
         Err(error) => {
             context.read_file_state.clear();
@@ -5346,10 +5591,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
             "--prompt" => prompt = Some(take_value(args, &mut index, "--prompt")?),
             "--prompt-file" => {
                 let path = take_value(args, &mut index, "--prompt-file")?;
-                prompt = Some(
-                    std::fs::read_to_string(&path)
-                        .with_context(|| format!("could not read {path}"))?,
-                );
+                prompt = Some(read_agent_prompt_file(Path::new(&path))?);
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),
@@ -5427,8 +5669,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
             "--prompt" => prompt = take_value(args, &mut index, "--prompt")?,
             "--prompt-file" => {
                 let path = take_value(args, &mut index, "--prompt-file")?;
-                prompt = std::fs::read_to_string(&path)
-                    .with_context(|| format!("could not read {path}"))?;
+                prompt = read_agent_prompt_file(Path::new(&path))?;
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),
@@ -6070,7 +6311,7 @@ fn memory_path_key(path: &Path) -> String {
     text.to_ascii_lowercase()
 }
 
-/// `isMemoryFilePath` — CLAUDE.md / CLAUDE.local.md anywhere, plus `.md` files
+/// Project instruction documents anywhere, plus `.md` files
 /// under a `.claude/rules/` (or `.codeness/rules/`) directory.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_memory_file_path(path: &Path) -> bool {
@@ -6078,18 +6319,58 @@ pub fn is_memory_file_path(path: &Path) -> bool {
         .file_name()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name == "CLAUDE.md" || name == "CLAUDE.local.md" {
+    if matches!(name.as_str(), "AGENTS.md" | "CLAUDE.md" | "CLAUDE.local.md") {
         return true;
     }
-    if !name.ends_with(".md") {
-        return false;
-    }
+    is_memory_rule_path(path)
+}
+
+fn is_memory_rule_path(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('\\', "/");
-    text.contains("/.claude/rules/") || text.contains("/.codeness/rules/")
+    text.ends_with(".md")
+        && (text.contains("/.claude/rules/") || text.contains("/.codeness/rules/"))
+}
+
+// Read the migration source first so canonical Codeness rules retain the
+// higher precedence established by `SettingsPaths::user_memory_files`. Keep
+// the same order at startup and on subsequent Reads.
+fn user_rule_dirs(paths: &crate::config::SettingsPaths) -> impl Iterator<Item = PathBuf> {
+    paths
+        .upstream_user_rules_dir()
+        .into_iter()
+        .chain(std::iter::once(paths.user_claude_rules_dir()))
 }
 
 /// Project config directories probed inside each ancestor, in legacy order.
 const PROJECT_CONFIG_DIRS: [&str; 2] = [".claude", ".codeness"];
+
+enum ProjectInstruction {
+    File(PathBuf, crate::config::MemoryType),
+    Rules(PathBuf),
+}
+
+/// Relative candidates shared by startup and Read-triggered discovery. The
+/// generic instructions come first, followed by the legacy and native layers,
+/// then local overrides. Strict startup filters these sources before either
+/// loader runs, including when a target matches a conditional rule.
+fn project_instructions(enabled: &[crate::config::SettingSource]) -> Vec<ProjectInstruction> {
+    use crate::config::{MemoryType, SettingSource};
+    use ProjectInstruction::{File, Rules};
+
+    let mut candidates = Vec::new();
+    if is_enabled(enabled, SettingSource::Project) {
+        candidates.push(File("AGENTS.md".into(), MemoryType::Project));
+        candidates.push(File("CLAUDE.md".into(), MemoryType::Project));
+        for dir in PROJECT_CONFIG_DIRS.map(Path::new) {
+            candidates.push(File(dir.join("CLAUDE.md"), MemoryType::Project));
+            candidates.push(Rules(dir.join("rules")));
+        }
+    }
+    if is_enabled(enabled, SettingSource::Local) {
+        candidates.push(File("CLAUDE.local.md".into(), MemoryType::Local));
+    }
+    candidates
+}
 
 /// Load every instruction file for the current project, in the legacy order:
 /// managed, user, then project and local files from the root of the working
@@ -6141,7 +6422,7 @@ impl Default for MemoryLoadOptions {
 
 #[derive(Clone, Copy)]
 struct MemoryReadPolicy<'a> {
-    cwd: &'a Path,
+    paths: &'a crate::config::SettingsPaths,
     options: &'a MemoryLoadOptions,
     cancelled: Option<&'a dyn Fn() -> bool>,
     oversized: Option<&'a Mutex<Vec<String>>>,
@@ -6194,13 +6475,14 @@ fn load_memory_files_inner(
     let mut visited_rules = HashSet::new();
     let mut files: Vec<MemoryFile> = Vec::new();
     let policy = Some(MemoryReadPolicy {
-        cwd: &paths.cwd,
+        paths,
         options,
         cancelled,
         oversized,
     });
     use crate::config::{MemoryType, SettingSource};
 
+    let mut chain = Vec::new();
     if options.discover_standard {
         // Managed policy files are always loaded: they are admin-owned and cannot
         // be excluded by a user setting.
@@ -6234,17 +6516,7 @@ fn load_memory_files_inner(
                     policy,
                 );
             }
-            push_rules_dir_with_policy(
-                paths.user_claude_rules_dir(),
-                MemoryType::User,
-                &mut processed,
-                &mut files,
-                policy,
-                &mut visited_rules,
-            );
-            // Upstream `~/.claude/rules`, read-only and lowest precedence, so a
-            // migrating user's global rule files also reach the model.
-            if let Some(rules) = paths.upstream_user_rules_dir() {
+            for rules in user_rule_dirs(paths) {
                 push_rules_dir_with_policy(
                     rules,
                     MemoryType::User,
@@ -6258,79 +6530,40 @@ fn load_memory_files_inner(
 
         // Walk ancestors from the shallowest to the deepest, so files closer to the
         // current directory are appended last.
-        let chain = if options.walk_ancestors {
+        chain = if options.walk_ancestors {
             memory_ancestor_chain(&paths.cwd)
         } else {
             vec![paths.cwd.clone()]
         };
-        for directory in chain.iter() {
-            if is_enabled(enabled, SettingSource::Project) {
-                push_memory_file_with_policy(
-                    directory.join("CLAUDE.md"),
+    }
+    // Explicit roots contribute only their own project files.
+    let candidates = project_instructions(enabled);
+    let standard = chain.iter().map(|dir| (dir, true));
+    let extra = options
+        .additional_directories
+        .iter()
+        .map(|dir| (dir, false));
+    for (directory, include_local) in standard.chain(extra) {
+        for candidate in &candidates {
+            match candidate {
+                ProjectInstruction::File(_, MemoryType::Local) if !include_local => continue,
+                ProjectInstruction::File(path, kind) => push_memory_file_with_policy(
+                    directory.join(path),
+                    *kind,
+                    &mut processed,
+                    &mut files,
+                    0,
+                    policy,
+                ),
+                ProjectInstruction::Rules(path) => push_rules_dir_with_policy(
+                    directory.join(path),
                     MemoryType::Project,
                     &mut processed,
                     &mut files,
-                    0,
                     policy,
-                );
-                for config_dir in PROJECT_CONFIG_DIRS {
-                    push_memory_file_with_policy(
-                        directory.join(config_dir).join("CLAUDE.md"),
-                        MemoryType::Project,
-                        &mut processed,
-                        &mut files,
-                        0,
-                        policy,
-                    );
-                    push_rules_dir_with_policy(
-                        directory.join(config_dir).join("rules"),
-                        MemoryType::Project,
-                        &mut processed,
-                        &mut files,
-                        policy,
-                        &mut visited_rules,
-                    );
-                }
+                    &mut visited_rules,
+                ),
             }
-            if is_enabled(enabled, SettingSource::Local) {
-                push_memory_file_with_policy(
-                    directory.join("CLAUDE.local.md"),
-                    MemoryType::Local,
-                    &mut processed,
-                    &mut files,
-                    0,
-                    policy,
-                );
-            }
-        }
-    }
-    // Explicit roots load their own files, not another ancestor walk.
-    for directory in &options.additional_directories {
-        push_memory_file_with_policy(
-            directory.join("CLAUDE.md"),
-            MemoryType::Project,
-            &mut processed,
-            &mut files,
-            0,
-            policy,
-        );
-        for config_dir in PROJECT_CONFIG_DIRS {
-            push_memory_file_with_policy(
-                directory.join(config_dir).join("CLAUDE.md"),
-                MemoryType::Project,
-                &mut processed,
-                &mut files,
-                0,
-                policy,
-            );
-            push_rules_dir_with_policy(
-                directory.join(config_dir).join("rules"),
-                MemoryType::Project,
-                &mut processed,
-                &mut files,
-                policy,
-                &mut visited_rules,
-            );
         }
     }
     files
@@ -6506,7 +6739,13 @@ fn push_memory_file_with_parent(
         if depth > 0
             && kind != crate::config::MemoryType::User
             && !policy.options.include_external
-            && !memory_path_is_within(&resolved, policy.cwd)
+            && !(policy.options.discover_standard
+                && memory_path_is_within(&resolved, &policy.paths.cwd))
+            && !policy
+                .options
+                .additional_directories
+                .iter()
+                .any(|root| memory_path_is_within(&resolved, root))
         {
             return;
         }
@@ -6528,6 +6767,17 @@ fn push_memory_file_with_parent(
     };
     let (fields, _) = parse_memory_frontmatter(&raw);
     let globs = frontmatter_globs(&fields);
+    // Imports during startup leave scoped rules and their descendants to
+    // the owning directory's scan when a Read selects a target.
+    if parent.is_some()
+        && !globs.is_empty()
+        && let Some(policy) = policy
+        && (is_memory_rule_path(&resolved)
+            || (kind == crate::config::MemoryType::User
+                && memory_path_is_within(&resolved, &policy.paths.user_claude_rules_dir())))
+    {
+        return;
+    }
     // `processMemoryFile` pushes the including file FIRST and then its
     // includes; the file header comment says the opposite, and the code is the
     // spec here (an include must not outrank the file that chose to load it).
@@ -6776,81 +7026,84 @@ pub fn load_lazy_instructions(
     if !lazy_target_allowed(&target, &cwd, &options.additional_directories) {
         return Ok(Vec::new());
     }
+    let additional_roots: Vec<_> = options
+        .additional_directories
+        .iter()
+        .map(|root| resolve_memory_path(root))
+        .collect();
+    if !options.discover_standard
+        && !additional_roots
+            .iter()
+            .any(|root| lazy_path_within(&target, root))
+    {
+        return Ok(Vec::new());
+    }
     validate_lazy_exclusions(&options.exclude_patterns)?;
+    let mut include_roots = additional_roots.clone();
+    if options.discover_standard {
+        include_roots.push(cwd.clone());
+    }
     let mut loader = LazyInstructionLoader {
         cwd: &cwd,
+        include_roots,
         exclusions: &options.exclude_patterns,
         cancelled,
         processed: HashSet::new(),
     };
-    let mut result = loader.rules(
-        &paths.managed_claude_rules_dir(),
-        MemoryType::Managed,
-        true,
-        &target,
-    )?;
-    if is_enabled(enabled, SettingSource::User) {
+    let mut result = Vec::new();
+    if options.discover_standard {
         result.extend(loader.rules(
-            &paths.user_claude_rules_dir(),
-            MemoryType::User,
+            &paths.managed_claude_rules_dir(),
+            MemoryType::Managed,
             true,
             &target,
         )?);
+        if is_enabled(enabled, SettingSource::User) {
+            for rules in user_rule_dirs(paths) {
+                result.extend(loader.rules(&rules, MemoryType::User, true, &target)?);
+            }
+        }
     }
-    // Preserve the source's literal prefix walk after the working-root gate.
-    let mut nested = Vec::new();
-    let mut current = target.parent();
-    while let Some(directory) = current {
-        if directory == cwd || directory.parent().is_none() {
-            break;
+    // Process outer conditional rules before closer, Read-specific guidance.
+    // Only the directories below the working root need unconditional files:
+    // the rest were already loaded at startup.
+    let candidates = project_instructions(enabled);
+    let Some(parent) = target.parent() else {
+        return Ok(result);
+    };
+    for directory in memory_ancestor_chain(parent) {
+        let standard_nested = options.discover_standard
+            && lazy_path_key(&directory) != lazy_path_key(&cwd)
+            && lazy_path_within(&directory, &cwd);
+        let extra_nested = additional_roots.iter().any(|root| {
+            lazy_path_key(&directory) != lazy_path_key(root) && lazy_path_within(&directory, root)
+        });
+        let nested = standard_nested || extra_nested;
+        let standard_ancestor = options.discover_standard
+            && (lazy_path_key(&directory) == lazy_path_key(&cwd)
+                || (options.walk_ancestors && lazy_path_within(&cwd, &directory)));
+        let extra_root = additional_roots
+            .iter()
+            .any(|root| lazy_path_key(&directory) == lazy_path_key(root));
+        if !nested && !standard_ancestor && !extra_root {
+            continue;
         }
-        if directory
-            .to_string_lossy()
-            .starts_with(cwd.to_string_lossy().as_ref())
-        {
-            nested.push(directory.to_owned());
+        for candidate in &candidates {
+            match candidate {
+                ProjectInstruction::File(path, kind) if nested => {
+                    if let Some(read) = loader.read_file(directory.join(path), *kind, None)? {
+                        loader.expand(read, 0, None, &mut result)?;
+                    }
+                }
+                ProjectInstruction::File(..) => continue,
+                ProjectInstruction::Rules(path) => result.extend(loader.rules(
+                    &directory.join(path),
+                    MemoryType::Project,
+                    !nested,
+                    &target,
+                )?),
+            }
         }
-        current = directory.parent();
-    }
-    nested.reverse();
-    for directory in nested {
-        if is_enabled(enabled, SettingSource::Project) {
-            result.extend(loader.file(
-                directory.join("CLAUDE.md"),
-                MemoryType::Project,
-                0,
-                None,
-            )?);
-            result.extend(loader.file(
-                directory.join(".claude").join("CLAUDE.md"),
-                MemoryType::Project,
-                0,
-                None,
-            )?);
-        }
-        if is_enabled(enabled, SettingSource::Local) {
-            result.extend(loader.file(
-                directory.join("CLAUDE.local.md"),
-                MemoryType::Local,
-                0,
-                None,
-            )?);
-        }
-        let rules_dir = directory.join(".claude").join("rules");
-        let prior = loader.processed.clone();
-        result.extend(loader.rules(&rules_dir, MemoryType::Project, false, &target)?);
-        let unconditional = std::mem::replace(&mut loader.processed, prior);
-        // These rules are not gated on projectSettings in the source.
-        result.extend(loader.rules(&rules_dir, MemoryType::Project, true, &target)?);
-        loader.processed.extend(unconditional);
-    }
-    for directory in memory_ancestor_chain(&cwd) {
-        result.extend(loader.rules(
-            &directory.join(".claude").join("rules"),
-            MemoryType::Project,
-            true,
-            &target,
-        )?);
     }
     check_lazy_cancelled(cancelled)?;
     Ok(result)
@@ -6858,40 +7111,38 @@ pub fn load_lazy_instructions(
 
 struct LazyInstructionLoader<'a> {
     cwd: &'a Path,
+    include_roots: Vec<PathBuf>,
     exclusions: &'a [String],
     cancelled: &'a dyn Fn() -> bool,
     processed: HashSet<String>,
 }
 
 impl LazyInstructionLoader<'_> {
-    fn file(
-        &mut self,
+    fn read_file(
+        &self,
         path: PathBuf,
         kind: crate::config::MemoryType,
-        depth: usize,
         parent: Option<&Path>,
-    ) -> Result<Vec<InstructionRead>> {
+    ) -> Result<Option<InstructionRead>> {
         check_lazy_cancelled(self.cancelled)?;
-        let key = lazy_path_key(&path);
-        if depth >= MAX_MEMORY_INCLUDE_DEPTH
-            || self.processed.contains(&key)
+        if self.processed.contains(&lazy_path_key(&path))
             || memory_is_excluded(&path, kind, self.exclusions)
             || !lazy_text_file(&path)
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let resolved = resolve_memory_path(&path);
-        self.processed.insert(key);
-        self.processed.insert(lazy_path_key(&resolved));
-        if !fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(Vec::new());
+        if self.processed.contains(&lazy_path_key(&resolved))
+            || !fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file())
+        {
+            return Ok(None);
         }
         let bytes = match read_memory_file_bytes(&resolved) {
             Ok(bytes) => bytes,
             Err(error @ MemoryReadError::TooLarge { .. }) => {
                 return Err(anyhow::Error::new(error));
             }
-            Err(MemoryReadError::Io(_)) => return Ok(Vec::new()),
+            Err(MemoryReadError::Io(_)) => return Ok(None),
         };
         check_lazy_cancelled(self.cancelled)?;
         let raw = String::from_utf8_lossy(&bytes).into_owned();
@@ -6899,38 +7150,79 @@ impl LazyInstructionLoader<'_> {
         let (_, body) = parse_memory_frontmatter(&raw);
         let (content, _) = strip_html_comments(&body);
         if content.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let partial_view = content != raw;
-        let mut result = vec![InstructionRead {
+        Ok(Some(InstructionRead {
             file: MemoryFile {
-                path: path.clone(),
+                path,
                 kind,
-                content: content.clone(),
+                content,
                 parent: parent.map(Path::to_owned),
                 globs: (!globs.is_empty()).then_some(globs),
             },
             raw_content: raw,
             partial_view,
-        }];
-        for include in memory_includes(&content, &resolved) {
+        }))
+    }
+
+    // Only selected rules claim paths. Record each parent before its children
+    // so cycles stop and shared includes follow the first applicable rule.
+    fn expand(
+        &mut self,
+        read: InstructionRead,
+        depth: usize,
+        scope: Option<(&Path, &Path)>,
+        result: &mut Vec<InstructionRead>,
+    ) -> Result<()> {
+        check_lazy_cancelled(self.cancelled)?;
+        let path = read.file.path.clone();
+        let resolved = resolve_memory_path(&path);
+        if !self.processed.insert(lazy_path_key(&resolved)) {
+            return Ok(());
+        }
+        self.processed.insert(lazy_path_key(&path));
+        let kind = read.file.kind;
+        let includes = memory_includes(&read.file.content, &resolved);
+        result.push(read);
+        if depth + 1 >= MAX_MEMORY_INCLUDE_DEPTH {
+            return Ok(());
+        }
+        for include in includes {
             check_lazy_cancelled(self.cancelled)?;
             if kind != crate::config::MemoryType::User
-                && (!lazy_path_within(&include, self.cwd)
-                    || !lazy_path_within(&resolve_memory_path(&include), self.cwd))
+                && ![include.clone(), resolve_memory_path(&include)]
+                    .iter()
+                    .all(|path| {
+                        self.include_roots
+                            .iter()
+                            .any(|root| lazy_path_within(path, root))
+                    })
             {
                 continue;
             }
-            result.extend(self.file(include, kind, depth + 1, Some(&path))?);
+            let Some(child) = self.read_file(include, kind, Some(&path))? else {
+                continue;
+            };
+            if let Some(globs) = child.file.globs.as_ref() {
+                match scope {
+                    Some((base, target)) if !lazy_globs_match(base, target, globs)? => continue,
+                    // Like startup files, nested documents leave scoped
+                    // rules to their owning directory's scan.
+                    None if is_memory_rule_path(&resolve_memory_path(&child.file.path)) => continue,
+                    _ => {}
+                }
+            }
+            self.expand(child, depth + 1, scope, result)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     fn rules(
         &mut self,
         rules_dir: &Path,
         kind: crate::config::MemoryType,
-        conditioned: bool,
+        conditional_only: bool,
         target: &Path,
     ) -> Result<Vec<InstructionRead>> {
         let mut candidates = Vec::new();
@@ -6944,21 +7236,26 @@ impl LazyInstructionLoader<'_> {
             self.cwd
         };
         let mut result = Vec::new();
+        let scope = Some((base, target));
+        let mut conditional = Vec::new();
         for read in candidates {
             check_lazy_cancelled(self.cancelled)?;
             match read.file.globs.as_ref() {
-                None if !conditioned => result.push(read),
-                Some(globs) if conditioned && lazy_globs_match(base, target, globs)? => {
-                    result.push(read);
+                None if !conditional_only => self.expand(read, 0, scope, &mut result)?,
+                Some(globs) if lazy_globs_match(base, target, globs)? => {
+                    conditional.push(read);
                 }
                 _ => {}
             }
+        }
+        for read in conditional {
+            self.expand(read, 0, scope, &mut result)?;
         }
         Ok(result)
     }
 
     fn walk_rules(
-        &mut self,
+        &self,
         directory: &Path,
         kind: crate::config::MemoryType,
         visited: &mut HashSet<String>,
@@ -6987,7 +7284,7 @@ impl LazyInstructionLoader<'_> {
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().ends_with(".md"))
             {
-                out.extend(self.file(path, kind, 0, None)?);
+                out.extend(self.read_file(path, kind, None)?);
             }
         }
         Ok(())
@@ -7500,5057 +7797,145 @@ fn match_pattern(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod project_instruction_tests {
+    use super::*;
+    use crate::config::{SettingSource, SettingsPaths};
+
+    #[test]
+    fn nested_instructions_follow_the_read_path_and_respect_exclusions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = SettingsPaths::from_parts(root, root, root, root.join("managed"));
+        let target = root.join("src/deep/target.py");
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(&target, "pass")?;
+        fs::write(root.join("AGENTS.md"), "root")?;
+        fs::write(root.join("src/AGENTS.md"), "parent")?;
+        fs::write(root.join("src/deep/AGENTS.md"), "child")?;
+        fs::write(root.join("src/deep/CLAUDE.local.md"), "local")?;
+        let mut options = MemoryLoadOptions {
+            walk_ancestors: false,
+            ..Default::default()
+        };
+        let sources = &[SettingSource::Project, SettingSource::Local];
+        let eager = load_memory_files_with_options(&paths, sources, &options);
+        assert_eq!(eager.len(), 1);
+        assert_eq!(eager[0].content, "root");
+        let nested = load_lazy_instructions(&paths, sources, &options, &target, &|| false)?;
+        let contents: Vec<_> = nested.iter().map(|r| r.file.content.trim()).collect();
+        assert_eq!(contents, ["parent", "child", "local"]);
+
+        options.exclude_patterns.push("**/AGENTS.md".into());
+        assert!(load_memory_files_with_options(&paths, sources, &options).is_empty());
+        let nested = load_lazy_instructions(&paths, sources, &options, &target, &|| false)?;
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].file.content.trim(), "local");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_roots_respect_project_source_without_loading_local_overrides() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = SettingsPaths::from_parts(root, root, root, root.join("managed"));
+        let extra = root.join("extra");
+        fs::create_dir_all(extra.join(".codeness/rules"))?;
+        fs::write(extra.join("AGENTS.md"), "additional")?;
+        fs::write(extra.join(".codeness/rules/common.md"), "rule")?;
+        fs::write(extra.join("CLAUDE.local.md"), "local")?;
+        let options = MemoryLoadOptions {
+            discover_standard: false,
+            additional_directories: vec![extra.clone(), extra],
+            ..Default::default()
+        };
+        assert!(
+            load_memory_files_with_options(&paths, &[SettingSource::Local], &options).is_empty()
+        );
+        let sources = &[SettingSource::Project, SettingSource::Local];
+        let files = load_memory_files_with_options(&paths, sources, &options);
+        let contents: Vec<_> = files.iter().map(|file| file.content.as_str()).collect();
+        assert_eq!(contents, ["additional", "rule"]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod access_mode_tests {
+    use super::*;
+
+    #[test]
+    fn only_builtin_explore_and_plan_receive_read_only_capability() {
+        let definitions = built_in_agents_for(BuiltinAgentGates::all());
+        for name in ["Explore", "Plan"] {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.agent_type == name)
+                .expect("gated built-in must be present");
+            assert_eq!(definition.access_mode, SubagentAccessMode::ReadOnly);
+        }
+        assert_eq!(
+            definitions
+                .iter()
+                .find(|definition| definition.agent_type == "general-purpose")
+                .expect("general-purpose built-in must be present")
+                .access_mode,
+            SubagentAccessMode::Standard
+        );
+    }
+
+    #[test]
+    fn explore_and_plan_resolve_only_local_read_tools_and_carry_the_mode() {
+        let available_tools = [
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "PowerShell",
+            "mcp__fs__write_file",
+            "Edit",
+            "Write",
+            "ToolSearch",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let options = SubagentRunOptions {
+            available_tools,
+            cwd: PathBuf::from("E:/workspace"),
+            parent_session_id: "session".into(),
+            permission_mode: Some("bypassPermissions".into()),
+            ..SubagentRunOptions::default()
+        };
+        let input = AgentToolInput {
+            description: "read-only audit".into(),
+            prompt: "inspect source".into(),
+            subagent_type: None,
+            model: None,
+            model_tier: None,
+            effort: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            cwd: None,
+        };
+        let definitions = built_in_agents_for(BuiltinAgentGates::all());
+        for name in ["Explore", "Plan"] {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.agent_type == name)
+                .expect("gated built-in must be present");
+            let resolved = resolve_agent_tools(definition, &options.available_tools, false);
+            assert_eq!(resolved.resolved_tools, ["Read", "Glob", "Grep"]);
+            let request = build_subagent_request(definition, &input, &options, "agent");
+            assert_eq!(request.access_mode, SubagentAccessMode::ReadOnly);
+            assert_eq!(
+                request.permission_mode.as_deref(),
+                Some("bypassPermissions")
+            );
+            assert_eq!(request.tools, resolved.resolved_tools);
+        }
+    }
+}

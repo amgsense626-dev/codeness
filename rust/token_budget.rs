@@ -37,7 +37,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-/// ECMAScript `\s` (WhiteSpace ∪ LineTerminator), including U+FEFF.
+/// ECMAScript `\s` (`WhiteSpace` ∪ `LineTerminator`), including U+FEFF.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const JS_WS: &str = r"[\t\n\u{000b}\u{000c}\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]";
 
@@ -249,7 +249,7 @@ fn format_en_us(value: f64) -> String {
     let mut grouped = String::new();
     let digits: Vec<char> = integer.chars().collect();
     for (index, digit) in digits.iter().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(*digit);
@@ -287,142 +287,3 @@ pub fn get_budget_continuation_message(pct: f64, turn_tokens: f64, budget: f64) 
         format_en_us(budget)
     )
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

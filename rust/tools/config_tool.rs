@@ -27,11 +27,15 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 pub const CONFIG_TOOL_NAME: &str = "Config";
+
+/// Config-tool documents are human-editable and should remain small.
+const MAX_CONFIG_TOOL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Legacy `DESCRIPTION` (`ConfigTool/prompt.ts:9`). This is the tool's
 /// `description()` getter, **not** what legacy advertises: `toolToAPISchema`
@@ -267,94 +271,129 @@ impl ConfigStore {
     /// unparsable or non-object file is an error rather than a silent reset, so
     /// a corrupt config is never overwritten by the next `set`.
     pub fn read(&self) -> Result<Map<String, Value>> {
-        match fs::read_to_string(&self.path) {
-            Ok(content) if content.trim().is_empty() => Ok(Map::new()),
-            Ok(content) => {
-                let value: Value = serde_json::from_str(&content).with_context(|| {
-                    format!("could not parse the config file {}", self.path.display())
-                })?;
-                value.as_object().cloned().with_context(|| {
-                    format!("config file must hold an object: {}", self.path.display())
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
             Err(error) => {
-                Err(error).with_context(|| format!("could not read {}", self.path.display()))
+                return Err(error)
+                    .with_context(|| format!("could not read {}", self.path.display()));
             }
+        };
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("could not inspect {}", self.path.display()))?;
+        if !metadata.is_file() {
+            bail!("config path is not a regular file: {}", self.path.display());
         }
+        if metadata.len() > MAX_CONFIG_TOOL_BYTES {
+            bail!(
+                "config file {} exceeds the {MAX_CONFIG_TOOL_BYTES}-byte size limit",
+                self.path.display()
+            );
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        file.take(MAX_CONFIG_TOOL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("could not read {}", self.path.display()))?;
+        if bytes.len() as u64 > MAX_CONFIG_TOOL_BYTES {
+            bail!(
+                "config file {} grew beyond the {MAX_CONFIG_TOOL_BYTES}-byte size limit while being read",
+                self.path.display()
+            );
+        }
+        let content = String::from_utf8(bytes)
+            .with_context(|| format!("config file is not valid UTF-8: {}", self.path.display()))?;
+        if content.trim().is_empty() {
+            return Ok(Map::new());
+        }
+        let value: Value = serde_json::from_str(&content)
+            .with_context(|| format!("could not parse the config file {}", self.path.display()))?;
+        value
+            .as_object()
+            .cloned()
+            .with_context(|| format!("config file must hold an object: {}", self.path.display()))
     }
 
-    fn write(&self, config: &Map<String, Value>) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("could not create {}", parent.display()))?;
-        }
+    fn write(path: &Path, config: &Map<String, Value>) -> Result<()> {
         let body = serde_json::to_string_pretty(&Value::Object(config.clone()))
             .context("could not encode the config")?;
-        // Write-then-rename so a crash cannot leave a half-written config.
-        let temp = self.path.with_extension("json.tmp");
-        fs::write(&temp, &body).with_context(|| format!("could not write {}", temp.display()))?;
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .with_context(|| format!("could not replace {}", self.path.display()))?;
+        if body.len() as u64 > MAX_CONFIG_TOOL_BYTES {
+            bail!(
+                "config file {} exceeds the {MAX_CONFIG_TOOL_BYTES}-byte size limit",
+                path.display()
+            );
         }
-        fs::rename(&temp, &self.path)
-            .with_context(|| format!("could not commit {}", self.path.display()))
+        crate::fs_atomic::write_atomic(
+            path,
+            body.as_bytes(),
+            &crate::fs_atomic::WriteOptions::default(),
+        )
     }
 
     /// `getValue(config.source, path)`.
     pub fn get_value(&self, config: &SettingConfig, key: &str) -> Result<Value> {
         let root = self.read()?;
+        Ok(Self::value_from_root(&root, config, key))
+    }
+
+    fn value_from_root(root: &Map<String, Value>, config: &SettingConfig, key: &str) -> Value {
         let path = setting_path(key);
         let mut current = if config.source == "global" {
-            Value::Object(root)
+            Value::Object(root.clone())
         } else {
             match root.get("settings") {
                 Some(value) => value.clone(),
-                None => return Ok(Value::Null),
+                None => return Value::Null,
             }
         };
         for segment in path {
             match current.get(segment) {
                 Some(next) => current = next.clone(),
-                None => return Ok(Value::Null),
+                None => return Value::Null,
             }
         }
-        Ok(current)
+        current
     }
 
     /// `saveGlobalConfig` for one key, or `updateSettingsForSource` for a nested
     /// settings path. Only writes when the value actually changes (legacy's
     /// `if (prev[key] === finalValue) return prev`).
-    fn set_value(&self, config: &SettingConfig, key: &str, value: &Value) -> Result<bool> {
-        let mut root = self.read()?;
-        let path = setting_path(key);
-        if path.is_empty() {
-            bail!("Invalid setting path");
-        }
-        let changed = if config.source == "global" {
-            let key = path[0];
-            if root.get(key) == Some(value) {
-                false
-            } else {
-                root.insert(key.to_owned(), value.clone());
-                true
-            }
-        } else {
-            let settings = root
-                .entry("settings".to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            let mut cursor = settings
-                .as_object_mut()
-                .context("settings must be an object")?;
-            let mut changed = false;
-            for (index, segment) in path.iter().enumerate() {
-                if index + 1 == path.len() {
-                    if cursor.get(*segment) != Some(value) {
-                        cursor.insert((*segment).to_owned(), value.clone());
-                        changed = true;
+    fn set_value(&self, config: &SettingConfig, key: &str, value: &Value) -> Result<Value> {
+        crate::config_transaction::update(
+            &self.path,
+            |path| ConfigStore::at(path).read().map(Value::Object),
+            |root| {
+                let root = root
+                    .as_object_mut()
+                    .context("config file must hold an object")?;
+                let previous = Self::value_from_root(root, config, key);
+                let path = setting_path(key);
+                if path.is_empty() {
+                    bail!("Invalid setting path");
+                }
+                if config.source == "global" {
+                    let setting = path[0];
+                    if root.get(setting) == Some(value) {
+                        return Ok(previous);
                     }
-                } else {
+                    root.insert(setting.to_owned(), value.clone());
+                    return Ok(previous);
+                }
+
+                let settings = root
+                    .entry("settings".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let mut cursor = settings
+                    .as_object_mut()
+                    .context("settings must be an object")?;
+                for (index, segment) in path.iter().enumerate() {
+                    if index + 1 == path.len() {
+                        if cursor.get(*segment) == Some(value) {
+                            return Ok(previous);
+                        }
+                        cursor.insert((*segment).to_owned(), value.clone());
+                        return Ok(previous);
+                    }
                     let entry = cursor
                         .entry((*segment).to_owned())
                         .or_insert_with(|| Value::Object(Map::new()));
@@ -362,13 +401,15 @@ impl ConfigStore {
                         .as_object_mut()
                         .with_context(|| format!("{segment} must be an object"))?;
                 }
-            }
-            changed
-        };
-        if changed {
-            self.write(&root)?;
-        }
-        Ok(changed)
+                Ok(previous)
+            },
+            |path, root| {
+                let root = root
+                    .as_object()
+                    .context("config file must hold an object")?;
+                ConfigStore::write(path, root)
+            },
+        )
     }
 }
 
@@ -564,8 +605,7 @@ pub fn execute(
             });
         }
     }
-    let previous_value = store.get_value(config, setting)?;
-    store.set_value(config, setting, &final_value)?;
+    let previous_value = store.set_value(config, setting, &final_value)?;
     Ok(ConfigOutcome {
         success: true,
         operation: Some("set".to_owned()),
@@ -704,460 +744,84 @@ pub fn supported_keys() -> BTreeSet<String> {
         .collect()
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod config_store_bounds_tests {
+    use super::{ConfigStore, MAX_CONFIG_TOOL_BYTES, SettingConfig};
+    use serde_json::{Map, Value, json};
+    use std::io::Write;
+
+    const GLOBAL_VERBOSE: SettingConfig = SettingConfig {
+        key: "verbose",
+        source: "global",
+        kind: "boolean",
+        description: "",
+        options: None,
+    };
+
+    #[test]
+    fn read_rejects_oversized_file_before_parsing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-tool.json");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_CONFIG_TOOL_BYTES + 1).unwrap();
+
+        let error = ConfigStore::at(path).read().unwrap_err();
+
+        assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn oversized_serialized_write_preserves_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-tool.json");
+        std::fs::write(&path, br#"{"verbose":false}"#).unwrap();
+        let mut config = Map::new();
+        config.insert(
+            "payload".to_owned(),
+            Value::String("x".repeat(MAX_CONFIG_TOOL_BYTES as usize)),
+        );
+
+        let error = ConfigStore::write(&path, &config).unwrap_err();
+
+        assert!(error.to_string().contains("size limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"verbose":false}"#);
+    }
+
+    #[test]
+    fn concurrent_sets_preserve_both_keys_and_report_locked_previous_value() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-tool.json");
+        let store = ConfigStore::at(&path);
+        let first = store.clone();
+        let second = store.clone();
+        let first_thread =
+            std::thread::spawn(move || first.set_value(&GLOBAL_VERBOSE, "verbose", &json!(true)));
+        let second_thread = std::thread::spawn(move || {
+            let config = SettingConfig {
+                key: "theme",
+                source: "global",
+                kind: "string",
+                description: "",
+                options: None,
+            };
+            second.set_value(&config, "theme", &json!("dark"))
+        });
+
+        assert_eq!(first_thread.join().unwrap().unwrap(), Value::Null);
+        assert_eq!(second_thread.join().unwrap().unwrap(), Value::Null);
+        let config = store.read().unwrap();
+        assert_eq!(config.get("verbose"), Some(&json!(true)));
+        assert_eq!(config.get("theme"), Some(&json!("dark")));
+    }
+
+    #[test]
+    fn set_returns_previous_value_from_the_locked_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-tool.json");
+        std::fs::write(&path, br#"{"verbose":false}"#).unwrap();
+        let previous = ConfigStore::at(path)
+            .set_value(&GLOBAL_VERBOSE, "verbose", &json!(true))
+            .unwrap();
+        assert_eq!(previous, json!(false));
+    }
+}

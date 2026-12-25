@@ -171,7 +171,7 @@ pub fn validate_agent_type(name: &str) -> Result<()> {
         bail!("Agent type must be at least 3 characters long");
     }
     if name.chars().count() > 50 {
-        bail!("Agent type must be less than 50 characters");
+        bail!("Agent type must be at most 50 characters long");
     }
     Ok(())
 }
@@ -351,231 +351,75 @@ pub fn delete_agent_file(agent: &AgentDefinition) -> Result<()> {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{format_agent_as_markdown, validate_agent_type, validate_frontmatter_scalar};
+
+    #[test]
+    fn agent_type_length_is_between_three_and_fifty_characters_inclusive() {
+        assert!(validate_agent_type(&"a".repeat(2)).is_err());
+        for length in 3..=50 {
+            let agent_type = "a".repeat(length);
+            assert!(
+                validate_agent_type(&agent_type).is_ok(),
+                "length {length} should be accepted"
+            );
+        }
+
+        let too_long = "a".repeat(51);
+        let error = validate_agent_type(&too_long).unwrap_err().to_string();
+        assert_eq!(error, "Agent type must be at most 50 characters long");
+    }
+
+    #[test]
+    fn frontmatter_control_characters_are_rejected_at_the_render_boundary() {
+        let controls = (0..=0x9f)
+            .filter_map(char::from_u32)
+            .filter(|character| character.is_control())
+            .chain(['\u{2028}', '\u{2029}']);
+        for character in controls {
+            let value = format!("safe{character}suffix");
+            assert!(
+                validate_frontmatter_scalar("name", &value, false).is_err(),
+                "single-line scalar accepted U+{:04X}",
+                character as u32
+            );
+            let rendered = format_agent_as_markdown(
+                "test-agent",
+                &value,
+                None,
+                "Prompt",
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                rendered.is_ok(),
+                matches!(character, '\r' | '\n'),
+                "description boundary for U+{:04X}",
+                character as u32
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_description_escapes_carriage_returns_and_newlines() {
+        let rendered = format_agent_as_markdown(
+            "test-agent",
+            "First\r\nSecond",
+            None,
+            "Prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered.contains("description: \"First\\r\\nSecond\"\n"));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.ends_with("Prompt\n"));
+    }
+}

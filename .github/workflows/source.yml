@@ -8,6 +8,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Route generated CI files and caches to managed E storage
         shell: powershell
         run: |
@@ -23,7 +25,7 @@ jobs:
           if ($null -eq $existingDrive -or $existingDrive.Provider.Name -ne 'FileSystem') {
               throw 'The CI scratch drive E: is unavailable.'
           }
-          $storageRoot = 'E:\claudex\test'
+          $storageRoot = 'E:\codeness\test'
           New-Item -ItemType Directory -Path $storageRoot -Force -ErrorAction Stop | Out-Null
           $drive = Get-PSDrive -Name E
           if ($null -eq $drive -or $drive.Free -lt 20GB) {
@@ -64,11 +66,16 @@ jobs:
           from pathlib import Path, PurePosixPath
 
           root = Path.cwd()
+          export_spec = importlib.util.spec_from_file_location("source_export", root / "scripts/export-source.py")
+          exporter = importlib.util.module_from_spec(export_spec)
+          export_spec.loader.exec_module(exporter)
           archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
+          payload = exporter.prepare_payload(root)
           files, _ = archive.read_manifest(root)
-          toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+          archive.validate_file_set(set(files), set(payload), "source exporter and reviewed manifest contain different inputs")
+          toolchain = tomllib.loads(payload["rust-toolchain.toml"].decode("utf-8"))["toolchain"]["channel"]
           if toolchain != "1.100.1":
               raise SystemExit("source workflow and rust-toolchain.toml must pin Rust 1.100.1 together")
           tracked = set()
@@ -83,16 +90,24 @@ jobs:
               tracked.add(name)
           development_inputs = {
               ".github/workflows/development.yml",
+              "docs/agent-facing-text-audit-2026-12-13.md",
+              "docs/agent-facing-text-audit-current-2026-12-17.md",
+              "docs/project-weaknesses-audit-2026-12-22.md",
+              "docs/worktree-receipts.md",
+              "integrations/magpie/package.json",
+              "integrations/magpie/codeness.agent.js",
+              "integrations/magpie/codeness.agent.test.js",
+              "integrations/magpie/smoke.py",
+              "integrations/magpie/README.md",
               "scripts/ab_prompt_experiment.py",
               "scripts/check_iteration_state.py",
-              "scripts/check-quality.ps1",
               "scripts/check_storage_receipt.py",
-              "docs/agent-facing-text-audit-2026-12-13.md",
+              "scripts/verify_ablation_inputs.py",
+              "docs/codeness-24h-upgrade.md",
               "docs/improvement-batch-1-2026-12-12.md",
               "docs/improvement-batch-2-2026-12-12.md",
               "docs/improvement-batch-3-2026-12-12.md",
               "docs/improvement-upgrade-plan-2026-12-13.md",
-              "docs/quality-gates-2026-12-13.md",
               "docs/project-weaknesses-audit-2026-12-12.md",
               "docs/rust-project-weaknesses-audit-2026-12-09.md",
               "rust/attachments_corpus.rs",
@@ -102,9 +117,6 @@ jobs:
               "rust/files_metadata_response.rs",
               "rust/i18n/tests.rs",
               "rust/perf/README.md",
-              "rust/perf/cli-baseline/Cargo.lock",
-              "rust/perf/cli-baseline/Cargo.toml",
-              "rust/perf/cli_startup_baseline.py",
               "rust/perf/hot_paths.rs",
               "rust/session_runner/tests.rs",
               "rust/team_secret_scanner_corpus.rs",
@@ -119,6 +131,7 @@ jobs:
               "rust/tools/readonly_corpus.rs",
               "rust/tty/lane_r117_tests.rs",
               "rust/tty/lane_r80_tests.rs",
+              "rust/tty/busy_command_tests.rs",
               "rust/tty/transcript_find/tests.rs",
               "rust/voice/tests.rs",
               "rust/prompts/team_memory_prompt_default.txt",
@@ -130,15 +143,17 @@ jobs:
           production_tracked = {
               name for name in tracked
               if name not in development_inputs and not name.startswith("tests/")
+              and not name.startswith(("docs/claim-reviews/", "docs/field-reviews/"))
           }
           archive.validate_file_set(production_tracked, set(files) | {"SOURCE-MANIFEST.json"}, "production tracked files differ from the manifest")
           root_inputs = {
               ".gitattributes", ".gitignore", ".github/workflows/source.yml",
               "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
-              "rust-toolchain.toml", "LICENSE", "README.md",
+              "rust-toolchain.toml", "LICENSE", "README.md", "CONTRIBUTING.md",
           }
           publication_docs = {
               "docs/licensing-options.md", "docs/product-capabilities.md",
+              "docs/developer-architecture.md",
           }
           embedded_assets = {
               "rust/prompts/" + name for name in (
@@ -165,7 +180,7 @@ jobs:
                   development_name = None  # Runtime theme palette data.
               if name not in root_inputs | publication_docs | embedded_assets | maintenance_scripts and not (runtime_rs and not development_part and not development_name):
                   raise SystemExit(f"non-production source input: {name}")
-          cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(payload["Cargo.toml"].decode("utf-8"))
           if any(cargo["package"].get(flag) is not False for flag in ("autotests", "autobenches", "autoexamples")):
               raise SystemExit("published source must disable automatic development targets")
           if cargo.get("test") or cargo.get("bench") or cargo.get("example") or cargo.get("dev-dependencies") or any(target.get("dev-dependencies") for target in cargo.get("target", {}).values()):
@@ -184,9 +199,9 @@ jobs:
               linked = any(stat.S_ISLNK(p.lstat().st_mode) or getattr(p.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400) for p in (path, *path.parents))
               if not path.resolve().is_relative_to(root.resolve()) or linked or not path.is_file():
                   raise SystemExit(f"missing or linked source input: {name}")
-              if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+              if hashlib.sha256(payload[name]).hexdigest() != digest:
                   raise SystemExit(f"source hash mismatch: {name}")
-          sections = archive.strict_json_loads((root / "rust/prompts/source_sections.json").read_text(encoding="utf-8"))
+          sections = archive.strict_json_loads(payload["rust/prompts/source_sections.json"])
           if not isinstance(sections, dict) or set(sections) != {"assets"} or not isinstance(sections["assets"], dict):
               raise SystemExit("published source_sections.json must contain only an assets object")
           print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
@@ -194,6 +209,7 @@ jobs:
       - name: Verify source export reproduces reviewed inputs
         shell: python
         run: |
+          import hashlib
           import importlib.util
           import json
           from pathlib import Path
@@ -203,6 +219,9 @@ jobs:
           exporter = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(exporter)
           payload = exporter.prepare_payload(root)
+          repeated_payload = exporter.prepare_payload(root)
+          if repeated_payload != payload:
+              raise SystemExit("source export is not reproducible: prepare_payload returned different bytes")
           archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
@@ -217,8 +236,8 @@ jobs:
           if any(name.startswith("rust/prompts/team_memory_prompt_") for name in payload):
               raise SystemExit("unreferenced team-memory prompt fixtures entered the source payload")
           for name, data in payload.items():
-              if data != (root / name).read_bytes():
-                  raise SystemExit(f"source export is not reproducible: {name}")
+              if hashlib.sha256(data).hexdigest() != files[name]:
+                  raise SystemExit(f"source export is not reproducible: manifest hash mismatch for {name}")
           print(f"Reproduced all {len(payload)} reviewed source inputs byte for byte")
           # Reject managed cache/runtime paths before reading or writing payloads.
           import os
@@ -348,39 +367,60 @@ jobs:
           from pathlib import Path
 
           root = Path.cwd()
+          export_spec = importlib.util.spec_from_file_location("source_export", root / "scripts/export-source.py")
+          exporter = importlib.util.module_from_spec(export_spec)
+          export_spec.loader.exec_module(exporter)
+          payload = exporter.prepare_payload(root)
           archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
-          files, _ = archive.read_manifest(root)
-          destination = Path(os.environ["CODENESS_STORAGE_ROOT"]) / "source" / "codeness-source"
-          destination.mkdir(parents=True, exist_ok=False)
+          files, manifest = archive.read_manifest(root)
+          archive.validate_file_set(set(files), set(payload), "source exporter and reviewed manifest contain different inputs")
           for name, digest in files.items():
-              data = (root / name).read_bytes()
-              if hashlib.sha256(data).hexdigest() != digest:
-                  raise SystemExit(f"source input changed before staging: {name}")
+              if hashlib.sha256(payload[name]).hexdigest() != digest:
+                  raise SystemExit(f"source payload changed before staging: {name}")
+
+          storage = Path(os.environ["CODENESS_STORAGE_ROOT"])
+          exporter.reject_links(storage)
+          staging_parent = storage / "source"
+          exporter.reject_links(staging_parent)
+          if staging_parent.exists():
+              raise SystemExit(f"source staging parent must be clean and new: {staging_parent}")
+          staging_parent.mkdir(exist_ok=False)
+          exporter.reject_links(staging_parent)
+          destination = staging_parent / "codeness-source"
+          destination.mkdir(exist_ok=False)
+          exporter.reject_links(destination)
+          for name, data in payload.items():
               output = destination / name
+              exporter.reject_links(output.parent)
               output.parent.mkdir(parents=True, exist_ok=True)
-              output.write_bytes(data)
-          (destination / "SOURCE-MANIFEST.json").write_bytes((root / "SOURCE-MANIFEST.json").read_bytes())
-          actual = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
-          archive.validate_file_set(actual, set(files) | {"SOURCE-MANIFEST.json"}, "isolated source tree has unexpected files")
-          for name, digest in files.items():
-              if hashlib.sha256((destination / name).read_bytes()).hexdigest() != digest:
-                  raise SystemExit(f"staged source hash mismatch: {name}")
-          print(f"Staged and verified {len(files)} source inputs in {destination}")
+              exporter.reject_links(output.parent)
+              exporter.reject_links(output)
+              with output.open("xb") as stream:
+                  stream.write(data)
+          manifest_path = destination / "SOURCE-MANIFEST.json"
+          exporter.reject_links(manifest_path)
+          with manifest_path.open("xb") as stream:
+              stream.write(manifest)
+          staged = archive.verified_payload(destination)
+          expected = {**payload, "SOURCE-MANIFEST.json": manifest}
+          if staged != expected:
+              raise SystemExit("staged source tree does not reproduce prepare_payload bytes")
+          print(f"Staged and verified {len(payload)} source inputs in {destination}")
 
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Check isolated source tree
-        working-directory: E:\claudex\test\source\codeness-source
+        working-directory: E:\codeness\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
-          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CARGO_TARGET_DIR: E:\codeness\test\cargo-target-source-1.100.1
+          CARGO_BUILD_BUILD_DIR: E:\codeness\test\cargo-target-source-1.100.1
         run: cargo check --locked --all-features --lib --bins
       - name: Build isolated source tree
-        working-directory: E:\claudex\test\source\codeness-source
+        working-directory: E:\codeness\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
-          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CARGO_TARGET_DIR: E:\codeness\test\cargo-target-source-1.100.1
+          CARGO_BUILD_BUILD_DIR: E:\codeness\test\cargo-target-source-1.100.1
           CODENESS_SOURCE_REVISION: ${{ github.sha }}
           CODENESS_SOURCE_DIRTY: 'false'
         run: cargo build --locked --all-features --bins
@@ -393,22 +433,25 @@ jobs:
           rustup run 1.98.0 rustc --version
           if ($LASTEXITCODE -ne 0) { throw 'Rust 1.98.0 verification failed.' }
       - name: Check declared MSRV
-        working-directory: E:\claudex\test\source\codeness-source
+        working-directory: E:\codeness\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.98.0
-          CARGO_BUILD_BUILD_DIR: E:\claudex\test\cargo-target-source-1.98.0
+          CARGO_TARGET_DIR: E:\codeness\test\cargo-target-source-1.98.0
+          CARGO_BUILD_BUILD_DIR: E:\codeness\test\cargo-target-source-1.98.0
         run: cargo +1.98.0 check --locked --all-features --lib --bins
       - name: Resolve build-info target expectation
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $rustTarget = (& rustc -vV | Select-String '^host: ' | Select-Object -First 1).Line.Substring(6)
-          if ([string]::IsNullOrWhiteSpace($rustTarget)) { throw 'Could not resolve the Rust compiler host target.' }
-          [IO.File]::AppendAllText($env:GITHUB_ENV, "CODENESS_EXPECTED_TARGET=$rustTarget`n", [Text.UTF8Encoding]::new($false))
+          $rustcInfo = & rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Could not query rustc -vV.' }
+          $hostLine = $rustcInfo | Select-String '^host: ' | Select-Object -First 1
+          $targetHost = if ($null -ne $hostLine) { $hostLine.Line.Substring(6).Trim() } else { '' }
+          if ([string]::IsNullOrWhiteSpace($targetHost)) { throw 'Could not resolve the Rust compiler host target.' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CODENESS_EXPECTED_TARGET=$targetHost`n", [Text.UTF8Encoding]::new($false))
       - name: Smoke-test the built source binary
-        working-directory: E:\claudex\test\source\codeness-source
+        working-directory: E:\codeness\test\source\codeness-source
         env:
-          CARGO_TARGET_DIR: E:\claudex\test\cargo-target-source-1.100.1
+          CARGO_TARGET_DIR: E:\codeness\test\cargo-target-source-1.100.1
           EXPECTED_SOURCE_SHA: ${{ github.sha }}
         shell: python
         run: |
@@ -420,11 +463,15 @@ jobs:
           from pathlib import Path
 
           root = Path.cwd()
+          export_spec = importlib.util.spec_from_file_location("source_export", root / "scripts/export-source.py")
+          exporter = importlib.util.module_from_spec(export_spec)
+          export_spec.loader.exec_module(exporter)
+          payload = exporter.prepare_payload(root)
           archive_spec = importlib.util.spec_from_file_location("source_archive", root / "scripts/archive-source.py")
           archive = importlib.util.module_from_spec(archive_spec)
           archive_spec.loader.exec_module(archive)
-          package = archive.strict_json_loads((root / "package.json").read_text(encoding="utf-8"))
-          cargo_version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          package = archive.strict_json_loads(payload["package.json"])
+          cargo_version = tomllib.loads(payload["Cargo.toml"].decode("utf-8"))["package"]["version"]
           package_version = package.get("version")
           if not isinstance(cargo_version, str) or not cargo_version.strip() or package_version != cargo_version:
               raise SystemExit("Cargo.toml and package.json versions differ or are invalid")
@@ -432,11 +479,11 @@ jobs:
               raise SystemExit("invalid legacy compatibility version in package.json")
           binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/codeness.exe"
           help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-          expected_help = (root / "rust/prompts/top_level_help.txt").read_text(encoding="utf-8")
+          expected_help = payload["rust/prompts/top_level_help.txt"].decode("utf-8")
           if help_result.returncode != 0 or help_result.stdout != expected_help:
               raise SystemExit(f"source binary --help did not exactly match its embedded asset: {help_result.returncode}")
           print_help_result = subprocess.run([str(binary), "-p", "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
-          expected_print_help = (root / "rust/prompts/top_level_print_help.txt").read_text(encoding="utf-8")
+          expected_print_help = payload["rust/prompts/top_level_print_help.txt"].decode("utf-8")
           if print_help_result.returncode != 0 or print_help_result.stdout != expected_print_help:
               raise SystemExit(f"source binary -p --help did not exactly match its embedded asset: {print_help_result.returncode}")
           help_all_result = subprocess.run([str(binary), "--help-all"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)

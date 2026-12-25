@@ -33,7 +33,7 @@
 //!    and the `diff --git` split recognizes `\n`, `\r`, U+2028 and U+2029 as
 //!    line starts.
 
-use std::sync::OnceLock;
+use std::{collections::HashSet, sync::OnceLock};
 
 use regex::Regex;
 
@@ -73,6 +73,8 @@ pub struct PerFileStats {
     pub removed: i64,
     pub is_binary: bool,
     pub is_untracked: Option<bool>,
+    /// Source of a rename/copy in the machine-readable `-z` format.
+    pub source_path: Option<String>,
 }
 
 /// An insertion-ordered map with JS `Map`'s `set` semantics: assigning an
@@ -128,6 +130,10 @@ impl<T> OrderedMap<T> {
 
     pub fn entries(&self) -> &[(String, T)] {
         &self.entries
+    }
+
+    pub fn into_entries(self) -> Vec<(String, T)> {
+        self.entries
     }
 }
 
@@ -263,16 +269,92 @@ fn hunk_header_re() -> &'static Regex {
     })
 }
 
-/// `/^a\/(.+?) b\/(.+)$/` (`gitDiff.ts:221`).
-///
-/// JS `.` excludes `\n`, `\r`, U+2028 and U+2029; the explicit class keeps that
-/// behaviour, so a CRLF header (whose second path ends in `\r`) does not match.
-fn file_header_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^a/([^\n\r\x{2028}\x{2029}]+?) b/([^\n\r\x{2028}\x{2029}]+)\z")
-            .expect("file header regex")
-    })
+/// Git C-quotes individual pathnames. Octal escapes encode bytes of a single
+/// UTF-8 string, so decode the bytes together, including any literal runs.
+fn unquote_git_path(path: &str) -> Option<String> {
+    let mut bytes = path.strip_prefix('"')?.strip_suffix('"')?.bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    while let Some(byte) = bytes.next() {
+        out.push(match byte {
+            b'"' => return None,
+            b'\\' => match bytes.next()? {
+                escaped @ (b'\\' | b'"') => escaped,
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                first @ b'0'..=b'3' => {
+                    let (second @ b'0'..=b'7', third @ b'0'..=b'7') =
+                        (bytes.next()?, bytes.next()?)
+                    else {
+                        return None;
+                    };
+                    (first - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                }
+                _ => return None,
+            },
+            literal => literal,
+        });
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The two paths in the first line can each contain " b/". Git spells out
+/// the exact destination before the first hunk, or the source for deletions.
+fn patch_path(file_diff: &str) -> Option<String> {
+    let mut lines = file_diff.split('\n');
+    let header = lines.next()?;
+    if !(header.starts_with("a/") || header.starts_with("\"a/"))
+        || header.contains(['\r', '\u{2028}', '\u{2029}'])
+    {
+        return None;
+    }
+    let mut source = None;
+    for line in lines.take_while(|line| !line.starts_with("@@")) {
+        if let Some(path) = line.strip_prefix("--- ") {
+            source = Some(path);
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            let (name, prefix) = if path == "/dev/null" {
+                (source?, "a/")
+            } else {
+                (path, "b/")
+            };
+            let name = name.strip_suffix('\t').unwrap_or(name);
+            let decoded = unquote_git_path(name);
+            return decoded
+                .as_deref()
+                .unwrap_or(name)
+                .strip_prefix(prefix)
+                .map(str::to_owned);
+        } else if let Some(path) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            return Some(unquote_git_path(path).unwrap_or_else(|| path.to_owned()));
+        }
+    }
+    // Abbreviated patches may contain only the two-path header and hunks.
+    if let Some(index) = header.find(" \"b/") {
+        return unquote_git_path(&header[index + 1..])?
+            .strip_prefix("b/")
+            .map(str::to_owned);
+    }
+    if let Some((old, new)) = header.split_at_checked(header.len() / 2)
+        && let Some(path) = old.strip_prefix("a/")
+        && new.strip_prefix(" b/") == Some(path)
+    {
+        return Some(path.to_owned());
+    }
+    let separator = if header.starts_with('"') {
+        "\" b/"
+    } else {
+        " b/"
+    };
+    let (_, path) = header.split_once(separator)?;
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 /// `/^diff --git /m` (`gitDiff.ts:207`).
@@ -319,28 +401,50 @@ fn split_file_diffs(stdout: &str) -> Vec<&str> {
         .collect()
 }
 
+/// In human-readable numstat, Git compresses shared directories around a
+/// rename. The dialog uses `-z` to keep literal braces and arrows unambiguous.
+fn numstat_path(path: &str) -> String {
+    if let Some(decoded) = unquote_git_path(path) {
+        return decoded;
+    }
+    let Some((from, to)) = path.split_once(" => ") else {
+        return path.to_owned();
+    };
+    if let (Some((prefix, _)), Some((new, suffix))) = (from.rsplit_once('{'), to.split_once('}')) {
+        return format!("{prefix}{new}{suffix}");
+    }
+    unquote_git_path(to).unwrap_or_else(|| to.to_owned())
+}
+
 /// `parseGitNumstat` (`src/utils/gitDiff.ts:148-189`).
 ///
 /// Format: `<added>\t<removed>\t<filename>`. Lines with fewer than three
 /// tab-separated fields are ignored *and* do not count as files. A `-` in
 /// either count marks a binary file and zeroes both counts. `filesCount` covers
 /// every valid line; `per_file_stats` stores only the first [`MAX_FILES`] keys.
-/// A filename may contain tabs and is rejoined from the remaining fields.
+/// With `-z`, rename/copy entries use `<added>\t<removed>\t\0old\0new\0`.
 pub fn parse_git_numstat(stdout: &str) -> NumstatResult {
-    // `stdout.trim().split('\n').filter(Boolean)` — note `.trim()` only strips
-    // the *whole* output, so intermediate CRLF lines keep their `\r`.
     let mut stats = GitDiffStats::default();
     let mut per_file_stats = OrderedMap::new();
-
-    for line in js_trim(stdout).split('\n').filter(|line| !line.is_empty()) {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
+    let nul = stdout.contains('\0');
+    let mut records = stdout.split_terminator(if nul { '\0' } else { '\n' });
+    while let Some(line) = records.next() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(add), Some(remove), Some(mut path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
-        }
+        };
+        let source_path = if nul && path.is_empty() {
+            let (Some(source), Some(destination)) = (records.next(), records.next()) else {
+                break;
+            };
+            path = destination;
+            Some(source)
+        } else {
+            None
+        };
         stats.files_count = stats.files_count.saturating_add(1);
-        let add = parts[0];
-        let remove = parts[1];
-        let file_path = parts[2..].join("\t");
         let is_binary = add == "-" || remove == "-";
         let file_added = if is_binary { 0 } else { js_parse_int10(add) };
         let file_removed = if is_binary { 0 } else { js_parse_int10(remove) };
@@ -350,12 +454,17 @@ pub fn parse_git_numstat(stdout: &str) -> NumstatResult {
         stats.lines_removed = stats.lines_removed.saturating_add(file_removed);
         if per_file_stats.len() < MAX_FILES {
             per_file_stats.insert(
-                file_path,
+                if nul {
+                    path.to_owned()
+                } else {
+                    numstat_path(path.trim_end_matches('\r'))
+                },
                 PerFileStats {
                     added: file_added,
                     removed: file_removed,
                     is_binary,
                     is_untracked: None,
+                    source_path: source_path.map(str::to_owned),
                 },
             );
         }
@@ -365,6 +474,15 @@ pub fn parse_git_numstat(stdout: &str) -> NumstatResult {
         stats,
         per_file_stats,
     }
+}
+
+/// Missing hunks are normal for mode changes, empty files and pure renames.
+/// Keep the actual limits hit by the parser alongside the hunk map.
+#[derive(Default)]
+pub(crate) struct ParsedPatch {
+    pub hunks: OrderedMap<Vec<PatchHunk>>,
+    pub oversized: HashSet<String>,
+    pub truncated: HashSet<String>,
 }
 
 /// `parseGitDiff` (`src/utils/gitDiff.ts:200-298`).
@@ -377,38 +495,39 @@ pub fn parse_git_numstat(stdout: &str) -> NumstatResult {
 /// Caps: at most [`MAX_FILES`] files, files whose diff exceeds
 /// [`MAX_DIFF_SIZE_BYTES`] are skipped entirely, and only the first
 /// [`MAX_LINES_PER_FILE`] content lines per file are retained.
+#[allow(dead_code)] // Map-only interface for callers that don't display limits.
 pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
-    let mut result = OrderedMap::new();
+    parse_git_diff_with_limits(stdout).hunks
+}
+
+pub(crate) fn parse_git_diff_with_limits(stdout: &str) -> ParsedPatch {
+    let mut result = ParsedPatch::default();
     if js_trim(stdout).is_empty() {
         return result;
     }
 
     for file_diff in split_file_diffs(stdout) {
-        if result.len() >= MAX_FILES {
+        if result.hunks.len() >= MAX_FILES {
             break;
         }
-        if js_length(file_diff) > MAX_DIFF_SIZE_BYTES {
-            continue;
-        }
-        let mut lines = file_diff.split('\n');
-        let Some(header) = lines
-            .next()
-            .and_then(|line| file_header_re().captures(line))
-        else {
+        let Some(file_path) = patch_path(file_diff) else {
             continue;
         };
-        let file_path = header
-            .get(2)
-            .or_else(|| header.get(1))
-            .map_or("", |capture| capture.as_str())
-            .to_owned();
+        if js_length(file_diff) > MAX_DIFF_SIZE_BYTES {
+            result.oversized.insert(file_path);
+            continue;
+        }
 
         let mut file_hunks: Vec<PatchHunk> = Vec::new();
         let mut current_hunk: Option<PatchHunk> = None;
         let mut line_count = 0usize;
 
-        for line in lines {
+        for line in file_diff.split_terminator('\n').skip(1) {
             if let Some(captures) = hunk_header_re().captures(line) {
+                if line_count >= MAX_LINES_PER_FILE {
+                    result.truncated.insert(file_path.clone());
+                    break;
+                }
                 if let Some(hunk) = current_hunk.take() {
                     file_hunks.push(hunk);
                 }
@@ -422,18 +541,7 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
                 continue;
             }
 
-            if line.starts_with("index ")
-                || line.starts_with("---")
-                || line.starts_with("+++")
-                || line.starts_with("new file")
-                || line.starts_with("deleted file")
-                || line.starts_with("old mode")
-                || line.starts_with("new mode")
-                || line.starts_with("Binary files")
-            {
-                continue;
-            }
-
+            // Inside a hunk, `+++` and `---` are ordinary changed text.
             if let Some(hunk) = current_hunk.as_mut()
                 && (line.starts_with('+')
                     || line.starts_with('-')
@@ -441,9 +549,10 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
                     || line.is_empty())
             {
                 if line_count >= MAX_LINES_PER_FILE {
-                    continue;
+                    result.truncated.insert(file_path.clone());
+                    break;
                 }
-                hunk.lines.push((*line).to_owned());
+                hunk.lines.push(line.to_owned());
                 line_count += 1;
             }
         }
@@ -452,7 +561,7 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
             file_hunks.push(hunk);
         }
         if !file_hunks.is_empty() {
-            result.insert(file_path, file_hunks);
+            result.hunks.insert(file_path, file_hunks);
         }
     }
 
@@ -511,14 +620,16 @@ pub fn parse_raw_diff_to_tool_use_diff(
     let mut additions = 0i64;
     let mut deletions = 0i64;
     for line in raw_diff.split('\n') {
-        if line.starts_with("@@") {
+        if line.starts_with("diff --git ") {
+            in_hunks = false;
+        } else if line.starts_with("@@") {
             in_hunks = true;
         }
         if in_hunks {
             patch_lines.push(line);
-            if line.starts_with('+') && !line.starts_with("+++") {
+            if line.starts_with('+') {
                 additions = additions.saturating_add(1);
-            } else if line.starts_with('-') && !line.starts_with("---") {
+            } else if line.starts_with('-') {
                 deletions = deletions.saturating_add(1);
             }
         }
@@ -565,302 +676,95 @@ pub fn synthetic_diff_from_content(filename: &str, content: &str) -> ToolUseDiff
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_numstat_preserves_literal_names_and_reads_rename_pairs() {
+        let result = parse_git_numstat(concat!(
+            "1\t2\t\0old\tname\0new\nname\0",
+            "-\t-\t\"a => b\"\0",
+            "3\t0\t trailing \0",
+            "4\t0\t\0incomplete\0",
+        ));
+        assert_eq!(result.stats.files_count, 3);
+        assert_eq!(
+            (result.stats.lines_added, result.stats.lines_removed),
+            (4, 2)
+        );
+        let stats = result.per_file_stats;
+        assert_eq!(
+            stats.get("new\nname").unwrap().source_path.as_deref(),
+            Some("old\tname")
+        );
+        assert!(stats.get("\"a => b\"").unwrap().is_binary);
+        assert_eq!(stats.get(" trailing ").unwrap().added, 3);
+    }
+
+    #[test]
+    fn textual_numstat_matches_c_quoted_and_renamed_patches() {
+        let quoted = r#"\344\270\255\346\226\207\t\"x\"\\y"#;
+        let stats = parse_git_numstat(&format!(
+            "1\t0\t\"{quoted}\"\n1\t0\tsrc/{{old dir => new dir}}/f\n"
+        ));
+        let hunks = parse_git_diff(&format!(
+            "diff --git \"a/{quoted}\" \"b/{quoted}\"\n@@ -0,0 +1 @@\n+first\n\
+             diff --git a/src/old dir/f b/src/new dir/f\nrename to src/new dir/f\n@@ -0,0 +1 @@\n+second\n"
+        ));
+        for name in ["中文\t\"x\"\\y", "src/new dir/f"] {
+            assert_eq!(stats.per_file_stats.get(name).unwrap().added, 1);
+            assert_eq!(hunks.get(name).unwrap()[0].lines.len(), 1);
+        }
+        assert!(unquote_git_path(r#""\400""#).is_none());
+        assert!(unquote_git_path(r#""\10""#).is_none());
+    }
+
+    #[test]
+    fn ambiguous_header_and_deleted_paths_keep_the_whole_name() {
+        let hunks = parse_git_diff(concat!(
+            "diff --git a/a b/path b/a b/path\n@@ -0,0 +1 @@\n+one\n",
+            "diff --git a/old b/dir b/new b/name\n--- a/old b/dir\t\n+++ b/new b/name\t\n@@ -0,0 +1 @@\n+two\n",
+            "diff --git a/gone b/f b/gone b/f\n--- a/gone b/f\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-three\n",
+        ));
+        assert_eq!(hunks.get("a b/path").unwrap()[0].lines, ["+one"]);
+        assert_eq!(hunks.get("new b/name").unwrap()[0].lines, ["+two"]);
+        assert_eq!(hunks.get("gone b/f").unwrap()[0].lines, ["-three"]);
+    }
+
+    #[test]
+    fn header_like_content_is_retained_and_counted_once() {
+        let raw = "diff --git a/p b/p\n--- a/p\n+++ b/p\n@@ -1 +1 @@\n---old\n+++new\n";
+        let hunks = parse_git_diff(raw);
+        assert_eq!(hunks.get("p").unwrap()[0].lines, ["---old", "+++new"]);
+        let tool = parse_raw_diff_to_tool_use_diff("p", raw, ToolUseDiffStatus::Modified);
+        assert_eq!((tool.additions, tool.deletions), (1, 1));
+    }
+
+    #[test]
+    fn exact_cap_is_complete_but_an_extra_context_row_or_hunk_is_truncated() {
+        let exact = format!(
+            "diff --git a/p b/p\n@@ -1,400 +1,400 @@\n{}",
+            " context\n".repeat(MAX_LINES_PER_FILE)
+        );
+        assert!(parse_git_diff_with_limits(&exact).truncated.is_empty());
+        for extra in [" context\n", "@@ -900 +900 @@\n-a\n+b\n"] {
+            let patch = parse_git_diff_with_limits(&format!("{exact}{extra}"));
+            assert!(patch.truncated.contains("p"));
+            let hunks = patch.hunks.get("p").unwrap();
+            assert_eq!(hunks.len(), 1);
+            assert_eq!(hunks[0].lines.len(), MAX_LINES_PER_FILE);
+        }
+    }
+
+    #[test]
+    fn only_oversized_patches_hit_the_size_limit() {
+        let patch = parse_git_diff_with_limits(&format!(
+            "diff --git a/old b/new\nrename from old\nrename to new\n\
+             diff --git a/huge b/huge\n@@ -0,0 +1 @@\n+{}\n",
+            "x".repeat(MAX_DIFF_SIZE_BYTES)
+        ));
+        assert!(patch.hunks.is_empty());
+        assert_eq!(patch.oversized, HashSet::from(["huge".to_owned()]));
+    }
+}

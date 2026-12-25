@@ -23,13 +23,14 @@
 //! generate a *fresh* slug (the fork path), while resume restores whatever slug
 //! the transcript recorded.
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::plan_mode_state::PlanModeState;
 use crate::session_jsonl::{EntryKind, TranscriptBlock, TranscriptEntry};
 use crate::words::{Rng, generate_word_slug};
-use crate::plan_mode_state::PlanModeState;
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PlanModeState {
@@ -43,7 +44,7 @@ impl PlanModeState {
     /// `getPlan`: the current plan file contents, if it exists.
     pub fn read_plan(&self) -> Option<String> {
         let path = self.plan_file_path()?;
-        fs::read_to_string(path).ok()
+        read_plan_file(&path)
     }
 
     /// Write the plan to the session's plan file, creating the directory.
@@ -62,6 +63,12 @@ pub const MAX_SLUG_RETRIES: usize = 10;
 /// `EXIT_PLAN_MODE_V2_TOOL_NAME` (`src/tools/ExitPlanModeTool/constants.ts`),
 /// the tool name whose `input.plan` is one of the three recovery sources.
 pub const EXIT_PLAN_MODE_TOOL_NAME: &str = "ExitPlanMode";
+
+/// Bound model-authored plan files before allocating their contents. Plans are
+/// displayed in the TUI and submitted back through the tool layer, so a
+/// malformed or unexpectedly large file must fail closed like any other read
+/// error.
+const MAX_PLAN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// `getPlansDirectory()` (`plans.ts:79-111`): the directory plan files live in.
 ///
@@ -246,7 +253,55 @@ pub fn unique_plan_slug<R: Rng>(plans_dir: &Path, rng: &mut R) -> String {
 /// failure. Legacy distinguishes ENOENT from other errors only to log; the
 /// caller-visible answer is `null` either way.
 pub fn read_plan_file(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok()
+    read_plan_file_result(path).ok()
+}
+
+fn read_plan_file_result(path: &Path) -> io::Result<String> {
+    read_plan_file_result_with_limit(path, MAX_PLAN_FILE_BYTES)
+}
+
+fn read_plan_file_result_with_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plan path is not a regular file",
+        ));
+    }
+    let bytes = read_plan_bytes_from_reader(file, metadata.len(), max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("plan is not UTF-8: {error}"),
+        )
+    })
+}
+
+fn read_plan_bytes_from_reader(
+    mut reader: impl Read,
+    initial_len: u64,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if initial_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plan exceeds the configured size limit",
+        ));
+    }
+    let capacity = usize::try_from(initial_len.min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plan exceeds the configured size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// The write half of `ExitPlanMode` (`permissions.rs::write_plan`): create the
@@ -276,7 +331,7 @@ pub fn slug_from_transcript(entries: &[TranscriptEntry]) -> Option<String> {
 /// `recoverPlanFromMessages()` (`plans.ts:279-326`), newest entry first.
 ///
 /// Three shapes, exactly as legacy documents them:
-/// 1. an `ExitPlanMode` tool_use whose `input.plan` is a non-empty string;
+/// 1. an `ExitPlanMode` `tool_use` whose `input.plan` is a non-empty string;
 /// 2. a user entry with a non-empty `planContent` field;
 /// 3. an `attachment` entry of type `plan_file_reference` with a non-empty
 ///    `planContent`.
@@ -386,7 +441,7 @@ pub fn restore_plan_file(
     remote: bool,
 ) -> bool {
     let path = plan_file_path(plans_dir, slug, None);
-    match fs::read_to_string(&path) {
+    match read_plan_file_result(&path) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !remote {
@@ -478,7 +533,7 @@ pub fn persist_file_snapshot_if_remote_in(
     }
     pending_file_snapshots()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(plan_path.to_path_buf());
     true
 }
@@ -491,7 +546,7 @@ pub fn take_pending_file_snapshots() -> Vec<PathBuf> {
     std::mem::take(
         &mut *pending_file_snapshots()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
     )
 }
 
@@ -504,567 +559,57 @@ fn pending_file_snapshots() -> &'static std::sync::Mutex<Vec<PathBuf>> {
     PENDING.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod plan_file_read_bounds_tests {
+    use super::{read_plan_bytes_from_reader, read_plan_file_result_with_limit};
+    use std::io::{self, Cursor, Read};
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn plan_reader_accepts_exact_limit_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("plan.md");
+        std::fs::write(&path, vec![b'x'; 16]).unwrap();
+        assert_eq!(
+            read_plan_file_result_with_limit(&path, 16).unwrap().len(),
+            16
+        );
+        std::fs::write(&path, vec![b'x'; 17]).unwrap();
+        assert!(read_plan_file_result_with_limit(&path, 16).is_err());
+        assert_eq!(std::fs::read(&path).unwrap().len(), 17);
+    }
+
+    #[test]
+    fn plan_reader_stops_at_cap_plus_one_when_file_grows_after_metadata() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 32]),
+            consumed: 0,
+        };
+        let error = read_plan_bytes_from_reader(&mut reader, 4, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.consumed, 5);
+    }
+
+    #[test]
+    fn initially_oversized_plan_is_rejected_without_reading() {
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![b'x'; 32]),
+            consumed: 0,
+        };
+        let error = read_plan_bytes_from_reader(&mut reader, 5, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.consumed, 0);
+    }
+}

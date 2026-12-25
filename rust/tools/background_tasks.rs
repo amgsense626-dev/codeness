@@ -635,6 +635,16 @@ impl BackgroundTasks {
         })
     }
 
+    #[cfg(test)]
+    fn with_watchdog_interval(
+        tasks_dir: impl Into<PathBuf>,
+        watchdog_interval: Duration,
+    ) -> Result<Self> {
+        let mut tasks = Self::new(tasks_dir)?;
+        tasks.watchdog_interval = watchdog_interval;
+        Ok(tasks)
+    }
+
     pub(crate) fn new_ephemeral(task_list: &str) -> Result<(Self, EphemeralAgentSession)> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("codeness-agent-session-").rand_bytes(20);
@@ -692,25 +702,6 @@ impl BackgroundTasks {
         };
         Ok((tasks, session))
     }
-
-    
-
-
-
-
-
-
-     
-
-    
-
-
-
-
-
-
-
-     
 
     pub fn tasks_dir(&self) -> &Path {
         &self.tasks_dir
@@ -944,20 +935,43 @@ impl BackgroundTasks {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = match builder.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = fs::remove_file(&output_path);
-                return Err(error).with_context(|| format!("could not start background task {id}"));
-            }
-        };
         #[cfg(windows)]
-        let job = {
-            use std::os::windows::io::AsRawHandle;
-            match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
-                Ok(job) if job.assign(child.as_raw_handle().cast()).is_ok() => Some(TaskJob(job)),
-                _ => None,
-            }
+        let (mut child, job) = {
+            // Create the child suspended, assign it to the kill-on-close job,
+            // and only then resume its initial thread. `Command::spawn` still
+            // creates the requested stdout/stderr pipes, so the pump threads
+            // below retain the same capture path while descendants cannot race
+            // ahead of job assignment. A job setup failure is a spawn failure:
+            // do not silently launch an uncontained background command.
+            let job = match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not create process job for task {id}"));
+                }
+            };
+            let child = match job.spawn_helper(&mut builder, 0) {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not start background task {id}"));
+                }
+            };
+            (child, Some(TaskJob(job)))
+        };
+        #[cfg(not(windows))]
+        let mut child = {
+            let child = match builder.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Err(error)
+                        .with_context(|| format!("could not start background task {id}"));
+                }
+            };
+            child
         };
         let cap = Arc::new(OutputCap::new(self.output_limit));
         let mut pumps = Vec::new();
@@ -1061,8 +1075,7 @@ impl BackgroundTasks {
         task.status = status.to_owned();
         task.exit_code = exit_code;
         task.error = Some(message.to_owned());
-        join_pumps(task);
-        task.ended = Some(Instant::now());
+        finish_shell_task(task);
         Ok(())
     }
 
@@ -1159,11 +1172,7 @@ impl BackgroundTasks {
         }
         terminate_owned_task(task);
         task.status = "killed".to_owned();
-        // The pipes close when the tree is dead; join the pumps before the
-        // caller sees `killed` so "stopped" also means "the output file is no
-        // longer growing", not just "the status flag changed".
-        join_pumps(task);
-        task.ended = Some(Instant::now());
+        finish_shell_task(task);
         Ok(task.clone())
     }
 
@@ -1174,6 +1183,9 @@ impl BackgroundTasks {
             .iter_mut()
             .find(|task| task.id == task_id)
             .with_context(|| format!("No task found with ID: {task_id}"))?;
+        if task.child.is_some() {
+            bail!("Cannot replace the status of an owned shell task {task_id}");
+        }
         if task.task_type == "local_agent"
             && (task.agent_cancellation.is_some() || is_terminal(&task.status))
         {
@@ -1396,8 +1408,7 @@ impl BackgroundTasks {
         out
     }
 
-    
-/// `applyTaskOffsetsAndEvictions` (`src/utils/task/framework.ts:213-249`):
+    /// `applyTaskOffsetsAndEvictions` (`src/utils/task/framework.ts:213-249`):
     /// merge both patches against fresh state. An offset whose task stopped
     /// running during the disk read is dropped; an eviction re-checks
     /// terminal+notified and the `evictAfter` grace deadline before removing.
@@ -1496,6 +1507,150 @@ impl BackgroundTasks {
     }
 }
 
+#[cfg(all(test, windows))]
+mod process_job_tests {
+    use super::*;
+    use crate::lifecycle::windows_process;
+    use std::os::windows::process::CommandExt;
+
+    fn worker_command() -> Command {
+        let prefix = module_path!().split_once("::").unwrap().1;
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            &format!("{prefix}::process_tree_worker"),
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+        command
+    }
+
+    // Re-enter this test in two processes so the descendant inherits the
+    // launcher's pipes and can keep them open past its exit.
+    #[test]
+    fn process_tree_worker() {
+        let Some(directory) = std::env::var_os("CODENESS_BACKGROUND_JOB_FIXTURE") else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        let pid = std::process::id().to_string();
+        if std::env::var_os("CODENESS_BACKGROUND_JOB_DESCENDANT").is_some() {
+            fs::write(directory.join("descendant.pid"), pid).unwrap();
+            std::println!("background-pipe-probe");
+            thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let mut descendant = worker_command()
+            .env("CODENESS_BACKGROUND_JOB_DESCENDANT", "1")
+            .creation_flags(windows_process::PROCESS_CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        fs::write(directory.join("launcher.pid"), pid).unwrap();
+        while descendant.try_wait().unwrap().is_none() {
+            if let Ok(text) = fs::read_to_string(directory.join("exit.code"))
+                && let Ok(code) = text.parse()
+            {
+                std::process::exit(code);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("descendant exited before the launcher");
+    }
+
+    #[test]
+    fn background_task_captures_piped_output_and_stop_kills_early_descendant() {
+        check_background_tree(None);
+    }
+
+    #[test]
+    fn background_task_exit_releases_job_and_inherited_pipes() {
+        check_background_tree(Some(0));
+        check_background_tree(Some(23));
+    }
+
+    fn check_background_tree(exit_code: Option<i32>) {
+        let directory = tempfile::tempdir().expect("create background task fixture");
+        let descendant_pid_path = directory.path().join("descendant.pid");
+        let launcher_pid_path = directory.path().join("launcher.pid");
+        let output_dir = directory.path().join("tasks");
+        let mut command = worker_command();
+        command.env("CODENESS_BACKGROUND_JOB_FIXTURE", directory.path());
+        let tasks = BackgroundTasks::with_watchdog_interval(&output_dir, Duration::from_millis(20))
+            .expect("create task registry");
+        let (task, output_path) = tasks
+            .spawn_shell_command(command, "process-tree-probe", "job ownership probe")
+            .expect("spawn suspended and job-owned background process");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (launcher_pid, descendant_pid) = loop {
+            let launcher_pid = fs::read_to_string(&launcher_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            let descendant_pid = fs::read_to_string(&descendant_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            let output = fs::read_to_string(&output_path).unwrap_or_default();
+            if let (Some(launcher_pid), Some(descendant_pid)) = (launcher_pid, descendant_pid)
+                && output.contains("background-pipe-probe")
+            {
+                break (launcher_pid, descendant_pid);
+            }
+            let current = tasks.get(&task.id).unwrap();
+            if Instant::now() >= deadline || is_terminal(&current.status) {
+                let _ = tasks.stop(&task.id);
+                panic!(
+                    "worker startup failed: {current:?}, launcher={launcher_pid:?}, descendant={descendant_pid:?}, output={output:?}"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(windows_process::presence(launcher_pid).unwrap());
+        assert!(windows_process::presence(descendant_pid).unwrap());
+        assert!(tasks.set_status(&task.id, "completed", None).is_err());
+        let settled = if let Some(code) = exit_code {
+            fs::write(directory.path().join("exit.code"), code.to_string()).unwrap();
+            let settled = tasks
+                .wait(&task.id, Duration::from_secs(5), &|| false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                settled.status,
+                if code == 0 { "completed" } else { "failed" }
+            );
+            assert_eq!(settled.exit_code, Some(code));
+            settled
+        } else {
+            let settled = tasks.stop(&task.id).expect("stop background process tree");
+            assert_eq!(settled.status, "killed");
+            settled
+        };
+        // Snapshots always omit the handles. Inspect the retained record itself.
+        {
+            let records = tasks.lock().unwrap();
+            assert!(records[0].child.is_none());
+            assert!(records[0].job.is_none());
+        }
+        assert!(
+            tasks
+                .output_text(&settled)
+                .contains("background-pipe-probe"),
+            "stdout must remain piped through suspended job creation"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let launcher = windows_process::presence(launcher_pid);
+            let descendant = windows_process::presence(descendant_pid);
+            if matches!(launcher, Ok(false)) && matches!(descendant, Ok(false)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "settled task left a process in the job: launcher={launcher:?}, descendant={descendant:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// One newly-terminal shell task's notification payload (see
 /// [`BackgroundTasks::drain_shell_notifications`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1581,8 +1736,7 @@ fn refresh_task(task: &mut RunningTask) {
                 // block to its timeout on an unrecoverable record.
                 task.status = "failed".to_owned();
                 task.error = Some(format!("could not query background task status: {error}"));
-                join_pumps(task);
-                task.ended = Some(Instant::now());
+                finish_shell_task(task);
                 return;
             }
         }
@@ -1593,20 +1747,24 @@ fn refresh_task(task: &mut RunningTask) {
     } else {
         "failed".to_owned()
     };
-    // Settle only after the pumps have drained, so `output_text` cannot report a
-    // `completed` task with a truncated `<output>`: the child's exit is
-    // observable before its last bytes reach the file.
-    join_pumps(task);
-    task.ended = Some(Instant::now());
+    finish_shell_task(task);
 }
 
-/// Wait (bounded) for the task's stdout/stderr pumps to drain.
+/// Release the process tree and drain its final output before exposing a
+/// terminal task to callers. The registry may retain the record indefinitely.
 ///
 /// Bounded because a pump can be held open by a grandchild that inherited the
 /// pipe; in that case the bytes already written are the correct answer and
 /// waiting longer would hang the caller. `join` on a finished handle returns
 /// immediately, so the common path costs nothing.
-fn join_pumps(task: &mut RunningTask) {
+fn finish_shell_task(task: &mut RunningTask) {
+    #[cfg(windows)]
+    {
+        // Descendants may still own pipe writers after the launcher exits.
+        // Close the kill-on-close job before waiting for EOF on either pump.
+        drop(task.job.take());
+        drop(task.child.take());
+    }
     let pumps = std::mem::take(&mut task.pumps);
     let deadline = Instant::now() + Duration::from_secs(2);
     for pump in pumps {
@@ -1619,6 +1777,7 @@ fn join_pumps(task: &mut RunningTask) {
         // A still-running pump is detached deliberately: `JoinHandle`'s drop
         // does not kill the thread, which keeps draining into the file.
     }
+    task.ended = Some(Instant::now());
 }
 
 /// The shared byte budget for one task's two pumps.
@@ -2126,1360 +2285,3 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
         _ => return None,
     })
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

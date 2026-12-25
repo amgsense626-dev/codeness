@@ -2,11 +2,8 @@ use std::ffi::{OsStr, OsString};
 
 use crate::headless_policy::STRICT_AUTOMATION_ENV;
 
-pub const CONFIG_ROOT_ENV_VARS: [&str; 3] = [
-    "CODENESS_CONFIG_DIR",
-    "CLAUDE_CONFIG_DIR",
-    "USERPROFILE",
-];
+pub const CONFIG_ROOT_ENV_VARS: [&str; 3] =
+    ["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "USERPROFILE"];
 
 #[derive(Clone, Debug)]
 pub struct StartupEnvironment {
@@ -56,5 +53,38 @@ pub struct StartupEnvironmentGuard<'a> {
 impl Drop for StartupEnvironmentGuard<'_> {
     fn drop(&mut self) {
         self.environment.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONFIG_ROOT_ENV_VARS, StartupEnvironment};
+    use crate::env_guard::EnvGuard;
+
+    #[test]
+    fn guard_restores_captured_environment_values() {
+        let _restore_original_strict_value =
+            EnvGuard::set_optional(crate::headless_policy::STRICT_AUTOMATION_ENV, None);
+        let captured = StartupEnvironment::capture();
+        let names = CONFIG_ROOT_ENV_VARS
+            .into_iter()
+            .chain([crate::headless_policy::STRICT_AUTOMATION_ENV]);
+
+        {
+            let _restore_on_drop = captured.guard();
+            let marker = format!("startup-env-guard-test-{}", std::process::id());
+            for name in names.clone() {
+                // SAFETY: EnvGuard holds the shared test environment lock.
+                unsafe { std::env::set_var(name, &marker) };
+            }
+        }
+
+        for name in names {
+            assert_eq!(
+                std::env::var_os(name).as_deref(),
+                captured.value(name),
+                "{name}"
+            );
+        }
     }
 }

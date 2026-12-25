@@ -260,280 +260,6 @@ pub fn is_coordinator(inputs: &SummaryGateInputs<'_>) -> bool {
     inputs.coordinator_mode_feature && crate::attribution::env_truthy(inputs.coordinator_mode_env)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
-
 // ---------------------------------------------------------------------------
 // Prompt construction — `agentSummary.ts:28-44`
 // ---------------------------------------------------------------------------
@@ -882,874 +608,144 @@ impl SummaryLoop {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod incomplete_tool_call_tests {
+    use super::{Block, Content, Msg, Role, filter_incomplete_tool_calls};
+
+    fn assistant_with_tool_uses(ids: &[Option<&str>]) -> Msg {
+        Msg {
+            role: Role::Assistant,
+            content: Content::Blocks(
+                ids.iter()
+                    .map(|id| Block::ToolUse {
+                        id: id.map(str::to_owned),
+                    })
+                    .collect(),
+            ),
+            is_api_error_message: false,
+        }
+    }
+
+    fn user_with_tool_results(ids: &[Option<&str>]) -> Msg {
+        Msg {
+            role: Role::User,
+            content: Content::Blocks(
+                ids.iter()
+                    .map(|id| Block::ToolResult {
+                        tool_use_id: id.map(str::to_owned),
+                    })
+                    .collect(),
+            ),
+            is_api_error_message: false,
+        }
+    }
+
+    fn other_with_tool_result(id: &str) -> Msg {
+        Msg {
+            role: Role::Other,
+            content: Content::Blocks(vec![Block::ToolResult {
+                tool_use_id: Some(id.to_owned()),
+            }]),
+            is_api_error_message: false,
+        }
+    }
+
+    fn marker(role: Role, text: &str) -> Msg {
+        Msg {
+            role,
+            content: Content::Blocks(vec![Block::Text {
+                text: text.to_owned(),
+            }]),
+            is_api_error_message: false,
+        }
+    }
+
+    fn text_marker(message: &Msg) -> Option<&str> {
+        match &message.content {
+            Content::Blocks(blocks) => blocks.iter().find_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            }),
+            Content::NotArray | Content::Missing => None,
+        }
+    }
+
+    #[test]
+    fn user_results_rescue_calls_in_every_message_order() {
+        let messages = [
+            assistant_with_tool_uses(&[Some("call-a")]),
+            user_with_tool_results(&[Some("call-a")]),
+            marker(Role::Other, "keep-this-role"),
+        ];
+
+        let mut permutation_count = 0;
+        for first in 0..messages.len() {
+            for second in 0..messages.len() {
+                for third in 0..messages.len() {
+                    if first == second || first == third || second == third {
+                        continue;
+                    }
+
+                    let permutation = [&messages[first], &messages[second], &messages[third]];
+                    let input = permutation.into_iter().cloned().collect::<Vec<_>>();
+                    let filtered = filter_incomplete_tool_calls(&input);
+
+                    assert_eq!(filtered, input, "permutation [{first}, {second}, {third}]");
+                    assert_eq!(
+                        filtered.len(),
+                        3,
+                        "permutation [{first}, {second}, {third}]"
+                    );
+                    permutation_count += 1;
+                }
+            }
+        }
+
+        assert_eq!(permutation_count, 6);
+    }
+
+    #[test]
+    fn only_nonempty_user_results_resolve_nonempty_assistant_ids() {
+        let input = vec![
+            assistant_with_tool_uses(&[Some("missing"), Some("")]),
+            assistant_with_tool_uses(&[Some("resolved"), Some("missing-too")]),
+            assistant_with_tool_uses(&[None, Some("")]),
+            user_with_tool_results(&[Some("resolved"), Some("")]),
+            other_with_tool_result("missing"),
+            marker(Role::User, "user-survives"),
+        ];
+
+        let filtered = filter_incomplete_tool_calls(&input);
+
+        assert_eq!(filtered.len(), 4);
+        assert_eq!(text_marker(&filtered[3]), Some("user-survives"));
+        assert!(matches!(filtered[0].role, Role::Assistant));
+        assert_eq!(
+            filtered[0].content,
+            assistant_with_tool_uses(&[None, Some("")]).content
+        );
+        assert!(matches!(filtered[1].role, Role::User));
+        assert!(matches!(filtered[2].role, Role::Other));
+        assert!(matches!(filtered[3].role, Role::User));
+    }
+
+    #[test]
+    fn non_array_content_and_non_assistant_roles_are_preserved() {
+        let input = vec![
+            Msg {
+                role: Role::Assistant,
+                content: Content::NotArray,
+                is_api_error_message: false,
+            },
+            Msg {
+                role: Role::Assistant,
+                content: Content::Missing,
+                is_api_error_message: true,
+            },
+            other_with_tool_result("not-a-user-result"),
+            marker(Role::User, "user-message"),
+        ];
+
+        assert_eq!(filter_incomplete_tool_calls(&input), input);
+    }
+}

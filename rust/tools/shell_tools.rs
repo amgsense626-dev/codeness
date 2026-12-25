@@ -176,7 +176,7 @@ fn parse_timeout_env(raw: &str) -> Option<u64> {
     let digits: String = raw
         .trim_start()
         .chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     if digits.is_empty() {
         return None;
@@ -220,8 +220,10 @@ fn max_timeout_ms() -> u64 {
     env::var("BASH_MAX_TIMEOUT_MS")
         .ok()
         .and_then(|value| parse_timeout_env(&value))
-        .map(|maximum| maximum.max(default))
-        .unwrap_or_else(|| MAX_TIMEOUT_MS.max(default))
+        .map_or_else(
+            || MAX_TIMEOUT_MS.max(default),
+            |maximum| maximum.max(default),
+        )
 }
 
 /// The effective foreground timeout for one shell call:
@@ -236,9 +238,9 @@ fn effective_timeout_ms(name: &str, requested: Option<usize>) -> u64 {
         .filter(|value| *value > 0)
         .map(|value| value as u64);
     match name {
-        "PowerShell" => explicit
-            .map(|value| value.min(max_timeout_ms()))
-            .unwrap_or_else(default_timeout_ms),
+        "PowerShell" => {
+            explicit.map_or_else(default_timeout_ms, |value| value.min(max_timeout_ms()))
+        }
         _ => explicit.unwrap_or_else(default_timeout_ms),
     }
 }
@@ -838,9 +840,10 @@ fn snapshot_ripgrep_resolution(
     exe: Option<&Path>,
 ) -> (String, Vec<String>, Option<String>) {
     if bundled {
-        let command = exe
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| config.command.clone());
+        let command = exe.map_or_else(
+            || config.command.clone(),
+            |path| path.to_string_lossy().into_owned(),
+        );
         return (
             command,
             vec!["--no-config".to_owned()],
@@ -1008,7 +1011,7 @@ fn snapshot_script(
                 shell_quote(&path.to_string_lossy())
             )
         })
-        .unwrap_or_else(|| ":".to_owned());
+        .map_or_else(|| ":".to_owned(), |source| source);
     let output = shell_quote(&destination.to_string_lossy());
     let shell_name = shell
         .file_name()
@@ -1076,9 +1079,7 @@ fn create_shell_snapshot_for(shell: &Path, cancelled: &impl Fn() -> bool) -> Opt
     scrub_subprocess_environment(&mut command);
     let finished = run_snapshot_command(command, SNAPSHOT_TIMEOUT, cancelled)
         .is_ok_and(|status| status.success());
-    let snapshot_size = fs::metadata(&destination)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let snapshot_size = fs::metadata(&destination).map_or(0, |metadata| metadata.len());
     if !finished || snapshot_size == 0 || snapshot_size > SNAPSHOT_MAX_BYTES {
         let _ = fs::remove_file(&destination);
         return None;
@@ -1108,7 +1109,7 @@ fn run_snapshot_command(
         .stderr(Stdio::null());
     let started = Instant::now();
     let job = JobHandle::create()?;
-    let mut child = job.spawn_helper(&mut command)?;
+    let mut child = job.spawn_helper(&mut command, 0)?;
     loop {
         let error = match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(status),
@@ -1179,30 +1180,115 @@ fn session_id_from_environment() -> Option<String> {
     .map(|value| value.to_string_lossy().into_owned())
 }
 
-fn subprocess_env_scrub_enabled() -> bool {
-    // Keep the existing opt-in contract: some build and SDK commands use the
-    // caller's provider credentials. When enabled, scrub native and legacy
-    // provider names alike rather than protecting only the legacy key.
-    env::var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+/// Policy for stripping inherited credential-like environment variables before
+/// spawning a shell subprocess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubprocessEnvScrubPolicy {
+    /// Interactive `Bash`/`PowerShell` tool contract: preserve inherited
+    /// credentials unless `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is explicitly set
+    /// to a truthy value (`1`, `true`, `yes`, `on`).
+    #[default]
+    EnvOptIn,
+    /// Prompt/plugin/skill Markdown `!` shell expansion contract: scrub
+    /// inherited credential-like environment variables by default even when
+    /// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is unset. An explicit falsy value
+    /// (`0`, `false`, `no`, `off`) opts out.
+    DefaultOn,
+}
+
+thread_local! {
+    static SUBPROCESS_ENV_SCRUB_POLICY: std::cell::Cell<SubprocessEnvScrubPolicy> =
+        const { std::cell::Cell::new(SubprocessEnvScrubPolicy::EnvOptIn) };
+}
+
+struct SubprocessEnvScrubPolicyGuard {
+    previous: SubprocessEnvScrubPolicy,
+}
+
+impl Drop for SubprocessEnvScrubPolicyGuard {
+    fn drop(&mut self) {
+        SUBPROCESS_ENV_SCRUB_POLICY.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Run `f` with `policy` active for shell subprocesses prepared on this thread.
+///
+/// The previous policy is restored via a `Drop` guard so nested calls and
+/// unwinding panics cannot leak the policy to later interactive shell calls.
+pub(crate) fn with_subprocess_env_scrub_policy<T>(
+    policy: SubprocessEnvScrubPolicy,
+    f: impl FnOnce() -> T,
+) -> T {
+    let previous = SUBPROCESS_ENV_SCRUB_POLICY.with(|slot| slot.replace(policy));
+    let _guard = SubprocessEnvScrubPolicyGuard { previous };
+    f()
+}
+
+fn current_subprocess_env_scrub_policy() -> SubprocessEnvScrubPolicy {
+    SUBPROCESS_ENV_SCRUB_POLICY.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn has_posix_shell() -> bool {
+    find_suitable_shell().is_some()
+}
+
+fn parse_subprocess_env_scrub_override(raw: Option<&str>) -> Option<bool> {
+    let value = raw?.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn should_scrub_subprocess_env_for(
+    policy: SubprocessEnvScrubPolicy,
+    env_override: Option<&str>,
+) -> bool {
+    match parse_subprocess_env_scrub_override(env_override) {
+        Some(explicit) => explicit,
+        None => matches!(policy, SubprocessEnvScrubPolicy::DefaultOn),
+    }
+}
+
+fn subprocess_env_scrub_enabled_for(policy: SubprocessEnvScrubPolicy) -> bool {
+    // Keep the existing opt-in contract for interactive shell commands (`EnvOptIn`),
+    // while allowing prompt/plugin Markdown shell expansion (`DefaultOn`) to scrub
+    // inherited credentials by default unless explicitly opted out.
+    should_scrub_subprocess_env_for(
+        policy,
+        env::var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB").ok().as_deref(),
+    )
+}
+
+/// Classifies inherited credential environment variable names using the
+/// crate-wide subprocess credential policy in [`crate::security`].
+#[cfg(test)]
+fn is_subprocess_secret_env_name(name: &str) -> bool {
+    crate::security::is_subprocess_credential_env_name(name)
 }
 
 fn scrub_subprocess_environment(command: &mut Command) {
+    scrub_subprocess_environment_with_policy(command, current_subprocess_env_scrub_policy());
+}
+
+fn scrub_subprocess_environment_with_policy(
+    command: &mut Command,
+    policy: SubprocessEnvScrubPolicy,
+) {
     // `subprocessEnv()` (`src/utils/subprocessEnv.ts:84-88`) spreads the
     // upstreamproxy map into every child. It is applied before the scrub
     // (legacy spreads it first) because no proxy key is in the scrub list, so
     // the order is not observable — but keeping legacy's order means a future
     // key added to both lists keeps behaving.
-    for (key, value) in crate::upstream_proxy::get_upstream_proxy_env() {
+    let proxy_env = crate::upstream_proxy::get_upstream_proxy_env();
+    for (key, value) in &proxy_env {
         command.env(key, value);
     }
     crate::lifecycle::windows_process::subprocess_env::apply_shell_environment(
         command,
-        subprocess_env_scrub_enabled(),
+        subprocess_env_scrub_enabled_for(policy),
     );
 }
 
@@ -1588,8 +1674,7 @@ pub fn last_sandbox_decision() -> Option<(String, bool)> {
 pub fn sandboxed_call_count() -> usize {
     SANDBOX_GATE
         .lock()
-        .map(|state| state.sandboxed.load(Ordering::SeqCst))
-        .unwrap_or(0)
+        .map_or(0, |state| state.sandboxed.load(Ordering::SeqCst))
 }
 
 /// Take the wrapper the gate installed, if any.
@@ -1775,6 +1860,7 @@ pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    pub stdout_truncated: bool,
     output_file: Option<OutputFileReport>,
 }
 
@@ -1916,12 +2002,21 @@ fn create_output_sink(path: &Path) -> Result<OutputSink> {
         })
 }
 
+type CapturedOutput = (Vec<u8>, bool);
+
+struct CaptureOutput {
+    receiver: Receiver<Result<CapturedOutput>>,
+    partial: Arc<Mutex<CapturedOutput>>,
+}
+
 fn capture<Writer: Write + Send + 'static>(
     mut stream: impl Read + Send + 'static,
     sink: Option<Arc<Mutex<OutputSink<Writer>>>>,
     live: Option<Arc<Mutex<super::progress::LiveShellOutput>>>,
-) -> Receiver<Result<(Vec<u8>, bool)>> {
+) -> CaptureOutput {
     let (tx, rx) = mpsc::sync_channel(1);
+    let partial = Arc::new(Mutex::new((Vec::new(), false)));
+    let reader_partial = Arc::clone(&partial);
     thread::spawn(move || {
         let mut content = Vec::new();
         let mut buffer = [0; 8192];
@@ -1935,6 +2030,11 @@ fn capture<Writer: Write + Send + 'static>(
                 let remaining = STREAM_LIMIT.saturating_sub(content.len());
                 content.extend_from_slice(&buffer[..size.min(remaining)]);
                 truncated |= size > remaining;
+                if let Ok(mut partial) = reader_partial.lock() {
+                    let remaining = STREAM_LIMIT.saturating_sub(partial.0.len());
+                    partial.0.extend_from_slice(&buffer[..size.min(remaining)]);
+                    partial.1 |= size > remaining;
+                }
                 if let Some(sink) = &sink {
                     let mut sink = sink.lock().unwrap_or_else(|poisoned| {
                         let mut sink = poisoned.into_inner();
@@ -1953,15 +2053,79 @@ fn capture<Writer: Write + Send + 'static>(
         })();
         let _ = tx.send(result);
     });
-    rx
+    CaptureOutput {
+        receiver: rx,
+        partial,
+    }
+}
+
+/// Skip rows on the reader so a large offset uses constant space. Drain the
+/// rest even after filling the page so the child can finish normally.
+fn read_line_page(stream: impl Read, offset: usize) -> Result<(Vec<u8>, bool)> {
+    use std::io::{self, BufRead, BufReader};
+
+    let mut stream = BufReader::new(stream);
+    for _ in 0..offset {
+        if stream.skip_until(b'\n')? == 0 {
+            return Ok((Vec::new(), false));
+        }
+    }
+    let mut bytes = Vec::new();
+    stream
+        .by_ref()
+        .take(STREAM_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() <= STREAM_LIMIT {
+        return Ok((bytes, false));
+    }
+    io::copy(&mut stream, &mut io::sink())?;
+    // A partial row could be a valid number or filename. Leave the entire
+    // record for the following page, even if the split is on a UTF-8 boundary.
+    let end = bytes[..STREAM_LIMIT]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .context("a single search result exceeds the capture limit")?;
+    bytes.truncate(end + 1);
+    Ok((bytes, true))
+}
+
+#[cfg(test)]
+mod line_page_tests {
+    use super::{STREAM_LIMIT, read_line_page};
+
+    #[test]
+    fn page_keeps_whole_rows_and_resumes_at_a_split_scalar() {
+        let first = "x".repeat(STREAM_LIMIT - 3) + "\r\n";
+        let text = format!("{first}界\nlast");
+        assert_eq!(
+            read_line_page(text.as_bytes(), 0).unwrap(),
+            (first.as_bytes().to_vec(), true)
+        );
+        assert_eq!(
+            read_line_page(text.as_bytes(), 1).unwrap(),
+            ("界\nlast".as_bytes().to_vec(), false)
+        );
+        assert_eq!(
+            read_line_page(text.as_bytes(), usize::MAX).unwrap(),
+            (Vec::new(), false)
+        );
+    }
+
+    #[test]
+    fn page_retains_exact_limit_but_rejects_an_oversized_first_row() {
+        let mut row = vec![b'x'; STREAM_LIMIT];
+        assert_eq!(read_line_page(&row[..], 0).unwrap(), (row.clone(), false));
+        row.push(b'x');
+        assert!(read_line_page(&row[..], 0).is_err());
+    }
 }
 
 fn receive_capture(
-    receiver: Receiver<Result<(Vec<u8>, bool)>>,
+    capture: &CaptureOutput,
     started: Instant,
     timeout: Duration,
     cancelled: &impl Fn() -> bool,
-) -> Result<(Vec<u8>, bool)> {
+) -> Result<CapturedOutput> {
     loop {
         if cancelled() {
             bail!("tool execution cancelled");
@@ -1969,7 +2133,7 @@ fn receive_capture(
         if started.elapsed() >= timeout {
             bail!("tool process timed out waiting for output pipes");
         }
-        match receiver.recv_timeout(Duration::from_millis(25)) {
+        match capture.receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("tool process output reader stopped"),
@@ -1986,14 +2150,37 @@ fn receive_capture(
 /// `run_bounded_inner`), so a command that printed forty lines of compiler
 /// errors and then hung surfaced as the single sentence "tool process timed
 /// out" and the model had nothing to act on.
-fn drain_partial_capture(
-    receiver: Receiver<Result<(Vec<u8>, bool)>>,
-    grace: Duration,
-) -> Option<(Vec<u8>, bool)> {
-    match receiver.recv_timeout(grace) {
+fn drain_partial_capture(capture: &CaptureOutput, grace: Duration) -> Option<CapturedOutput> {
+    match capture.receiver.recv_timeout(grace) {
         Ok(Ok(output)) => Some(output),
-        _ => None,
+        _ => capture.partial.lock().ok().map(|partial| partial.clone()),
     }
+}
+
+fn partial_capture_detail(out: &CaptureOutput, err: &CaptureOutput) -> String {
+    let mut detail = String::new();
+    for (name, capture) in [("stdout", out), ("stderr", err)] {
+        let Some((bytes, truncated)) = drain_partial_capture(capture, Duration::from_millis(150))
+        else {
+            continue;
+        };
+        let text = decode_shell_output(&bytes);
+        let trimmed = text.trim_end();
+        if !trimmed.is_empty() {
+            detail.push_str(name);
+            detail.push_str(": ");
+            detail.push_str(trimmed);
+            detail.push('\n');
+        }
+        if truncated {
+            detail.push('[');
+            detail.push_str(name);
+            detail.push_str(" output truncated at ");
+            detail.push_str(&STREAM_LIMIT.to_string());
+            detail.push_str(" bytes]\n");
+        }
+    }
+    detail
 }
 
 fn terminate_child(child: &mut std::process::Child) {
@@ -2010,6 +2197,31 @@ fn terminate_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Terminate a foreground process tree when the Windows job was installed.
+///
+/// The job is intentionally not configured with KILL_ON_JOB_CLOSE: legacy
+/// foreground commands may launch a service and then exit successfully, and
+/// that service is allowed to outlive the shell call. The owner explicitly
+/// terminates the job only on cancellation, timeout, or a failed pipe drain.
+fn terminate_child_tree(
+    child: &mut std::process::Child,
+    #[cfg(windows)] job: Option<&crate::lifecycle::windows_process::JobHandle>,
+) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        if job.terminate(1).is_err() {
+            // A job termination failure should not discard the existing
+            // best-effort process-tree fallback.
+            terminate_child(child);
+            return;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    terminate_child(child);
+}
+
 /// Run a prepared command with a hard wall-clock timeout and per-stream output
 /// caps, honouring cooperative cancellation.
 pub(crate) fn run_bounded(
@@ -2018,6 +2230,26 @@ pub(crate) fn run_bounded(
     timeout: Duration,
 ) -> Result<BoundedOutput> {
     run_bounded_inner(command, cancelled, timeout, None, None, None)
+}
+
+/// Bound stdout by complete lines after the requested offset. The usual
+/// process lifetime, cancellation and stderr handling apply to searches.
+pub(crate) fn run_bounded_lines(
+    command: Command,
+    cancelled: &impl Fn() -> bool,
+    timeout: Duration,
+    offset: usize,
+) -> Result<BoundedOutput> {
+    run_bounded_inner_with_sink(
+        command,
+        cancelled,
+        timeout,
+        None,
+        None,
+        None,
+        create_output_sink,
+        Some(offset),
+    )
 }
 
 /// Static half of a shell tick: the legacy `data.type`, the task id generated
@@ -2079,7 +2311,9 @@ fn shell_tick_payload(
     started: Instant,
 ) -> super::progress::Payload {
     let (output, full_output, total_lines, total_bytes) = {
-        let live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (output, full_output) = live.snapshot();
         (output, full_output, live.total_lines(), live.total_bytes())
     };
@@ -2124,6 +2358,7 @@ fn run_bounded_inner(
         progress,
         spec,
         create_output_sink,
+        None,
     )
 }
 
@@ -2136,6 +2371,7 @@ fn run_bounded_inner_with_sink(
     mut progress: Option<&mut dyn FnMut()>,
     spec: Option<ShellProgressSpec>,
     open_sink: impl FnOnce(&Path) -> Result<OutputSink>,
+    line_offset: Option<usize>,
 ) -> Result<BoundedOutput> {
     if cancelled() {
         if output_path.is_some() {
@@ -2160,6 +2396,31 @@ fn run_bounded_inner_with_sink(
         .map(open_sink)
         .transpose()?
         .map(|sink| Arc::new(Mutex::new(sink)));
+    #[cfg(windows)]
+    let (mut child, process_job) = {
+        use crate::lifecycle::windows_process::JobHandle;
+        match JobHandle::create() {
+            Ok(job) => {
+                // spawn_helper creates the shell suspended, assigns it to the
+                // job, and resumes it only after assignment. This closes the
+                // window where a shell can start an untracked descendant.
+                // A job creation failure retains the old taskkill fallback;
+                // once a job was created, a failed contained spawn is surfaced
+                // rather than silently running without the requested boundary.
+                let child = job
+                    .spawn_helper(&mut command, 0)
+                    .with_context(|| format!("could not start tool process: {command:?}"))?;
+                (child, Some(job))
+            }
+            Err(_) => (
+                command
+                    .spawn()
+                    .with_context(|| format!("could not start tool process: {command:?}"))?,
+                None,
+            ),
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start tool process: {command:?}"))?;
@@ -2167,11 +2428,27 @@ fn run_bounded_inner_with_sink(
     // child has actually produced so far, not just its liveness
     // (`TaskOutput.ts:177`, `:238-251`).
     let live = Arc::new(Mutex::new(super::progress::LiveShellOutput::default()));
-    let out = capture(
-        child.stdout.take().context("missing child stdout")?,
-        sink.clone(),
-        Some(Arc::clone(&live)),
-    );
+    let stdout = child.stdout.take().context("missing child stdout")?;
+    let out = if let Some(offset) = line_offset {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let partial = Arc::new(Mutex::new((Vec::new(), false)));
+        let reader_partial = Arc::clone(&partial);
+        thread::spawn(move || {
+            let result = read_line_page(stdout, offset);
+            if let Ok(output) = &result {
+                if let Ok(mut partial) = reader_partial.lock() {
+                    *partial = output.clone();
+                }
+            }
+            let _ = tx.send(result);
+        });
+        CaptureOutput {
+            receiver: rx,
+            partial,
+        }
+    } else {
+        capture(stdout, sink.clone(), Some(Arc::clone(&live)))
+    };
     let err = capture(
         child.stderr.take().context("missing child stderr")?,
         sink.clone(),
@@ -2192,24 +2469,17 @@ fn run_bounded_inner_with_sink(
             } else {
                 "tool process timed out"
             };
-            terminate_child(&mut child);
+            terminate_child_tree(
+                &mut child,
+                #[cfg(windows)]
+                process_job.as_ref(),
+            );
             // Bounded reader threads can outlive the child: descendants may
             // still hold the pipe handles. Take what each already produced
             // within a short grace window and report it with the failure, so
             // the model sees the compiler errors / partial output that explain
             // the timeout instead of one bare sentence.
-            let grace = Duration::from_millis(150);
-            let partial_out = drain_partial_capture(out, grace);
-            let partial_err = drain_partial_capture(err, grace);
-            let mut detail = String::new();
-            for (bytes, _truncated) in [partial_out, partial_err].into_iter().flatten() {
-                let text = decode_shell_output(&bytes);
-                let trimmed = text.trim_end();
-                if !trimmed.is_empty() {
-                    detail.push_str(trimmed);
-                    detail.push('\n');
-                }
-            }
+            let detail = partial_capture_detail(&out, &err);
             if detail.trim().is_empty() {
                 bail!("{reason}");
             }
@@ -2235,8 +2505,32 @@ fn run_bounded_inner_with_sink(
     };
     // A child can exit while a grandchild keeps its stdout/stderr handles open.
     // Bound the pipe wait too, rather than hanging forever after try_wait succeeds.
-    let (stdout, out_truncated) = receive_capture(out, started, timeout, cancelled)?;
-    let (stderr, err_truncated) = receive_capture(err, started, timeout, cancelled)?;
+    let capture_result =
+        receive_capture(&out, started, timeout, cancelled).and_then(|(stdout, out_truncated)| {
+            receive_capture(&err, started, timeout, cancelled)
+                .map(|(stderr, err_truncated)| (stdout, out_truncated, stderr, err_truncated))
+        });
+    let (stdout, out_truncated, stderr, err_truncated) = match capture_result {
+        Ok(captured) => captured,
+        Err(error) => {
+            // The shell may already have exited while a descendant still owns
+            // an inherited pipe. Reap the tracked tree before returning the
+            // pipe timeout/cancellation error.
+            terminate_child_tree(
+                &mut child,
+                #[cfg(windows)]
+                process_job.as_ref(),
+            );
+            let detail = partial_capture_detail(&out, &err);
+            if detail.trim().is_empty() {
+                return Err(error);
+            }
+            return Err(anyhow::anyhow!(
+                "{error}\nOutput captured before termination:\n{}",
+                detail.trim_end()
+            ));
+        }
+    };
     let output_file = sink.map(|sink| {
         let mut sink = sink.lock().unwrap_or_else(|poisoned| {
             let mut sink = poisoned.into_inner();
@@ -2251,6 +2545,7 @@ fn run_bounded_inner_with_sink(
         stdout,
         stderr,
         truncated: out_truncated || err_truncated,
+        stdout_truncated: out_truncated,
         output_file,
     })
 }
@@ -2810,8 +3105,7 @@ impl ForegroundShell {
 /// starts from the original cwd, and a `cd` inside it is reset silently.
 fn should_maintain_project_working_dir() -> bool {
     env::var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR")
-        .ok()
-        .is_some_and(|value| crate::config::is_env_truthy(&value))
+        .is_ok_and(|value| crate::config::is_env_truthy(&value))
 }
 
 /// `pathInAllowedWorkingPath` (`src/utils/permissions/filesystem.ts:683-705`):
@@ -3908,8 +4202,7 @@ fn heuristically_extract_powershell_base_command(command: &str) -> String {
     let last = command
         .split([';', '|'])
         .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .next_back()
+        .rfind(|segment| !segment.is_empty())
         .unwrap_or(command);
     powershell_base_command(last)
 }
@@ -4301,3812 +4594,542 @@ pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompleti
     shell_completions_with(input, cursor_offset, shell_type, &run_completion_command)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(all(test, windows))]
+mod process_tree_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cancellation_terminates_shell_descendants_in_the_windows_job() {
+        let directory = tempfile::tempdir().expect("create shell process fixture");
+        let pid_path = directory.path().join("processes.txt");
+        let error_path = directory.path().join("spawn-error.txt");
+        let escaped_path = pid_path.to_string_lossy().replace('\'', "''");
+        let escaped_error_path = error_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[IO.File]::WriteAllText('{escaped_error_path}', 'STARTED'); try {{ $child = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -PassThru -ErrorAction Stop }} catch {{ [IO.File]::WriteAllText('{escaped_error_path}', ('SPAWN ERROR: ' + $_.Exception.ToString())); exit 77 }}; [IO.File]::WriteAllText('{escaped_path}', [string]$PID + ',' + [string]$child.Id); Start-Sleep -Seconds 30"
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            run_bounded(
+                command,
+                &|| worker_cancelled.load(Ordering::Acquire),
+                Duration::from_secs(60),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let process_ids = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_path)
+                && let Some((launcher, descendant)) = raw.trim().split_once(',')
+                && let (Ok(launcher), Ok(descendant)) =
+                    (launcher.parse::<u32>(), descendant.parse::<u32>())
+            {
+                break Some((launcher, descendant));
+            }
+            if Instant::now() >= deadline {
+                cancelled.store(true, Ordering::Release);
+                let worker_result = worker.join().expect("join shell runner");
+                panic!(
+                    "shell did not publish its descendant PID; runner result: status={:?}, stdout={:?}, stderr={:?}, error={}; startup/spawn marker: {}",
+                    worker_result.as_ref().ok().map(|output| output.status),
+                    worker_result
+                        .as_ref()
+                        .map(|output| String::from_utf8_lossy(&output.stdout))
+                        .unwrap_or_default(),
+                    worker_result
+                        .as_ref()
+                        .map(|output| String::from_utf8_lossy(&output.stderr))
+                        .unwrap_or_default(),
+                    worker_result
+                        .as_ref()
+                        .err()
+                        .map(|error| format!("{error:#}"))
+                        .unwrap_or_else(|| "<runner returned output>".to_owned()),
+                    fs::read_to_string(&error_path)
+                        .unwrap_or_else(|_| "<no spawn error file>".to_owned())
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let (launcher_pid, descendant_pid) = process_ids.expect("PID pair was parsed");
+        let descendant_alive = crate::lifecycle::windows_process::identity(descendant_pid)
+            .expect("query descendant identity")
+            .is_some();
+        if !descendant_alive {
+            cancelled.store(true, Ordering::Release);
+            let _ = worker.join();
+            panic!("descendant should be running before shell cancellation");
+        }
+
+        cancelled.store(true, Ordering::Release);
+        let result = worker.join().expect("join shell runner");
+        assert!(
+            result.is_err(),
+            "cancelled foreground shell should return an error"
+        );
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let launcher = crate::lifecycle::windows_process::presence(launcher_pid)
+                .expect("query shell process presence");
+            let descendant = crate::lifecycle::windows_process::presence(descendant_pid)
+                .expect("query descendant process presence");
+            if !launcher && !descendant {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "cancelled shell left a process alive: launcher={launcher}, descendant={descendant}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn pipe_timeout_preserves_output_when_descendant_keeps_pipes_open() {
+        // Start a background child with both output handles inherited. A cold
+        // PowerShell startup alone can consume the process deadline.
+        let mut command = Command::new("cmd.exe");
+        command.args([
+            "/d",
+            "/q",
+            "/c",
+            "start /b ping.exe -n 30 127.0.0.1 & echo partial stdout & echo partial stderr 1>&2",
+        ]);
+
+        let started = Instant::now();
+        let error = match run_bounded(command, &|| false, Duration::from_secs(10)) {
+            Ok(_) => panic!("inherited pipes should outlive the shell and time out"),
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        let message = format!("{error:#}");
+
+        assert!(
+            elapsed < Duration::from_secs(14),
+            "pipe timeout was not bounded: {elapsed:?}"
+        );
+        assert!(
+            message.contains("timed out waiting for output pipes"),
+            "{message}"
+        );
+        assert!(message.contains("partial stdout"), "{message}");
+        assert!(message.contains("partial stderr"), "{message}");
+    }
+
+    #[test]
+    fn pipe_timeout_marks_large_partial_output_as_truncated() {
+        // Keep the command line short while writing more than STREAM_LIMIT per stream.
+        let script = format!(
+            "start /b ping.exe -n 30 127.0.0.1 & for /l %i in (1,1,{}) do @(echo {} & echo {} 1>&2)",
+            (STREAM_LIMIT + 4096).div_ceil(1024),
+            "x".repeat(1024),
+            "y".repeat(1024),
+        );
+        let mut command = Command::new("cmd.exe");
+        command.args(["/d", "/q", "/c", &script]);
+
+        let error = match run_bounded(command, &|| false, Duration::from_secs(10)) {
+            Ok(_) => panic!("inherited pipes should outlive the shell and time out"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("timed out waiting for output pipes"),
+            "{message}"
+        );
+        assert!(message.contains("stdout output truncated at"), "{message}");
+        assert!(message.contains("stderr output truncated at"), "{message}");
+    }
+
+    #[test]
+    fn process_timeout_marks_large_partial_output_as_truncated() {
+        // Re-enter this test so a cold PowerShell startup cannot consume the deadline.
+        const WORKER: &str = "CODENESS_PROCESS_TIMEOUT_OUTPUT_WORKER";
+        if env::var_os(WORKER).is_some() {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&vec![b'x'; STREAM_LIMIT + 4096]).unwrap();
+            stdout.flush().unwrap();
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(&vec![b'y'; STREAM_LIMIT + 4096]).unwrap();
+            stderr.flush().unwrap();
+            thread::sleep(Duration::from_secs(30));
+            return;
+        }
+
+        let prefix = module_path!().split_once("::").unwrap().1;
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.env(WORKER, "1").args([
+            "--exact",
+            &format!("{prefix}::process_timeout_marks_large_partial_output_as_truncated"),
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+
+        let error = match run_bounded(command, &|| false, Duration::from_secs(10)) {
+            Ok(_) => panic!("sleeping process should time out"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("tool process timed out"), "{message}");
+        assert!(!message.contains("waiting for output pipes"), "{message}");
+        assert!(message.contains("stdout output truncated at"), "{message}");
+        assert!(message.contains("stderr output truncated at"), "{message}");
+    }
+
+    #[test]
+    fn cancellation_marks_large_partial_output_as_truncated() {
+        let directory = tempfile::tempdir().expect("create shell cancellation fixture");
+        let ready_path = directory.path().join("ready.txt");
+        let escaped_ready_path = ready_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[Console]::Out.WriteLine(('x' * {})); [Console]::Out.Flush(); [Console]::Error.WriteLine(('y' * {})); [Console]::Error.Flush(); [IO.File]::WriteAllText('{escaped_ready_path}', 'ready'); Start-Sleep -Seconds 30",
+            STREAM_LIMIT + 4096,
+            STREAM_LIMIT + 4096,
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            run_bounded(
+                command,
+                &|| worker_cancelled.load(Ordering::Acquire),
+                Duration::from_secs(30),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "shell did not finish writing output"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        cancelled.store(true, Ordering::Release);
+        let error = worker
+            .join()
+            .expect("join shell runner")
+            .err()
+            .expect("cancelled process should return an error");
+        let message = format!("{error:#}");
+        assert!(message.contains("tool execution cancelled"), "{message}");
+        assert!(message.contains("stdout output truncated at"), "{message}");
+        assert!(message.contains("stderr output truncated at"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = env::var_os(key);
+            unsafe { env::set_var(key, value) };
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = env::var_os(key);
+            unsafe { env::remove_var(key) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                unsafe { env::set_var(self.key, value) };
+            } else {
+                unsafe { env::remove_var(self.key) };
+            }
+        }
+    }
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = env::temp_dir().join(format!(
+                "codeness-shell-tools-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp test workspace");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn scrub_policy_matrix_preserves_opt_in_and_enables_default_on() {
+        // Interactive shell contract (`EnvOptIn`): off unless explicitly truthy.
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            None
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("unknown")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("0")
+        ));
+        assert!(!should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::EnvOptIn,
+            Some("false")
+        ));
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(
+                should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::EnvOptIn, Some(truthy)),
+                "expected truthy override {truthy:?} to enable scrubbing under EnvOptIn"
+            );
+        }
+
+        // Prompt/plugin shell contract (`DefaultOn`): on by default unless explicitly falsy.
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            None
+        ));
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            Some("")
+        ));
+        assert!(should_scrub_subprocess_env_for(
+            SubprocessEnvScrubPolicy::DefaultOn,
+            Some("unknown")
+        ));
+        for truthy in ["1", "true", "yes", "on"] {
+            assert!(
+                should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::DefaultOn, Some(truthy)),
+                "expected truthy override {truthy:?} to keep scrubbing enabled under DefaultOn"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "Off"] {
+            assert!(
+                !should_scrub_subprocess_env_for(SubprocessEnvScrubPolicy::DefaultOn, Some(falsy)),
+                "expected falsy override {falsy:?} to disable scrubbing under DefaultOn"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_env_classifier_catches_credentials_and_preserves_safe_vars() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "CODENESS_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "INPUT_ANTHROPIC_API_KEY",
+            "INPUT_GH_TOKEN",
+            "gh_token",
+            "SYNTHETIC_CUSTOM_TOKEN",
+            "CUSTOM_PROVIDER_API_KEY",
+            "SERVICE_PASSWORD",
+            "APP_CLIENT_SECRET",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "ALL_INPUTS",
+        ] {
+            assert!(
+                is_subprocess_secret_env_name(secret),
+                "expected {secret} to be classified as secret"
+            );
+        }
+
+        for safe in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "CODENESS_SHELL_TOOLS_SAFE_MARKER",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "SSH_AUTH_SOCK",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "CLAUDE_PLUGIN_ROOT",
+        ] {
+            assert!(
+                !is_subprocess_secret_env_name(safe),
+                "expected {safe} to remain preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_policy_restores_on_nested_exit_and_panic() {
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+        with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+            assert_eq!(
+                current_subprocess_env_scrub_policy(),
+                SubprocessEnvScrubPolicy::DefaultOn
+            );
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::EnvOptIn, || {
+                assert_eq!(
+                    current_subprocess_env_scrub_policy(),
+                    SubprocessEnvScrubPolicy::EnvOptIn
+                );
+            });
+            assert_eq!(
+                current_subprocess_env_scrub_policy(),
+                SubprocessEnvScrubPolicy::DefaultOn
+            );
+        });
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                panic!("synthetic panic inside scrub policy guard");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            current_subprocess_env_scrub_policy(),
+            SubprocessEnvScrubPolicy::EnvOptIn
+        );
+    }
+
+    #[test]
+    fn interactive_shell_preserves_env_by_default_and_scrubs_when_opted_in() {
+        let _lock = crate::test_support::lock_test_env();
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+        let _anthropic = ScopedEnvVar::set("ANTHROPIC_API_KEY", "synthetic-anthropic-key");
+        let _openai = ScopedEnvVar::set("OPENAI_API_KEY", "synthetic-openai-key");
+        let _aws = ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret");
+        let _gh = ScopedEnvVar::set("GH_TOKEN", "synthetic-gh-token");
+        let _custom = ScopedEnvVar::set("SYNTHETIC_CUSTOM_TOKEN", "synthetic-custom-token");
+        let _safe = ScopedEnvVar::set("CODENESS_SHELL_TOOLS_SAFE_MARKER", "synthetic-safe-val");
+
+        let temp = TempTestDir::new("env-scrub");
+        let mut workspace = Workspace::new(&temp.path, &[]).expect("open temp workspace");
+        let probe = serde_json::json!({
+            "command": "Write-Output \"$env:ANTHROPIC_API_KEY|$env:OPENAI_API_KEY|$env:AWS_SECRET_ACCESS_KEY|$env:GH_TOKEN|$env:SYNTHETIC_CUSTOM_TOKEN|$env:CODENESS_SHELL_TOOLS_SAFE_MARKER\""
+        });
+
+        // Default interactive `PowerShell` call keeps opt-in contract when env var is unset.
+        let interactive_default = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("interactive default shell execution");
+        assert_eq!(
+            interactive_default.trim(),
+            "synthetic-anthropic-key|synthetic-openai-key|synthetic-aws-secret|synthetic-gh-token|synthetic-custom-token|synthetic-safe-val"
+        );
+
+        // `DefaultOn` policy scrubs credentials even when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is unset.
+        let default_on_output =
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                execute(&mut workspace, "PowerShell", &probe, &|| false)
+            })
+            .expect("default-on scrubbed shell execution");
+        assert_eq!(default_on_output.trim(), "|||||synthetic-safe-val");
+
+        // Explicit opt-in (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`) also scrubs interactive calls.
+        let _opt_in = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        let interactive_opt_in = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("interactive opt-in shell execution");
+        assert_eq!(interactive_opt_in.trim(), "|||||synthetic-safe-val");
+    }
+
+    #[test]
+    fn unified_scrubber_strips_cloud_profile_and_metadata_credential_vars() {
+        let _lock = crate::test_support::lock_test_env();
+        let _unset_scrub = ScopedEnvVar::remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+        // Cloud profile/file/endpoint credential vars closed by unifying with `crate::security`.
+        let _aws_profile = ScopedEnvVar::set("AWS_PROFILE", "synthetic-aws-profile");
+        let _aws_config = ScopedEnvVar::set("AWS_CONFIG_FILE", "synthetic-aws-config");
+        let _aws_shared =
+            ScopedEnvVar::set("AWS_SHARED_CREDENTIALS_FILE", "synthetic-aws-shared-creds");
+        let _aws_web_id =
+            ScopedEnvVar::set("AWS_WEB_IDENTITY_TOKEN_FILE", "synthetic-aws-web-id-token");
+        let _aws_container_uri = ScopedEnvVar::set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://127.0.0.1/synthetic-container-creds",
+        );
+        let _cloudsdk_config = ScopedEnvVar::set("CLOUDSDK_CONFIG", "synthetic-gcloud-dir");
+        let _azure_config = ScopedEnvVar::set("AZURE_CONFIG_DIR", "synthetic-azure-dir");
+        let _identity_endpoint =
+            ScopedEnvVar::set("IDENTITY_ENDPOINT", "http://127.0.0.1/synthetic-identity");
+        let _msi_endpoint =
+            ScopedEnvVar::set("MSI_ENDPOINT", "http://127.0.0.1/synthetic-msi-endpoint");
+        let _msi_secret = ScopedEnvVar::set("MSI_SECRET", "synthetic-msi-secret");
+        let _safe = ScopedEnvVar::set(
+            "CODENESS_SHELL_TOOLS_SAFE_MARKER",
+            "synthetic-cloud-safe-val",
+        );
+
+        for name in [
+            "AWS_PROFILE",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "CLOUDSDK_CONFIG",
+            "AZURE_CONFIG_DIR",
+            "IDENTITY_ENDPOINT",
+            "MSI_ENDPOINT",
+            "MSI_SECRET",
+        ] {
+            assert!(
+                is_subprocess_secret_env_name(name),
+                "expected unified classifier to scrub {name}"
+            );
+        }
+
+        let temp = TempTestDir::new("env-scrub-cloud");
+        let mut workspace = Workspace::new(&temp.path, &[]).expect("open temp workspace");
+        let probe = serde_json::json!({
+            "command": "Write-Output \"$env:AWS_PROFILE|$env:AWS_CONFIG_FILE|$env:AWS_SHARED_CREDENTIALS_FILE|$env:AWS_WEB_IDENTITY_TOKEN_FILE|$env:AWS_CONTAINER_CREDENTIALS_FULL_URI|$env:CLOUDSDK_CONFIG|$env:AZURE_CONFIG_DIR|$env:IDENTITY_ENDPOINT|$env:MSI_ENDPOINT|$env:MSI_SECRET|$env:CODENESS_SHELL_TOOLS_SAFE_MARKER\""
+        });
+
+        // Under `DefaultOn` (prompt/plugin shell expansion), all 10 cloud vars are scrubbed.
+        let default_on_output =
+            with_subprocess_env_scrub_policy(SubprocessEnvScrubPolicy::DefaultOn, || {
+                execute(&mut workspace, "PowerShell", &probe, &|| false)
+            })
+            .expect("default-on cloud scrubbed shell execution");
+        assert_eq!(
+            default_on_output.trim(),
+            "||||||||||synthetic-cloud-safe-val"
+        );
+
+        // Under opted-in interactive shell (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`), all 10 are scrubbed.
+        let _opt_in = ScopedEnvVar::set("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        let opt_in_output = execute(&mut workspace, "PowerShell", &probe, &|| false)
+            .expect("opt-in cloud scrubbed shell execution");
+        assert_eq!(opt_in_output.trim(), "||||||||||synthetic-cloud-safe-val");
+    }
+}

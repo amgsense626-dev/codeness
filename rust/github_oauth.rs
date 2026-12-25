@@ -216,6 +216,16 @@ fn validate_access_token(token: &str, field: &str) -> Result<()> {
     validate_component(token, field, MAX_ACCESS_TOKEN_BYTES)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn build_github_oauth_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        // Never follow redirects when posting device-flow OAuth client/device credentials.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("Failed to build GitHub OAuth client")
+}
+
 /// Device flow orchestrator
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DeviceFlow {
@@ -239,10 +249,7 @@ impl DeviceFlow {
     /// Initiate with a custom client ID (for testing or custom apps)
     pub async fn initiate_with_client_id(client_id: &str) -> Result<Self> {
         validate_component(client_id, "client_id", 256)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("Failed to build GitHub OAuth client")?;
+        let client = build_github_oauth_client()?;
 
         let response = client
             .post(DEVICE_CODE_URL)
@@ -294,10 +301,7 @@ impl DeviceFlow {
     /// Poll for the access token until authorization completes or expires.
     /// This is a blocking call that handles the polling loop internally.
     pub async fn poll_token(&self) -> Result<AccessToken> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("Failed to build GitHub OAuth client")?;
+        let client = build_github_oauth_client()?;
         let mut interval = self.interval;
 
         loop {
@@ -435,7 +439,7 @@ pub fn load_token() -> Result<StoredToken> {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn load_token_at(path: &Path) -> Result<StoredToken> {
-    let json = crate::auth::read_private_credential_file(
+    let json = crate::auth::read_private_credential_file_zeroizing(
         path,
         MAX_GITHUB_TOKEN_BYTES,
         "GitHub token file",
@@ -463,196 +467,132 @@ pub fn has_token() -> bool {
     token_path().is_ok_and(|path| has_token_at(&path))
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn drain_request_head(stream: &mut std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8 * 1024 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_oauth_client_refuses_redirects_and_bounds_response_size() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let target_port = target_listener.local_addr().unwrap().port();
+        target_listener
+            .set_nonblocking(true)
+            .expect("nonblocking target");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_done = Arc::new(AtomicBool::new(false));
+        let target_hit_bg = Arc::clone(&target_hit);
+        let target_done_bg = Arc::clone(&target_done);
+        let target_thread = std::thread::spawn(move || {
+            while !target_done_bg.load(Ordering::SeqCst) {
+                match target_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        target_hit_bg.store(true, Ordering::SeqCst);
+                        drain_request_head(&mut stream);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind github origin");
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_thread = std::thread::spawn(move || {
+            // Request 1: 302 redirect to target
+            let (mut s1, _) = origin_listener.accept().expect("accept redirect request");
+            drain_request_head(&mut s1);
+            let redirect_resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s1.write_all(redirect_resp.as_bytes());
+
+            // Request 2: oversized body without Content-Length
+            let (mut s2, _) = origin_listener.accept().expect("accept oversize request");
+            drain_request_head(&mut s2);
+            let _ = s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            );
+            let oversize = vec![b'a'; MAX_GITHUB_RESPONSE_BYTES + 128];
+            let _ = s2.write_all(&oversize);
+        });
+
+        let client = build_github_oauth_client().expect("build github client");
+
+        let redirect_response = client
+            .post(format!("http://127.0.0.1:{origin_port}/login/device/code"))
+            .header("Authorization", "Bearer synthetic-github-bearer-token")
+            .send()
+            .await
+            .expect("receive 302 directly");
+        assert_eq!(redirect_response.status(), reqwest::StatusCode::FOUND);
+
+        let oversize_response = client
+            .post(format!(
+                "http://127.0.0.1:{origin_port}/login/oauth/access_token"
+            ))
+            .send()
+            .await
+            .expect("receive 200 stream");
+        let err = read_limited_async_response(
+            oversize_response,
+            MAX_GITHUB_RESPONSE_BYTES,
+            "GitHub test",
+        )
+        .await
+        .expect_err("oversized GitHub response must be rejected");
+        assert!(
+            err.to_string().contains("byte limit"),
+            "unexpected oversize error: {err:#}"
+        );
+
+        origin_thread.join().expect("origin server join");
+        target_done.store(true, Ordering::SeqCst);
+        target_thread.join().expect("target server join");
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "GitHub OAuth client must never follow 302 redirects"
+        );
+    }
+
+    #[test]
+    fn github_token_storage_round_trips_and_redacts_debug() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("github_token.json");
+        let synthetic_secret = "gho_synthetic_test_token_1234567890";
+        let token = AccessToken {
+            access_token: synthetic_secret.to_owned(),
+            token_type: "bearer".to_owned(),
+            scope: "repo".to_owned(),
+        };
+        store_token_at(&path, &token).expect("store synthetic github token");
+        let loaded = load_token_at(&path).expect("load synthetic github token");
+        assert_eq!(loaded.access_token, synthetic_secret);
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains(synthetic_secret));
+        assert!(debug.contains("<redacted>"));
+    }
+}

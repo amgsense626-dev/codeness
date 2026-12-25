@@ -1,4 +1,4 @@
-﻿//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
+//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
 //! CONNECT-over-WebSocket relay `src/upstreamproxy/relay.ts` (455 lines).
 //!
 //! What legacy does, and therefore what this ports:
@@ -52,7 +52,7 @@
 //! # Deliberate divergences, measured
 //!
 //! * **Threads, not an event loop.** Legacy's relay is callback-driven over
-//!   Node/Bun sockets (`relay.ts:155-289`) and adds no latency. This port has
+//!   Node/Bun sockets (`relay.ts:155-289`). This port has
 //!   no async runtime in the call path, and the async WS client that would
 //!   pair with `tokio` is `tokio-tungstenite`, a new dependency — forbidden
 //!   here. So the relay is one thread per accepted connection doing a polled
@@ -100,6 +100,12 @@ use crate::diagnostics::DebugLogLevel;
 
 /// `SESSION_TOKEN_PATH` (`upstreamproxy.ts:31`).
 pub const SESSION_TOKEN_PATH: &str = "/run/ccr/session_token";
+
+/// Session-ingress credentials are short bearer values (normally a JWT), but
+/// the token path is an explicit local input. Keep a generous compatibility
+/// margin while preventing an unexpectedly large file from being copied into
+/// the process heap during startup.
+const MAX_SESSION_TOKEN_BYTES: u64 = 1024 * 1024;
 
 /// `SYSTEM_CA_BUNDLE` (`upstreamproxy.ts:32`).
 pub const SYSTEM_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -632,7 +638,7 @@ pub fn init_upstream_proxy_with(options: &InitOptions) -> UpstreamProxyState {
 /// `readToken` (`upstreamproxy.ts:206-218`): the trimmed first value, or `None`
 /// when the file is missing (ENOENT is the expected case, not a warning).
 fn read_token(path: &Path) -> Option<String> {
-    match std::fs::read(path) {
+    match read_token_bytes(path) {
         Ok(raw) => {
             let token = String::from_utf8_lossy(&raw);
             let token = token.trim();
@@ -645,6 +651,39 @@ fn read_token(path: &Path) -> Option<String> {
         }
     }
 }
+
+/// Read the token through one opened handle, checking both the initial
+/// metadata and the bytes actually consumed. The extra byte detects a file
+/// that grows after the metadata snapshot without allocating an unbounded
+/// buffer.
+fn read_token_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token path is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_SESSION_TOKEN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token file exceeds its size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(MAX_SESSION_TOKEN_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SESSION_TOKEN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session token file grew past its size limit while being read",
+        ));
+    }
+    Ok(bytes)
+}
+
+const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
 
 /// `downloadCaBundle` (`upstreamproxy.ts:254-285`): fetch the CCR CA, append it
 /// to the system bundle, write the result. `false` on any failure, which
@@ -660,6 +699,8 @@ fn download_ca_bundle_with_timeout(
     timeout: Duration,
 ) -> bool {
     let client = match reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
         .timeout(timeout)
         .build()
     {
@@ -690,13 +731,42 @@ fn download_ca_bundle_with_timeout(
         ));
         return false;
     }
-    let ccr_ca = match response.text() {
-        Ok(text) => text,
-        Err(error) => {
+    let ccr_ca = {
+        use std::io::Read as _;
+
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_CA_CERT_BYTES as u64)
+        {
+            warn(&format!(
+                "[upstreamproxy] ca-cert exceeds {MAX_CA_CERT_BYTES} bytes; proxy disabled"
+            ));
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = response
+            .take(MAX_CA_CERT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+        {
             warn(&format!(
                 "[upstreamproxy] ca-cert download failed: {error}; proxy disabled"
             ));
             return false;
+        }
+        if bytes.len() > MAX_CA_CERT_BYTES {
+            warn(&format!(
+                "[upstreamproxy] ca-cert exceeds {MAX_CA_CERT_BYTES} bytes; proxy disabled"
+            ));
+            return false;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                warn(&format!(
+                    "[upstreamproxy] ca-cert download failed: {error}; proxy disabled"
+                ));
+                return false;
+            }
         }
     };
     let system_ca = std::fs::read_to_string(system_ca_path).ok();
@@ -1031,8 +1101,12 @@ fn dial_websocket(ws_url: &str, ws_authorization: &str) -> Result<WsSocket, Stri
     let request = ClientRequestBuilder::new(uri)
         .with_header("Content-Type", "application/proto")
         .with_header("Authorization", ws_authorization);
-    let (mut socket, _response) =
-        tungstenite::connect(request).map_err(|error| error.to_string())?;
+    let (mut socket, _response) = tungstenite::client::connect_with_config(
+        request,
+        Some(crate::remote_transport::bounded_ws_config()),
+        crate::remote_transport::WS_MAX_REDIRECTS,
+    )
+    .map_err(|error| error.to_string())?;
     set_read_timeout(&mut socket, TUNNEL_TICK);
     Ok(socket)
 }
@@ -1067,697 +1141,31 @@ fn is_ws_poll_timeout(error: &tungstenite::Error) -> bool {
 #[path = "../tests/upstream_proxy_deadline_regressions.rs"]
 mod tests;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod token_read_bounds_tests {
+    use super::{MAX_SESSION_TOKEN_BYTES, read_token_bytes};
+    use std::fs;
+
+    #[test]
+    fn token_reader_accepts_exact_limit() {
+        let directory = tempfile::tempdir().expect("token directory");
+        let path = directory.path().join("session-token");
+        fs::write(&path, vec![b'x'; MAX_SESSION_TOKEN_BYTES as usize]).expect("write token");
+        assert_eq!(
+            read_token_bytes(&path)
+                .expect("read exact-limit token")
+                .len() as u64,
+            MAX_SESSION_TOKEN_BYTES
+        );
+    }
+
+    #[test]
+    fn token_reader_rejects_oversized_file_before_reading() {
+        let directory = tempfile::tempdir().expect("token directory");
+        let path = directory.path().join("session-token");
+        let file = fs::File::create(&path).expect("create token");
+        file.set_len(MAX_SESSION_TOKEN_BYTES + 1)
+            .expect("grow token");
+        assert!(read_token_bytes(&path).is_err());
+    }
+}

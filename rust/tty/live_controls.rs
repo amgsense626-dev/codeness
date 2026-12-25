@@ -66,6 +66,15 @@ impl LiveControls {
         Ok(m.current)
     }
 
+    pub(crate) fn validate_host_mode(&self, mode: Mode) -> Result<()> {
+        let state = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+        ensure!(
+            mode != Mode::BypassPermissions || state.allowed,
+            "Bypass permissions is disabled by policy or unavailable in this session."
+        );
+        Ok(())
+    }
+
     pub(crate) fn enter_plan(&self) -> bool {
         let mut m = self.mode.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::replace(&mut m.current, Mode::Plan) != Mode::Plan
@@ -81,27 +90,3 @@ impl LiveControls {
         m.current
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

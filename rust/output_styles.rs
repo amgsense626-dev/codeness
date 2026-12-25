@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -13,6 +14,7 @@ use walkdir::WalkDir;
 /// Output styles are short prompt fragments. A user/project/plugin tree must
 /// not be able to inject an unbounded file into the system prompt.
 const MAX_OUTPUT_STYLE_BYTES: u64 = 1024 * 1024;
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OUTPUT_STYLE_FILES: usize = 10_000;
 
 use crate::config::{SettingSource, SettingsPaths};
@@ -311,13 +313,7 @@ fn read_directory(
 }
 
 fn read_style(path: &Path, plugin: Option<&str>) -> Option<LoadedStyle> {
-    if fs::metadata(path).ok()?.len() > MAX_OUTPUT_STYLE_BYTES {
-        return None;
-    }
-    let raw = String::from_utf8(fs::read(path).ok()?).ok()?;
-    if raw.len() as u64 > MAX_OUTPUT_STYLE_BYTES {
-        return None;
-    }
+    let raw = String::from_utf8(read_file_with_limit(path, MAX_OUTPUT_STYLE_BYTES).ok()?).ok()?;
     // The shared memory parser strips BOMs, while output-style source does not
     // recognize frontmatter preceded by a BOM.
     let (fields, body) = if raw.starts_with('\u{feff}') {
@@ -352,6 +348,49 @@ fn read_style(path: &Path, plugin: Option<&str>) -> Option<LoadedStyle> {
                 .get("force-for-plugin")
                 .is_some_and(|raw| true_flag(raw)),
     })
+}
+
+/// Read one file through a single opened handle. The handle metadata catches
+/// ordinary oversize files, while `take(limit + 1)` also detects growth after
+/// that check without allocating an unbounded replacement.
+fn read_file_with_limit(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds the {limit}-byte size limit", path.display()),
+        ));
+    }
+    read_bytes_with_limit(file, limit)
+}
+
+fn read_bytes_with_limit(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(usize::try_from(limit.min(1024 * 1024)).unwrap_or(0));
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("document grew beyond the {limit}-byte size limit while being read"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_plugin_manifest(path: &Path) -> Value {
+    crate::config_transaction::read_bounded_document(
+        path,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        "plugin manifest",
+    )
+    .ok()
+    .flatten()
+    .and_then(|bytes| String::from_utf8(bytes).ok())
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    .unwrap_or(Value::Null)
 }
 
 fn string_scalar(raw: &str) -> Option<String> {
@@ -419,10 +458,7 @@ fn plugin_styles(directories: &[PathBuf]) -> Vec<LoadedStyle> {
             if !seen_plugins.insert(root.clone()) {
                 continue;
             }
-            let manifest = fs::read_to_string(&plugin.manifest)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .unwrap_or(Value::Null);
+            let manifest = read_plugin_manifest(&plugin.manifest);
             let paths = match manifest.get("outputStyles") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => {
                     vec![root.join("output-styles")]
@@ -528,482 +564,153 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     (identity != (0, 0)).then_some(identity)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod builtin_style_tests {
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+    use std::io::Write;
+
+    use super::{builtin, read_bytes_with_limit, read_plugin_manifest, read_style};
+
+    #[test]
+    fn builtin_style_asset_has_stable_variants_and_required_fields() {
+        let assets: serde_json::Value =
+            serde_json::from_str(include_str!("prompts/output_styles.json"))
+                .expect("built-in output styles should be valid JSON");
+        let variants = assets
+            .as_object()
+            .expect("output styles should have platform variants");
+        assert_eq!(
+            variants.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["fallback", "main"]),
+        );
+
+        let expected_fields = BTreeSet::from([
+            "description",
+            "keepCodingInstructions",
+            "name",
+            "prompt",
+            "source",
+        ]);
+        for variant in ["main", "fallback"] {
+            let styles = assets[variant]
+                .as_object()
+                .expect("variant should be an object");
+            assert_eq!(
+                styles.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                BTreeSet::from(["default", "Explanatory", "Learning"]),
+            );
+            assert!(styles["default"].is_null());
+
+            for name in ["Explanatory", "Learning"] {
+                let entry = styles[name]
+                    .as_object()
+                    .expect("active built-in style should be an object");
+                assert_eq!(
+                    entry.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                    expected_fields,
+                );
+                assert_eq!(entry["name"].as_str(), Some(name));
+                assert_eq!(entry["source"].as_str(), Some("built-in"));
+                assert!(
+                    entry["description"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                );
+                assert!(entry["keepCodingInstructions"].is_boolean());
+                assert!(
+                    entry["prompt"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_loader_returns_only_named_active_styles() {
+        for unicode in [false, true] {
+            assert!(
+                builtin("default", unicode)
+                    .expect("built-in asset should parse")
+                    .is_none()
+            );
+
+            for name in ["Explanatory", "Learning"] {
+                let style = builtin(name, unicode)
+                    .expect("built-in asset should parse")
+                    .expect("named style should be available");
+                assert_eq!(style.name, name);
+                assert!(!style.prompt.is_empty());
+                assert!(style.keep_coding_instructions);
+            }
+        }
+        assert!(
+            builtin("unknown", true)
+                .expect("built-in asset should parse")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn output_style_section_is_absent_until_a_style_is_selected() {
+        use crate::system_prompt::output_style_section;
+
+        assert_eq!(output_style_section(None), None);
+
+        let style = super::OutputStyle {
+            name: "Example".to_owned(),
+            prompt: "Use concise explanations.".to_owned(),
+            keep_coding_instructions: false,
+        };
+        assert_eq!(
+            output_style_section(Some(&style)).as_deref(),
+            Some("# Output Style: Example\nUse concise explanations."),
+        );
+    }
+
+    #[test]
+    fn bounded_style_reader_accepts_exact_limit_and_rejects_growth_by_one_byte() {
+        let exact = read_bytes_with_limit(Cursor::new(b"abcd"), 4)
+            .expect("content exactly at the cap should be accepted");
+        assert_eq!(exact, b"abcd");
+
+        let error = read_bytes_with_limit(Cursor::new(b"abcde"), 4)
+            .expect_err("one byte over the cap should be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn style_file_reader_uses_the_handle_limit_and_preserves_valid_style() {
+        let directory = tempfile::tempdir().expect("create style fixture");
+        let valid = directory.path().join("example.md");
+        std::fs::write(&valid, "# Example style\nUse short answers.\n").expect("write valid style");
+        let loaded = read_style(&valid, None).expect("read valid style");
+        assert_eq!(loaded.style.name, "example");
+        assert_eq!(loaded.style.prompt, "# Example style\nUse short answers.");
+
+        let oversized = directory.path().join("oversized.md");
+        let mut file = std::fs::File::create(&oversized).expect("create sparse style");
+        file.write_all(b"x").expect("initialize sparse style");
+        file.set_len(super::MAX_OUTPUT_STYLE_BYTES + 1)
+            .expect("grow sparse style");
+        assert!(read_style(&oversized, None).is_none());
+    }
+
+    #[test]
+    fn plugin_manifest_reader_falls_back_for_oversized_manifest() {
+        let directory = tempfile::tempdir().expect("create manifest fixture");
+        let manifest = directory.path().join("plugin.json");
+        std::fs::write(&manifest, r#"{"outputStyles":["styles"]}"#).expect("write valid manifest");
+        assert_eq!(
+            read_plugin_manifest(&manifest).get("outputStyles").unwrap(),
+            &serde_json::json!(["styles"])
+        );
+
+        let mut file = std::fs::File::create(&manifest).expect("create sparse manifest");
+        file.write_all(b"{").expect("initialize sparse manifest");
+        file.set_len(super::MAX_PLUGIN_MANIFEST_BYTES + 1)
+            .expect("grow sparse manifest");
+        assert!(read_plugin_manifest(&manifest).is_null());
+    }
+}

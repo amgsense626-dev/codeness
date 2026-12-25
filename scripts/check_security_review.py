@@ -144,6 +144,34 @@ def _check_exclusion_numbers(text: str, errors: list[str]) -> None:
     duplicates = sorted(number for number, count in counts.items() if count > 1)
     if duplicates:
         errors.append(f"duplicate exclusion numbers: {duplicates}")
+    expected = list(range(1, len(numbers) + 1))
+    if numbers != expected:
+        errors.append(
+            "hard exclusion numbers must be consecutive from 1; "
+            f"found {numbers}"
+        )
+
+
+def _check_severity_scope(text: str, errors: list[str]) -> None:
+    section = _section(text, "SEVERITY GUIDELINES:", "CONFIDENCE SCORING:")
+    labels = re.findall(
+        r"^\s*-\s+\*\*(HIGH|MEDIUM|LOW)\*\*:",
+        section,
+        re.MULTILINE,
+    )
+    if labels != ["HIGH", "MEDIUM"]:
+        errors.append(
+            "severity guidelines must define HIGH and MEDIUM only, in order; "
+            f"found {labels}"
+        )
+    reminder = _section(text, "FINAL REMINDER:", "FALSE POSITIVE FILTERING:")
+    if (
+        "Report only HIGH and MEDIUM findings." not in reminder
+        or "Do not report LOW findings." not in reminder
+    ):
+        errors.append(
+            "final reminder must restrict reports to HIGH and MEDIUM findings"
+        )
 
 
 def _check_secret_scope(text: str, errors: list[str]) -> None:
@@ -224,6 +252,7 @@ def lint_prompt(text: str) -> list[str]:
     _check_git_blocks(text, errors)
     _check_output_fields(text, errors)
     _check_exclusion_numbers(text, errors)
+    _check_severity_scope(text, errors)
     _check_secret_scope(text, errors)
     _check_confidence_thresholds(text, errors)
     _check_bash_rules(text, errors)

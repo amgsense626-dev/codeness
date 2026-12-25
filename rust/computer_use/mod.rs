@@ -68,7 +68,6 @@ pub mod gates;
 #[cfg(test)]
 pub(crate) mod golden;
 
-                      
 pub mod image_resize;
 pub mod input_loader;
 pub mod lock;
@@ -186,37 +185,3 @@ pub fn turn_cleanup_context(
         log: Box::new(|line| crate::computer_use::log_debug(line)),
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

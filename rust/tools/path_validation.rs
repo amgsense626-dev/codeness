@@ -1191,7 +1191,7 @@ fn match_env_var_prefix(command: &str) -> Option<(String, usize)> {
     if i == value_start {
         return None;
     }
-    if !matches!(bytes.get(i), Some(' ') | Some('\t')) {
+    if !matches!(bytes.get(i), Some(' ' | '\t')) {
         return None;
     }
     // The pattern consumes the value plus one whitespace character.
@@ -1249,11 +1249,11 @@ fn strip_timeout_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += "timeout".chars().count();
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
     i += 1;
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
 
@@ -1265,10 +1265,10 @@ fn strip_timeout_prefix(command: &str) -> String {
         i = next;
         if consumed {
             // Consume the horizontal whitespace after the flag.
-            if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+            if !matches!(chars.get(i), Some(' ' | '\t')) {
                 return command.to_string();
             }
-            while matches!(chars.get(i), Some(' ') | Some('\t')) {
+            while matches!(chars.get(i), Some(' ' | '\t')) {
                 i += 1;
             }
         }
@@ -1277,10 +1277,10 @@ fn strip_timeout_prefix(command: &str) -> String {
     // Optional `--`.
     if chars.get(i) == Some(&'-') && chars.get(i + 1) == Some(&'-') {
         let mut j = i + 2;
-        if !matches!(chars.get(j), Some(' ') | Some('\t')) {
+        if !matches!(chars.get(j), Some(' ' | '\t')) {
             return command.to_string();
         }
-        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+        while matches!(chars.get(j), Some(' ' | '\t')) {
             j += 1;
         }
         i = j;
@@ -1309,10 +1309,10 @@ fn strip_timeout_prefix(command: &str) -> String {
     {
         i += 1;
     }
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     chars[i..].iter().collect()
@@ -1324,13 +1324,10 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     let rest: String = chars[index..].iter().collect();
     for flag in ["--foreground", "--preserve-status", "--verbose"] {
         if rest.starts_with(flag)
-            && matches!(
-                chars.get(index + flag.chars().count()),
-                Some(' ') | Some('\t')
-            )
+            && matches!(chars.get(index + flag.chars().count()), Some(' ' | '\t'))
         {
             let mut i = index + flag.chars().count();
-            while matches!(chars.get(i), Some(' ') | Some('\t')) {
+            while matches!(chars.get(i), Some(' ' | '\t')) {
                 i += 1;
             }
             return Some((i, false));
@@ -1344,8 +1341,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                 .count();
             if value_len > 0 {
                 let mut i = index + flag.chars().count() + value_len;
-                if matches!(chars.get(i), Some(' ') | Some('\t')) {
-                    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if matches!(chars.get(i), Some(' ' | '\t')) {
+                    while matches!(chars.get(i), Some(' ' | '\t')) {
                         i += 1;
                     }
                     return Some((i, false));
@@ -1356,9 +1353,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     for flag in ["--kill-after", "--signal"] {
         if rest.starts_with(flag) {
             let after = index + flag.chars().count();
-            if matches!(chars.get(after), Some(' ') | Some('\t')) {
+            if matches!(chars.get(after), Some(' ' | '\t')) {
                 let mut i = after;
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 let value_len = chars[i..]
@@ -1367,8 +1364,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                     .count();
                 if value_len > 0 {
                     let mut j = i + value_len;
-                    if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                    if matches!(chars.get(j), Some(' ' | '\t')) {
+                        while matches!(chars.get(j), Some(' ' | '\t')) {
                             j += 1;
                         }
                         return Some((j, false));
@@ -1377,9 +1374,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
             }
         }
     }
-    if rest.starts_with("-v") && matches!(chars.get(index + 2), Some(' ') | Some('\t')) {
+    if rest.starts_with("-v") && matches!(chars.get(index + 2), Some(' ' | '\t')) {
         let mut i = index + 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
         return Some((i, false));
@@ -1387,9 +1384,9 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
     for flag in ["-k", "-s"] {
         if rest.starts_with(flag) {
             let after = index + 2;
-            if matches!(chars.get(after), Some(' ') | Some('\t')) {
+            if matches!(chars.get(after), Some(' ' | '\t')) {
                 let mut i = after;
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 let value_len = chars[i..]
@@ -1398,8 +1395,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                     .count();
                 if value_len > 0 {
                     let mut j = i + value_len;
-                    if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                    if matches!(chars.get(j), Some(' ' | '\t')) {
+                        while matches!(chars.get(j), Some(' ' | '\t')) {
                             j += 1;
                         }
                         return Some((j, false));
@@ -1413,8 +1410,8 @@ fn match_timeout_flag(chars: &[char], index: usize) -> Option<(usize, bool)> {
                 .count();
             if value_len > 0 {
                 let mut j = index + 2 + value_len;
-                if matches!(chars.get(j), Some(' ') | Some('\t')) {
-                    while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                if matches!(chars.get(j), Some(' ' | '\t')) {
+                    while matches!(chars.get(j), Some(' ' | '\t')) {
                         j += 1;
                     }
                     return Some((j, false));
@@ -1433,18 +1430,18 @@ fn strip_time_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 4;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1459,18 +1456,18 @@ fn strip_nice_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 4;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
     // Optional adjustment.
     let mut j = i;
-    while matches!(chars.get(j), Some(' ') | Some('\t')) {
+    while matches!(chars.get(j), Some(' ' | '\t')) {
         j += 1;
     }
     if starts_with_at(&chars, j, "-n") {
         let mut k = j + 2;
-        if matches!(chars.get(k), Some(' ') | Some('\t')) {
-            while matches!(chars.get(k), Some(' ') | Some('\t')) {
+        if matches!(chars.get(k), Some(' ' | '\t')) {
+            while matches!(chars.get(k), Some(' ' | '\t')) {
                 k += 1;
             }
             if chars.get(k) == Some(&'-') {
@@ -1480,7 +1477,7 @@ fn strip_nice_prefix(command: &str) -> String {
             while chars.get(k).is_some_and(|c| c.is_ascii_digit()) {
                 k += 1;
             }
-            if k > digit_start && matches!(chars.get(k), Some(' ') | Some('\t')) {
+            if k > digit_start && matches!(chars.get(k), Some(' ' | '\t')) {
                 i = k;
             }
         }
@@ -1490,22 +1487,22 @@ fn strip_nice_prefix(command: &str) -> String {
         while chars.get(k).is_some_and(|c| c.is_ascii_digit()) {
             k += 1;
         }
-        if k > digit_start && matches!(chars.get(k), Some(' ') | Some('\t')) {
+        if k > digit_start && matches!(chars.get(k), Some(' ' | '\t')) {
             i = k;
         }
     }
     if i == 4 {
         // No adjustment consumed: `nice cmd`.
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1522,16 +1519,14 @@ fn strip_stdbuf_prefix(command: &str) -> String {
     i += 6;
     let mut matched_any = false;
     loop {
-        if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+        if !matches!(chars.get(i), Some(' ' | '\t')) {
             break;
         }
         let mut j = i;
-        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+        while matches!(chars.get(j), Some(' ' | '\t')) {
             j += 1;
         }
-        if chars.get(j) != Some(&'-')
-            || !matches!(chars.get(j + 1), Some('i') | Some('o') | Some('e'))
-        {
+        if chars.get(j) != Some(&'-') || !matches!(chars.get(j + 1), Some('i' | 'o' | 'e')) {
             break;
         }
         let mut k = j + 2;
@@ -1551,18 +1546,18 @@ fn strip_stdbuf_prefix(command: &str) -> String {
     if !matched_any {
         return command.to_string();
     }
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1577,18 +1572,18 @@ fn strip_nohup_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 5;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
     if chars.get(i) == Some(&'-')
         && chars.get(i + 1) == Some(&'-')
-        && matches!(chars.get(i + 2), Some(' ') | Some('\t'))
+        && matches!(chars.get(i + 2), Some(' ' | '\t'))
     {
         i += 2;
-        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        while matches!(chars.get(i), Some(' ' | '\t')) {
             i += 1;
         }
     }
@@ -1604,10 +1599,10 @@ fn strip_env_prefix(command: &str) -> String {
         return command.to_string();
     }
     i += 3;
-    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+    if !matches!(chars.get(i), Some(' ' | '\t')) {
         return command.to_string();
     }
-    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
         i += 1;
     }
 
@@ -1637,11 +1632,11 @@ fn strip_env_prefix(command: &str) -> String {
                     i += 1;
                 }
                 // Must be followed by whitespace
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     // Not a valid env pattern, return original
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
@@ -1654,22 +1649,22 @@ fn strip_env_prefix(command: &str) -> String {
 
         // Check for flags: -i, -0, -v
         if chars.get(i) == Some(&'-') {
-            if matches!(chars.get(i + 1), Some('i') | Some('0') | Some('v')) {
+            if matches!(chars.get(i + 1), Some('i' | '0' | 'v')) {
                 i += 2;
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
             } else if chars.get(i + 1) == Some(&'u') {
                 // -u FLAG requires an argument
                 i += 2;
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 // Skip the variable name
@@ -1686,10 +1681,10 @@ fn strip_env_prefix(command: &str) -> String {
                 {
                     i += 1;
                 }
-                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                if !matches!(chars.get(i), Some(' ' | '\t')) {
                     return command.to_string();
                 }
-                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                while matches!(chars.get(i), Some(' ' | '\t')) {
                     i += 1;
                 }
                 continue;
@@ -1863,7 +1858,9 @@ fn remember_path_ask(first_ask: &mut Option<PermissionResult>, result: Permissio
                 result.decision_reason,
                 Some(PermissionDecisionReason::SafetyCheck { .. })
             ) && !matches!(
-                first_ask.as_ref().and_then(|ask| ask.decision_reason.as_ref()),
+                first_ask
+                    .as_ref()
+                    .and_then(|ask| ask.decision_reason.as_ref()),
                 Some(PermissionDecisionReason::SafetyCheck { .. })
             )))
     {
@@ -2331,8 +2328,10 @@ fn validate_output_redirections(
             let dir_list_str = format_directory_list(&working_dirs);
 
             let message = match &result.decision_reason {
-                Some(PermissionDecisionReason::Other { reason })
-                | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
+                Some(
+                    PermissionDecisionReason::Other { reason }
+                    | PermissionDecisionReason::SafetyCheck { reason, .. },
+                ) => reason.clone(),
                 Some(PermissionDecisionReason::Rule { .. }) => format!(
                     "Output redirection to '{}' was blocked by a deny rule.",
                     result.resolved_path
@@ -2469,7 +2468,9 @@ pub fn check_path_constraints(
             &mut first_ask,
             PermissionResult {
                 behavior: PermissionBehavior::Ask,
-                message: Some("Shell expansion syntax in paths requires manual approval".to_string()),
+                message: Some(
+                    "Shell expansion syntax in paths requires manual approval".to_string(),
+                ),
                 decision_reason: Some(PermissionDecisionReason::Other {
                     reason: "Shell expansion syntax in paths requires manual approval".to_string(),
                 }),
@@ -2659,7 +2660,7 @@ pub fn strip_wrappers_from_argv(argv: &[String]) -> Vec<String> {
     loop {
         let first = a.first().map(String::as_str);
         match first {
-            Some("time") | Some("nohup") => {
+            Some("time" | "nohup") => {
                 let skip = if a.get(1).map(String::as_str) == Some("--") {
                     2
                 } else {
@@ -2754,502 +2755,3 @@ fn is_timeout_duration(text: &str) -> bool {
     }
     i == chars.len()
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

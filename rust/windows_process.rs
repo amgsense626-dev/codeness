@@ -1,4 +1,4 @@
-﻿//! Non-invasive Windows process queries. FILETIME identities remain compatible
+//! Non-invasive Windows process queries. FILETIME identities remain compatible
 //! with earlier Get-Process StartTime.ToFileTimeUtc registry values.
 //! Signatures verified against Microsoft Learn and windows-sys 0.61.2.
 #[path = "subprocess_env.rs"]
@@ -18,6 +18,12 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+pub(crate) const PROCESS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PROCESS_CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+fn helper_creation_flags(caller_flags: u32) -> u32 {
+    PROCESS_CREATE_SUSPENDED | PROCESS_CREATE_NO_WINDOW | caller_flags
+}
 
 const INVALID_HANDLE_VALUE: isize = -1;
 
@@ -107,13 +113,11 @@ fn open_suspended_main_thread(process_id: u32) -> io::Result<OwnedHandle> {
     }
     let mut thread_id = None;
     loop {
-        if entry.owner_process_id == process_id {
-            if thread_id.replace(entry.thread_id).is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "suspended child unexpectedly has multiple threads",
-                ));
-            }
+        if entry.owner_process_id == process_id && thread_id.replace(entry.thread_id).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "suspended child unexpectedly has multiple threads",
+            ));
         }
         // SAFETY: same live snapshot and writable entry as Thread32First.
         if unsafe { Thread32Next(snapshot.0, &mut entry) } == 0 {
@@ -152,9 +156,7 @@ fn open_suspended_main_thread(process_id: u32) -> io::Result<OwnedHandle> {
     if actual_process_id != process_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "thread handle belongs to process {actual_process_id}, expected {process_id}"
-            ),
+            format!("thread handle belongs to process {actual_process_id}, expected {process_id}"),
         ));
     }
     Ok(thread)
@@ -230,6 +232,14 @@ struct JobObjectExtendedLimitInformation {
 /// job by default. A kill-on-close job also reaps members on handle close.
 pub(crate) struct JobHandle(*mut c_void);
 
+// A Windows HANDLE is a process-wide kernel object reference and may be closed
+// from any thread. `JobHandle` uniquely owns the handle, never exposes it, and
+// `Drop` closes exactly that owned reference. Moving ownership between threads
+// therefore cannot race an access through another `JobHandle` instance.
+// SAFETY: this is the sole owned handle value; callers cannot clone its raw
+// value, and none of the Job APIs used here are thread-affine.
+unsafe impl Send for JobHandle {}
+
 impl JobHandle {
     pub(crate) fn create() -> io::Result<Self> {
         // SAFETY: null attributes/name ask for an unnamed job with default
@@ -267,17 +277,21 @@ impl JobHandle {
     }
 
     /// Assign a helper before its first instruction, so a short-lived wrapper
-    /// cannot spawn a child outside the job. A normal job lets services from a
-    /// successful login profile survive. Its owner can terminate it on timeout.
+    /// cannot spawn a child outside the job. `creation_flags` is the complete
+    /// set of caller-requested Windows creation flags; it is applied together
+    /// with the helper's required `CREATE_SUSPENDED | CREATE_NO_WINDOW` flags.
+    /// Do not set flags on `command` separately: std exposes a setter but no
+    /// getter, so this method cannot recover them after the fact. A normal job
+    /// lets services from a successful login profile survive; its owner can
+    /// terminate it on timeout.
     pub(crate) fn spawn_helper(
         &self,
         command: &mut std::process::Command,
+        creation_flags: u32,
     ) -> io::Result<std::process::Child> {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        const CREATE_SUSPENDED: u32 = 0x0000_0004;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut child = command
-            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .creation_flags(helper_creation_flags(creation_flags))
             .spawn()?;
         let resumed = self.assign(child.as_raw_handle()).and_then(|()| {
             let thread = open_suspended_main_thread(child.id())?;
@@ -483,126 +497,3 @@ pub fn get_process_memory() -> Option<u64> {
 #[cfg(test)]
 #[path = "../tests/windows_process_regressions.rs"]
 mod tests;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 

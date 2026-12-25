@@ -1,4 +1,4 @@
-﻿//! Port of `src/utils/attribution.ts`.
+//! Port of `src/utils/attribution.ts`.
 //!
 //! Legacy's user-visible commit/PR attribution text is produced here — the
 //! `🤖 Generated with [Claude Code](…)` line and the
@@ -71,6 +71,7 @@ pub enum RepoClass {
 
 impl RepoClass {
     /// `isInternalModelRepoCached()` (`src/utils/commitAttribution.ts:106-108`).
+    #[must_use]
     pub fn is_internal_cached(self) -> bool {
         self == RepoClass::Internal
     }
@@ -95,7 +96,7 @@ pub struct AttributionInputs<'a> {
     pub session_ingress_url: Option<&'a str>,
     /// The `isCseShimEnabled()` gate read by `toCompatSessionId`
     /// (`src/bridge/sessionIdCompat.ts:38-42`). Default is enabled.
-    pub cse_shim_enabled: bool,
+    pub cse_shim: CseShimSetting,
     /// `getMainLoopModel()` (`attribution.ts:73`).
     pub model: &'a str,
     /// `isInternalModelRepoCached()` — repo allowlist, synchronously cached.
@@ -103,32 +104,77 @@ pub struct AttributionInputs<'a> {
     /// `is1mContextDisabled()` (`src/utils/context.ts:39-41`): truthiness of
     /// `CLAUDE_CODE_DISABLE_1M_CONTEXT`. When true, a `[1m]` suffix is not
     /// parsed and display names lose their `(1M context)` tail.
-    pub one_m_context_disabled: bool,
-    /// Whether a `settings.attribution` object is present at all. Any present
-    /// object is truthy, including `{}` — see `attribution.ts:85`.
-    pub has_attribution_object: bool,
-    /// `settings.attribution.commit`; `None` means the key is absent.
-    pub attribution_commit: Option<&'a str>,
-    /// `settings.attribution.pr`; `None` means the key is absent.
-    pub attribution_pr: Option<&'a str>,
+    pub one_m_context: OneMContextSetting,
+    /// None means settings.attribution is absent or null. Some preserves a
+    /// present object, including an empty object with both fields absent.
+    pub attribution: Option<AttributionSettings<'a>>,
     /// `settings.includeCoAuthoredBy`; `None` means the key is absent.
     pub include_co_authored_by: Option<bool>,
-    /// `CLAUDE_CODE_UNDERCOVER`, pre-truthiness-tested. Kept as a bool because
-    /// `isEnvTruthy` is ported separately; see [`env_truthy`].
-    pub undercover_env: bool,
+    /// A truthy `CLAUDE_CODE_UNDERCOVER` value overrides the repository policy.
+    pub undercover_override: UndercoverOverride,
 }
 
-impl<'a> AttributionInputs<'a> {
+/// Whether cse_ session identifiers are mapped to their compatibility IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CseShimSetting(bool);
+
+impl CseShimSetting {
+    #[must_use]
+    pub const fn from_enabled(enabled: bool) -> Self {
+        Self(enabled)
+    }
+
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.0
+    }
+}
+
+/// Whether model display may parse and show a [1m] context suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneMContextSetting {
+    Enabled,
+    Disabled,
+}
+
+/// Whether a truthy environment override forces undercover mode on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndercoverOverride {
+    None,
+    ForceOn,
+}
+
+/// Values provided by a present settings.attribution object.
+#[derive(Debug, Clone, Copy)]
+pub struct AttributionSettings<'a> {
+    /// settings.attribution.commit; None means the key is absent.
+    pub commit: Option<&'a str>,
+    /// settings.attribution.pr; None means the key is absent.
+    pub pr: Option<&'a str>,
+}
+
+impl AttributionInputs<'_> {
     /// `isUndercover()` (`src/utils/undercover.ts:28-37`).
+    #[must_use]
     pub fn is_undercover(&self) -> bool {
         if self.user_type != Some("ant") {
             return false;
         }
-        if self.undercover_env {
+        if self.undercover_override == UndercoverOverride::ForceOn {
             return true;
         }
         // 'external', 'none' and null all resolve to ON; only 'internal' → OFF.
         self.repo_class != RepoClass::Internal
+    }
+
+    fn remote_attribution(&self) -> String {
+        if let Some(id) = self.remote_session_id
+            && !is_remote_session_local(Some(id), self.session_ingress_url)
+        {
+            remote_session_url(id, self.session_ingress_url, self.cse_shim.is_enabled())
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -136,6 +182,7 @@ impl<'a> AttributionInputs<'a> {
 /// `CLAUDE_CODE_DISABLE_1M_CONTEXT` (`src/utils/envUtils.ts:32-37`): the value
 /// is lower-cased and trimmed, and only `1`/`true`/`yes`/`on` count as true.
 /// An unset or empty variable is false.
+#[must_use]
 pub fn env_truthy(value: Option<&str>) -> bool {
     let Some(raw) = value else {
         return false;
@@ -147,12 +194,14 @@ pub fn env_truthy(value: Option<&str>) -> bool {
 }
 
 /// `isRemoteSessionLocal` (`src/constants/product.ts:26-34`).
+#[must_use]
 pub fn is_remote_session_local(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
     session_id.is_some_and(|id| id.contains("_local_"))
         || ingress_url.is_some_and(|url| url.contains("localhost"))
 }
 
 /// `isRemoteSessionStaging` (`src/constants/product.ts:12-20`).
+#[must_use]
 pub fn is_remote_session_staging(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
     session_id.is_some_and(|id| id.contains("_staging_"))
         || ingress_url.is_some_and(|url| url.contains("staging"))
@@ -160,6 +209,7 @@ pub fn is_remote_session_staging(session_id: Option<&str>, ingress_url: Option<&
 
 /// `getClaudeAiBaseUrl` (`src/constants/product.ts:39-50`): local wins over
 /// staging, staging wins over production.
+#[must_use]
 pub fn claude_ai_base_url(session_id: Option<&str>, ingress_url: Option<&str>) -> &'static str {
     if is_remote_session_local(session_id, ingress_url) {
         CLAUDE_AI_LOCAL_BASE_URL
@@ -170,8 +220,9 @@ pub fn claude_ai_base_url(session_id: Option<&str>, ingress_url: Option<&str>) -
     }
 }
 
-/// `toCompatSessionId` (`src/bridge/sessionIdCompat.ts:38-42`). The GrowthBook
+/// `toCompatSessionId` (`src/bridge/sessionIdCompat.ts:38-42`). The `GrowthBook`
 /// gate is an argument because it is not ported; legacy defaults it to enabled.
+#[must_use]
 pub fn to_compat_session_id(id: &str, cse_shim_enabled: bool) -> String {
     if !id.starts_with("cse_") || !cse_shim_enabled {
         return id.to_owned();
@@ -180,6 +231,7 @@ pub fn to_compat_session_id(id: &str, cse_shim_enabled: bool) -> String {
 }
 
 /// `getRemoteSessionUrl` (`src/constants/product.ts:65-76`).
+#[must_use]
 pub fn remote_session_url(
     session_id: &str,
     ingress_url: Option<&str>,
@@ -203,6 +255,7 @@ pub fn remote_session_url(
 /// while anything below it survives; here anything past `u128` is rejected,
 /// which is a far smaller window. Values above `1e21` would also stringify as
 /// exponential notation in JS. No real model id gets near either.
+#[must_use]
 pub fn parse_model_context_suffix(
     model: &str,
     one_m_context_disabled: bool,
@@ -217,8 +270,8 @@ pub fn parse_model_context_suffix(
     // `body` is what sits between the `[` and the final `]`.
     let inner = &trimmed[..trimmed.len() - 1];
     let (digits_and_bracket, unit) = match inner.as_bytes().last() {
-        Some(b'k') | Some(b'K') => (&inner[..inner.len() - 1], "k"),
-        Some(b'm') | Some(b'M') => (&inner[..inner.len() - 1], "m"),
+        Some(b'k' | b'K') => (&inner[..inner.len() - 1], "k"),
+        Some(b'm' | b'M') => (&inner[..inner.len() - 1], "m"),
         _ => (inner, ""),
     };
     let open = digits_and_bracket.rfind('[')?;
@@ -238,6 +291,7 @@ pub fn parse_model_context_suffix(
 }
 
 /// `stripModelContextSuffix` (`src/utils/context.ts:78-80`).
+#[must_use]
 pub fn strip_model_context_suffix(model: &str, one_m_context_disabled: bool) -> String {
     parse_model_context_suffix(model, one_m_context_disabled)
         .map_or_else(|| model.trim().to_owned(), |(base, _)| base)
@@ -277,6 +331,7 @@ const PUBLIC_MODEL_DISPLAY_NAMES: [(&str, &str); 11] = [
 ];
 
 /// `getPublicModelDisplayName` (`src/utils/model/model.ts:424-457`).
+#[must_use]
 pub fn public_model_display_name(model: &str, one_m_context_disabled: bool) -> Option<String> {
     let suffix_text = parse_model_context_suffix(model, one_m_context_disabled).map(|(_, s)| s);
     let base_model = strip_model_context_suffix(model, one_m_context_disabled);
@@ -293,6 +348,7 @@ pub fn public_model_display_name(model: &str, one_m_context_disabled: bool) -> O
 
 /// `getPublicModelName` (`src/utils/model/model.ts:499-505`). Unknown models
 /// keep the exact string in parentheses rather than a codename-free alias.
+#[must_use]
 pub fn public_model_name(model: &str, one_m_context_disabled: bool) -> String {
     match public_model_display_name(model, one_m_context_disabled) {
         Some(display) => format!("Claude {display}"),
@@ -304,6 +360,7 @@ pub fn public_model_name(model: &str, one_m_context_disabled: bool) -> String {
 /// because `getEnhancedPRAttribution` is its only consumer reachable from this
 /// module; the rest of `commitAttribution.ts` is unported. Arm order matters —
 /// `opus-4-6` before `opus-4`, and so on.
+#[must_use]
 pub fn sanitize_model_name(short_name: &str) -> &'static str {
     for (marker, public) in [
         ("opus-4-6", "claude-opus-4-6"),
@@ -325,6 +382,7 @@ pub fn sanitize_model_name(short_name: &str) -> &'static str {
 }
 
 /// `getAttributionTexts` (`src/utils/attribution.ts:52-98`).
+#[must_use]
 pub fn get_attribution_texts(inputs: &AttributionInputs<'_>) -> AttributionTexts {
     // :53-55 — undercover wins over everything, including remote mode.
     if inputs.user_type == Some("ant") && inputs.is_undercover() {
@@ -337,32 +395,26 @@ pub fn get_attribution_texts(inputs: &AttributionInputs<'_>) -> AttributionTexts
     // :57-68 — a remote client substitutes the session URL for both texts, and
     // emits nothing when there is no persistable session.
     if inputs.client_type == "remote" {
-        if let Some(remote_session_id) = inputs.remote_session_id {
-            if !is_remote_session_local(Some(remote_session_id), inputs.session_ingress_url) {
-                let url = remote_session_url(
-                    remote_session_id,
-                    inputs.session_ingress_url,
-                    inputs.cse_shim_enabled,
-                );
-                return AttributionTexts {
-                    commit: url.clone(),
-                    pr: url,
-                };
-            }
-        }
+        let url = inputs.remote_attribution();
         return AttributionTexts {
-            commit: String::new(),
-            pr: String::new(),
+            commit: url.clone(),
+            pr: url,
         };
     }
 
     // :73-80 — the codename leak guard. An unrecognized model in an external
     // repo gets the hardcoded fallback name instead of `getPublicModelName`,
     // which would interpolate the raw model id.
-    let is_known_public_model =
-        public_model_display_name(inputs.model, inputs.one_m_context_disabled).is_some();
+    let is_known_public_model = public_model_display_name(
+        inputs.model,
+        inputs.one_m_context == OneMContextSetting::Disabled,
+    )
+    .is_some();
     let model_name = if inputs.repo_class.is_internal_cached() || is_known_public_model {
-        public_model_name(inputs.model, inputs.one_m_context_disabled)
+        public_model_name(
+            inputs.model,
+            inputs.one_m_context == OneMContextSetting::Disabled,
+        )
     } else {
         FALLBACK_MODEL_NAME.to_owned()
     };
@@ -371,12 +423,12 @@ pub fn get_attribution_texts(inputs: &AttributionInputs<'_>) -> AttributionTexts
 
     // :85-90 — a present `attribution` object short-circuits
     // `includeCoAuthoredBy` entirely, even when both of its keys are absent.
-    if inputs.has_attribution_object {
-        let commit = match inputs.attribution_commit {
+    if let Some(settings) = inputs.attribution {
+        let commit = match settings.commit {
             Some(commit) => commit.to_owned(),
             None => default_commit,
         };
-        let pr = match inputs.attribution_pr {
+        let pr = match settings.pr {
             Some(pr) => pr.to_owned(),
             None => default_pr,
         };
@@ -446,7 +498,7 @@ pub fn count_user_prompts_in_messages(messages: &[Value]) -> usize {
                         .get("text")
                         .and_then(Value::as_str)
                         .is_some_and(|text| !is_terminal_output(text)),
-                    Some("image") | Some("document") => true,
+                    Some("image" | "document") => true,
                     _ => false,
                 }
             }),
@@ -491,6 +543,7 @@ pub struct EnhancedPrInputs<'a> {
 
 /// `getEnhancedPRAttribution` (`src/utils/attribution.ts:297-393`), minus the
 /// `logForDebugging` calls at `:333`, `:340`, `:353`, `:365`, `:387` and `:391`.
+#[must_use]
 pub fn get_enhanced_pr_attribution(
     inputs: &AttributionInputs<'_>,
     pr: &EnhancedPrInputs<'_>,
@@ -502,24 +555,15 @@ pub fn get_enhanced_pr_attribution(
 
     // :304-314 — note the remote branch ignores custom settings entirely.
     if inputs.client_type == "remote" {
-        if let Some(remote_session_id) = inputs.remote_session_id {
-            if !is_remote_session_local(Some(remote_session_id), inputs.session_ingress_url) {
-                return remote_session_url(
-                    remote_session_id,
-                    inputs.session_ingress_url,
-                    inputs.cse_shim_enabled,
-                );
-            }
-        }
-        return String::new();
+        return inputs.remote_attribution();
     }
 
     // :319-321 — truthiness, not `??`: an empty custom `pr` is skipped here and
     // the default attribution is built instead.
-    if let Some(custom) = inputs.attribution_pr {
-        if !custom.is_empty() {
-            return custom.to_owned();
-        }
+    if let Some(custom) = inputs.attribution.and_then(|settings| settings.pr)
+        && !custom.is_empty()
+    {
+        return custom.to_owned();
     }
 
     // :324-326
@@ -562,594 +606,239 @@ pub fn get_enhanced_pr_attribution(
     );
 
     // :383-389 — `${summary}\n\n${trailers.join('\n')}`.
-    if pr.feature_commit_attribution && pr.is_internal_repo && pr.has_attribution_data {
-        if let Some(trailers) = pr.pr_trailers {
-            return format!("{summary}\n\n{trailers}");
-        }
+    if pr.feature_commit_attribution
+        && pr.is_internal_repo
+        && pr.has_attribution_data
+        && let Some(trailers) = pr.pr_trailers
+    {
+        return format!("{summary}\n\n{trailers}");
     }
 
     summary
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
- 
+#[cfg(test)]
+mod tests {
+    use super::{
+        AttributionInputs, AttributionSettings, CseShimSetting, FALLBACK_MODEL_NAME,
+        OneMContextSetting, RepoClass, UndercoverOverride, get_attribution_texts,
+        public_model_display_name, public_model_name,
+    };
+
+    fn inputs<'a>(
+        attribution: Option<AttributionSettings<'a>>,
+        include_co_authored_by: Option<bool>,
+    ) -> AttributionInputs<'a> {
+        AttributionInputs {
+            user_type: None,
+            client_type: "local",
+            remote_session_id: None,
+            session_ingress_url: None,
+            cse_shim: CseShimSetting::from_enabled(true),
+            model: "claude-sonnet-4",
+            repo_class: RepoClass::Internal,
+            one_m_context: OneMContextSetting::Enabled,
+            attribution,
+            include_co_authored_by,
+            undercover_override: UndercoverOverride::None,
+        }
+    }
+
+    #[test]
+    fn absent_attribution_respects_include_co_authored_by() {
+        let disabled = get_attribution_texts(&inputs(None, Some(false)));
+        assert_eq!(disabled.commit, "");
+        assert_eq!(disabled.pr, "");
+
+        let enabled = get_attribution_texts(&inputs(None, Some(true)));
+        assert!(enabled.commit.starts_with("Co-Authored-By:"));
+        assert!(enabled.pr.starts_with("🤖 Generated with"));
+    }
+
+    #[test]
+    fn present_empty_attribution_object_uses_defaults() {
+        let texts = get_attribution_texts(&inputs(
+            Some(AttributionSettings {
+                commit: None,
+                pr: None,
+            }),
+            Some(false),
+        ));
+
+        assert!(texts.commit.starts_with("Co-Authored-By:"));
+        assert!(texts.pr.starts_with("🤖 Generated with"));
+    }
+
+    #[test]
+    fn present_attribution_preserves_explicit_empty_values() {
+        let texts = get_attribution_texts(&inputs(
+            Some(AttributionSettings {
+                commit: Some(""),
+                pr: Some("custom pr"),
+            }),
+            Some(false),
+        ));
+
+        assert_eq!(texts.commit, "");
+        assert_eq!(texts.pr, "custom pr");
+    }
+
+    #[test]
+    fn cse_shim_setting_preserves_enabled_and_disabled_session_ids() {
+        let mut enabled = inputs(None, None);
+        enabled.client_type = "remote";
+        enabled.remote_session_id = Some("cse_123");
+        enabled.cse_shim = CseShimSetting::from_enabled(true);
+        let enabled_url = get_attribution_texts(&enabled).commit;
+
+        let mut disabled = enabled;
+        disabled.cse_shim = CseShimSetting::from_enabled(false);
+        let disabled_url = get_attribution_texts(&disabled).commit;
+
+        assert_eq!(enabled_url, "https://claude.ai/code/session_123");
+        assert_eq!(disabled_url, "https://claude.ai/code/cse_123");
+    }
+
+    #[test]
+    fn attribution_presence_and_gates_obey_precedence_matrix() {
+        let attribution_settings = [
+            None,
+            Some(AttributionSettings {
+                commit: None,
+                pr: None,
+            }),
+            Some(AttributionSettings {
+                commit: Some(""),
+                pr: Some("custom pr"),
+            }),
+            Some(AttributionSettings {
+                commit: Some("custom commit"),
+                pr: Some(""),
+            }),
+        ];
+        let include_co_authored_by = [None, Some(false), Some(true)];
+        let user_types = [None, Some("ant"), Some("external")];
+        let repo_classes = [RepoClass::Internal, RepoClass::External];
+        let undercover_overrides = [UndercoverOverride::None, UndercoverOverride::ForceOn];
+        let client_types = ["local", "remote"];
+        let cse_shim_enabled = [false, true];
+        let one_m_context_disabled = [false, true];
+
+        for attribution in attribution_settings {
+            for include in include_co_authored_by {
+                for user_type in user_types {
+                    for repo_class in repo_classes {
+                        for undercover_override in undercover_overrides {
+                            for client_type in client_types {
+                                for cse_enabled in cse_shim_enabled {
+                                    for one_m_disabled in one_m_context_disabled {
+                                        let mut case = inputs(attribution, include);
+                                        case.user_type = user_type;
+                                        case.repo_class = repo_class;
+                                        case.undercover_override = undercover_override;
+                                        case.client_type = client_type;
+                                        case.remote_session_id = Some("cse_case");
+                                        case.cse_shim = CseShimSetting::from_enabled(cse_enabled);
+                                        case.model = "claude-sonnet-4-6[1m]";
+                                        case.one_m_context = if one_m_disabled {
+                                            OneMContextSetting::Disabled
+                                        } else {
+                                            OneMContextSetting::Enabled
+                                        };
+
+                                        let actual = get_attribution_texts(&case);
+                                        let undercover = user_type == Some("ant")
+                                            && (undercover_override == UndercoverOverride::ForceOn
+                                                || repo_class != RepoClass::Internal);
+                                        if undercover {
+                                            assert_eq!(actual.commit, "");
+                                            assert_eq!(actual.pr, "");
+                                        } else if client_type == "remote" {
+                                            let expected = if cse_enabled {
+                                                "https://claude.ai/code/session_case"
+                                            } else {
+                                                "https://claude.ai/code/cse_case"
+                                            };
+                                            assert_eq!(actual.commit, expected);
+                                            assert_eq!(actual.pr, expected);
+                                        } else if let Some(settings) = attribution {
+                                            let model_name = if repo_class == RepoClass::Internal
+                                                || public_model_display_name(
+                                                    case.model,
+                                                    one_m_disabled,
+                                                )
+                                                .is_some()
+                                            {
+                                                public_model_name(case.model, one_m_disabled)
+                                            } else {
+                                                FALLBACK_MODEL_NAME.to_owned()
+                                            };
+                                            let default_commit = format!(
+                                                "Co-Authored-By: {model_name} <noreply@anthropic.com>"
+                                            );
+                                            assert_eq!(
+                                                actual.commit,
+                                                settings.commit.unwrap_or(&default_commit)
+                                            );
+                                            assert_eq!(
+                                                actual.pr,
+                                                settings.pr.unwrap_or(
+                                                    "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+                                                )
+                                            );
+                                        } else if include == Some(false) {
+                                            assert_eq!(actual.commit, "");
+                                            assert_eq!(actual.pr, "");
+                                        } else {
+                                            let model_name = if repo_class == RepoClass::Internal
+                                                || public_model_display_name(
+                                                    case.model,
+                                                    one_m_disabled,
+                                                )
+                                                .is_some()
+                                            {
+                                                public_model_name(case.model, one_m_disabled)
+                                            } else {
+                                                FALLBACK_MODEL_NAME.to_owned()
+                                            };
+                                            assert_eq!(
+                                                actual.commit,
+                                                format!(
+                                                    "Co-Authored-By: {model_name} <noreply@anthropic.com>"
+                                                )
+                                            );
+                                            assert_eq!(
+                                                actual.pr,
+                                                "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn environment_truthiness_matrix_matches_legacy_values() {
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("   "), false),
+            (Some("1"), true),
+            (Some(" TRUE "), true),
+            (Some("Yes"), true),
+            (Some("on"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some("off"), false),
+            (Some("enabled"), false),
+        ] {
+            assert_eq!(super::env_truthy(value), expected, "value={value:?}");
+        }
+    }
+}
