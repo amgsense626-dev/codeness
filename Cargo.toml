@@ -7,14 +7,7 @@ name = "codeness"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
-description = "A Rust CLI for Anthropic and OpenAI-compatible conversations"
-authors = ["CodeNess contributors"]
-readme = "README.md"
-license-file = "LICENSE"
-repository = "https://github.com/amgsense626-dev/codeness"
-documentation = "https://docs.rs/codeness"
-keywords = ["cli", "anthropic", "openai", "terminal"]
-categories = ["command-line-utilities"]
+readme = false
 default-run = "codeness"
 publish = false
 

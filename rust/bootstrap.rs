@@ -108,27 +108,11 @@ pub fn build_info() -> String {
     )
 }
 
-const PACKAGE_JSON: &str = include_str!("../package.json");
+/// Protocol version used by fingerprints, user agents and compatibility fields.
+const LEGACY_VERSION: &str = "0.1.0-legacy";
 
-/// Compatibility version for protocol fields, fingerprints and user agents.
-/// Preserve `pkg.legacyVersion ?? pkg.version` (`src/bootstrapMacro.ts:14`)
-/// independently of the native CLI display version.
 pub fn legacy_version() -> String {
-    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let pkg: serde_json::Value = serde_json::from_str(PACKAGE_JSON)
-            .expect("package.json must parse to read the compatibility version");
-        package_version(&pkg)
-            .expect("package.json needs a string `legacyVersion` or `version` field")
-            .to_owned()
-    });
-    VERSION.clone()
-}
-
-fn package_version(pkg: &serde_json::Value) -> Option<&str> {
-    pkg.get("legacyVersion")
-        .filter(|value| !value.is_null())
-        .unwrap_or(&pkg["version"])
-        .as_str()
+    LEGACY_VERSION.to_owned()
 }
 
 /// Paths shared by daemon and background-session implementations.
